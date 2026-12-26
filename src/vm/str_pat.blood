@@ -1,0 +1,649 @@
+namespace blood_moon.vm
+
+// --- Lua 5.5 Pattern Matching Engine (string.find, match, gsub, gmatch) ---
+
+priv fn is_alpha_u8(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_digit_u8(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_lower_u8(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_upper_u8(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_space_u8(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
+priv fn is_hex_u8(c: u8) -> bool { is_digit_u8(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+priv fn is_cntrl_u8(c: u8) -> bool { c < 32 || c == 127 }
+priv fn is_punct_u8(c: u8) -> bool { (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) }
+
+priv fn match_class(c: u8, cl: u8) -> bool {
+    let lower_cl = if cl >= 'A' && cl <= 'Z' { cl + 32 } else { cl }
+    let res = match lower_cl {
+        'a' => is_alpha_u8(c)
+        'c' => is_cntrl_u8(c)
+        'd' => is_digit_u8(c)
+        'g' => c >= 33 && c <= 126
+        'l' => is_lower_u8(c)
+        'p' => is_punct_u8(c)
+        's' => is_space_u8(c)
+        'u' => is_upper_u8(c)
+        'w' => is_alpha_u8(c) || is_digit_u8(c)
+        'x' => is_hex_u8(c)
+        'z' => c == 0
+        _ => return c == cl
+    }
+    if cl >= 'A' && cl <= 'Z' { !res } else { res }
+}
+
+/// Returns end index of pattern item starting at `p`.
+priv fn class_end(pat: str, p: u64) -> u64 {
+    let n = pat.len()
+    if p >= n { return p }
+    let c = pat.byte(p)
+    if c == '%' {
+        return if p + 1 < n { p + 2 } else { n }
+    }
+    if c == '[' {
+        let i = p + 1
+        if i < n && pat.byte(i) == '^' { i += 1 }
+        if i < n && pat.byte(i) == ']' { i += 1 }
+        while i < n && pat.byte(i) != ']' {
+            if pat.byte(i) == '%' && i + 1 < n { i += 2 } else { i += 1 }
+        }
+        return if i < n { i + 1 } else { n }
+    }
+    p + 1
+}
+
+priv fn match_bracket(c: u8, pat: str, p: u64, ep: u64) -> bool {
+    let i = p + 1
+    let negate = false
+    if i < ep && pat.byte(i) == '^' {
+        negate = true
+        i += 1
+    }
+    let matched = false
+    let limit = if ep > 0 { ep - 1 } else { 0 }
+    while i < limit {
+        if pat.byte(i) == '%' && i + 1 < limit {
+            if match_class(c, pat.byte(i + 1)) { matched = true; break }
+            i += 2
+        } else if i + 2 < limit && pat.byte(i + 1) == '-' {
+            let lo = pat.byte(i)
+            let hi = pat.byte(i + 2)
+            if c >= lo && c <= hi { matched = true; break }
+            i += 3
+        } else {
+            if c == pat.byte(i) { matched = true; break }
+            i += 1
+        }
+    }
+    if negate { !matched } else { matched }
+}
+
+priv fn single_match(c: u8, pat: str, p: u64, ep: u64) -> bool {
+    let ch = pat.byte(p)
+    if ch == '.' { return true }
+    if ch == '%' {
+        return if p + 1 < pat.len() { match_class(c, pat.byte(p + 1)) } else { false }
+    }
+    if ch == '[' { return match_bracket(c, pat, p, ep) }
+    c == ch
+}
+
+pub struct MatchCap {
+    pub start: u64
+    pub end: u64
+    pub is_pos: bool = false
+}
+
+pub struct MatchResult {
+    pub start: u64
+    pub end: u64
+    pub caps: Vec<MatchCap> = []
+}
+
+priv fn match_here(s: str, si: u64, pat: str, pi: u64, mut caps: Vec<MatchCap>) -> Option<u64> {
+    let slen = s.len()
+    let plen = pat.len()
+    if pi >= plen { return .Some(si) }
+
+    let ch = pat.byte(pi)
+    if ch == '(' {
+        let cap_idx = caps.len()
+        if pi + 1 < plen && pat.byte(pi + 1) == ')' {
+            caps.push(MatchCap { start: si, end: si, is_pos: true })
+            let r = match_here(s, si, pat, pi + 2, mut caps)
+            if r is .None { let _ = try caps.pop() }
+            return r
+        }
+        caps.push(MatchCap { start: si, end: slen + 1, is_pos: false })
+        let r = match_here(s, si, pat, pi + 1, mut caps)
+        if r is .None { let _ = try caps.pop() }
+        return r
+    }
+    if ch == ')' {
+        // Close innermost unclosed capture
+        let k = caps.len()
+        while k > 0 {
+            k -= 1
+            if !caps[k].is_pos && caps[k].end == slen + 1 {
+                let prev_end = caps[k].end
+                caps[k].end = si
+                let r = match_here(s, si, pat, pi + 1, mut caps)
+                if r is .None { caps[k].end = prev_end }
+                return r
+            }
+        }
+        return .None
+    }
+    if ch == '$' && pi + 1 == plen {
+        return if si == slen { .Some(si) } else { .None }
+    }
+    // Lua balanced match %bxy
+    if ch == '%' && pi + 3 <= plen && pat.byte(pi + 1) == 'b' {
+        let open_c = pat.byte(pi + 2)
+        let close_c = pat.byte(pi + 3)
+        if si >= slen || s.byte(si) != open_c { return .None }
+        let depth: i32 = 1
+        let cur = si + 1
+        while cur < slen && depth > 0 {
+            let bc = s.byte(cur)
+            if bc == close_c { depth -= 1 }
+            else if bc == open_c { depth += 1 }
+            cur += 1
+        }
+        if depth != 0 { return .None }
+        return match_here(s, cur, pat, pi + 4, mut caps)
+    }
+    // Lua frontier pattern %f[set]
+    if ch == '%' && pi + 2 < plen && pat.byte(pi + 1) == 'f' && pat.byte(pi + 2) == '[' {
+        let ep_f = class_end(pat, pi + 2)
+        let prev_c: u8 = if si == 0 { 0 } else { s.byte(si - 1) }
+        let cur_c: u8 = if si < slen { s.byte(si) } else { 0 }
+        let prev_in = match_bracket(prev_c, pat, pi + 2, ep_f)
+        let cur_in = match_bracket(cur_c, pat, pi + 2, ep_f)
+        if !prev_in && cur_in {
+            return match_here(s, si, pat, ep_f, mut caps)
+        }
+        return .None
+    }
+
+    let ep = class_end(pat, pi)
+    let quant: u8 = if ep < plen { pat.byte(ep) } else { 0 }
+
+    if quant == '*' || quant == '+' || quant == '?' {
+        let min_rep: u64 = if quant == '+' { 1 } else { 0 }
+        let max_rep: u64 = if quant == '?' { 1 } else { slen - si }
+        let count: u64 = 0
+        while count < max_rep && si + count < slen && single_match(s.byte(si + count), pat, pi, ep) {
+            count += 1
+        }
+        // Greedy backtrack from count down to min_rep
+        let cur = count
+        while true {
+            if cur < min_rep { return .None }
+            let saved_len = caps.len()
+            if match_here(s, si + cur, pat, ep + 1, mut caps) is .Some(end_pos) {
+                return .Some(end_pos)
+            }
+            while caps.len() > saved_len { let _ = try caps.pop() }
+            if cur == 0 { return .None }
+            cur -= 1
+        }
+        return .None
+    }
+    if quant == '-' {
+        // Non-greedy 0 or more
+        let cur: u64 = 0
+        while true {
+            let saved_len = caps.len()
+            if match_here(s, si + cur, pat, ep + 1, mut caps) is .Some(end_pos) {
+                return .Some(end_pos)
+            }
+            while caps.len() > saved_len { let _ = try caps.pop() }
+            if si + cur >= slen || !single_match(s.byte(si + cur), pat, pi, ep) {
+                return .None
+            }
+            cur += 1
+        }
+        return .None
+    }
+
+    if si < slen && single_match(s.byte(si), pat, pi, ep) {
+        return match_here(s, si + 1, pat, ep, mut caps)
+    }
+    .None
+}
+
+pub fn lua_pattern_find(s: str, pat: str, init_0: u64, plain: bool) -> Option<MatchResult> {
+    let slen = s.len()
+    if init_0 > slen { return .None }
+    if plain {
+        if pat.is_empty() { return .Some(MatchResult { start: init_0, end: init_0 }) }
+        let plen = pat.len()
+        if plen > slen { return .None }
+        let pos = init_0
+        while pos + plen <= slen {
+            let ok = true
+            for j in 0..plen {
+                if s.byte(pos + j) != pat.byte(j) { ok = false; break }
+            }
+            if ok { return .Some(MatchResult { start: pos, end: pos + plen }) }
+            pos += 1
+        }
+        return .None
+    }
+
+    let anchored = pat.len() > 0 && pat.byte(0) == '^'
+    let p_start: u64 = if anchored { 1 } else { 0 }
+    let pos = init_0
+    while pos <= slen {
+        let caps: Vec<MatchCap> = []
+        if match_here(s, pos, pat, p_start, mut caps) is .Some(end_pos) {
+            return .Some(MatchResult { start: pos, end: end_pos, caps: move caps })
+        }
+        if anchored { break }
+        pos += 1
+    }
+    .None
+}
+
+// --- Lua 5.5 string.format ---
+
+priv fn format_hex(n: u64, upper: bool) -> str {
+    if n == 0 { return "0" }
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let rev = std.bytes.Bytes.new()
+    let v = n
+    while v > 0 {
+        let d = v & 15
+        rev.push_byte(digits.byte(d))
+        v = v >> 4
+    }
+    let out = std.bytes.Bytes.new()
+    let i = rev.len()
+    let rv = rev.view_of()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rv[i])
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn format_octal(n: u64) -> str {
+    if n == 0 { return "0" }
+    let rev = std.bytes.Bytes.new()
+    let v = n
+    while v > 0 {
+        rev.push_byte((v & 7).to_u8() + '0')
+        v = v >> 3
+    }
+    let out = std.bytes.Bytes.new()
+    let i = rev.len()
+    let rv = rev.view_of()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rv[i])
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<blood_moon.runtime.Value>) -> str fails { VmError } {
+    let out: str = ""
+    let i: u64 = 0
+    let n = fmt.len()
+    let arg_idx: u64 = 1
+    while i < n {
+        let c = fmt.byte(i)
+        if c != '%' {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(c)
+            out.push(b.to_str() ?? "")
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= n { break }
+        if fmt.byte(i) == '%' {
+            out.push("%")
+            i += 1
+            continue
+        }
+        // Parse optional flags (-, +, 0, space), width, .precision
+        let zero_pad = false
+        let left_align = false
+        while i < n && (fmt.byte(i) == '-' || fmt.byte(i) == '+' || fmt.byte(i) == '0' || fmt.byte(i) == ' ') {
+            if fmt.byte(i) == '0' { zero_pad = true }
+            if fmt.byte(i) == '-' { left_align = true }
+            i += 1
+        }
+        let width: u64 = 0
+        while i < n && is_digit_u8(fmt.byte(i)) {
+            width = width * 10 + (fmt.byte(i) - '0').to_u64()
+            i += 1
+        }
+        let prec: i64 = -1
+        if i < n && fmt.byte(i) == '.' {
+            i += 1
+            prec = 0
+            while i < n && is_digit_u8(fmt.byte(i)) {
+                prec = prec * 10 + (fmt.byte(i) - '0').to_i64()
+                i += 1
+            }
+        }
+        if i >= n { break }
+        let spec = fmt.byte(i)
+        i += 1
+        let val: blood_moon.runtime.Value = if arg_idx < args.len() { args[arg_idx] } else { .Nil }
+        arg_idx += 1
+
+        let piece: str = match spec {
+            'd' | 'i' => {
+                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%d' expects integer", 0, 0) }
+                "$nv"
+            }
+            'u' => {
+                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%u' expects integer", 0, 0) }
+                "${nv.to_u64()}"
+            }
+            'x' => {
+                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%x' expects integer", 0, 0) }
+                format_hex(nv.to_u64(), false)
+            }
+            'X' => {
+                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%X' expects integer", 0, 0) }
+                format_hex(nv.to_u64(), true)
+            }
+            'o' => {
+                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%o' expects integer", 0, 0) }
+                format_octal(nv.to_u64())
+            }
+            'p' => {
+                match val {
+                    .Table(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
+                    .Closure(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
+                    .UserData(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
+                    .Thread(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
+                    .Str(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
+                    _ => "(null)"
+                }
+            }
+            'f' | 'g' | 'e' => {
+                let .Some(fv) = val.to_float() else { fail vm_err(.TypeError, "string.format '%f' expects number", 0, 0) }
+                if prec >= 0 && spec == 'f' {
+                    let scale = std.f64.pow(10.0, prec.to_f64())
+                    let rounded = std.f64.floor(fv * scale + 0.5)
+                    let neg = rounded < 0.0
+                    let abs_r = std.f64.abs(rounded).to_i64()
+                    let sc_i = scale.to_i64()
+                    let whole = abs_r / sc_i
+                    let frac = abs_r % sc_i
+                    let fs = "$frac"
+                    while fs.len() < prec.to_u64() { fs = "0$fs" }
+                    let sign = if neg { "-" } else { "" }
+                    if prec == 0 { "$sign$whole" } else { "$sign$whole.$fs" }
+                } else {
+                    "$fv"
+                }
+            }
+            's' => vm.value_to_str(val)?
+            'q' => {
+                let raw = vm.value_to_str(val)?
+                "\"$raw\""
+            }
+            'c' => {
+                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%c' expects integer", 0, 0) }
+                let b = std.bytes.Bytes.new()
+                b.push_byte((nv & 255).to_u8())
+                b.to_str() ?? ""
+            }
+            _ => fail vm_err(.RuntimeError, "invalid format specifier '%$spec'", 0, 0)
+        }
+
+        if width > piece.len() {
+            let pad_ch = if zero_pad && !left_align { "0" } else { " " }
+            let pad: str = ""
+            for _ in 0..(width - piece.len()) { pad.push(pad_ch) }
+            if left_align {
+                out.push(piece)
+                out.push(pad)
+            } else {
+                out.push(pad)
+                out.push(piece)
+            }
+        } else {
+            out.push(piece)
+        }
+    }
+    out
+}
+
+// --- Lua 5.5 string.pack / string.unpack / string.packsize ---
+
+priv fn push_u16_ord(mut b: std.bytes.Bytes, v: u16, le: bool) {
+    if le { b.push_u16_le(v) } else { b.push_u16_be(v) }
+}
+priv fn push_u32_ord(mut b: std.bytes.Bytes, v: u32, le: bool) {
+    if le { b.push_u32_le(v) } else { b.push_u32_be(v) }
+}
+priv fn push_u64_ord(mut b: std.bytes.Bytes, v: u64, le: bool) {
+    if le { b.push_u64_le(v) } else { b.push_u64_be(v) }
+}
+
+pub fn lua_string_pack(mut vm: Vm, fmt: str, args: Vec<blood_moon.runtime.Value>) -> Vec<u8> fails { VmError } {
+    let b = std.bytes.Bytes.new()
+    let le = true
+    let i: u64 = 0
+    let aidx: u64 = 1
+    while i < fmt.len() {
+        let c = fmt.byte(i)
+        i += 1
+        match c {
+            '<' => le = true
+            '>' => le = false
+            '=' | ' ' => {}
+            'b' | 'B' => {
+                let n = if aidx < args.len() { args[aidx].to_int() ?? 0 } else { 0 }
+                aidx += 1
+                b.push_byte((n & 0xFF).to_u8())
+            }
+            'h' | 'H' => {
+                let n = if aidx < args.len() { args[aidx].to_int() ?? 0 } else { 0 }
+                aidx += 1
+                push_u16_ord(mut b, (n & 0xFFFF).to_u16(), le)
+            }
+            'i' | 'I' => {
+                let n = if aidx < args.len() { args[aidx].to_int() ?? 0 } else { 0 }
+                aidx += 1
+                push_u32_ord(mut b, n.to_u32(), le)
+            }
+            'l' | 'L' | 'j' | 'J' => {
+                let n = if aidx < args.len() { args[aidx].to_int() ?? 0 } else { 0 }
+                aidx += 1
+                push_u64_ord(mut b, n.to_u64(), le)
+            }
+            'd' => {
+                let f = if aidx < args.len() { args[aidx].to_float() ?? 0.0 } else { 0.0 }
+                aidx += 1
+                push_u64_ord(mut b, std.f64.to_bits(f), le)
+            }
+            'f' => {
+                let f = (if aidx < args.len() { args[aidx].to_float() ?? 0.0 } else { 0.0 }).to_f32()
+                aidx += 1
+                push_u32_ord(mut b, std.f32.to_bits(f), le)
+            }
+            'x' => {
+                b.push_byte(0)
+            }
+            '!' => {
+                while i < fmt.len() && is_digit_u8(fmt.byte(i)) { i += 1 }
+            }
+            's' => {
+                let nsz: u64 = 0
+                while i < fmt.len() && is_digit_u8(fmt.byte(i)) {
+                    nsz = nsz * 10 + (fmt.byte(i) - '0').to_u64()
+                    i += 1
+                }
+                if nsz == 0 { nsz = 8 }
+                let s = if aidx < args.len() { vm.value_to_str(args[aidx])? } else { "" }
+                aidx += 1
+                match nsz {
+                    1 => b.push_byte(s.len().to_u8())
+                    2 => push_u16_ord(mut b, s.len().to_u16(), le)
+                    4 => push_u32_ord(mut b, s.len().to_u32(), le)
+                    _ => push_u64_ord(mut b, s.len(), le)
+                }
+                for k in 0..s.len() { b.push_byte(s.byte(k)) }
+            }
+            'z' => {
+                let s = if aidx < args.len() { vm.value_to_str(args[aidx])? } else { "" }
+                aidx += 1
+                for k in 0..s.len() { b.push_byte(s.byte(k)) }
+                b.push_byte(0)
+            }
+            'c' => {
+                let clen: u64 = 0
+                while i < fmt.len() && is_digit_u8(fmt.byte(i)) {
+                    clen = clen * 10 + (fmt.byte(i) - '0').to_u64()
+                    i += 1
+                }
+                let s = if aidx < args.len() { vm.value_to_str(args[aidx])? } else { "" }
+                aidx += 1
+                for k in 0..clen {
+                    if k < s.len() { b.push_byte(s.byte(k)) } else { b.push_byte(0) }
+                }
+            }
+            _ => fail vm_err(.RuntimeError, "unsupported string.pack option", 0, 0)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_u16_ord(s: str, p: u64, le: bool) -> u16 {
+    let b0 = s.byte(p).to_u16()
+    let b1 = s.byte(p + 1).to_u16()
+    if le { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+}
+
+priv fn read_u32_ord(s: str, p: u64, le: bool) -> u32 {
+    let b0 = s.byte(p).to_u32()
+    let b1 = s.byte(p + 1).to_u32()
+    let b2 = s.byte(p + 2).to_u32()
+    let b3 = s.byte(p + 3).to_u32()
+    if le { b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) }
+    else { (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 }
+}
+
+priv fn read_u64_ord(s: str, p: u64, le: bool) -> u64 {
+    let lo = read_u32_ord(s, p, le).to_u64()
+    let hi = read_u32_ord(s, p + 4, le).to_u64()
+    if le { lo | (hi << 32) } else { (lo << 32) | hi }
+}
+
+pub fn lua_string_unpack(mut vm: Vm, fmt: str, data: str, start_0: u64) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    let out: Vec<blood_moon.runtime.Value> = []
+    let le = true
+    let i: u64 = 0
+    let p = start_0
+    let dlen = data.len()
+    while i < fmt.len() {
+        let c = fmt.byte(i)
+        i += 1
+        match c {
+            '<' => le = true
+            '>' => le = false
+            '=' | ' ' => {}
+            'b' => {
+                if p + 1 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let v = data.byte(p).to_i64()
+                out.push(.Int(if v >= 128 { v - 256 } else { v }))
+                p += 1
+            }
+            'B' => {
+                if p + 1 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(data.byte(p).to_i64()))
+                p += 1
+            }
+            'h' => {
+                if p + 2 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let v = read_u16_ord(data, p, le).to_i64()
+                out.push(.Int(if v >= 32768 { v - 65536 } else { v }))
+                p += 2
+            }
+            'H' => {
+                if p + 2 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(read_u16_ord(data, p, le).to_i64()))
+                p += 2
+            }
+            'i' => {
+                if p + 4 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let v = read_u32_ord(data, p, le).to_i32().to_i64()
+                out.push(.Int(v))
+                p += 4
+            }
+            'I' => {
+                if p + 4 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(read_u32_ord(data, p, le).to_i64()))
+                p += 4
+            }
+            'l' | 'L' | 'j' | 'J' => {
+                if p + 8 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(read_u64_ord(data, p, le).to_i64()))
+                p += 8
+            }
+            'd' => {
+                if p + 8 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Float(std.f64.from_bits(read_u64_ord(data, p, le))))
+                p += 8
+            }
+            'z' => {
+                let start = p
+                while p < dlen && data.byte(p) != 0 { p += 1 }
+                let sb = std.bytes.Bytes.new()
+                for k in start..p { sb.push_byte(data.byte(k)) }
+                if p < dlen { p += 1 }
+                out.push(.Str(vm.intern_str(sb.to_str() ?? "")))
+            }
+            'c' => {
+                let clen: u64 = 0
+                while i < fmt.len() && is_digit_u8(fmt.byte(i)) {
+                    clen = clen * 10 + (fmt.byte(i) - '0').to_u64()
+                    i += 1
+                }
+                if p + clen > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let sb = std.bytes.Bytes.new()
+                for k in p..(p + clen) { sb.push_byte(data.byte(k)) }
+                p += clen
+                out.push(.Str(vm.intern_str(sb.to_str() ?? "")))
+            }
+            _ => fail vm_err(.RuntimeError, "unsupported string.unpack option", 0, 0)
+        }
+    }
+    out.push(.Int((p + 1).to_i64()))
+    out
+}
+
+pub fn lua_string_packsize(fmt: str) -> i64 fails { VmError } {
+    let sz: i64 = 0
+    let i: u64 = 0
+    while i < fmt.len() {
+        let c = fmt.byte(i)
+        i += 1
+        match c {
+            '<' | '>' | '=' | ' ' => {}
+            'b' | 'B' | 'x' => sz += 1
+            'h' | 'H' => sz += 2
+            'i' | 'I' | 'f' => sz += 4
+            'l' | 'L' | 'j' | 'J' | 'd' => sz += 8
+            '!' => {
+                while i < fmt.len() && is_digit_u8(fmt.byte(i)) { i += 1 }
+            }
+            'c' => {
+                let clen: i64 = 0
+                while i < fmt.len() && is_digit_u8(fmt.byte(i)) {
+                    clen = clen * 10 + (fmt.byte(i) - '0').to_i64()
+                    i += 1
+                }
+                sz += clen
+            }
+            _ => fail vm_err(.RuntimeError, "variable-length or invalid option in string.packsize", 0, 0)
+        }
+    }
+    sz
+}

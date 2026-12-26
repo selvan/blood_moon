@@ -1,0 +1,507 @@
+namespace blood_moon.compiler
+
+struct Parser {
+    tokens: Vec<Token>
+    pos: u64 = 0
+    ast: Ast = Ast.new()
+}
+
+priv fn Parser.cur_kind(p: Parser) -> TokenKind {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].kind.clone() } else { .Eof }
+}
+
+priv fn Parser.cur_line(p: Parser) -> u32 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].line } else { 1 }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let tok = if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { Token { kind: .Eof, line: 1 } }
+    if p.pos < p.tokens.len() { p.pos += 1 }
+    tok
+}
+
+priv fn Parser.expect_ident(mut p: Parser) -> str fails { CompileError } {
+    let tok = p.advance()
+    match tok.kind {
+        .Ident(s) => s
+        _ => fail compile_err("expected identifier", tok.line)
+    }
+}
+
+priv fn binop_prec(k: TokenKind) -> (u8, u8, Option<BinOp>) {
+    match k {
+        .Or => (1, 2, .Some(.Or))
+        .And => (3, 4, .Some(.And))
+        .Lt => (5, 6, .Some(.Lt))
+        .Gt => (5, 6, .Some(.Gt))
+        .Le => (5, 6, .Some(.Le))
+        .Ge => (5, 6, .Some(.Ge))
+        .NotEq => (5, 6, .Some(.Ne))
+        .EqEq => (5, 6, .Some(.Eq))
+        .Pipe => (7, 8, .Some(.BOr))
+        .Tilde => (9, 10, .Some(.BXor))
+        .Amp => (11, 12, .Some(.BAnd))
+        .Shl => (13, 14, .Some(.Shl))
+        .Shr => (13, 14, .Some(.Shr))
+        .Concat => (16, 15, .Some(.Concat)) // right-associative
+        .Plus => (17, 18, .Some(.Add))
+        .Minus => (17, 18, .Some(.Sub))
+        .Star => (19, 20, .Some(.Mul))
+        .Slash => (19, 20, .Some(.Div))
+        .IDiv => (19, 20, .Some(.IDiv))
+        .Percent => (19, 20, .Some(.Mod))
+        .Caret => (23, 22, .Some(.Pow)) // right-associative
+        _ => (0, 0, .None)
+    }
+}
+
+priv fn is_block_end(k: TokenKind) -> bool {
+    match k {
+        .End | .Else | .ElseIf | .Until | .Eof => true
+        _ => false
+    }
+}
+
+priv fn parse_expr_list(mut p: Parser) -> Vec<u32> fails { CompileError } {
+    let list: Vec<u32> = [parse_expr(mut p, 0)?]
+    while p.cur_kind() is .Comma {
+        let _ = p.advance()
+        list.push(parse_expr(mut p, 0)?)
+    }
+    list
+}
+
+priv fn parse_call_args(mut p: Parser) -> Vec<u32> fails { CompileError } {
+    match p.cur_kind() {
+        .LParen => {
+            let _ = p.advance()
+            let args: Vec<u32> = []
+            if !(p.cur_kind() is .RParen) {
+                args = parse_expr_list(mut p)?
+            }
+            if !(p.cur_kind() is .RParen) {
+                fail compile_err("expected ')'", p.cur_line())
+            }
+            let _ = p.advance()
+            args
+        }
+        .LBrace => [parse_table_ctor(mut p)?]
+        .Str(s) => {
+            let _ = p.advance()
+            [p.ast.add_expr(.Str(move s))]
+        }
+        _ => fail compile_err("expected function arguments", p.cur_line())
+    }
+}
+
+priv fn parse_table_ctor(mut p: Parser) -> u32 fails { CompileError } {
+    let line = p.cur_line()
+    let _ = p.advance() // '{'
+    let entries: Vec<TableEntry> = []
+    while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
+        if p.cur_kind() is .LBracket {
+            let _ = p.advance()
+            let key = parse_expr(mut p, 0)?
+            if !(p.cur_kind() is .RBracket) { fail compile_err("expected ']'", p.cur_line()) }
+            let _ = p.advance()
+            if !(p.cur_kind() is .Assign) { fail compile_err("expected '='", p.cur_line()) }
+            let _ = p.advance()
+            let val = parse_expr(mut p, 0)?
+            entries.push(.Indexed { key, val })
+        } else if p.cur_kind() is .Ident(nm) && p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].kind is .Assign {
+            let _ = p.advance()
+            let _ = p.advance()
+            let val = parse_expr(mut p, 0)?
+            entries.push(.Field { name: move nm, val })
+        } else {
+            let val = parse_expr(mut p, 0)?
+            entries.push(.List(val))
+        }
+        if (p.cur_kind() is .Comma) || (p.cur_kind() is .Semi) {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    if !(p.cur_kind() is .RBrace) { fail compile_err("expected '}' to close table", line) }
+    let _ = p.advance()
+    p.ast.add_expr(.Table { entries: move entries })
+}
+
+priv fn parse_func_body(mut p: Parser, with_self: bool) -> u32 fails { CompileError } {
+    if !(p.cur_kind() is .LParen) { fail compile_err("expected '(' in function definition", p.cur_line()) }
+    let _ = p.advance()
+    let params: Vec<str> = []
+    if with_self { params.push("self") }
+    let is_vararg = false
+    let vararg_name: Option<str> = .None
+
+    while !(p.cur_kind() is .RParen) && !(p.cur_kind() is .Eof) {
+        if p.cur_kind() is .Dots {
+            let _ = p.advance()
+            is_vararg = true
+            // Lua 5.5 named vararg parameter: `...args`
+            if p.cur_kind() is .Ident(vname) {
+                let _ = p.advance()
+                vararg_name = .Some(move vname)
+            }
+            break
+        }
+        params.push(p.expect_ident()?)
+        if p.cur_kind() is .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    if !(p.cur_kind() is .RParen) { fail compile_err("expected ')' in parameter list", p.cur_line()) }
+    let _ = p.advance()
+    let body = parse_block(mut p)?
+    if !(p.cur_kind() is .End) { fail compile_err("expected 'end' to close function", p.cur_line()) }
+    let _ = p.advance()
+    p.ast.add_expr(.Func { params: move params, is_vararg, vararg_name: move vararg_name, body: move body })
+}
+
+priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
+    let tok = p.cur_kind()
+    let line = p.cur_line()
+    let base: u32 = match tok {
+        .Nil => { let _ = p.advance(); p.ast.add_expr(.Nil) }
+        .True => { let _ = p.advance(); p.ast.add_expr(.Bool(true)) }
+        .False => { let _ = p.advance(); p.ast.add_expr(.Bool(false)) }
+        .Int(n) => { let _ = p.advance(); p.ast.add_expr(.Int(n)) }
+        .Float(f) => { let _ = p.advance(); p.ast.add_expr(.Float(f)) }
+        .Str(s) => { let _ = p.advance(); p.ast.add_expr(.Str(move s)) }
+        .Dots => { let _ = p.advance(); p.ast.add_expr(.VarArg) }
+        .Ident(s) => { let _ = p.advance(); p.ast.add_expr(.Var(move s)) }
+        .LBrace => parse_table_ctor(mut p)?
+        .Function => {
+            let _ = p.advance()
+            parse_func_body(mut p, false)?
+        }
+        .LParen => {
+            let _ = p.advance()
+            let inner = parse_expr(mut p, 0)?
+            if !(p.cur_kind() is .RParen) { fail compile_err("expected ')'", p.cur_line()) }
+            let _ = p.advance()
+            inner
+        }
+        _ => fail compile_err("unexpected token in expression", line)
+    }
+
+    // Postfix chain: .field, [idx], :method(args), (args), "str", {tbl}
+    let cur = base
+    while true {
+        match p.cur_kind() {
+            .Dot => {
+                let _ = p.advance()
+                let name = p.expect_ident()?
+                cur = p.ast.add_expr(.Field { obj: cur, name: move name })
+            }
+            .LBracket => {
+                let _ = p.advance()
+                let key = parse_expr(mut p, 0)?
+                if !(p.cur_kind() is .RBracket) { fail compile_err("expected ']'", p.cur_line()) }
+                let _ = p.advance()
+                cur = p.ast.add_expr(.Index { obj: cur, key })
+            }
+            .Colon => {
+                let _ = p.advance()
+                let name = p.expect_ident()?
+                let args = parse_call_args(mut p)?
+                cur = p.ast.add_expr(.MethodCall { obj: cur, name: move name, args: move args })
+            }
+            .LParen | .LBrace | .Str(_) => {
+                let args = parse_call_args(mut p)?
+                cur = p.ast.add_expr(.Call { callee: cur, args: move args })
+            }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn parse_expr(mut p: Parser, min_prec: u8) -> u32 fails { CompileError } {
+    // Prefix unary operators (precedence 21)
+    let lhs: u32 = match p.cur_kind() {
+        .Minus => {
+            let _ = p.advance()
+            let e = parse_expr(mut p, 21)?
+            p.ast.add_expr(.Unary { op: .Neg, expr: e })
+        }
+        .Not => {
+            let _ = p.advance()
+            let e = parse_expr(mut p, 21)?
+            p.ast.add_expr(.Unary { op: .Not, expr: e })
+        }
+        .Hash => {
+            let _ = p.advance()
+            let e = parse_expr(mut p, 21)?
+            p.ast.add_expr(.Unary { op: .Len, expr: e })
+        }
+        .Tilde => {
+            let _ = p.advance()
+            let e = parse_expr(mut p, 21)?
+            p.ast.add_expr(.Unary { op: .BNot, expr: e })
+        }
+        _ => parse_primary(mut p)?
+    }
+
+    while true {
+        let (lprec, rprec, op_opt) = binop_prec(p.cur_kind())
+        let .Some(op) = op_opt else { break }
+        if lprec < min_prec { break }
+        let _ = p.advance()
+        let rhs = parse_expr(mut p, rprec)?
+        lhs = p.ast.add_expr(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_attr(mut p: Parser) -> LocalAttr fails { CompileError } {
+    if !(p.cur_kind() is .Lt) { return .None }
+    let _ = p.advance()
+    let name = p.expect_ident()?
+    if !(p.cur_kind() is .Gt) { fail compile_err("expected '>' after attribute", p.cur_line()) }
+    let _ = p.advance()
+    match name {
+        "const" => .Const
+        "close" => .Close
+        _ => fail compile_err("unknown attribute '<$name>'", p.cur_line())
+    }
+}
+
+priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
+    let line = p.cur_line()
+    match p.cur_kind() {
+        .Local => {
+            let _ = p.advance()
+            if p.cur_kind() is .Function {
+                let _ = p.advance()
+                let fname = p.expect_ident()?
+                let fexpr = parse_func_body(mut p, false)?
+                return p.ast.add_stmt(.Local {
+                    names: [move fname]
+                    attrs: [.None]
+                    values: [fexpr]
+                    auto_close: [false]
+                    line
+                })
+            }
+            let names: Vec<str> = []
+            let attrs: Vec<LocalAttr> = []
+            let ac: Vec<bool> = []
+            while true {
+                names.push(p.expect_ident()?)
+                attrs.push(parse_attr(mut p)?)
+                ac.push(false)
+                if p.cur_kind() is .Comma { let _ = p.advance() } else { break }
+            }
+            let values: Vec<u32> = []
+            if p.cur_kind() is .Assign {
+                let _ = p.advance()
+                values = parse_expr_list(mut p)?
+            }
+            p.ast.add_stmt(.Local { names: move names, attrs: move attrs, values: move values, auto_close: move ac, line })
+        }
+        .Global => {
+            // Lua 5.5 `global *`, `global<const> *`, `global x = 1`, or `global function f() ... end`
+            let _ = p.advance()
+            let leading_attr = parse_attr(mut p)?
+            if p.cur_kind() is .Star {
+                let _ = p.advance()
+                return p.ast.add_stmt(.GlobalAll { is_const: leading_attr == .Const, line })
+            }
+            if p.cur_kind() is .Function {
+                let _ = p.advance()
+                let fname = p.expect_ident()?
+                let fexpr = parse_func_body(mut p, false)?
+                return p.ast.add_stmt(.Global { names: [move fname], attrs: [leading_attr], values: [fexpr], line })
+            }
+            let names: Vec<str> = []
+            let attrs: Vec<LocalAttr> = []
+            while true {
+                names.push(p.expect_ident()?)
+                let per_attr = parse_attr(mut p)?
+                attrs.push(if per_attr != .None { per_attr } else { leading_attr })
+                if p.cur_kind() is .Comma { let _ = p.advance() } else { break }
+            }
+            let values: Vec<u32> = []
+            if p.cur_kind() is .Assign {
+                let _ = p.advance()
+                values = parse_expr_list(mut p)?
+            }
+            p.ast.add_stmt(.Global { names: move names, attrs: move attrs, values: move values, line })
+        }
+        .DoubleColon => {
+            let _ = p.advance()
+            let lname = p.expect_ident()?
+            if !(p.cur_kind() is .DoubleColon) { fail compile_err("expected '::' after label name", p.cur_line()) }
+            let _ = p.advance()
+            p.ast.add_stmt(.Label { name: move lname, line })
+        }
+        .Goto => {
+            let _ = p.advance()
+            let lname = p.expect_ident()?
+            p.ast.add_stmt(.Goto { name: move lname, line })
+        }
+        .Function => {
+            let _ = p.advance()
+            let base_name = p.expect_ident()?
+            let target = p.ast.add_expr(.Var(move base_name))
+            let with_self = false
+            while p.cur_kind() is .Dot {
+                let _ = p.advance()
+                let f = p.expect_ident()?
+                target = p.ast.add_expr(.Field { obj: target, name: move f })
+            }
+            if p.cur_kind() is .Colon {
+                let _ = p.advance()
+                let m = p.expect_ident()?
+                target = p.ast.add_expr(.Field { obj: target, name: move m })
+                with_self = true
+            }
+            let fexpr = parse_func_body(mut p, with_self)?
+            p.ast.add_stmt(.Assign { targets: [target], values: [fexpr], line })
+        }
+        .Do => {
+            let _ = p.advance()
+            let body = parse_block(mut p)?
+            if !(p.cur_kind() is .End) { fail compile_err("expected 'end' to close 'do'", line) }
+            let _ = p.advance()
+            p.ast.add_stmt(.Do { body: move body, line })
+        }
+        .If => {
+            let _ = p.advance()
+            let cond = parse_expr(mut p, 0)?
+            if !(p.cur_kind() is .Then) { fail compile_err("expected 'then'", p.cur_line()) }
+            let _ = p.advance()
+            let then_body = parse_block(mut p)?
+            let elseifs: Vec<ElseIfBranch> = []
+            while p.cur_kind() is .ElseIf {
+                let _ = p.advance()
+                let ec = parse_expr(mut p, 0)?
+                if !(p.cur_kind() is .Then) { fail compile_err("expected 'then'", p.cur_line()) }
+                let _ = p.advance()
+                let eb = parse_block(mut p)?
+                elseifs.push(ElseIfBranch { cond: ec, body: move eb })
+            }
+            let else_body: Vec<u32> = []
+            if p.cur_kind() is .Else {
+                let _ = p.advance()
+                else_body = parse_block(mut p)?
+            }
+            if !(p.cur_kind() is .End) { fail compile_err("expected 'end' to close 'if'", line) }
+            let _ = p.advance()
+            p.ast.add_stmt(.If { cond, then_body: move then_body, elseifs: move elseifs, else_body: move else_body, line })
+        }
+        .While => {
+            let _ = p.advance()
+            let cond = parse_expr(mut p, 0)?
+            if !(p.cur_kind() is .Do) { fail compile_err("expected 'do' in 'while'", p.cur_line()) }
+            let _ = p.advance()
+            let body = parse_block(mut p)?
+            if !(p.cur_kind() is .End) { fail compile_err("expected 'end' to close 'while'", line) }
+            let _ = p.advance()
+            p.ast.add_stmt(.While { cond, body: move body, line })
+        }
+        .Repeat => {
+            let _ = p.advance()
+            let body = parse_block(mut p)?
+            if !(p.cur_kind() is .Until) { fail compile_err("expected 'until'", p.cur_line()) }
+            let _ = p.advance()
+            let cond = parse_expr(mut p, 0)?
+            p.ast.add_stmt(.Repeat { body: move body, cond, line })
+        }
+        .For => {
+            let _ = p.advance()
+            let first = p.expect_ident()?
+            if p.cur_kind() is .Assign {
+                let _ = p.advance()
+                let init = parse_expr(mut p, 0)?
+                if !(p.cur_kind() is .Comma) { fail compile_err("expected ',' in numeric for", p.cur_line()) }
+                let _ = p.advance()
+                let limit = parse_expr(mut p, 0)?
+                let step: Option<u32> = if p.cur_kind() is .Comma {
+                    let _ = p.advance()
+                    .Some(parse_expr(mut p, 0)?)
+                } else {
+                    .None
+                }
+                if !(p.cur_kind() is .Do) { fail compile_err("expected 'do' in 'for'", p.cur_line()) }
+                let _ = p.advance()
+                let body = parse_block(mut p)?
+                if !(p.cur_kind() is .End) { fail compile_err("expected 'end' to close 'for'", line) }
+                let _ = p.advance()
+                p.ast.add_stmt(.ForNum { var_name: move first, init, limit, step, body: move body, line })
+            } else {
+                let vars: Vec<str> = [move first]
+                while p.cur_kind() is .Comma {
+                    let _ = p.advance()
+                    vars.push(p.expect_ident()?)
+                }
+                if !(p.cur_kind() is .In) { fail compile_err("expected 'in' in generic for", p.cur_line()) }
+                let _ = p.advance()
+                let iters = parse_expr_list(mut p)?
+                if !(p.cur_kind() is .Do) { fail compile_err("expected 'do' in 'for'", p.cur_line()) }
+                let _ = p.advance()
+                let body = parse_block(mut p)?
+                if !(p.cur_kind() is .End) { fail compile_err("expected 'end' to close 'for'", line) }
+                let _ = p.advance()
+                p.ast.add_stmt(.ForIn { vars: move vars, iters: move iters, body: move body, line })
+            }
+        }
+        .Return => {
+            let _ = p.advance()
+            let values: Vec<u32> = []
+            if !is_block_end(p.cur_kind()) && !(p.cur_kind() is .Semi) {
+                values = parse_expr_list(mut p)?
+            }
+            if p.cur_kind() is .Semi { let _ = p.advance() }
+            p.ast.add_stmt(.Return { values: move values, line })
+        }
+        .Break => {
+            let _ = p.advance()
+            p.ast.add_stmt(.Break { line })
+        }
+        _ => {
+            let first = parse_primary(mut p)?
+            if (p.cur_kind() is .Comma) || (p.cur_kind() is .Assign) {
+                let targets: Vec<u32> = [first]
+                while p.cur_kind() is .Comma {
+                    let _ = p.advance()
+                    targets.push(parse_primary(mut p)?)
+                }
+                if !(p.cur_kind() is .Assign) { fail compile_err("expected '=' in assignment", p.cur_line()) }
+                let _ = p.advance()
+                let values = parse_expr_list(mut p)?
+                p.ast.add_stmt(.Assign { targets: move targets, values: move values, line })
+            } else {
+                p.ast.add_stmt(.ExprStmt { expr: first, line })
+            }
+        }
+    }
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<u32> fails { CompileError } {
+    let stmts: Vec<u32> = []
+    while !is_block_end(p.cur_kind()) {
+        if p.cur_kind() is .Semi {
+            let _ = p.advance()
+            continue
+        }
+        stmts.push(parse_stmt(mut p)?)
+    }
+    stmts
+}
+
+pub fn parse_source(src: str) -> (Ast, Vec<u32>) fails { CompileError } {
+    let tokens = tokenize(src)?
+    let p = Parser { tokens: move tokens }
+    let root = parse_block(mut p)?
+    if !(p.cur_kind() is .Eof) {
+        fail compile_err("unexpected trailing token", p.cur_line())
+    }
+    analyze_escapes(mut p.ast, root.clone())
+    (move p.ast, move root)
+}

@@ -1,0 +1,396 @@
+namespace blood_moon.isa
+
+@derive(Copy, Eq)
+pub enum OpMode {
+    IABC
+    IvABC
+    IABx
+    IAsBx
+    IAx
+    IsJ
+}
+
+/// Complete 85-opcode Lua 5.5 instruction set (matching lopcodes.h 0..84).
+@derive(Copy, Eq)
+pub enum OpCode {
+    Move
+    LoadI
+    LoadF
+    LoadK
+    LoadKX
+    LoadFalse
+    LFalseSkip
+    LoadTrue
+    LoadNil
+    GetUpval
+    SetUpval
+    GetTabUp
+    GetTable
+    GetI
+    GetField
+    SetTabUp
+    SetTable
+    SetI
+    SetField
+    NewTable
+    OpSelf
+    AddI
+    AddK
+    SubK
+    MulK
+    ModK
+    PowK
+    DivK
+    IDivK
+    BAndK
+    BOrK
+    BXorK
+    ShlI
+    ShrI
+    Add
+    Sub
+    Mul
+    Mod
+    Pow
+    Div
+    IDiv
+    BAnd
+    BOr
+    BXor
+    Shl
+    Shr
+    MmBin
+    MmBinI
+    MmBinK
+    Unm
+    BNot
+    Not
+    Len
+    Concat
+    Close
+    Tbc
+    Jmp
+    Eq
+    Lt
+    Le
+    EqK
+    EqI
+    LtI
+    LeI
+    GtI
+    GeI
+    Test
+    TestSet
+    Call
+    TailCall
+    Return
+    Return0
+    Return1
+    ForLoop
+    ForPrep
+    TForPrep
+    TForCall
+    TForLoop
+    SetList
+    Closure
+    VarArg
+    GetVArg
+    ErrNNil
+    VarArgPrep
+    ExtraArg
+}
+
+pub const NUM_OPCODES: u8 = 85
+
+pub fn OpCode.to_u8(op: OpCode) -> u8 {
+    match op {
+        .Move => 0
+        .LoadI => 1
+        .LoadF => 2
+        .LoadK => 3
+        .LoadKX => 4
+        .LoadFalse => 5
+        .LFalseSkip => 6
+        .LoadTrue => 7
+        .LoadNil => 8
+        .GetUpval => 9
+        .SetUpval => 10
+        .GetTabUp => 11
+        .GetTable => 12
+        .GetI => 13
+        .GetField => 14
+        .SetTabUp => 15
+        .SetTable => 16
+        .SetI => 17
+        .SetField => 18
+        .NewTable => 19
+        .OpSelf => 20
+        .AddI => 21
+        .AddK => 22
+        .SubK => 23
+        .MulK => 24
+        .ModK => 25
+        .PowK => 26
+        .DivK => 27
+        .IDivK => 28
+        .BAndK => 29
+        .BOrK => 30
+        .BXorK => 31
+        .ShlI => 32
+        .ShrI => 33
+        .Add => 34
+        .Sub => 35
+        .Mul => 36
+        .Mod => 37
+        .Pow => 38
+        .Div => 39
+        .IDiv => 40
+        .BAnd => 41
+        .BOr => 42
+        .BXor => 43
+        .Shl => 44
+        .Shr => 45
+        .MmBin => 46
+        .MmBinI => 47
+        .MmBinK => 48
+        .Unm => 49
+        .BNot => 50
+        .Not => 51
+        .Len => 52
+        .Concat => 53
+        .Close => 54
+        .Tbc => 55
+        .Jmp => 56
+        .Eq => 57
+        .Lt => 58
+        .Le => 59
+        .EqK => 60
+        .EqI => 61
+        .LtI => 62
+        .LeI => 63
+        .GtI => 64
+        .GeI => 65
+        .Test => 66
+        .TestSet => 67
+        .Call => 68
+        .TailCall => 69
+        .Return => 70
+        .Return0 => 71
+        .Return1 => 72
+        .ForLoop => 73
+        .ForPrep => 74
+        .TForPrep => 75
+        .TForCall => 76
+        .TForLoop => 77
+        .SetList => 78
+        .Closure => 79
+        .VarArg => 80
+        .GetVArg => 81
+        .ErrNNil => 82
+        .VarArgPrep => 83
+        .ExtraArg => 84
+    }
+}
+
+pub fn opcode_from_u8(raw: u8) -> Option<OpCode> {
+    match raw {
+        0 => .Some(.Move)
+        1 => .Some(.LoadI)
+        2 => .Some(.LoadF)
+        3 => .Some(.LoadK)
+        4 => .Some(.LoadKX)
+        5 => .Some(.LoadFalse)
+        6 => .Some(.LFalseSkip)
+        7 => .Some(.LoadTrue)
+        8 => .Some(.LoadNil)
+        9 => .Some(.GetUpval)
+        10 => .Some(.SetUpval)
+        11 => .Some(.GetTabUp)
+        12 => .Some(.GetTable)
+        13 => .Some(.GetI)
+        14 => .Some(.GetField)
+        15 => .Some(.SetTabUp)
+        16 => .Some(.SetTable)
+        17 => .Some(.SetI)
+        18 => .Some(.SetField)
+        19 => .Some(.NewTable)
+        20 => .Some(.OpSelf)
+        21 => .Some(.AddI)
+        22 => .Some(.AddK)
+        23 => .Some(.SubK)
+        24 => .Some(.MulK)
+        25 => .Some(.ModK)
+        26 => .Some(.PowK)
+        27 => .Some(.DivK)
+        28 => .Some(.IDivK)
+        29 => .Some(.BAndK)
+        30 => .Some(.BOrK)
+        31 => .Some(.BXorK)
+        32 => .Some(.ShlI)
+        33 => .Some(.ShrI)
+        34 => .Some(.Add)
+        35 => .Some(.Sub)
+        36 => .Some(.Mul)
+        37 => .Some(.Mod)
+        38 => .Some(.Pow)
+        39 => .Some(.Div)
+        40 => .Some(.IDiv)
+        41 => .Some(.BAnd)
+        42 => .Some(.BOr)
+        43 => .Some(.BXor)
+        44 => .Some(.Shl)
+        45 => .Some(.Shr)
+        46 => .Some(.MmBin)
+        47 => .Some(.MmBinI)
+        48 => .Some(.MmBinK)
+        49 => .Some(.Unm)
+        50 => .Some(.BNot)
+        51 => .Some(.Not)
+        52 => .Some(.Len)
+        53 => .Some(.Concat)
+        54 => .Some(.Close)
+        55 => .Some(.Tbc)
+        56 => .Some(.Jmp)
+        57 => .Some(.Eq)
+        58 => .Some(.Lt)
+        59 => .Some(.Le)
+        60 => .Some(.EqK)
+        61 => .Some(.EqI)
+        62 => .Some(.LtI)
+        63 => .Some(.LeI)
+        64 => .Some(.GtI)
+        65 => .Some(.GeI)
+        66 => .Some(.Test)
+        67 => .Some(.TestSet)
+        68 => .Some(.Call)
+        69 => .Some(.TailCall)
+        70 => .Some(.Return)
+        71 => .Some(.Return0)
+        72 => .Some(.Return1)
+        73 => .Some(.ForLoop)
+        74 => .Some(.ForPrep)
+        75 => .Some(.TForPrep)
+        76 => .Some(.TForCall)
+        77 => .Some(.TForLoop)
+        78 => .Some(.SetList)
+        79 => .Some(.Closure)
+        80 => .Some(.VarArg)
+        81 => .Some(.GetVArg)
+        82 => .Some(.ErrNNil)
+        83 => .Some(.VarArgPrep)
+        84 => .Some(.ExtraArg)
+        _ => .None
+    }
+}
+
+pub fn OpCode.mode(op: OpCode) -> OpMode {
+    match op {
+        .NewTable | .SetList => .IvABC
+        .LoadI | .LoadF => .IAsBx
+        .LoadK | .LoadKX | .ForLoop | .ForPrep | .TForPrep | .TForLoop | .Closure | .ErrNNil => .IABx
+        .Jmp => .IsJ
+        .ExtraArg => .IAx
+        _ => .IABC
+    }
+}
+
+pub fn OpCode.name(op: OpCode) -> str {
+    match op {
+        .Move => "MOVE"
+        .LoadI => "LOADI"
+        .LoadF => "LOADF"
+        .LoadK => "LOADK"
+        .LoadKX => "LOADKX"
+        .LoadFalse => "LOADFALSE"
+        .LFalseSkip => "LFALSESKIP"
+        .LoadTrue => "LOADTRUE"
+        .LoadNil => "LOADNIL"
+        .GetUpval => "GETUPVAL"
+        .SetUpval => "SETUPVAL"
+        .GetTabUp => "GETTABUP"
+        .GetTable => "GETTABLE"
+        .GetI => "GETI"
+        .GetField => "GETFIELD"
+        .SetTabUp => "SETTABUP"
+        .SetTable => "SETTABLE"
+        .SetI => "SETI"
+        .SetField => "SETFIELD"
+        .NewTable => "NEWTABLE"
+        .OpSelf => "SELF"
+        .AddI => "ADDI"
+        .AddK => "ADDK"
+        .SubK => "SUBK"
+        .MulK => "MULK"
+        .ModK => "MODK"
+        .PowK => "POWK"
+        .DivK => "DIVK"
+        .IDivK => "IDIVK"
+        .BAndK => "BANDK"
+        .BOrK => "BORK"
+        .BXorK => "BXORK"
+        .ShlI => "SHLI"
+        .ShrI => "SHRI"
+        .Add => "ADD"
+        .Sub => "SUB"
+        .Mul => "MUL"
+        .Mod => "MOD"
+        .Pow => "POW"
+        .Div => "DIV"
+        .IDiv => "IDIV"
+        .BAnd => "BAND"
+        .BOr => "BOR"
+        .BXor => "BXOR"
+        .Shl => "SHL"
+        .Shr => "SHR"
+        .MmBin => "MMBIN"
+        .MmBinI => "MMBINI"
+        .MmBinK => "MMBINK"
+        .Unm => "UNM"
+        .BNot => "BNOT"
+        .Not => "NOT"
+        .Len => "LEN"
+        .Concat => "CONCAT"
+        .Close => "CLOSE"
+        .Tbc => "TBC"
+        .Jmp => "JMP"
+        .Eq => "EQ"
+        .Lt => "LT"
+        .Le => "LE"
+        .EqK => "EQK"
+        .EqI => "EQI"
+        .LtI => "LTI"
+        .LeI => "LEI"
+        .GtI => "GTI"
+        .GeI => "GEI"
+        .Test => "TEST"
+        .TestSet => "TESTSET"
+        .Call => "CALL"
+        .TailCall => "TAILCALL"
+        .Return => "RETURN"
+        .Return0 => "RETURN0"
+        .Return1 => "RETURN1"
+        .ForLoop => "FORLOOP"
+        .ForPrep => "FORPREP"
+        .TForPrep => "TFORPREP"
+        .TForCall => "TFORCALL"
+        .TForLoop => "TFORLOOP"
+        .SetList => "SETLIST"
+        .Closure => "CLOSURE"
+        .VarArg => "VARARG"
+        .GetVArg => "GETVARG"
+        .ErrNNil => "ERRNNIL"
+        .VarArgPrep => "VARARGPREP"
+        .ExtraArg => "EXTRAARG"
+    }
+}
+
+test "all 85 opcodes round-trip" {
+    for raw in 0..85 {
+        let .Some(op) = opcode_from_u8(raw.to_u8()) else {
+            assert false
+            return
+        }
+        assert op.to_u8() == raw.to_u8()
+    }
+    assert opcode_from_u8(85) is .None
+}

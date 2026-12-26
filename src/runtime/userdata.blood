@@ -1,0 +1,12 @@
+namespace blood_moon.runtime
+
+/// Opaque host UserData stored in a generational arena with optional metatable (`__index`, `__close`, etc.).
+pub struct UserData {
+    pub type_tag: str
+    pub payload_id: u64
+    pub metatable: Option<blood_moon.mem.Handle> = .None
+}
+
+pub fn UserData.new(type_tag: str, payload_id: u64, metatable: Option<blood_moon.mem.Handle>) -> UserData {
+    UserData { type_tag: type_tag.clone(), payload_id, metatable }
+}

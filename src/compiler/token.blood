@@ -1,0 +1,84 @@
+namespace blood_moon.compiler
+
+pub struct CompileError {
+    pub msg: str
+    pub line: u32 = 1
+}
+
+pub fn compile_err(msg: str, line: u32) -> CompileError {
+    CompileError { msg: msg.clone(), line }
+}
+
+pub enum TokenKind {
+    // Keywords
+    And
+    Break
+    Do
+    Else
+    ElseIf
+    End
+    False
+    For
+    Function
+    Global
+    Goto
+    If
+    In
+    Local
+    Nil
+    Not
+    Or
+    Repeat
+    Return
+    Then
+    True
+    Until
+    While
+
+    // Literals & Identifiers
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Ident(str)
+
+    // Operators & Punctuation
+    Plus
+    Minus
+    Star
+    Slash
+    IDiv
+    Percent
+    Caret
+    Hash
+    Amp
+    Pipe
+    Tilde
+    Shl
+    Shr
+    EqEq
+    NotEq
+    Lt
+    Le
+    Gt
+    Ge
+    Assign
+    Concat
+    Dots
+    Dot
+    Colon
+    DoubleColon
+    Comma
+    Semi
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Eof
+}
+
+pub struct Token {
+    pub kind: TokenKind
+    pub line: u32
+}

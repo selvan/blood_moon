@@ -1,0 +1,94 @@
+namespace blood_moon.mem
+
+@derive(Copy, Eq, Hash)
+pub enum SuspectKind {
+    Table
+    Closure
+    Upvalue
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SuspectRef {
+    pub kind: SuspectKind
+    pub handle: Handle
+}
+
+@derive(Copy, Eq)
+pub enum TracerPhase {
+    Idle
+    MarkRoots
+    Propagate
+    SweepYoung
+    SweepOld
+}
+
+/// Tier 1 Incremental Generational Suspect Tracer.
+/// Only escaping containers (Table, Closure, Upvalue) enter `young_suspects`.
+/// Tier 0 Scoped/<close>/auto-<close> objects and primitives never enter the tracer.
+pub struct Tracer {
+    pub enabled: bool = true
+    pub phase: TracerPhase = .Idle
+    pub minor_threshold: u64 = 512
+    pub major_threshold: u64 = 8192
+    pub step_budget: u64 = 64
+    pub young_suspects: Vec<SuspectRef> = []
+    pub gray_stack: Vec<SuspectRef> = []
+    pub remembered_set: Vec<SuspectRef> = []
+    pub remembered_seen: Map<SuspectRef, bool> = Map.new()
+    pub sweep_cursor: u64 = 0
+    pub minor_cycles: u64 = 0
+    pub major_cycles: u64 = 0
+    pub total_reclaimed: u64 = 0
+}
+
+pub fn Tracer.new() -> Tracer {
+    Tracer {}
+}
+
+pub fn Tracer.register_young(mut t: Tracer, kind: SuspectKind, h: Handle) {
+    t.young_suspects.push(SuspectRef { kind, handle: h })
+}
+
+/// Write barrier invoked ONLY on container mutations (SETTABLE/SETFIELD/SETI/SETTABUP/SETUPVAL).
+/// Zero cost on OP_MOVE, OP_CALL, or reads.
+pub fn Tracer.write_barrier(
+    mut t: Tracer,
+    parent_tier: SlotTier,
+    parent_kind: SuspectKind,
+    parent_h: Handle,
+    child_tier: SlotTier
+) {
+    if !t.enabled { return }
+    if (parent_tier == .Old || parent_tier == .Pinned || parent_tier == .Scoped) && child_tier == .YoungSuspect {
+        let sr = SuspectRef { kind: parent_kind, handle: parent_h }
+        if t.remembered_seen.lookup(sr) is .None {
+            t.remembered_seen.insert(sr, true)
+            t.remembered_set.push(sr)
+        }
+    }
+}
+
+pub fn Tracer.should_step_minor(t: Tracer) -> bool {
+    t.enabled && t.young_suspects.len() >= t.minor_threshold
+}
+
+pub fn Tracer.push_gray(mut t: Tracer, kind: SuspectKind, h: Handle) {
+    t.gray_stack.push(SuspectRef { kind, handle: h })
+}
+
+test "tracer write barrier records Old -> YoungSuspect only" {
+    let t = Tracer.new()
+    let p = Handle { index: 0, gen: 1 }
+    let p2 = Handle { index: 1, gen: 1 }
+    t.write_barrier(.YoungSuspect, .Table, p, .YoungSuspect)
+    assert t.remembered_set.len() == 0
+    t.write_barrier(.Old, .Table, p, .Scoped)
+    assert t.remembered_set.len() == 0
+    t.write_barrier(.Old, .Table, p, .YoungSuspect)
+    assert t.remembered_set.len() == 1
+    // Duplicate parent handle is deduplicated
+    t.write_barrier(.Old, .Table, p, .YoungSuspect)
+    assert t.remembered_set.len() == 1
+    t.write_barrier(.Scoped, .Table, p2, .YoungSuspect)
+    assert t.remembered_set.len() == 2
+}

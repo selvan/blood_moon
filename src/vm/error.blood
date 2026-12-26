@@ -1,0 +1,42 @@
+namespace blood_moon.vm
+
+@derive(Copy, Eq)
+pub enum VmErrorKind {
+    StaleHandle
+    TypeError
+    DivisionByZero
+    StackOverflow
+    GlobalAlreadyDefined
+    InvalidOpcode
+    ArityMismatch
+    RuntimeError
+}
+
+pub struct VmError {
+    pub kind: VmErrorKind
+    pub msg: str
+    pub pc: u64 = 0
+    pub line: u32 = 0
+}
+
+pub fn vm_err(kind: VmErrorKind, msg: str, pc: u64, line: u32) -> VmError {
+    VmError { kind, msg: msg.clone(), pc, line }
+}
+
+pub fn VmError.display(e: VmError) -> str {
+    let k = match e.kind {
+        .StaleHandle => "StaleHandle"
+        .TypeError => "TypeError"
+        .DivisionByZero => "DivisionByZero"
+        .StackOverflow => "StackOverflow"
+        .GlobalAlreadyDefined => "GlobalAlreadyDefined"
+        .InvalidOpcode => "InvalidOpcode"
+        .ArityMismatch => "ArityMismatch"
+        .RuntimeError => "RuntimeError"
+    }
+    if e.line > 0 {
+        "[$k] line ${e.line} (pc ${e.pc}): ${e.msg}"
+    } else {
+        "[$k]: ${e.msg}"
+    }
+}

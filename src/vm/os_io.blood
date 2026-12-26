@@ -1,0 +1,755 @@
+namespace blood_moon.vm
+
+// Native IDs for io.*, os.*, loadfile/dofile, warn, string.dump/pack, utf8.codes, debug extras (200..249)
+pub const NAT_WARN: u32 = 200
+pub const NAT_LOADFILE: u32 = 201
+pub const NAT_DOFILE: u32 = 202
+
+pub const NAT_STR_DUMP: u32 = 205
+pub const NAT_STR_PACK: u32 = 206
+pub const NAT_STR_UNPACK: u32 = 207
+pub const NAT_STR_PACKSIZE: u32 = 208
+
+pub const NAT_UTF8_CODES: u32 = 210
+pub const NAT_UTF8_CODES_ITER: u32 = 211
+
+pub const NAT_DBG_GETUPVALUE: u32 = 215
+pub const NAT_DBG_SETUPVALUE: u32 = 216
+pub const NAT_DBG_GETMETATABLE: u32 = 217
+pub const NAT_DBG_SETMETATABLE: u32 = 218
+pub const NAT_DBG_GETLOCAL: u32 = 219
+
+pub const NAT_OS_CLOCK: u32 = 220
+pub const NAT_OS_TIME: u32 = 221
+pub const NAT_OS_DIFFTIME: u32 = 222
+pub const NAT_OS_DATE: u32 = 223
+pub const NAT_OS_GETENV: u32 = 224
+pub const NAT_OS_REMOVE: u32 = 225
+pub const NAT_OS_RENAME: u32 = 226
+pub const NAT_OS_TMPNAME: u32 = 227
+pub const NAT_OS_EXIT: u32 = 228
+
+pub const NAT_IO_OPEN: u32 = 230
+pub const NAT_IO_TYPE: u32 = 231
+pub const NAT_IO_LINES: u32 = 232
+pub const NAT_IO_LINES_ITER: u32 = 233
+pub const NAT_FILE_READ: u32 = 234
+pub const NAT_FILE_WRITE: u32 = 235
+pub const NAT_FILE_CLOSE: u32 = 236
+pub const NAT_FILE_LINES: u32 = 237
+pub const NAT_FILE_SEEK: u32 = 238
+pub const NAT_FILE_FLUSH: u32 = 239
+pub const NAT_IO_TMPFILE: u32 = 240
+pub const NAT_DBG_SETLOCAL: u32 = 241
+pub const NAT_DBG_SETHOOK: u32 = 242
+pub const NAT_DBG_GETHOOK: u32 = 243
+pub const NAT_OS_EXECUTE: u32 = 244
+pub const NAT_IO_POPEN: u32 = 245
+
+pub struct OpenFile {
+    pub path: str
+    pub mode: str
+    pub data: str
+    pub cursor: u64 = 0
+    pub closed: bool = false
+}
+
+pub struct OsIoState {
+    pub files: Vec<OpenFile> = []
+    pub file_mt: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub env_vars: Map<str, str> = Map.new()
+    pub warnings_on: bool = false
+    pub warnings: Vec<str> = []
+    pub tmp_counter: u64 = 0
+    pub clock_ticks: u64 = 0
+    pub base_epoch: i64 = 1798280000
+}
+
+pub fn register_os_io_and_extras(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
+    if cfg.base {
+        vm.set_global("warn", .NativeFn(NAT_WARN))?
+    }
+    if cfg.load {
+        vm.set_global("loadfile", .NativeFn(NAT_LOADFILE))?
+        vm.set_global("dofile", .NativeFn(NAT_DOFILE))?
+    }
+    if cfg.string {
+        if vm.get_global("string")? is .Table(st) {
+            vm.table_raw_set_str(st, "dump", .NativeFn(NAT_STR_DUMP))?
+            vm.table_raw_set_str(st, "pack", .NativeFn(NAT_STR_PACK))?
+            vm.table_raw_set_str(st, "unpack", .NativeFn(NAT_STR_UNPACK))?
+            vm.table_raw_set_str(st, "packsize", .NativeFn(NAT_STR_PACKSIZE))?
+            // Lua 5.5 string metatable so `("hello"):upper()` and `s:sub(1, 3)` work!
+            let smt = vm.alloc_table_raw(0, 2, .Pinned)
+            vm.table_raw_set_str(smt, "__index", .Table(st))?
+            vm.string_mt = .Some(smt)
+        }
+        if vm.get_global("utf8")? is .Table(u8t) {
+            vm.table_raw_set_str(u8t, "codes", .NativeFn(NAT_UTF8_CODES))?
+            let cp_bytes: Vec<u8> = ['[', 0, '-', 0x7F, 0xC2, '-', 0xFD, ']', '[', 0x80, '-', 0xBF, ']', '*']
+            vm.table_raw_set_str(u8t, "charpattern", .Str(vm.intern_bytes(move cp_bytes)))?
+        }
+    }
+    if cfg.base {
+        if vm.get_global("debug")? is .Table(dt) {
+            vm.table_raw_set_str(dt, "getupvalue", .NativeFn(NAT_DBG_GETUPVALUE))?
+            vm.table_raw_set_str(dt, "setupvalue", .NativeFn(NAT_DBG_SETUPVALUE))?
+            vm.table_raw_set_str(dt, "getmetatable", .NativeFn(NAT_DBG_GETMETATABLE))?
+            vm.table_raw_set_str(dt, "setmetatable", .NativeFn(NAT_DBG_SETMETATABLE))?
+            vm.table_raw_set_str(dt, "getlocal", .NativeFn(NAT_DBG_GETLOCAL))?
+            vm.table_raw_set_str(dt, "setlocal", .NativeFn(NAT_DBG_SETLOCAL))?
+            vm.table_raw_set_str(dt, "sethook", .NativeFn(NAT_DBG_SETHOOK))?
+            vm.table_raw_set_str(dt, "gethook", .NativeFn(NAT_DBG_GETHOOK))?
+        }
+    }
+    if cfg.os {
+        let ost = vm.alloc_table_raw(0, 8, .Pinned)
+        vm.table_raw_set_str(ost, "clock", .NativeFn(NAT_OS_CLOCK))?
+        vm.table_raw_set_str(ost, "time", .NativeFn(NAT_OS_TIME))?
+        vm.table_raw_set_str(ost, "difftime", .NativeFn(NAT_OS_DIFFTIME))?
+        vm.table_raw_set_str(ost, "date", .NativeFn(NAT_OS_DATE))?
+        vm.table_raw_set_str(ost, "getenv", .NativeFn(NAT_OS_GETENV))?
+        vm.table_raw_set_str(ost, "remove", .NativeFn(NAT_OS_REMOVE))?
+        vm.table_raw_set_str(ost, "rename", .NativeFn(NAT_OS_RENAME))?
+        vm.table_raw_set_str(ost, "tmpname", .NativeFn(NAT_OS_TMPNAME))?
+        vm.table_raw_set_str(ost, "exit", .NativeFn(NAT_OS_EXIT))?
+        vm.table_raw_set_str(ost, "execute", .NativeFn(NAT_OS_EXECUTE))?
+        vm.set_global("os", .Table(ost))?
+    }
+    if cfg.io {
+        // File UserData metatable with __index methods AND __close for deterministic `<close>`!
+        let fmt = vm.alloc_table_raw(0, 4, .Pinned)
+        let fmethods = vm.alloc_table_raw(0, 6, .Pinned)
+        vm.table_raw_set_str(fmethods, "read", .NativeFn(NAT_FILE_READ))?
+        vm.table_raw_set_str(fmethods, "write", .NativeFn(NAT_FILE_WRITE))?
+        vm.table_raw_set_str(fmethods, "close", .NativeFn(NAT_FILE_CLOSE))?
+        vm.table_raw_set_str(fmethods, "lines", .NativeFn(NAT_FILE_LINES))?
+        vm.table_raw_set_str(fmethods, "seek", .NativeFn(NAT_FILE_SEEK))?
+        vm.table_raw_set_str(fmethods, "flush", .NativeFn(NAT_FILE_FLUSH))?
+        vm.table_raw_set_str(fmt, "__index", .Table(fmethods))?
+        vm.table_raw_set_str(fmt, "__close", .NativeFn(NAT_FILE_CLOSE))?
+        vm.os_io.file_mt = fmt
+
+        let iot = vm.alloc_table_raw(0, 8, .Pinned)
+        vm.table_raw_set_str(iot, "open", .NativeFn(NAT_IO_OPEN))?
+        vm.table_raw_set_str(iot, "type", .NativeFn(NAT_IO_TYPE))?
+        vm.table_raw_set_str(iot, "lines", .NativeFn(NAT_IO_LINES))?
+        vm.table_raw_set_str(iot, "tmpfile", .NativeFn(NAT_IO_TMPFILE))?
+        vm.table_raw_set_str(iot, "popen", .NativeFn(NAT_IO_POPEN))?
+        // Standard streams: io.stdin (fid 0), io.stdout (fid 1), io.stderr (fid 2)
+        let fid_in = vm.os_io.files.len()
+        vm.os_io.files.push(OpenFile { path: "<stdin>", mode: "r", data: "" })
+        let fid_out = vm.os_io.files.len()
+        vm.os_io.files.push(OpenFile { path: "<stdout>", mode: "w", data: "" })
+        let fid_err = vm.os_io.files.len()
+        vm.os_io.files.push(OpenFile { path: "<stderr>", mode: "w", data: "" })
+        vm.table_raw_set_str(iot, "stdin", .UserData(vm.alloc_userdata("FILE*", fid_in, .Some(fmt), .Pinned)))?
+        vm.table_raw_set_str(iot, "stdout", .UserData(vm.alloc_userdata("FILE*", fid_out, .Some(fmt), .Pinned)))?
+        vm.table_raw_set_str(iot, "stderr", .UserData(vm.alloc_userdata("FILE*", fid_err, .Some(fmt), .Pinned)))?
+        vm.set_global("io", .Table(iot))?
+    }
+}
+
+pub fn Vm.set_env_var(mut vm: Vm, key: str, val: str) {
+    vm.os_io.env_vars.insert(key.clone(), val.clone())
+}
+
+pub fn Vm.intern_bytes(mut vm: Vm, move bytes: Vec<u8>) -> blood_moon.mem.Handle {
+    let tag_id = vm.bin_blobs.len()
+    let placeholder = std.text.from_utf8(bytes.clone()) ?? "<bin#$tag_id:${bytes.len()}>"
+    let h = vm.strings.arena.alloc_with_tier(move placeholder, .Pinned)
+    vm.bin_blobs.insert(h, move bytes)
+    h
+}
+
+pub fn Vm.get_raw_bytes(vm: Vm, h: blood_moon.mem.Handle) -> Vec<u8> fails { VmError } {
+    if vm.bin_blobs.lookup(h) is .Some(bv) {
+        return bv
+    }
+    let s = vm.get_str(h)?.to_owned()
+    std.bytes.of_str(s)
+}
+
+priv fn file_close_by_id(mut vm: Vm, fid: u64) -> bool {
+    if fid >= vm.os_io.files.len() { return false }
+    if vm.os_io.files[fid].closed { return false }
+    if vm.os_io.files[fid].mode.contains("w") || vm.os_io.files[fid].mode.contains("a") {
+        let path = vm.os_io.files[fid].path.clone()
+        let content = vm.os_io.files[fid].data.clone()
+        vm.pkg.virtual_files.insert(move path, move content)
+    }
+    vm.os_io.files[fid].closed = true
+    true
+}
+
+pub fn call_os_io_native(
+    mut vm: Vm,
+    id: u32,
+    args: Vec<blood_moon.runtime.Value>
+) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_WARN => {
+            if args.len() == 0 { return [] }
+            let first = vm.value_to_str(args[0])?
+            if args.len() == 1 && first == "@on" {
+                vm.os_io.warnings_on = true
+                return []
+            }
+            if args.len() == 1 && first == "@off" {
+                vm.os_io.warnings_on = false
+                return []
+            }
+            if vm.os_io.warnings_on {
+                let msg: str = ""
+                for a in args { msg.push(vm.value_to_str(a)?) }
+                vm.os_io.warnings.push(move msg)
+            }
+            []
+        }
+        NAT_LOADFILE => {
+            if args.len() == 0 { return [.Nil, .Str(vm.intern_str("loadfile expects filename"))] }
+            let path = vm.value_to_str(args[0])?
+            let .Some(src) = vm.pkg.virtual_files.lookup(path) else {
+                return [.Nil, .Str(vm.intern_str("cannot open $path: No such file"))]
+            }
+            call_package_native(mut vm, NAT_LOAD, [.Str(vm.intern_str(src)), .Str(vm.intern_str(path))])?
+        }
+        NAT_DOFILE => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "dofile expects filename", 0, 0) }
+            let loaded = call_os_io_native(mut vm, NAT_LOADFILE, args)?
+            if loaded.len() == 0 || (loaded[0] is .Nil) {
+                let msg = if loaded.len() > 1 { vm.value_to_str(loaded[1])? } else { "dofile failed" }
+                fail vm_err(.RuntimeError, msg, 0, 0)
+            }
+            vm.call_value(loaded[0], [])?
+        }
+        NAT_STR_DUMP => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "string.dump expects Lua function", 0, 0) }
+            let .Closure(cl_h) = args[0] else {
+                fail vm_err(.TypeError, "bad argument #1 to 'string.dump' (Lua function expected)", 0, 0)
+            }
+            let cl = vm.closures.get_view(cl_h) catch {
+                blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
+            }
+            let bytes = blood_moon.isa.dump_binary_chunk(vm.protos.clone(), cl.proto_id)
+            let h = vm.intern_bytes(move bytes)
+            [.Str(h)]
+        }
+        NAT_STR_PACK => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "string.pack expects format string", 0, 0) }
+            let fmt = vm.value_to_str(args[0])?
+            let bytes = lua_string_pack(mut vm, fmt, args)?
+            let h = vm.intern_bytes(move bytes)
+            [.Str(h)]
+        }
+        NAT_STR_UNPACK => {
+            if args.len() < 2 { fail vm_err(.ArityMismatch, "string.unpack expects (fmt, s [, pos])", 0, 0) }
+            let fmt = vm.value_to_str(args[0])?
+            let .Str(sh) = args[1] else { fail vm_err(.TypeError, "string.unpack expects string", 0, 0) }
+            let raw = vm.get_raw_bytes(sh)?
+            let pos_1 = if args.len() >= 3 { args[2].to_int() ?? 1 } else { 1 }
+            let start_0: u64 = if pos_1 <= 1 { 0 } else { (pos_1 - 1).to_u64() }
+            // Unpack directly from raw bytes!
+            lua_string_unpack_bytes(mut vm, fmt, raw, start_0)?
+        }
+        NAT_STR_PACKSIZE => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "string.packsize expects format", 0, 0) }
+            let fmt = vm.value_to_str(args[0])?
+            [.Int(lua_string_packsize(fmt)?)]
+        }
+        NAT_UTF8_CODES => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "utf8.codes expects string", 0, 0) }
+            let s_val = args[0]
+            [.NativeFn(NAT_UTF8_CODES_ITER), s_val, .Int(0)]
+        }
+        NAT_UTF8_CODES_ITER => {
+            let s = vm.value_to_str(args[0])?
+            let prev = args[1].to_int() ?? 0
+            let next_pos: u64 = if prev <= 0 {
+                0
+            } else {
+                let p0 = (prev - 1).to_u64()
+                if p0 >= s.len() { return [.Nil] }
+                p0 + std.text.decode_char(s, p0).len
+            }
+            if next_pos >= s.len() { return [.Nil] }
+            let dec = std.text.decode_char(s, next_pos)
+            [.Int((next_pos + 1).to_i64()), .Int(dec.c.to_i64())]
+        }
+        NAT_DBG_GETUPVALUE => {
+            if args.len() < 2 { return [.Nil] }
+            let .Closure(cl_h) = args[0] else { return [.Nil] }
+            let idx = args[1].to_int() ?? 0
+            if idx < 1 { return [.Nil] }
+            let cl = vm.closures.get_view(cl_h) catch { _ => return [.Nil] }
+            let i0 = (idx - 1).to_u64()
+            if i0 >= cl.upvals.len() { return [.Nil] }
+            let uh = cl.upvals[i0]
+            let pid = cl.proto_id.to_u64()
+            let uname = if i0 < vm.protos[pid].upvals.len() { vm.protos[pid].upvals[i0].name.clone() } else { "" }
+            let uv = vm.upvalues.get_view(uh) catch { _ => return [.Nil] }
+            let val: blood_moon.runtime.Value = match uv.state {
+                .Open { owner, pos } => {
+                    if owner == vm.active_thread && pos < vm.stack.len() { vm.stack[pos] } else { .Nil }
+                }
+                .Closed(v) => v
+            }
+            [.Str(vm.intern_str(uname)), val]
+        }
+        NAT_DBG_SETUPVALUE => {
+            if args.len() < 3 { return [.Nil] }
+            let .Closure(cl_h) = args[0] else { return [.Nil] }
+            let idx = args[1].to_int() ?? 0
+            if idx < 1 { return [.Nil] }
+            let cl = vm.closures.get_view(cl_h) catch { _ => return [.Nil] }
+            let i0 = (idx - 1).to_u64()
+            if i0 >= cl.upvals.len() { return [.Nil] }
+            let uh = cl.upvals[i0]
+            let pid = cl.proto_id.to_u64()
+            let uname = if i0 < vm.protos[pid].upvals.len() { vm.protos[pid].upvals[i0].name.clone() } else { "" }
+            let new_val = args[2]
+            let _ = try vm.upvalues.replace(uh, blood_moon.runtime.Upvalue { state: .Closed(new_val) })
+            [.Str(vm.intern_str(uname))]
+        }
+        NAT_DBG_GETMETATABLE => {
+            if args.len() == 0 { return [.Nil] }
+            match args[0] {
+                .Table(th) => if vm.table_get_metatable(th)? is .Some(mth) { [.Table(mth)] } else { [.Nil] }
+                .UserData(uh) => {
+                    let ud = vm.userdata.get_view(uh) catch { _ => return [.Nil] }
+                    if ud.metatable is .Some(mth) { [.Table(mth)] } else { [.Nil] }
+                }
+                _ => [.Nil]
+            }
+        }
+        NAT_DBG_SETMETATABLE => {
+            if args.len() < 2 { fail vm_err(.ArityMismatch, "debug.setmetatable expects (val, mt)", 0, 0) }
+            let mt_opt: Option<blood_moon.mem.Handle> = match args[1] {
+                .Table(mth) => .Some(mth)
+                _ => .None
+            }
+            if args[0] is .Table(th) {
+                vm.table_set_metatable(th, mt_opt)?
+            }
+            [args[0]]
+        }
+        NAT_OS_CLOCK => {
+            vm.os_io.clock_ticks += 1
+            [.Float(vm.os_io.clock_ticks.to_f64() * 0.001)]
+        }
+        NAT_OS_TIME => {
+            vm.os_io.clock_ticks += 1
+            [.Int(vm.os_io.base_epoch + (vm.os_io.clock_ticks / 1000).to_i64())]
+        }
+        NAT_OS_DIFFTIME => {
+            let t2 = if args.len() > 0 { args[0].to_float() ?? 0.0 } else { 0.0 }
+            let t1 = if args.len() > 1 { args[1].to_float() ?? 0.0 } else { 0.0 }
+            [.Float(t2 - t1)]
+        }
+        NAT_OS_DATE => {
+            let fmt = if args.len() > 0 && !(args[0] is .Nil) { vm.value_to_str(args[0])? } else { "%c" }
+            let epoch: i64 = if args.len() >= 2 && !(args[1] is .Nil) {
+                args[1].to_int() ?? vm.os_io.base_epoch
+            } else {
+                vm.os_io.base_epoch
+            }
+            // Howard Hinnant civil-from-days algorithm (exact Gregorian UTC calendar)
+            let days = blood_moon.runtime.lua_idiv(epoch, 86400)
+            let rem = blood_moon.runtime.lua_imod(epoch, 86400)
+            let hour = rem / 3600
+            let min = (rem % 3600) / 60
+            let sec = rem % 60
+            let z = days + 719468
+            let era = blood_moon.runtime.lua_idiv(z, 146097)
+            let doe = z - era * 146097
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+            let y0 = yoe + era * 400
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+            let mp = (5 * doy + 2) / 153
+            let day = doy - (153 * mp + 2) / 5 + 1
+            let month = if mp < 10 { mp + 3 } else { mp - 9 }
+            let year = if month <= 2 { y0 + 1 } else { y0 }
+
+            let clean_fmt = if fmt.starts_with("!") { fmt[1..fmt.len()].clone() } else { fmt.clone() }
+            if clean_fmt == "*t" {
+                let t = vm.alloc_table_raw(0, 6, .YoungSuspect)
+                vm.table_raw_set_str(t, "year", .Int(year))?
+                vm.table_raw_set_str(t, "month", .Int(month))?
+                vm.table_raw_set_str(t, "day", .Int(day))?
+                vm.table_raw_set_str(t, "hour", .Int(hour))?
+                vm.table_raw_set_str(t, "min", .Int(min))?
+                vm.table_raw_set_str(t, "sec", .Int(sec))?
+                return [.Table(t)]
+            }
+            let pad2 = fn_pad2_str(month)
+            let dd = fn_pad2_str(day)
+            let hh = fn_pad2_str(hour)
+            let mi = fn_pad2_str(min)
+            let ss = fn_pad2_str(sec)
+            let res = clean_fmt
+                .replace("%Y", "$year")
+                .replace("%m", pad2)
+                .replace("%d", dd)
+                .replace("%H", hh)
+                .replace("%M", mi)
+                .replace("%S", ss)
+                .replace("%c", "$year-$pad2-$dd $hh:$mi:$ss")
+            [.Str(vm.intern_str(res))]
+        }
+        NAT_OS_EXECUTE => {
+            if args.len() == 0 || (args[0] is .Nil) {
+                return [.Bool(true)]
+            }
+            [.Nil, .Str(vm.intern_str("os.execute disabled in pure/sandboxed VM")), .Int(1)]
+        }
+        NAT_IO_POPEN => {
+            [.Nil, .Str(vm.intern_str("io.popen disabled in pure/sandboxed VM"))]
+        }
+        NAT_OS_GETENV => {
+            if args.len() == 0 { return [.Nil] }
+            let k = vm.value_to_str(args[0])?
+            if vm.os_io.env_vars.lookup(k) is .Some(v) {
+                return [.Str(vm.intern_str(v))]
+            }
+            [.Nil]
+        }
+        NAT_OS_REMOVE => {
+            if args.len() == 0 { return [.Nil, .Str(vm.intern_str("os.remove expects filename"))] }
+            let p = vm.value_to_str(args[0])?
+            if vm.pkg.virtual_files.remove(p) is .Some(_) {
+                return [.Bool(true)]
+            }
+            [.Nil, .Str(vm.intern_str("$p: No such file"))]
+        }
+        NAT_OS_RENAME => {
+            if args.len() < 2 { return [.Nil, .Str(vm.intern_str("os.rename expects (old, new)"))] }
+            let old_p = vm.value_to_str(args[0])?
+            let new_p = vm.value_to_str(args[1])?
+            if vm.pkg.virtual_files.remove(old_p) is .Some(content) {
+                vm.pkg.virtual_files.insert(new_p, move content)
+                return [.Bool(true)]
+            }
+            [.Nil, .Str(vm.intern_str("$old_p: No such file"))]
+        }
+        NAT_OS_TMPNAME => {
+            vm.os_io.tmp_counter += 1
+            [.Str(vm.intern_str("/tmp/blood_lua_${vm.os_io.tmp_counter}"))]
+        }
+        NAT_IO_OPEN => {
+            if args.len() == 0 { return [.Nil, .Str(vm.intern_str("io.open expects filename"))] }
+            let path = vm.value_to_str(args[0])?
+            let mode = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "r" }
+            let data: str = if mode.starts_with("w") {
+                ""
+            } else if mode.starts_with("a") {
+                vm.pkg.virtual_files.lookup(path) ?? ""
+            } else {
+                let .Some(existing) = vm.pkg.virtual_files.lookup(path) else {
+                    return [.Nil, .Str(vm.intern_str("$path: No such file"))]
+                }
+                existing
+            }
+            let fid = vm.os_io.files.len()
+            vm.os_io.files.push(OpenFile { path: move path, mode: move mode, data: move data })
+            let uh = vm.alloc_userdata("FILE*", fid, .Some(vm.os_io.file_mt), .YoungSuspect)
+            [.UserData(uh)]
+        }
+        NAT_IO_TYPE => {
+            if args.len() == 0 { return [.Nil] }
+            let .UserData(uh) = args[0] else { return [.Nil] }
+            let fid = vm.get_userdata_id(uh, "FILE*") catch { _ => return [.Nil] }
+            if fid < vm.os_io.files.len() && vm.os_io.files[fid].closed {
+                return [.Str(vm.intern_str("closed file"))]
+            }
+            [.Str(vm.intern_str("file"))]
+        }
+        NAT_FILE_WRITE => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "file:write expects file receiver", 0, 0) }
+            let .UserData(uh) = args[0] else { fail vm_err(.TypeError, "file:write expects file", 0, 0) }
+            let fid = vm.get_userdata_id(uh, "FILE*")?
+            if fid >= vm.os_io.files.len() || vm.os_io.files[fid].closed {
+                fail vm_err(.RuntimeError, "attempt to use a closed file", 0, 0)
+            }
+            for i in 1..args.len() {
+                let s = vm.value_to_str(args[i])?
+                if vm.os_io.files[fid].path == "<stdout>" || vm.os_io.files[fid].path == "<stderr>" {
+                    vm.output.push(s.clone())
+                }
+                vm.os_io.files[fid].data.push(s)
+            }
+            [args[0]]
+        }
+        NAT_FILE_READ => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "file:read expects file receiver", 0, 0) }
+            let .UserData(uh) = args[0] else { fail vm_err(.TypeError, "file:read expects file", 0, 0) }
+            let fid = vm.get_userdata_id(uh, "FILE*")?
+            if fid >= vm.os_io.files.len() || vm.os_io.files[fid].closed {
+                fail vm_err(.RuntimeError, "attempt to use a closed file", 0, 0)
+            }
+            let fmt = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "l" }
+            let cur = vm.os_io.files[fid].cursor
+            let dlen = vm.os_io.files[fid].data.len()
+            if fmt == "a" || fmt == "*a" {
+                let rest = if cur < dlen { vm.os_io.files[fid].data[cur..dlen].clone() } else { "" }
+                vm.os_io.files[fid].cursor = dlen
+                return [.Str(vm.intern_str(rest))]
+            }
+            if cur >= dlen { return [.Nil] }
+            let end = cur
+            while end < dlen && vm.os_io.files[fid].data.byte(end) != '\n' { end += 1 }
+            let line = vm.os_io.files[fid].data[cur..end].clone()
+            vm.os_io.files[fid].cursor = if end < dlen { end + 1 } else { dlen }
+            [.Str(vm.intern_str(line))]
+        }
+        NAT_FILE_CLOSE => {
+            if args.len() == 0 { return [.Bool(false)] }
+            let .UserData(uh) = args[0] else { return [.Bool(false)] }
+            let fid = vm.get_userdata_id(uh, "FILE*") catch { _ => return [.Bool(false)] }
+            [.Bool(file_close_by_id(mut vm, fid))]
+        }
+        NAT_FILE_LINES => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "file:lines expects file", 0, 0) }
+            [.NativeFn(NAT_IO_LINES_ITER), args[0], .Nil]
+        }
+        NAT_IO_LINES => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "io.lines expects filename", 0, 0) }
+            let opened = call_os_io_native(mut vm, NAT_IO_OPEN, [args[0], .Str(vm.intern_str("r"))])?
+            if opened.len() == 0 || (opened[0] is .Nil) {
+                fail vm_err(.RuntimeError, "io.lines: cannot open file", 0, 0)
+            }
+            [.NativeFn(NAT_IO_LINES_ITER), opened[0], .Nil, opened[0]]
+        }
+        NAT_IO_LINES_ITER => {
+            call_os_io_native(mut vm, NAT_FILE_READ, [args[0], .Str(vm.intern_str("l"))])?
+        }
+        NAT_DBG_GETLOCAL => {
+            if args.len() < 2 { return [.Nil] }
+            let level = args[0].to_int() ?? 1
+            let idx = args[1].to_int() ?? 1
+            if level < 1 || idx < 1 || level.to_u64() > vm.frames.len() { return [.Nil] }
+            let fidx = vm.frames.len() - level.to_u64()
+            let slot = vm.frames[fidx].base + (idx - 1).to_u64()
+            if slot >= vm.stack.len() { return [.Nil] }
+            [.Str(vm.intern_str("local_$idx")), vm.stack[slot]]
+        }
+        NAT_DBG_SETLOCAL => {
+            if args.len() < 3 { return [.Nil] }
+            let level = args[0].to_int() ?? 1
+            let idx = args[1].to_int() ?? 1
+            if level < 1 || idx < 1 || level.to_u64() > vm.frames.len() { return [.Nil] }
+            let fidx = vm.frames.len() - level.to_u64()
+            let slot = vm.frames[fidx].base + (idx - 1).to_u64()
+            if slot >= vm.stack.len() { return [.Nil] }
+            vm.stack[slot] = args[2]
+            [.Str(vm.intern_str("local_$idx"))]
+        }
+        NAT_OS_EXIT => {
+            let code = if args.len() > 0 { args[0].to_int() ?? 0 } else { 0 }
+            fail vm_err(.RuntimeError, "os.exit($code)", 0, 0)
+        }
+        NAT_FILE_SEEK => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "file:seek expects file", 0, 0) }
+            let .UserData(uh) = args[0] else { fail vm_err(.TypeError, "file:seek expects file", 0, 0) }
+            let fid = vm.get_userdata_id(uh, "FILE*")?
+            if fid >= vm.os_io.files.len() || vm.os_io.files[fid].closed {
+                fail vm_err(.RuntimeError, "attempt to use a closed file", 0, 0)
+            }
+            let whence = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "cur" }
+            let off = if args.len() >= 3 && !(args[2] is .Nil) { args[2].to_int() ?? 0 } else { 0 }
+            let base_p: i64 = match whence {
+                "set" => 0
+                "end" => vm.os_io.files[fid].data.len().to_i64()
+                _ => vm.os_io.files[fid].cursor.to_i64()
+            }
+            let target = base_p + off
+            if target < 0 { return [.Nil, .Str(vm.intern_str("invalid seek position"))] }
+            vm.os_io.files[fid].cursor = target.to_u64()
+            [.Int(target)]
+        }
+        NAT_FILE_FLUSH => {
+            if args.len() == 0 { return [.Bool(false)] }
+            let .UserData(uh) = args[0] else { return [.Bool(false)] }
+            let fid = vm.get_userdata_id(uh, "FILE*") catch { _ => return [.Bool(false)] }
+            if fid < vm.os_io.files.len() && !vm.os_io.files[fid].closed {
+                let path = vm.os_io.files[fid].path.clone()
+                let content = vm.os_io.files[fid].data.clone()
+                vm.pkg.virtual_files.insert(move path, move content)
+                return [.Bool(true)]
+            }
+            [.Bool(false)]
+        }
+        NAT_IO_TMPFILE => {
+            vm.os_io.tmp_counter += 1
+            let path = "/tmp/blood_lua_tmp_${vm.os_io.tmp_counter}"
+            let fid = vm.os_io.files.len()
+            vm.os_io.files.push(OpenFile { path: move path, mode: "w+", data: "" })
+            let uh = vm.alloc_userdata("FILE*", fid, .Some(vm.os_io.file_mt), .YoungSuspect)
+            [.UserData(uh)]
+        }
+        NAT_DBG_SETHOOK => {
+            if args.len() == 0 || (args[0] is .Nil) {
+                vm.hook_fn = .None
+                vm.hook_mask = ""
+                vm.hook_count = 0
+                vm.hook_counter = 0
+                return []
+            }
+            vm.hook_fn = .Some(args[0])
+            vm.hook_mask = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "" }
+            let cnt = if args.len() >= 3 { args[2].to_int() ?? 0 } else { 0 }
+            vm.hook_count = if cnt > 0 { cnt.to_u64() } else { 0 }
+            vm.hook_counter = 0
+            []
+        }
+        NAT_DBG_GETHOOK => {
+            let fn_v: blood_moon.runtime.Value = vm.hook_fn ?? .Nil
+            [fn_v, .Str(vm.intern_str(vm.hook_mask.clone())), .Int(vm.hook_count.to_i64())]
+        }
+        _ => fail vm_err(.RuntimeError, "unknown os/io native id $id", 0, 0)
+    }
+}
+
+priv fn fn_pad2_str(n: i64) -> str {
+    if n < 10 && n >= 0 { "0$n" } else { "$n" }
+}
+
+priv fn read_u16_vec(data: Vec<u8>, p: u64, le: bool) -> u16 {
+    let b0 = data[p].to_u16()
+    let b1 = data[p + 1].to_u16()
+    if le { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+}
+
+priv fn read_u32_vec(data: Vec<u8>, p: u64, le: bool) -> u32 {
+    let b0 = data[p].to_u32()
+    let b1 = data[p + 1].to_u32()
+    let b2 = data[p + 2].to_u32()
+    let b3 = data[p + 3].to_u32()
+    if le { b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) }
+    else { (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 }
+}
+
+priv fn read_u64_vec(data: Vec<u8>, p: u64, le: bool) -> u64 {
+    let lo = read_u32_vec(data, p, le).to_u64()
+    let hi = read_u32_vec(data, p + 4, le).to_u64()
+    if le { lo | (hi << 32) } else { (lo << 32) | hi }
+}
+
+priv fn lua_string_unpack_bytes(
+    mut vm: Vm,
+    fmt: str,
+    data: Vec<u8>,
+    start_0: u64
+) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    let out: Vec<blood_moon.runtime.Value> = []
+    let le = true
+    let i: u64 = 0
+    let p = start_0
+    let dlen = data.len()
+    while i < fmt.len() {
+        let c = fmt.byte(i)
+        i += 1
+        match c {
+            '<' => le = true
+            '>' => le = false
+            '=' | ' ' => {}
+            'b' => {
+                if p + 1 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let v = data[p].to_i64()
+                out.push(.Int(if v >= 128 { v - 256 } else { v }))
+                p += 1
+            }
+            'B' => {
+                if p + 1 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(data[p].to_i64()))
+                p += 1
+            }
+            'h' => {
+                if p + 2 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let v = read_u16_vec(data, p, le).to_i64()
+                out.push(.Int(if v >= 32768 { v - 65536 } else { v }))
+                p += 2
+            }
+            'H' => {
+                if p + 2 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(read_u16_vec(data, p, le).to_i64()))
+                p += 2
+            }
+            'i' => {
+                if p + 4 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(read_u32_vec(data, p, le).to_i32().to_i64()))
+                p += 4
+            }
+            'I' => {
+                if p + 4 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(read_u32_vec(data, p, le).to_i64()))
+                p += 4
+            }
+            'l' | 'L' | 'j' | 'J' => {
+                if p + 8 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Int(read_u64_vec(data, p, le).to_i64()))
+                p += 8
+            }
+            'd' => {
+                if p + 8 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Float(std.f64.from_bits(read_u64_vec(data, p, le))))
+                p += 8
+            }
+            'f' => {
+                if p + 4 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                out.push(.Float(std.f32.from_bits(read_u32_vec(data, p, le)).to_f64()))
+                p += 4
+            }
+            'x' => {
+                if p + 1 > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                p += 1
+            }
+            '!' => {
+                while i < fmt.len() && fmt.byte(i) >= '0' && fmt.byte(i) <= '9' { i += 1 }
+            }
+            's' => {
+                let nsz: u64 = 0
+                while i < fmt.len() && fmt.byte(i) >= '0' && fmt.byte(i) <= '9' {
+                    nsz = nsz * 10 + (fmt.byte(i) - '0').to_u64()
+                    i += 1
+                }
+                if nsz == 0 { nsz = 8 }
+                if p + nsz > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let slen: u64 = match nsz {
+                    1 => data[p].to_u64()
+                    2 => read_u16_vec(data, p, le).to_u64()
+                    4 => read_u32_vec(data, p, le).to_u64()
+                    _ => read_u64_vec(data, p, le)
+                }
+                p += nsz
+                if p + slen > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let sb = std.bytes.Bytes.new()
+                for k in p..(p + slen) { sb.push_byte(data[k]) }
+                p += slen
+                out.push(.Str(vm.intern_str(sb.to_str() ?? "")))
+            }
+            'z' => {
+                let start = p
+                while p < dlen && data[p] != 0 { p += 1 }
+                let sb = std.bytes.Bytes.new()
+                for k in start..p { sb.push_byte(data[k]) }
+                if p < dlen { p += 1 }
+                out.push(.Str(vm.intern_str(sb.to_str() ?? "")))
+            }
+            'c' => {
+                let clen: u64 = 0
+                while i < fmt.len() && fmt.byte(i) >= '0' && fmt.byte(i) <= '9' {
+                    clen = clen * 10 + (fmt.byte(i) - '0').to_u64()
+                    i += 1
+                }
+                if p + clen > dlen { fail vm_err(.RuntimeError, "data string too short", 0, 0) }
+                let sb = std.bytes.Bytes.new()
+                for k in p..(p + clen) { sb.push_byte(data[k]) }
+                p += clen
+                out.push(.Str(vm.intern_str(sb.to_str() ?? "")))
+            }
+            _ => fail vm_err(.RuntimeError, "unsupported string.unpack option", 0, 0)
+        }
+    }
+    out.push(.Int((p + 1).to_i64()))
+    out
+}

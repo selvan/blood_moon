@@ -1,0 +1,61 @@
+namespace blood_moon.vm
+
+// Lua 5.5 tag method indices (matching ltm.h TMS)
+pub const TM_INDEX: u8 = 0
+pub const TM_NEWINDEX: u8 = 1
+pub const TM_GC: u8 = 2
+pub const TM_MODE: u8 = 3
+pub const TM_LEN: u8 = 4
+pub const TM_EQ: u8 = 5
+pub const TM_ADD: u8 = 6
+pub const TM_SUB: u8 = 7
+pub const TM_MUL: u8 = 8
+pub const TM_MOD: u8 = 9
+pub const TM_POW: u8 = 10
+pub const TM_DIV: u8 = 11
+pub const TM_IDIV: u8 = 12
+pub const TM_BAND: u8 = 13
+pub const TM_BOR: u8 = 14
+pub const TM_BXOR: u8 = 15
+pub const TM_SHL: u8 = 16
+pub const TM_SHR: u8 = 17
+pub const TM_UNM: u8 = 18
+pub const TM_BNOT: u8 = 19
+pub const TM_LT: u8 = 20
+pub const TM_LE: u8 = 21
+pub const TM_CONCAT: u8 = 22
+pub const TM_CALL: u8 = 23
+pub const TM_CLOSE: u8 = 24
+pub const TM_TOSTRING: u8 = 25
+
+pub fn tm_name(tag: u8) -> str {
+    match tag {
+        0 => "__index"
+        1 => "__newindex"
+        2 => "__gc"
+        3 => "__mode"
+        4 => "__len"
+        5 => "__eq"
+        6 => "__add"
+        7 => "__sub"
+        8 => "__mul"
+        9 => "__mod"
+        10 => "__pow"
+        11 => "__div"
+        12 => "__idiv"
+        13 => "__band"
+        14 => "__bor"
+        15 => "__bxor"
+        16 => "__shl"
+        17 => "__shr"
+        18 => "__unm"
+        19 => "__bnot"
+        20 => "__lt"
+        21 => "__le"
+        22 => "__concat"
+        23 => "__call"
+        24 => "__close"
+        25 => "__tostring"
+        _ => "__unknown"
+    }
+}

@@ -1,0 +1,239 @@
+namespace blood_moon.vm
+
+pub const NAT_REQUIRE: u32 = 130
+pub const NAT_LOAD: u32 = 131
+pub const NAT_PKG_LOADLIB: u32 = 132
+pub const NAT_PKG_SEARCHPATH: u32 = 133
+
+pub struct PackageState {
+    pub loaded_tbl: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub preload_tbl: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub pkg_tbl: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub load_allowed: bool = true
+    pub loadlib_allowed: bool = false
+    pub virtual_files: Map<str, str> = Map.new()
+    pub native_libs: Map<str, u32> = Map.new()
+}
+
+pub fn register_package_lib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
+    vm.pkg.load_allowed = cfg.load
+    vm.pkg.loadlib_allowed = cfg.loadlib
+
+    let loaded = vm.alloc_table_raw(0, 12, .Pinned)
+    let preload = vm.alloc_table_raw(0, 8, .Pinned)
+    let pkg = vm.alloc_table_raw(0, 8, .Pinned)
+
+    vm.pkg.loaded_tbl = loaded
+    vm.pkg.preload_tbl = preload
+    vm.pkg.pkg_tbl = pkg
+
+    // Pre-populate package.loaded with enabled stdlibs
+    let std_names: Vec<str> = ["math", "string", "table", "coroutine", "task", "mem"]
+    for nm in std_names {
+        let gv = vm.get_global(nm)?
+        if !(gv is .Nil) {
+            vm.table_raw_set_str(loaded, nm, gv)?
+        }
+    }
+    vm.table_raw_set_str(loaded, "package", .Table(pkg))?
+
+    vm.table_raw_set_str(pkg, "loaded", .Table(loaded))?
+    vm.table_raw_set_str(pkg, "preload", .Table(preload))?
+    vm.table_raw_set_str(pkg, "path", .Str(vm.intern_str("./?.lua;./?/init.lua")))?
+    vm.table_raw_set_str(pkg, "cpath", .Str(vm.intern_str("./?.dylib;./?.so")))?
+    vm.table_raw_set_str(pkg, "searchpath", .NativeFn(NAT_PKG_SEARCHPATH))?
+    vm.table_raw_set_str(pkg, "loadlib", .NativeFn(NAT_PKG_LOADLIB))?
+
+    vm.set_global("package", .Table(pkg))?
+    vm.set_global("require", .NativeFn(NAT_REQUIRE))?
+    if cfg.load {
+        vm.set_global("load", .NativeFn(NAT_LOAD))?
+    }
+}
+
+/// Registers an in-memory Lua module source (works on both native and browser Wasm).
+pub fn Vm.add_module_source(mut vm: Vm, path: str, src: str) {
+    vm.pkg.virtual_files.insert(path.clone(), src.clone())
+}
+
+/// Registers a native Blood/C library symbol discoverable by `package.loadlib(libname, funcname)`.
+pub fn Vm.register_loadlib_symbol(
+    mut vm: Vm,
+    libname: str,
+    funcname: str,
+    f: fn(mut Vm, Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, VmError>
+) {
+    let id = HOST_FN_BASE + vm.host_fns.len().to_u32()
+    vm.host_fns.push(f)
+    vm.pkg.native_libs.insert("$libname::$funcname", id)
+}
+
+priv fn search_virtual_path(vm: Vm, modname: str, path_pattern: str) -> Option<str> {
+    let mod_path = modname.replace(".", "/")
+    let templates = path_pattern.split(";")
+    for tmpl in templates {
+        let cand = tmpl.replace("?", mod_path)
+        if vm.pkg.virtual_files.contains(cand) {
+            return .Some(cand)
+        }
+        // Also check stripped leading "./"
+        if cand.starts_with("./") {
+            let stripped = cand[2..cand.len()].clone()
+            if vm.pkg.virtual_files.contains(stripped) {
+                return .Some(stripped)
+            }
+        }
+    }
+    .None
+}
+
+pub fn call_package_native(
+    mut vm: Vm,
+    id: u32,
+    args: Vec<blood_moon.runtime.Value>
+) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_PKG_SEARCHPATH => {
+            if args.len() < 2 { fail vm_err(.ArityMismatch, "package.searchpath expects (name, path)", 0, 0) }
+            let name = vm.value_to_str(args[0])?
+            let path = vm.value_to_str(args[1])?
+            if search_virtual_path(vm, name, path) is .Some(found) {
+                return [.Str(vm.intern_str(found))]
+            }
+            [.Nil, .Str(vm.intern_str("no file for '$name' in '$path'"))]
+        }
+        NAT_PKG_LOADLIB => {
+            if !vm.pkg.loadlib_allowed {
+                return [
+                    .Nil,
+                    .Str(vm.intern_str("package.loadlib is disabled in this VM configuration")),
+                    .Str(vm.intern_str("absent"))
+                ]
+            }
+            if args.len() < 2 { fail vm_err(.ArityMismatch, "package.loadlib expects (libname, funcname)", 0, 0) }
+            let libname = vm.value_to_str(args[0])?
+            let funcname = vm.value_to_str(args[1])?
+            if vm.pkg.native_libs.lookup("$libname::$funcname") is .Some(fn_id) {
+                return [.NativeFn(fn_id)]
+            }
+            if std.os.target() is .Wasm {
+                return [
+                    .Nil,
+                    .Str(vm.intern_str("dynamic C libraries not supported on wasm32")),
+                    .Str(vm.intern_str("absent"))
+                ]
+            }
+            [
+                .Nil,
+                .Str(vm.intern_str("library '$libname' symbol '$funcname' not registered")),
+                .Str(vm.intern_str("open"))
+            ]
+        }
+        NAT_LOAD => {
+            if !vm.pkg.load_allowed {
+                fail vm_err(.RuntimeError, "load() is disabled in this VM configuration", 0, 0)
+            }
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "load expects chunk string or reader function", 0, 0) }
+            let cname = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "<load>" }
+            let mode = if args.len() >= 3 && !(args[2] is .Nil) { vm.value_to_str(args[2])? } else { "bt" }
+            let env_val: blood_moon.runtime.Value = if args.len() >= 4 { args[3] } else { .Table(vm.env) }
+
+            // Collect chunk bytes from either a string or a reader function!
+            let raw_bytes: Vec<u8> = []
+            let is_bin = false
+            match args[0] {
+                .Str(sh) => {
+                    raw_bytes = vm.get_raw_bytes(sh)?
+                    is_bin = blood_moon.isa.is_binary_chunk(raw_bytes.view_of())
+                }
+                .Closure(_) | .NativeFn(_) => {
+                    let acc: str = ""
+                    while true {
+                        let r = vm.call_value(args[0], [])?
+                        if r.len() == 0 || (r[0] is .Nil) { break }
+                        let piece = vm.value_to_str(r[0])?
+                        if piece.is_empty() { break }
+                        acc.push(piece)
+                    }
+                    raw_bytes = std.bytes.of_str(acc)
+                    is_bin = blood_moon.isa.is_binary_chunk(raw_bytes.view_of())
+                }
+                _ => return [.Nil, .Str(vm.intern_str("bad argument #1 to 'load' (string or function expected)"))]
+            }
+
+            if is_bin {
+                if !mode.contains("b") {
+                    return [.Nil, .Str(vm.intern_str("attempt to load a binary chunk (mode is '$mode')"))]
+                }
+                match blood_moon.isa.load_binary_chunk(move raw_bytes, mut vm.protos) {
+                    .Ok(pid) => {
+                        vm.sync_proto_consts()
+                        let env_uv = vm.alloc_upvalue_raw(.Closed(env_val), .Pinned)
+                        let cl_h = vm.alloc_closure_raw(pid, [env_uv], .YoungSuspect)
+                        return [.Closure(cl_h)]
+                    }
+                    .Err(msg) => return [.Nil, .Str(vm.intern_str(msg))]
+                }
+            }
+            if !mode.contains("t") {
+                return [.Nil, .Str(vm.intern_str("attempt to load a text chunk (mode is '$mode')"))]
+            }
+            let src = std.text.from_utf8(raw_bytes) ?? ""
+            let .Some(compiler) = vm.compile_hook else {
+                return [.Nil, .Str(vm.intern_str("compiler hook not attached to VM"))]
+            }
+            let cres = compiler(mut vm, src, cname).clone()
+            match cres {
+                .Ok(pid) => {
+                    let env_uv = vm.alloc_upvalue_raw(.Closed(env_val), .Pinned)
+                    let cl_h = vm.alloc_closure_raw(pid, [env_uv], .YoungSuspect)
+                    [.Closure(cl_h)]
+                }
+                .Err(msg) => [.Nil, .Str(vm.intern_str(msg))]
+            }
+        }
+        NAT_REQUIRE => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "require expects module name", 0, 0) }
+            let modname = vm.value_to_str(args[0])?
+
+            // 1. Check package.loaded cache
+            let cached = vm.table_raw_get(vm.pkg.loaded_tbl, .Str(vm.intern_str(modname)))?
+            if !cached.is_falsy() {
+                return [cached]
+            }
+
+            // 2. Check package.preload[modname]
+            let preloader = vm.table_raw_get(vm.pkg.preload_tbl, .Str(vm.intern_str(modname)))?
+            if !(preloader is .Nil) {
+                let res = vm.call_value(preloader, [.Str(vm.intern_str(modname))])?
+                let mod_val: blood_moon.runtime.Value = if res.len() > 0 && !(res[0] is .Nil) { res[0] } else { .Bool(true) }
+                vm.table_raw_set_str(vm.pkg.loaded_tbl, modname, mod_val)?
+                return [mod_val]
+            }
+
+            // 3. Search virtual module sources using package.path
+            let path_val = vm.table_raw_get(vm.pkg.pkg_tbl, .Str(vm.intern_str("path")))?
+            let path_str = if path_val is .Str(sh) { vm.get_str(sh)?.to_owned() } else { "./?.lua;./?/init.lua" }
+            if search_virtual_path(vm, modname, path_str) is .Some(found_path) {
+                let src = vm.pkg.virtual_files.lookup(found_path) ?? ""
+                let .Some(compiler) = vm.compile_hook else {
+                    fail vm_err(.RuntimeError, "cannot require '$modname': compiler hook not attached", 0, 0)
+                }
+                let cres = compiler(mut vm, src, found_path).clone()
+                let pid = match cres {
+                    .Ok(p) => p
+                    .Err(msg) => fail vm_err(.RuntimeError, "error loading module '$modname': $msg", 0, 0)
+                }
+                let env_uv = vm.alloc_upvalue_raw(.Closed(.Table(vm.env)), .Pinned)
+                let cl_h = vm.alloc_closure_raw(pid, [env_uv], .YoungSuspect)
+                let res = vm.call_value(.Closure(cl_h), [.Str(vm.intern_str(modname))])?
+                let mod_val: blood_moon.runtime.Value = if res.len() > 0 && !(res[0] is .Nil) { res[0] } else { .Bool(true) }
+                vm.table_raw_set_str(vm.pkg.loaded_tbl, modname, mod_val)?
+                return [mod_val]
+            }
+
+            fail vm_err(.RuntimeError, "module '$modname' not found", 0, 0)
+        }
+        _ => fail vm_err(.RuntimeError, "unknown package native id $id", 0, 0)
+    }
+}

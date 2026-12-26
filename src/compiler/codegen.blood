@@ -1,0 +1,1674 @@
+namespace blood_moon.compiler
+
+struct LocalSlot {
+    name: str
+    reg: u8
+    depth: u32
+    is_const: bool
+    is_close: bool
+    is_vararg_param: bool = false
+}
+
+struct LoopCtx {
+    break_jmps: Vec<u64> = []
+    base_reg: u8 = 0
+    has_close: bool = false
+}
+
+struct PendingGoto {
+    name: str
+    jmp_pc: u64
+    local_count: u64
+    line: u32
+}
+
+struct LabelInfo {
+    pc: u64
+    local_count: u64
+}
+
+struct FuncCompiler {
+    proto: blood_moon.isa.Proto
+    locals: Vec<LocalSlot> = []
+    upvals: Vec<blood_moon.isa.UpvalDesc> = []
+    depth: u32 = 0
+    free_reg: u8 = 0
+    loops: Vec<LoopCtx> = []
+    vararg_name: Option<str> = .None
+    labels: Map<str, LabelInfo> = Map.new()
+    pending_gotos: Vec<PendingGoto> = []
+    strict_globals: bool = false
+    declared_globals: Set<str> = Set.new()
+    const_globals: Set<str> = Set.new()
+}
+
+priv fn FuncCompiler.new(name: str, is_chunk: bool) -> FuncCompiler {
+    let fc = FuncCompiler { proto: blood_moon.isa.Proto.new(name) }
+    if is_chunk {
+        // Chunk's upvalue 0 is always _ENV
+        fc.upvals.push(blood_moon.isa.UpvalDesc { in_stack: true, idx: 0, kind: 0, name: "_ENV" })
+    }
+    fc
+}
+
+priv fn FuncCompiler.alloc_reg(mut fc: FuncCompiler) -> u8 {
+    let r = fc.free_reg
+    fc.free_reg += 1
+    if fc.free_reg > fc.proto.max_stack {
+        fc.proto.max_stack = fc.free_reg
+    }
+    r
+}
+
+priv fn FuncCompiler.add_const(mut fc: FuncCompiler, move c: blood_moon.isa.ConstVal) -> u32 {
+    fc.proto.add_const(move c)
+}
+
+priv fn FuncCompiler.add_str_const(mut fc: FuncCompiler, s: str) -> u32 {
+    for i in 0..fc.proto.consts.len() {
+        if fc.proto.consts[i] is .Str(existing) && existing == s {
+            return i.to_u32()
+        }
+    }
+    fc.proto.add_const(.Str(s.clone()))
+}
+
+priv fn FuncCompiler.resolve_local(fc: FuncCompiler, name: str) -> Option<u64> {
+    let i = fc.locals.len()
+    while i > 0 {
+        i -= 1
+        if fc.locals[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn FuncCompiler.add_upval(mut fc: FuncCompiler, in_stack: bool, idx: u8, name: str) -> u8 {
+    for i in 0..fc.upvals.len() {
+        if fc.upvals[i].in_stack == in_stack && fc.upvals[i].idx == idx {
+            return i.to_u8()
+        }
+    }
+    let pos = fc.upvals.len().to_u8()
+    fc.upvals.push(blood_moon.isa.UpvalDesc { in_stack, idx, kind: 0, name: name.clone() })
+    pos
+}
+
+priv fn resolve_upval(mut stack: Vec<FuncCompiler>, level: u64, name: str) -> Option<u8> {
+    if level == 0 {
+        // Top-level chunk only has _ENV at upvalue 0
+        if name == "_ENV" { return .Some(0) }
+        return .None
+    }
+    let parent = level - 1
+    if stack[parent].resolve_local(name) is .Some(lidx) {
+        let reg = stack[parent].locals[lidx].reg
+        return .Some(stack[level].add_upval(true, reg, name))
+    }
+    if resolve_upval(mut stack, parent, name) is .Some(puv) {
+        return .Some(stack[level].add_upval(false, puv, name))
+    }
+    .None
+}
+
+priv fn emit_load_k(mut fc: FuncCompiler, reg: u8, kidx: u32, line: u32) {
+    if kidx <= 131071 {
+        let _ = fc.proto.emit(blood_moon.isa.encode_abx(.LoadK, reg, kidx), line)
+    } else {
+        let _ = fc.proto.emit(blood_moon.isa.encode_abx(.LoadKX, reg, 0), line)
+        let _ = fc.proto.emit(blood_moon.isa.encode_ax(.ExtraArg, kidx), line)
+    }
+}
+
+priv fn emit_expr(
+    mut vm: blood_moon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    eid: u32,
+    dst: u8,
+    line: u32
+) fails { CompileError } {
+    let cur = stack.len() - 1
+    match ast.exprs[eid.to_u64()] {
+        .Nil => {
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LoadNil, dst, 0, 0, false), line)
+        }
+        .Bool(b) => {
+            if b {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LoadTrue, dst, 0, 0, false), line)
+            } else {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LoadFalse, dst, 0, 0, false), line)
+            }
+        }
+        .Int(n) => {
+            if n >= -65535 && n <= 65535 {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_asbx(.LoadI, dst, n.to_i32()), line)
+            } else {
+                let k = stack[cur].add_const(.Int(n))
+                emit_load_k(mut stack[cur], dst, k, line)
+            }
+        }
+        .Float(f) => {
+            let k = stack[cur].add_const(.Float(f))
+            emit_load_k(mut stack[cur], dst, k, line)
+        }
+        .Str(s) => {
+            let k = stack[cur].add_str_const(s)
+            emit_load_k(mut stack[cur], dst, k, line)
+        }
+        .VarArg => {
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.VarArg, dst, 0, 2, false), line)
+        }
+        .Var(nm) => {
+            if stack[cur].resolve_local(nm) is .Some(lidx) {
+                let lreg = stack[cur].locals[lidx].reg
+                if lreg != dst {
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Move, dst, lreg, 0, false), line)
+                }
+            } else if resolve_upval(mut stack, cur, nm) is .Some(uv) {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetUpval, dst, uv, 0, false), line)
+            } else {
+                // Global lookup via _ENV upvalue
+                let env_uv = resolve_upval(mut stack, cur, "_ENV") ?? 0
+                let k = stack[cur].add_str_const(nm)
+                if k <= 255 {
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetTabUp, dst, env_uv, k.to_u8(), false), line)
+                } else {
+                    let kr = stack[cur].alloc_reg()
+                    let er = stack[cur].alloc_reg()
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetUpval, er, env_uv, 0, false), line)
+                    emit_load_k(mut stack[cur], kr, k, line)
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetTable, dst, er, kr, false), line)
+                    stack[cur].free_reg -= 2
+                }
+            }
+        }
+        .Unary { op, expr } => {
+            emit_expr(mut vm, ast, mut stack, expr, dst, line)?
+            let opc: blood_moon.isa.OpCode = match op {
+                .Neg => .Unm
+                .Not => .Not
+                .Len => .Len
+                .BNot => .BNot
+            }
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(opc, dst, dst, 0, false), line)
+        }
+        .Binary { op, lhs, rhs } => {
+            // Short-circuit `and` / `or`
+            if op == .And || op == .Or {
+                emit_expr(mut vm, ast, mut stack, lhs, dst, line)?
+                let k_flag = op == .Or
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Test, dst, 0, 0, k_flag), line)
+                let jmp_pc = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line)
+                emit_expr(mut vm, ast, mut stack, rhs, dst, line)?
+                let end_pc = stack[cur].proto.code.len()
+                stack[cur].proto.patch_jmp(jmp_pc, end_pc)
+                return
+            }
+            let r1 = stack[cur].alloc_reg()
+            let r2 = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, lhs, r1, line)?
+            emit_expr(mut vm, ast, mut stack, rhs, r2, line)?
+            match op {
+                .Add => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Add, dst, r1, r2, false), line) }
+                .Sub => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Sub, dst, r1, r2, false), line) }
+                .Mul => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Mul, dst, r1, r2, false), line) }
+                .Div => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Div, dst, r1, r2, false), line) }
+                .IDiv => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.IDiv, dst, r1, r2, false), line) }
+                .Mod => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Mod, dst, r1, r2, false), line) }
+                .Pow => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Pow, dst, r1, r2, false), line) }
+                .BAnd => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.BAnd, dst, r1, r2, false), line) }
+                .BOr => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.BOr, dst, r1, r2, false), line) }
+                .BXor => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.BXor, dst, r1, r2, false), line) }
+                .Shl => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Shl, dst, r1, r2, false), line) }
+                .Shr => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Shr, dst, r1, r2, false), line) }
+                .Concat => {
+                    // CONCAT requires contiguous R[r1..r1+1]
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Concat, r1, 2, 0, false), line)
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Move, dst, r1, 0, false), line)
+                }
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                    match op {
+                        .Eq => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Eq, r1, r2, 0, true), line) }
+                        .Ne => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Eq, r1, r2, 0, false), line) }
+                        .Lt => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Lt, r1, r2, 0, true), line) }
+                        .Le => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Le, r1, r2, 0, true), line) }
+                        .Gt => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Lt, r2, r1, 0, true), line) }
+                        _ => { let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Le, r2, r1, 0, true), line) }
+                    }
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 1), line)
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LFalseSkip, dst, 0, 0, false), line)
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LoadTrue, dst, 0, 0, false), line)
+                }
+                _ => {}
+            }
+            stack[cur].free_reg -= 2
+        }
+        .Table { entries } => {
+            let list_count: u16 = 0
+            let hash_count: u8 = 0
+            for ent in entries {
+                if ent is .List(_) { list_count += 1 } else { hash_count += 1 }
+            }
+            let vb: u8 = if hash_count > 63 { 63 } else { hash_count }
+            let vc: u16 = if list_count > 1023 { 1023 } else { list_count }
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_vabc(.NewTable, dst, vb, vc, false), line)
+
+            let list_idx: u16 = 0
+            for e_i in 0..entries.len() {
+                let is_last_ent = e_i + 1 == entries.len()
+                match entries[e_i] {
+                    .List(ve) => {
+                        // Multi-return expansion for trailing `Call` or `VarArg` via ivABC OP_SETLIST (vB = 0)!
+                        let is_multi = is_last_ent && ((ast.exprs[ve.to_u64()] is .Call { .. }) || (ast.exprs[ve.to_u64()] is .VarArg))
+                        if is_multi {
+                            let saved_fr = stack[cur].free_reg
+                            let call_reg = dst + 1
+                            if stack[cur].free_reg <= call_reg {
+                                stack[cur].free_reg = call_reg + 1
+                                if stack[cur].free_reg > stack[cur].proto.max_stack {
+                                    stack[cur].proto.max_stack = stack[cur].free_reg
+                                }
+                            }
+                            match ast.exprs[ve.to_u64()] {
+                                .Call { callee, args } => emit_call_expr(mut vm, ast, mut stack, callee, args, call_reg, 0, line)?
+                                .VarArg => {
+                                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.VarArg, call_reg, 0, 0, false), line)
+                                }
+                                _ => {}
+                            }
+                            let _ = stack[cur].proto.emit(blood_moon.isa.encode_vabc(.SetList, dst, 0, list_idx, false), line)
+                            stack[cur].free_reg = saved_fr
+                        } else {
+                            list_idx += 1
+                            let vr = stack[cur].alloc_reg()
+                            emit_expr(mut vm, ast, mut stack, ve, vr, line)?
+                            if list_idx <= 255 {
+                                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetI, dst, list_idx.to_u8(), vr, false), line)
+                            } else {
+                                let kr = stack[cur].alloc_reg()
+                                let _ = stack[cur].proto.emit(blood_moon.isa.encode_asbx(.LoadI, kr, list_idx.to_i32()), line)
+                                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetTable, dst, kr, vr, false), line)
+                                stack[cur].free_reg -= 1
+                            }
+                            stack[cur].free_reg -= 1
+                        }
+                    }
+                    .Field { name, val } => {
+                        let k = stack[cur].add_str_const(name)
+                        let vr = stack[cur].alloc_reg()
+                        emit_expr(mut vm, ast, mut stack, val, vr, line)?
+                        if k <= 255 {
+                            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetField, dst, k.to_u8(), vr, false), line)
+                        } else {
+                            let kr = stack[cur].alloc_reg()
+                            emit_load_k(mut stack[cur], kr, k, line)
+                            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetTable, dst, kr, vr, false), line)
+                            stack[cur].free_reg -= 1
+                        }
+                        stack[cur].free_reg -= 1
+                    }
+                    .Indexed { key, val } => {
+                        let kr = stack[cur].alloc_reg()
+                        let vr = stack[cur].alloc_reg()
+                        emit_expr(mut vm, ast, mut stack, key, kr, line)?
+                        emit_expr(mut vm, ast, mut stack, val, vr, line)?
+                        let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetTable, dst, kr, vr, false), line)
+                        stack[cur].free_reg -= 2
+                    }
+                }
+            }
+        }
+        .Field { obj, name } => {
+            // Lua 5.5 named vararg `.n` via OP_GETVARG!
+            if ast.exprs[obj.to_u64()] is .Var(vnm) && stack[cur].vararg_name == .Some(vnm.clone()) {
+                let kr = stack[cur].alloc_reg()
+                let k = stack[cur].add_str_const(name)
+                emit_load_k(mut stack[cur], kr, k, line)
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetVArg, dst, 0, kr, false), line)
+                stack[cur].free_reg -= 1
+                return
+            }
+            let or = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, obj, or, line)?
+            let k = stack[cur].add_str_const(name)
+            if k <= 255 {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetField, dst, or, k.to_u8(), false), line)
+            } else {
+                let kr = stack[cur].alloc_reg()
+                emit_load_k(mut stack[cur], kr, k, line)
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetTable, dst, or, kr, false), line)
+                stack[cur].free_reg -= 1
+            }
+            stack[cur].free_reg -= 1
+        }
+        .Index { obj, key } => {
+            // Lua 5.5 named vararg indexing `args[i]` via OP_GETVARG!
+            if ast.exprs[obj.to_u64()] is .Var(vnm) && stack[cur].vararg_name == .Some(vnm.clone()) {
+                let kr = stack[cur].alloc_reg()
+                emit_expr(mut vm, ast, mut stack, key, kr, line)?
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetVArg, dst, 0, kr, false), line)
+                stack[cur].free_reg -= 1
+                return
+            }
+            let or = stack[cur].alloc_reg()
+            let kr = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, obj, or, line)?
+            emit_expr(mut vm, ast, mut stack, key, kr, line)?
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetTable, dst, or, kr, false), line)
+            stack[cur].free_reg -= 2
+        }
+        .Call { callee, args } => {
+            emit_call_expr(mut vm, ast, mut stack, callee, args, dst, 2, line)?
+        }
+        .MethodCall { obj, name, args } => {
+            emit_method_call(mut vm, ast, mut stack, obj, name, args, dst, 2, line)?
+        }
+        .Func { params, is_vararg, vararg_name, body } => {
+            let child_pid = compile_func(mut vm, ast, mut stack, "<fn>", params, is_vararg, vararg_name, body, line)?
+            let idx = stack[cur].proto.protos.len().to_u32()
+            stack[cur].proto.protos.push(child_pid)
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abx(.Closure, dst, idx), line)
+        }
+    }
+}
+
+priv fn emit_call_expr(
+    mut vm: blood_moon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    callee: u32,
+    args: Vec<u32>,
+    dst: u8,
+    c_results: u8,
+    line: u32
+) fails { CompileError } {
+    let cur = stack.len() - 1
+    let saved_free = stack[cur].free_reg
+    let fbase: u8 = if c_results == 0 {
+        if stack[cur].free_reg <= dst {
+            stack[cur].free_reg = dst + 1
+            if stack[cur].free_reg > stack[cur].proto.max_stack {
+                stack[cur].proto.max_stack = stack[cur].free_reg
+            }
+        }
+        dst
+    } else {
+        stack[cur].alloc_reg()
+    }
+    emit_expr(mut vm, ast, mut stack, callee, fbase, line)?
+
+    let var_last = false
+    for i in 0..args.len() {
+        let ar = stack[cur].alloc_reg()
+        let is_last = i + 1 == args.len()
+        if is_last && (ast.exprs[args[i].to_u64()] is .VarArg) {
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.VarArg, ar, 0, 0, false), line)
+            var_last = true
+        } else if is_last && (ast.exprs[args[i].to_u64()] is .Call { callee: inner_c, args: inner_a }) {
+            emit_call_expr(mut vm, ast, mut stack, inner_c, inner_a, ar, 0, line)?
+            var_last = true
+        } else {
+            emit_expr(mut vm, ast, mut stack, args[i], ar, line)?
+        }
+    }
+    let b_param: u8 = if var_last { 0 } else { (args.len() + 1).to_u8() }
+    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Call, fbase, b_param, c_results, false), line)
+    if c_results >= 2 && fbase != dst {
+        let want = (c_results - 1).to_u64()
+        for i in 0..want {
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Move, (dst.to_u64() + i).to_u8(), (fbase.to_u64() + i).to_u8(), 0, false), line)
+        }
+    }
+    stack[cur].free_reg = saved_free
+}
+
+priv fn emit_method_call(
+    mut vm: blood_moon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    obj: u32,
+    name: str,
+    args: Vec<u32>,
+    dst: u8,
+    c_results: u8,
+    line: u32
+) fails { CompileError } {
+    let cur = stack.len() - 1
+    let saved_free = stack[cur].free_reg
+    let fbase: u8 = if c_results == 0 {
+        if stack[cur].free_reg <= dst {
+            stack[cur].free_reg = dst + 1
+            if stack[cur].free_reg > stack[cur].proto.max_stack {
+                stack[cur].proto.max_stack = stack[cur].free_reg
+            }
+        }
+        dst
+    } else {
+        stack[cur].alloc_reg()
+    }
+    let self_reg = stack[cur].alloc_reg()
+    let obj_reg = stack[cur].alloc_reg()
+    emit_expr(mut vm, ast, mut stack, obj, obj_reg, line)?
+    let k = stack[cur].add_str_const(name)
+    if k <= 255 {
+        let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.OpSelf, fbase, obj_reg, k.to_u8(), true), line)
+    } else {
+        let kr = stack[cur].alloc_reg()
+        emit_load_k(mut stack[cur], kr, k, line)
+        let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.OpSelf, fbase, obj_reg, kr, false), line)
+        stack[cur].free_reg -= 1
+    }
+    stack[cur].free_reg = self_reg + 1
+
+    for i in 0..args.len() {
+        let ar = stack[cur].alloc_reg()
+        emit_expr(mut vm, ast, mut stack, args[i], ar, line)?
+    }
+    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Call, fbase, (args.len() + 2).to_u8(), c_results, false), line)
+    if c_results >= 2 && fbase != dst {
+        let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Move, dst, fbase, 0, false), line)
+    }
+    stack[cur].free_reg = saved_free
+}
+
+priv fn close_scope(mut fc: FuncCompiler, line: u32) {
+    let had_close = false
+    let min_reg: u8 = fc.free_reg
+    let popped: u8 = 0
+    while fc.locals.len() > 0 && fc.locals[fc.locals.len() - 1].depth == fc.depth {
+        let loc = fc.locals.pop() catch { _ => break }
+        if loc.is_close { had_close = true }
+        if loc.reg < min_reg { min_reg = loc.reg }
+        fc.free_reg = loc.reg
+        popped += 1
+    }
+    if had_close {
+        let _ = fc.proto.emit(blood_moon.isa.encode_abc(.Close, min_reg, 0, 0, false), line)
+    }
+    if popped > 0 {
+        let _ = fc.proto.emit(blood_moon.isa.encode_abc(.LoadNil, min_reg, popped - 1, 0, false), line)
+    }
+    fc.depth -= 1
+}
+
+priv fn emit_block(
+    mut vm: blood_moon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    stmts: Vec<u32>,
+    line: u32
+) fails { CompileError } {
+    let cur = stack.len() - 1
+    stack[cur].depth += 1
+    for sid in stmts {
+        emit_stmt(mut vm, ast, mut stack, sid)?
+    }
+    close_scope(mut stack[cur], line)
+}
+
+priv fn emit_store_target(
+    mut vm: blood_moon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    target_id: u32,
+    val_reg: u8,
+    line: u32
+) fails { CompileError } {
+    let cur = stack.len() - 1
+    match ast.exprs[target_id.to_u64()] {
+        .Var(nm) => {
+            if stack[cur].resolve_local(nm) is .Some(lidx) {
+                if stack[cur].locals[lidx].is_const {
+                    fail compile_err("attempt to assign to const variable '$nm'", line)
+                }
+                let lreg = stack[cur].locals[lidx].reg
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Move, lreg, val_reg, 0, false), line)
+            } else if resolve_upval(mut stack, cur, nm) is .Some(uv) {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetUpval, val_reg, uv, 0, false), line)
+            } else {
+                if stack[cur].const_globals.contains(nm) {
+                    fail compile_err("attempt to assign to const global '$nm'", line)
+                }
+                if stack[cur].strict_globals && !stack[cur].declared_globals.contains(nm) {
+                    fail compile_err("undeclared global '$nm' under 'global *'", line)
+                }
+                let env_uv = resolve_upval(mut stack, cur, "_ENV") ?? 0
+                let k = stack[cur].add_str_const(nm)
+                if k <= 255 {
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetTabUp, env_uv, k.to_u8(), val_reg, false), line)
+                } else {
+                    let er = stack[cur].alloc_reg()
+                    let kr = stack[cur].alloc_reg()
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetUpval, er, env_uv, 0, false), line)
+                    emit_load_k(mut stack[cur], kr, k, line)
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetTable, er, kr, val_reg, false), line)
+                    stack[cur].free_reg -= 2
+                }
+            }
+        }
+        .Field { obj, name } => {
+            let or = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, obj, or, line)?
+            let k = stack[cur].add_str_const(name)
+            if k <= 255 {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetField, or, k.to_u8(), val_reg, false), line)
+            } else {
+                let kr = stack[cur].alloc_reg()
+                emit_load_k(mut stack[cur], kr, k, line)
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetTable, or, kr, val_reg, false), line)
+                stack[cur].free_reg -= 1
+            }
+            stack[cur].free_reg -= 1
+        }
+        .Index { obj, key } => {
+            let or = stack[cur].alloc_reg()
+            let kr = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, obj, or, line)?
+            emit_expr(mut vm, ast, mut stack, key, kr, line)?
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetTable, or, kr, val_reg, false), line)
+            stack[cur].free_reg -= 2
+        }
+        _ => fail compile_err("invalid assignment target", line)
+    }
+}
+
+priv fn emit_stmt(
+    mut vm: blood_moon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    sid: u32
+) fails { CompileError } {
+    let cur = stack.len() - 1
+    match ast.stmts[sid.to_u64()] {
+        .Local { names, attrs, values, auto_close, line } => {
+            // Special case: single `local function f()` -> bind `f` BEFORE compiling body for recursion!
+            if names.len() == 1 && values.len() == 1 && (ast.exprs[values[0].to_u64()] is .Func { .. }) {
+                let reg = stack[cur].alloc_reg()
+                let is_cl = attrs[0] == .Close || auto_close[0]
+                stack[cur].locals.push(LocalSlot {
+                    name: names[0].clone()
+                    reg
+                    depth: stack[cur].depth
+                    is_const: attrs[0] == .Const
+                    is_close: is_cl
+                })
+                emit_expr(mut vm, ast, mut stack, values[0], reg, line)?
+                if is_cl {
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Tbc, reg, 0, 0, false), line)
+                }
+                return
+            }
+
+            let base_reg = stack[cur].free_reg
+            // Reserve registers for all locals
+            for _ in 0..names.len() {
+                let _ = stack[cur].alloc_reg()
+            }
+            // Emit initializers (handling multi-return on last Call/VarArg)
+            for i in 0..names.len() {
+                let dst = (base_reg.to_u64() + i).to_u8()
+                if i < values.len() {
+                    let is_last_val = i + 1 == values.len()
+                    let want_multi = is_last_val && names.len() > values.len()
+                    if want_multi && (ast.exprs[values[i].to_u64()] is .Call { callee, args }) {
+                        let count = (names.len() - i + 1).to_u8()
+                        emit_call_expr(mut vm, ast, mut stack, callee, args, dst, count, line)?
+                        break
+                    } else if want_multi && (ast.exprs[values[i].to_u64()] is .VarArg) {
+                        let count = (names.len() - i + 1).to_u8()
+                        let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.VarArg, dst, 0, count, false), line)
+                        break
+                    } else {
+                        emit_expr(mut vm, ast, mut stack, values[i], dst, line)?
+                    }
+                } else {
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LoadNil, dst, 0, 0, false), line)
+                }
+            }
+            // Register local slots & emit OP_TBC for explicit <close> and auto-<close>
+            for i in 0..names.len() {
+                let r = (base_reg.to_u64() + i).to_u8()
+                let is_cl = attrs[i] == .Close || auto_close[i]
+                stack[cur].locals.push(LocalSlot {
+                    name: names[i].clone()
+                    reg: r
+                    depth: stack[cur].depth
+                    is_const: attrs[i] == .Const
+                    is_close: is_cl
+                })
+                if is_cl {
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Tbc, r, 0, 0, false), line)
+                }
+            }
+        }
+        .Global { names, attrs, values, line } => {
+            // Lua 5.5 global declaration: register in declared_globals/const_globals, check OP_ERRNNIL, assign into _ENV
+            let env_uv = resolve_upval(mut stack, cur, "_ENV") ?? 0
+            for i in 0..names.len() {
+                let _ = stack[cur].declared_globals.insert(names[i].clone())
+                if i < attrs.len() && attrs[i] == .Const {
+                    let _ = stack[cur].const_globals.insert(names[i].clone())
+                }
+                let k = stack[cur].add_str_const(names[i])
+                let check_r = stack[cur].alloc_reg()
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.GetTabUp, check_r, env_uv, k.to_u8(), false), line)
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abx(.ErrNNil, check_r, k + 1), line)
+                if i < values.len() {
+                    emit_expr(mut vm, ast, mut stack, values[i], check_r, line)?
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.SetTabUp, env_uv, k.to_u8(), check_r, false), line)
+                }
+                stack[cur].free_reg -= 1
+            }
+        }
+        .GlobalAll { is_const, .. } => {
+            let _ = is_const
+            stack[cur].strict_globals = true
+        }
+        .Label { name, .. } => {
+            let target_pc = stack[cur].proto.code.len()
+            let lcnt = stack[cur].locals.len()
+            stack[cur].labels.insert(name.clone(), LabelInfo { pc: target_pc, local_count: lcnt })
+        }
+        .Goto { name, line } => {
+            let jp = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line)
+            let lcnt = stack[cur].locals.len()
+            stack[cur].pending_gotos.push(PendingGoto { name: name.clone(), jmp_pc: jp, local_count: lcnt, line })
+        }
+        .Assign { targets, values, line } => {
+            let saved = stack[cur].free_reg
+            let tmp_base = saved
+            for _ in 0..targets.len() { let _ = stack[cur].alloc_reg() }
+            for i in 0..targets.len() {
+                let dst = (tmp_base.to_u64() + i).to_u8()
+                if i < values.len() {
+                    let is_last_val = i + 1 == values.len()
+                    let want_multi = is_last_val && targets.len() > values.len()
+                    if want_multi && (ast.exprs[values[i].to_u64()] is .Call { callee, args }) {
+                        let count = (targets.len() - i + 1).to_u8()
+                        emit_call_expr(mut vm, ast, mut stack, callee, args, dst, count, line)?
+                        break
+                    } else {
+                        emit_expr(mut vm, ast, mut stack, values[i], dst, line)?
+                    }
+                } else {
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LoadNil, dst, 0, 0, false), line)
+                }
+            }
+            for i in 0..targets.len() {
+                let vr = (tmp_base.to_u64() + i).to_u8()
+                emit_store_target(mut vm, ast, mut stack, targets[i], vr, line)?
+            }
+            if targets.len() > 0 {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LoadNil, tmp_base, (targets.len() - 1).to_u8(), 0, false), line)
+            }
+            stack[cur].free_reg = saved
+        }
+        .ExprStmt { expr, line } => {
+            let tmp = stack[cur].alloc_reg()
+            match ast.exprs[expr.to_u64()] {
+                .Call { callee, args } => emit_call_expr(mut vm, ast, mut stack, callee, args, tmp, 1, line)?
+                .MethodCall { obj, name, args } => emit_method_call(mut vm, ast, mut stack, obj, name, args, tmp, 1, line)?
+                _ => emit_expr(mut vm, ast, mut stack, expr, tmp, line)?
+            }
+            stack[cur].free_reg -= 1
+        }
+        .Do { body, line } => {
+            emit_block(mut vm, ast, mut stack, body, line)?
+        }
+        .If { cond, then_body, elseifs, else_body, line } => {
+            let end_jmps: Vec<u64> = []
+            let cr = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, cond, cr, line)?
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Test, cr, 0, 0, false), line)
+            let false_jmp = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line)
+            stack[cur].free_reg -= 1
+
+            emit_block(mut vm, ast, mut stack, then_body, line)?
+            if elseifs.len() > 0 || else_body.len() > 0 {
+                end_jmps.push(stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line))
+            }
+            stack[cur].proto.patch_jmp(false_jmp, stack[cur].proto.code.len())
+
+            for br in elseifs {
+                let ecr = stack[cur].alloc_reg()
+                emit_expr(mut vm, ast, mut stack, br.cond, ecr, line)?
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Test, ecr, 0, 0, false), line)
+                let ef_jmp = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line)
+                stack[cur].free_reg -= 1
+                emit_block(mut vm, ast, mut stack, br.body, line)?
+                end_jmps.push(stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line))
+                stack[cur].proto.patch_jmp(ef_jmp, stack[cur].proto.code.len())
+            }
+            if else_body.len() > 0 {
+                emit_block(mut vm, ast, mut stack, else_body, line)?
+            }
+            let end_pc = stack[cur].proto.code.len()
+            for jp in end_jmps { stack[cur].proto.patch_jmp(jp, end_pc) }
+        }
+        .While { cond, body, line } => {
+            let loop_start = stack[cur].proto.code.len()
+            let base_reg = stack[cur].free_reg
+            stack[cur].loops.push(LoopCtx { base_reg })
+
+            let cr = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, cond, cr, line)?
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Test, cr, 0, 0, false), line)
+            let exit_jmp = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line)
+            stack[cur].free_reg -= 1
+
+            emit_block(mut vm, ast, mut stack, body, line)?
+            let back_pc = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line)
+            stack[cur].proto.patch_jmp(back_pc, loop_start)
+
+            let end_pc = stack[cur].proto.code.len()
+            stack[cur].proto.patch_jmp(exit_jmp, end_pc)
+            let lctx = stack[cur].loops.pop() catch { _ => LoopCtx {} }
+            for bj in lctx.break_jmps { stack[cur].proto.patch_jmp(bj, end_pc) }
+        }
+        .Repeat { body, cond, line } => {
+            let loop_start = stack[cur].proto.code.len()
+            let base_reg = stack[cur].free_reg
+            stack[cur].loops.push(LoopCtx { base_reg })
+
+            stack[cur].depth += 1
+            for s in body { emit_stmt(mut vm, ast, mut stack, s)? }
+            let cr = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, cond, cr, line)?
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Test, cr, 0, 0, false), line)
+            stack[cur].free_reg -= 1
+            close_scope(mut stack[cur], line)
+            let back_pc = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line)
+            stack[cur].proto.patch_jmp(back_pc, loop_start)
+
+            let end_pc = stack[cur].proto.code.len()
+            let lctx = stack[cur].loops.pop() catch { _ => LoopCtx {} }
+            for bj in lctx.break_jmps { stack[cur].proto.patch_jmp(bj, end_pc) }
+        }
+        .ForNum { var_name, init, limit, step, body, line } => {
+            let base = stack[cur].free_reg
+            let r_init = stack[cur].alloc_reg()
+            let r_lim = stack[cur].alloc_reg()
+            let r_step = stack[cur].alloc_reg()
+            let r_var = stack[cur].alloc_reg()
+            emit_expr(mut vm, ast, mut stack, init, r_init, line)?
+            emit_expr(mut vm, ast, mut stack, limit, r_lim, line)?
+            if step is .Some(st) {
+                emit_expr(mut vm, ast, mut stack, st, r_step, line)?
+            } else {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_asbx(.LoadI, r_step, 1), line)
+            }
+
+            let prep_pc = stack[cur].proto.emit(blood_moon.isa.encode_abx(.ForPrep, r_init, 0), line)
+            let body_start = stack[cur].proto.code.len()
+            stack[cur].loops.push(LoopCtx { base_reg: r_var })
+            stack[cur].depth += 1
+            // Lua 5.5: numeric for loop variable is read-only (is_const = true)
+            stack[cur].locals.push(LocalSlot {
+                name: var_name.clone()
+                reg: r_var
+                depth: stack[cur].depth
+                is_const: true
+                is_close: false
+            })
+            for s in body { emit_stmt(mut vm, ast, mut stack, s)? }
+            close_scope(mut stack[cur], line)
+
+            let loop_pc = stack[cur].proto.code.len()
+            let back_delta = (loop_pc + 1 - body_start).to_u32()
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abx(.ForLoop, r_init, back_delta), line)
+            let skip_delta = (loop_pc - body_start).to_u32()
+            stack[cur].proto.code[prep_pc] = blood_moon.isa.encode_abx(.ForPrep, r_init, skip_delta)
+
+            let end_pc = stack[cur].proto.code.len()
+            let lctx = stack[cur].loops.pop() catch { _ => LoopCtx {} }
+            for bj in lctx.break_jmps { stack[cur].proto.patch_jmp(bj, end_pc) }
+            stack[cur].free_reg = base
+        }
+        .ForIn { vars, iters, body, line } => {
+            let base = stack[cur].free_reg
+            // R[base..base+3]: iter_fn, state, ctrl, closing_var
+            for _ in 0..4 { let _ = stack[cur].alloc_reg() }
+            if iters.len() == 1 && (ast.exprs[iters[0].to_u64()] is .Call { callee, args }) {
+                emit_call_expr(mut vm, ast, mut stack, callee, args, base, 5, line)?
+            } else {
+                for i in 0..4 {
+                    let dst = (base.to_u64() + i).to_u8()
+                    if i < iters.len() {
+                        emit_expr(mut vm, ast, mut stack, iters[i], dst, line)?
+                    } else {
+                        let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.LoadNil, dst, 0, 0, false), line)
+                    }
+                }
+            }
+            // Reserve loop variables at R[base+4..]
+            let var_base = base + 4
+            for _ in 0..vars.len() { let _ = stack[cur].alloc_reg() }
+
+            let prep_pc = stack[cur].proto.emit(blood_moon.isa.encode_abx(.TForPrep, base, 0), line)
+            let body_start = stack[cur].proto.code.len()
+            stack[cur].loops.push(LoopCtx { base_reg: var_base })
+            stack[cur].depth += 1
+            for i in 0..vars.len() {
+                stack[cur].locals.push(LocalSlot {
+                    name: vars[i].clone()
+                    reg: (var_base.to_u64() + i).to_u8()
+                    depth: stack[cur].depth
+                    is_const: false
+                    is_close: false
+                })
+            }
+            for s in body { emit_stmt(mut vm, ast, mut stack, s)? }
+            close_scope(mut stack[cur], line)
+
+            let call_pc = stack[cur].proto.code.len()
+            stack[cur].proto.code[prep_pc] = blood_moon.isa.encode_abx(.TForPrep, base, (call_pc - body_start).to_u32())
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.TForCall, base, 0, vars.len().to_u8(), false), line)
+            let loop_pc = stack[cur].proto.code.len()
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abx(.TForLoop, base, (loop_pc + 1 - body_start).to_u32()), line)
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Close, base, 0, 0, false), line)
+
+            let end_pc = stack[cur].proto.code.len()
+            let lctx = stack[cur].loops.pop() catch { _ => LoopCtx {} }
+            for bj in lctx.break_jmps { stack[cur].proto.patch_jmp(bj, end_pc) }
+            stack[cur].free_reg = base
+        }
+        .Return { values, line } => {
+            if values.len() == 0 {
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Return0, 0, 0, 0, false), line)
+            } else if values.len() == 1 {
+                // Tail call optimization for `return f(...)`
+                if ast.exprs[values[0].to_u64()] is .Call { callee, args } {
+                    let fbase = stack[cur].alloc_reg()
+                    emit_expr(mut vm, ast, mut stack, callee, fbase, line)?
+                    for i in 0..args.len() {
+                        let ar = stack[cur].alloc_reg()
+                        emit_expr(mut vm, ast, mut stack, args[i], ar, line)?
+                    }
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.TailCall, fbase, (args.len() + 1).to_u8(), 0, true), line)
+                    let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Return, fbase, 0, 0, true), line)
+                    return
+                }
+                let r = stack[cur].alloc_reg()
+                emit_expr(mut vm, ast, mut stack, values[0], r, line)?
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Return1, r, 0, 0, false), line)
+            } else {
+                let base = stack[cur].free_reg
+                let last_multi = false
+                for i in 0..values.len() {
+                    let r = stack[cur].alloc_reg()
+                    let is_last = i + 1 == values.len()
+                    if is_last && (ast.exprs[values[i].to_u64()] is .Call { callee, args }) {
+                        emit_call_expr(mut vm, ast, mut stack, callee, args, r, 0, line)?
+                        last_multi = true
+                    } else if is_last && (ast.exprs[values[i].to_u64()] is .VarArg) {
+                        let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.VarArg, r, 0, 0, false), line)
+                        last_multi = true
+                    } else {
+                        emit_expr(mut vm, ast, mut stack, values[i], r, line)?
+                    }
+                }
+                let b_ret: u8 = if last_multi { 0 } else { (values.len() + 1).to_u8() }
+                let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Return, base, b_ret, 0, true), line)
+            }
+        }
+        .Break { line } => {
+            if stack[cur].loops.len() == 0 {
+                fail compile_err("'break' outside loop", line)
+            }
+            let lidx = stack[cur].loops.len() - 1
+            let lbase = stack[cur].loops[lidx].base_reg
+            let _ = stack[cur].proto.emit(blood_moon.isa.encode_abc(.Close, lbase, 0, 0, false), line)
+            let jp = stack[cur].proto.emit(blood_moon.isa.encode_sj(.Jmp, 0), line)
+            stack[cur].loops[lidx].break_jmps.push(jp)
+        }
+    }
+}
+
+priv fn compile_func(
+    mut vm: blood_moon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    name: str,
+    params: Vec<str>,
+    is_vararg: bool,
+    vararg_name: Option<str>,
+    body: Vec<u32>,
+    line: u32
+) -> u32 fails { CompileError } {
+    let fc = FuncCompiler.new(name, false)
+    fc.proto.num_params = params.len().to_u8()
+    fc.proto.is_vararg = is_vararg
+    fc.vararg_name = vararg_name.clone()
+    for pname in params {
+        let r = fc.alloc_reg()
+        fc.locals.push(LocalSlot { name: pname.clone(), reg: r, depth: 0, is_const: false, is_close: false })
+    }
+    if is_vararg {
+        let _ = fc.proto.emit(blood_moon.isa.encode_abc(.VarArgPrep, params.len().to_u8(), 0, 0, false), line)
+    }
+    stack.push(move fc)
+    for sid in body {
+        emit_stmt(mut vm, ast, mut stack, sid)?
+    }
+    let finished = stack.pop() catch { _ => fail compile_err("internal compiler stack underflow", line) }
+    for pg in finished.pending_gotos {
+        let .Some(linfo) = finished.labels.lookup(pg.name) else {
+            fail compile_err("no visible label '${pg.name}' for goto", pg.line)
+        }
+        if linfo.pc > pg.jmp_pc && linfo.local_count > pg.local_count {
+            fail compile_err("goto '${pg.name}' jumps into the scope of a local variable", pg.line)
+        }
+        finished.proto.patch_jmp(pg.jmp_pc, linfo.pc)
+    }
+    let _ = finished.proto.emit(blood_moon.isa.encode_abc(.Return0, 0, 0, 0, false), line)
+    finished.proto.upvals = move finished.upvals
+    vm.add_proto(move finished.proto)
+}
+
+priv fn vm_compile_hook(mut vm: blood_moon.vm.Vm, src: str, name: str) -> Result<u32, str> {
+    try {
+        .Ok(compile_chunk(mut vm, src, name)?)
+    } catch {
+        CompileError { msg, line } => .Err("$name:$line: $msg")
+    }
+}
+
+pub fn compile_chunk(mut vm: blood_moon.vm.Vm, src: str, name: str) -> u32 fails { CompileError } {
+    if vm.compile_hook is .None {
+        vm.compile_hook = .Some(vm_compile_hook)
+    }
+    let (ast, root_stmts) = parse_source(src)?
+    let stack: Vec<FuncCompiler> = [FuncCompiler.new(name, true)]
+    for sid in root_stmts {
+        emit_stmt(mut vm, ast, mut stack, sid)?
+    }
+    let finished = stack.pop() catch { _ => fail compile_err("internal compiler error", 1) }
+    for pg in finished.pending_gotos {
+        let .Some(linfo) = finished.labels.lookup(pg.name) else {
+            fail compile_err("no visible label '${pg.name}' for goto", pg.line)
+        }
+        if linfo.pc > pg.jmp_pc && linfo.local_count > pg.local_count {
+            fail compile_err("goto '${pg.name}' jumps into the scope of a local variable", pg.line)
+        }
+        finished.proto.patch_jmp(pg.jmp_pc, linfo.pc)
+    }
+    let _ = finished.proto.emit(blood_moon.isa.encode_abc(.Return0, 0, 0, 0, false), 1)
+    finished.proto.upvals = move finished.upvals
+    vm.add_proto(move finished.proto)
+}
+
+// --- Phase 4 End-to-End Compiler + VM + Two-Tier Memory Integration Tests ---
+
+test "e2e fibonacci, closures, and metatables" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        local function fib(n)
+            if n <= 1 then return n end
+            return fib(n - 1) + fib(n - 2)
+        end
+
+        local function make_counter(start)
+            local n = start
+            return function(step)
+                n = n + (step or 1)
+                return n
+            end
+        end
+
+        local c = make_counter(10)
+        local c1 = c(5)
+        local c2 = c()
+
+        local Vec2 = {}
+        Vec2.__index = Vec2
+        Vec2.__add = function(a, b)
+            return setmetatable({ x = a.x + b.x, y = a.y + b.y }, Vec2)
+        end
+        function Vec2:mag2()
+            return self.x * self.x + self.y * self.y
+        end
+
+        local v1 = setmetatable({ x = 3, y = 4 }, Vec2)
+        local v2 = setmetatable({ x = 1, y = 2 }, Vec2)
+        local v3 = v1 + v2
+        return fib(10), c1, c2, v3:mag2()
+    """
+    let pid = compile_chunk(mut vm, src, "e2e_core")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 4
+    assert blood_moon.runtime.value_raw_eq(res[0], .Int(55))
+    assert blood_moon.runtime.value_raw_eq(res[1], .Int(15))
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(16))
+    assert blood_moon.runtime.value_raw_eq(res[3], .Int(52))
+}
+
+test "e2e unbounded loop-local auto-<close> runs in 100% Tier 0 zero-GC mode" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        mem.tracer(false)
+        local before = mem.stats().tables
+        local sum = 0
+        for i = 1, 5000 do
+            local tmp = { x = i, y = i * 2 }
+            sum = sum + tmp.x + tmp.y
+        end
+        local after = mem.stats()
+        return sum, after.tables - before, after.minor_cycles
+    """
+    let pid = compile_chunk(mut vm, src, "auto_close_loop")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 3
+    // sum(3*i for i=1..5000) = 3 * 5000 * 5001 / 2 = 37507500
+    assert blood_moon.runtime.value_raw_eq(res[0], .Int(37507500))
+    // Zero leaked tables (after.stats itself creates 1 table, so diff <= 2)
+    let diff = res[1].to_int() ?? 999
+    assert diff <= 2
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(0))
+}
+
+test "e2e Tier 1 suspect tracer collects escaping loop tables and Dog.__index cycles" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        local function read_x(t)
+            return t.x
+        end
+        local total = 0
+        for i = 1, 500 do
+            local t = { x = i }
+            total = total + read_x(t)
+        end
+        -- Create self-cyclic OOP tables (Dog.__index = Dog)
+        for i = 1, 100 do
+            local Dog = {}
+            Dog.__index = Dog
+        end
+        local freed = mem.collect()
+        local st = mem.stats()
+        return total, freed, st.minor_cycles
+    """
+    let pid = compile_chunk(mut vm, src, "tier1_cycles")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 3
+    assert blood_moon.runtime.value_raw_eq(res[0], .Int(125250))
+    assert (res[1].to_int() ?? 0) >= 50
+    assert (res[2].to_int() ?? 0) >= 1
+}
+
+test "e2e Lua 5.5 global declaration (OP_ERRNNIL), named varargs (OP_GETVARG), and sandbox config" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        global answer = 42
+        local function sum_args(...args)
+            local s = 0
+            for i = 1, args.n do
+                s = s + args[i]
+            end
+            return s, args.n
+        end
+        local ok = pcall(function()
+            global answer = 99
+        end)
+        local s, n = sum_args(10, 20, 30, 40)
+        return answer, s, n, ok
+    """
+    let pid = compile_chunk(mut vm, src, "lua55_features")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 4
+    assert blood_moon.runtime.value_raw_eq(res[0], .Int(42))
+    assert blood_moon.runtime.value_raw_eq(res[1], .Int(100))
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(4))
+    assert blood_moon.runtime.value_raw_eq(res[3], .Bool(false))
+
+    // Verify StdlibConfig.sandbox() disables print & mem
+    let svm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.sandbox())?
+    let spid = compile_chunk(mut svm, "return type(print), type(mem), math.floor(3.9)", "sandbox")?
+    let sres = svm.run_proto(spid)?
+    assert sres.len() == 3
+    assert svm.value_to_str(sres[0])? == "nil"
+    assert svm.value_to_str(sres[1])? == "nil"
+    assert blood_moon.runtime.value_raw_eq(sres[2], .Int(3))
+}
+
+priv fn host_triple(
+    mut vm: blood_moon.vm.Vm,
+    args: Vec<blood_moon.runtime.Value>
+) -> Result<Vec<blood_moon.runtime.Value>, blood_moon.vm.VmError> {
+    let n: i64 = vm.arg(args, 0) catch { e => return .Err(e) }
+    vm.ret(n * 3)
+}
+
+priv fn host_greet(
+    mut vm: blood_moon.vm.Vm,
+    args: Vec<blood_moon.runtime.Value>
+) -> Result<Vec<blood_moon.runtime.Value>, blood_moon.vm.VmError> {
+    let who: Option<str> = vm.arg(args, 0) catch { e => return .Err(e) }
+    vm.ret("hello, ${who ?? "world"}!")
+}
+
+test "e2e dynamic host function registration (register_fn & register_module_fn)" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    vm.register_fn("triple", host_triple)?
+    vm.register_module_fn("host", "greet", host_greet)?
+
+    let pid = compile_chunk(mut vm, "return triple(14), host.greet('Blood')", "host_fns")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 2
+    assert blood_moon.runtime.value_raw_eq(res[0], .Int(42))
+    assert vm.value_to_str(res[1])? == "hello, Blood!"
+}
+
+test "e2e stackful coroutines (nested yield, wrap generator, and coroutine.close <close>)" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        -- 1. Nested stackful yield (yields from inside a helper function)
+        local function inner_step(v)
+            local got = coroutine.yield(v * 10)
+            return got + 1
+        end
+
+        local co = coroutine.create(function(start)
+            local a = inner_step(start)
+            local b = inner_step(a)
+            return b * 2
+        end)
+
+        local s0 = coroutine.status(co)
+        local ok1, y1 = coroutine.resume(co, 3)     -- yields 30
+        local ok2, y2 = coroutine.resume(co, 5)     -- a=6, yields 60
+        local ok3, fin = coroutine.resume(co, 9)    -- b=10, returns 20
+        local s1 = coroutine.status(co)
+
+        -- 2. coroutine.wrap generator
+        local gen = coroutine.wrap(function()
+            for i = 1, 3 do
+                coroutine.yield(i * i)
+            end
+        end)
+        local gsum = gen() + gen() + gen()
+
+        -- 3. coroutine.close deterministically runs <close> metamethod!
+        local closed_flag = 0
+        local co2 = coroutine.create(function()
+            local res <close> = setmetatable({}, {
+                __close = function() closed_flag = 1 end
+            })
+            coroutine.yield("paused")
+        end)
+        local _, msg = coroutine.resume(co2)
+        local c_ok = coroutine.close(co2)
+
+        return s0, y1, y2, fin, s1, gsum, closed_flag, c_ok
+    """
+    let pid = compile_chunk(mut vm, src, "coro_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 8
+    assert vm.value_to_str(res[0])? == "suspended"
+    assert blood_moon.runtime.value_raw_eq(res[1], .Int(30))
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(60))
+    assert blood_moon.runtime.value_raw_eq(res[3], .Int(20))
+    assert vm.value_to_str(res[4])? == "dead"
+    assert blood_moon.runtime.value_raw_eq(res[5], .Int(14))
+    assert blood_moon.runtime.value_raw_eq(res[6], .Int(1))
+    assert blood_moon.runtime.value_raw_eq(res[7], .Bool(true))
+}
+
+test "e2e structured concurrency: task.scope, s:io_spawn, s:compute_spawn, and task.race" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        -- 1. Cooperative interleaved io_spawn + isolated compute_spawn inside task.scope
+        local trace = ""
+        local function heavy_sum(n)
+            local s = 0
+            for i = 1, n do s = s + i end
+            return s
+        end
+
+        local io_res, comp_res = task.scope(function(s)
+            local a = s:io_spawn(function()
+                trace = trace .. "A1,"
+                task.yield()
+                trace = trace .. "A2,"
+                return 10
+            end)
+            local b = s:io_spawn(function()
+                trace = trace .. "B1,"
+                task.yield()
+                trace = trace .. "B2,"
+                return 20
+            end)
+            local c = s:compute_spawn(heavy_sum, 100)
+            return a:await() + b:await(), c:await()
+        end)
+
+        -- 2. task.race: fast branch wins, slow branch cancelled deterministically (<close> fires!)
+        local loser_closed = 0
+        local winner = task.race({
+            function()
+                local guard <close> = setmetatable({}, {
+                    __close = function() loser_closed = 1 end
+                })
+                task.yield()
+                task.yield()
+                return "slow"
+            end,
+            function()
+                task.yield()
+                return "fast"
+            end,
+        })
+
+        return trace, io_res, comp_res, winner, loser_closed
+    """
+    let pid = compile_chunk(mut vm, src, "task_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 5
+    // Cooperative interleaving: A1,B1,A2,B2,
+    assert vm.value_to_str(res[0])? == "A1,B1,A2,B2,"
+    assert blood_moon.runtime.value_raw_eq(res[1], .Int(30))
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(5050))
+    assert vm.value_to_str(res[3])? == "fast"
+    assert blood_moon.runtime.value_raw_eq(res[4], .Int(1))
+}
+
+priv fn fake_clib_add(
+    mut vm: blood_moon.vm.Vm,
+    args: Vec<blood_moon.runtime.Value>
+) -> Result<Vec<blood_moon.runtime.Value>, blood_moon.vm.VmError> {
+    let a: i64 = vm.arg(args, 0) catch { e => return .Err(e) }
+    let b: i64 = vm.arg(args, 1) catch { e => return .Err(e) }
+    vm.ret(a + b)
+}
+
+test "e2e require, package.preload, package.loadlib, load(), and pre-run verify_capabilities" {
+    let cfg = blood_moon.vm.StdlibConfig { loadlib: true }
+    let vm = blood_moon.vm.Vm.new(cfg)?
+    vm.add_module_source("utils/math2.lua", "return { sq = function(x) return x * x end }")
+    vm.register_loadlib_symbol("libdemo.dylib", "c_add", fake_clib_add)
+
+    let src = """
+        package.preload["greeter"] = function()
+            return { hi = function(n) return "hi " .. n end }
+        end
+        local g = require("greeter")
+        local m2 = require("utils.math2")
+        local f = load("return 10 + 32")
+        local c_add = package.loadlib("libdemo.dylib", "c_add")
+        return g.hi("Lua"), m2.sq(7), f(), c_add(19, 23)
+    """
+    let pid = compile_chunk(mut vm, src, "pkg_e2e")?
+
+    // Static pre-run capability check against sandbox config catches `load` & `loadlib` BEFORE running!
+    let sb_violations = blood_moon.isa.verify_capabilities(
+        vm.protos.clone(), false, false, false, true, true, false, false, false, false
+    )
+    assert sb_violations.len() >= 2
+
+    let res = vm.run_proto(pid)?
+    assert res.len() == 4
+    assert vm.value_to_str(res[0])? == "hi Lua"
+    assert blood_moon.runtime.value_raw_eq(res[1], .Int(49))
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(42))
+    assert blood_moon.runtime.value_raw_eq(res[3], .Int(42))
+}
+
+test "e2e Lua 5.5 stdlib: string.format/patterns, table.sort/move, math, utf8, debug, collectgarbage" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        -- 1. string.format & pattern matching
+        local fmt = string.format("id=%04d hex=%X pi=%.2f", 7, 255, 3.14159)
+        local k, v = string.match("score=420", "(%a+)=(%d+)")
+        local rep, nrep = string.gsub("a1 b2 c3", "(%a)(%d)", "%2:%1")
+        local words = ""
+        for w in string.gmatch("red,green,blue", "%a+") do
+            words = words .. w .. "|"
+        end
+
+        -- 2. table.sort (custom comparator) & table.move
+        local arr = { 30, 10, 50, 20, 40 }
+        table.sort(arr, function(a, b) return a > b end)
+        local dst = {}
+        table.move(arr, 1, 3, 1, dst)
+
+        -- 3. math extras + deterministic randomseed
+        math.randomseed(12345)
+        local r1 = math.random(1, 100)
+        local ip, fp = math.modf(3.75)
+
+        -- 4. utf8 + debug + collectgarbage shim
+        local ulen = utf8.len("hello")
+        local uc = utf8.char(65, 66, 67)
+        local tb = debug.traceback("ok")
+        collectgarbage("stop")
+        local running_after_stop = collectgarbage("isrunning")
+        collectgarbage("restart")
+
+        return fmt, k, v, rep, nrep, words, dst[1], dst[3], ip, ulen, uc, running_after_stop, string.find(tb, "stack traceback", 1, true) ~= nil
+    """
+    let pid = compile_chunk(mut vm, src, "stdlib_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 13
+    assert vm.value_to_str(res[0])? == "id=0007 hex=FF pi=3.14"
+    assert vm.value_to_str(res[1])? == "score"
+    assert vm.value_to_str(res[2])? == "420"
+    assert vm.value_to_str(res[3])? == "1:a 2:b 3:c"
+    assert blood_moon.runtime.value_raw_eq(res[4], .Int(3))
+    assert vm.value_to_str(res[5])? == "red|green|blue|"
+    assert blood_moon.runtime.value_raw_eq(res[6], .Int(50))
+    assert blood_moon.runtime.value_raw_eq(res[7], .Int(30))
+    assert blood_moon.runtime.value_raw_eq(res[8], .Int(3))
+    assert blood_moon.runtime.value_raw_eq(res[9], .Int(5))
+    assert vm.value_to_str(res[10])? == "ABC"
+    assert blood_moon.runtime.value_raw_eq(res[11], .Bool(false))
+    assert blood_moon.runtime.value_raw_eq(res[12], .Bool(true))
+}
+
+test "e2e Stage 2: goto/labels, leveled strings, escapes, multi-return expansion, and global *" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        -- 1. goto / ::label:: loop + forward jump
+        local sum = 0
+        local i = 0
+        ::again::
+        i = i + 1
+        sum = sum + i
+        if i < 5 then goto again end
+        goto skip_bad
+        sum = 9999
+        ::skip_bad::
+
+        -- 2. Leveled long string [=[...]=], comment --[==[...]==], and hex/unicode escapes
+        --[==[ comment containing [[brackets]] ]==]
+        local ls = [=[hello [[world]]]=]
+        local esc = "\\x41\\u{42}\\z   C"
+
+        -- 3. Multi-return expansion in table constructors & return
+        local function pair() return 20, 30 end
+        local t = { 10, pair() }
+        local function tri() return 1, pair() end
+        local a, b, c = tri()
+
+        -- 4. Lua 5.5 strict `global *` rejects undeclared global at compile time
+        local ok_bad, _ = load("global *\\nundeclared_x = 5")
+
+        return sum, ls, esc, t[1], t[2], t[3], a + b + c, ok_bad == nil
+    """
+    let pid = compile_chunk(mut vm, src, "stage2_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 8
+    assert blood_moon.runtime.value_raw_eq(res[0], .Int(15))
+    assert vm.value_to_str(res[1])? == "hello [[world]]"
+    assert vm.value_to_str(res[2])? == "ABC"
+    assert blood_moon.runtime.value_raw_eq(res[3], .Int(10))
+    assert blood_moon.runtime.value_raw_eq(res[4], .Int(20))
+    assert blood_moon.runtime.value_raw_eq(res[5], .Int(30))
+    assert blood_moon.runtime.value_raw_eq(res[6], .Int(51))
+    assert blood_moon.runtime.value_raw_eq(res[7], .Bool(true))
+}
+
+priv fn host_ud_get_id(
+    mut vm: blood_moon.vm.Vm,
+    args: Vec<blood_moon.runtime.Value>
+) -> Result<Vec<blood_moon.runtime.Value>, blood_moon.vm.VmError> {
+    if args.len() == 0 { return .Ok([.Nil]) }
+    let .UserData(uh) = args[0] else { return .Ok([.Nil]) }
+    let pid = vm.get_userdata_id(uh, "Entity") catch { e => return .Err(e) }
+    vm.ret(pid.to_i64())
+}
+
+test "e2e Stage 3: UserData with metatable, long-string (>40B) equality, and weak tables (__mode = 'v')" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+
+    // Create a UserData with metatable method `:id()`
+    let ud_mt = vm.alloc_table_raw(0, 2, .Pinned)
+    let ud_methods = vm.alloc_table_raw(0, 2, .Pinned)
+    let fn_id = blood_moon.vm.HOST_FN_BASE + vm.host_fns.len().to_u32()
+    vm.host_fns.push(host_ud_get_id)
+    vm.table_raw_set_str(ud_methods, "id", .NativeFn(fn_id))?
+    vm.table_raw_set_str(ud_mt, "__index", .Table(ud_methods))?
+    let ent = vm.alloc_userdata("Entity", 777, .Some(ud_mt), .Pinned)
+    vm.set_global("hero", .UserData(ent))?
+
+    let src = """
+        -- 1. UserData type & method dispatch via metatable __index
+        local ut = type(hero)
+        local uid = hero:id()
+
+        -- 2. Long-string (>40 bytes) equality and table key lookup
+        local long1 = string.rep("abcdefghij", 6) -- 60 bytes
+        local long2 = string.rep("abcdefghij", 6) -- 60 bytes
+        local t = {}
+        t[long1] = 1234
+        local long_eq = (long1 == long2)
+        local long_lookup = t[long2]
+
+        -- 3. Weak-value cache (__mode = "v") cleared by mem.collect()
+        local cache = setmetatable({}, { __mode = "v" })
+        local function has_item(c) return c.item ~= nil end
+        do
+            local temp_obj = { name = "ephemeral" }
+            cache.item = temp_obj
+        end
+        local before_gc = has_item(cache)
+        mem.collect()
+        local after_gc = not has_item(cache)
+
+        return ut, uid, long_eq, long_lookup, before_gc, after_gc
+    """
+    let pid = compile_chunk(mut vm, src, "stage3_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 6
+    assert vm.value_to_str(res[0])? == "userdata"
+    assert blood_moon.runtime.value_raw_eq(res[1], .Int(777))
+    assert blood_moon.runtime.value_raw_eq(res[2], .Bool(true))
+    assert blood_moon.runtime.value_raw_eq(res[3], .Int(1234))
+    assert blood_moon.runtime.value_raw_eq(res[4], .Bool(true))
+    assert blood_moon.runtime.value_raw_eq(res[5], .Bool(true))
+}
+
+test "e2e Final Lua 5.5 compliance: string.dump/load, pack/unpack, %b/%f, io/os/<close>, utf8.codes, debug, hex floats, global<const>" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    vm.set_env_var("APP_MODE", "prod")
+    vm.add_module_source("hello.lua", "return 99")
+
+    let src = """
+        -- 1. Binary chunk string.dump + load round-trip
+        local function mul2(x) return x * 2 end
+        local bin = string.dump(mul2)
+        local mul2_reloaded = load(bin)
+        local bin_res = mul2_reloaded(21)
+
+        -- 2. Balanced %b() and frontier %f[%a] patterns + string.pack/unpack
+        local bal = string.match("foo (a (b) c) bar", "%b()")
+        local fstart = string.find("123abc", "%f[%a]")
+        local packed = string.pack("<hIz", -12, 40000, "ok")
+        local p1, p2, p3 = string.unpack("<hIz", packed)
+        local psz = string.packsize("<hId")
+
+        -- 3. io.open with deterministic <close>, io.type, os.getenv, dofile
+        local f_closed_after = ""
+        do
+            local f <close> = io.open("notes.txt", "w")
+            f:write("line1\\nline2\\n")
+        end
+        local rf <close> = io.open("notes.txt", "r")
+        local l1 = rf:read("l")
+        local l2 = rf:read("l")
+        rf:close()
+        f_closed_after = io.type(rf)
+        local env_val = os.getenv("APP_MODE")
+        local df_res = dofile("hello.lua")
+
+        -- 4. utf8.codes, warn, debug.getupvalue/setupvalue
+        local cp_sum = 0
+        for pos, cp in utf8.codes("AB") do cp_sum = cp_sum + cp end
+        warn("@on")
+        warn("test ", "warning")
+        local secret = 10
+        local function get_s() return secret end
+        local _, old_s = debug.getupvalue(get_s, 1)
+        debug.setupvalue(get_s, 1, 77)
+        local new_s = get_s()
+
+        -- 5. Hex float (0x1.8p2 = 1.5 * 4 = 6.0), decimal escape (\\065 = 'A'), global<const>
+        local hf = 0x1.8p2
+        local de = "\\065\\066"
+        local const_err, _ = load("global<const> K = 5\\nK = 6")
+
+        return bin_res, bal, fstart, p1, p2, p3, psz, l1, l2, f_closed_after, env_val, df_res, cp_sum, old_s, new_s, hf, de, const_err == nil
+    """
+    let pid = compile_chunk(mut vm, src, "final_lua55_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 18
+    assert blood_moon.runtime.value_raw_eq(res[0], .Int(42))
+    assert vm.value_to_str(res[1])? == "(a (b) c)"
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(4))
+    assert blood_moon.runtime.value_raw_eq(res[3], .Int(-12))
+    assert blood_moon.runtime.value_raw_eq(res[4], .Int(40000))
+    assert vm.value_to_str(res[5])? == "ok"
+    assert blood_moon.runtime.value_raw_eq(res[6], .Int(14))
+    assert vm.value_to_str(res[7])? == "line1"
+    assert vm.value_to_str(res[8])? == "line2"
+    assert vm.value_to_str(res[9])? == "closed file"
+    assert vm.value_to_str(res[10])? == "prod"
+    assert blood_moon.runtime.value_raw_eq(res[11], .Int(99))
+    assert blood_moon.runtime.value_raw_eq(res[12], .Int(131))
+    assert blood_moon.runtime.value_raw_eq(res[13], .Int(10))
+    assert blood_moon.runtime.value_raw_eq(res[14], .Int(77))
+    assert blood_moon.runtime.value_raw_eq(res[15], .Float(6.0))
+    assert vm.value_to_str(res[16])? == "AB"
+    assert blood_moon.runtime.value_raw_eq(res[17], .Bool(true))
+    assert vm.os_io.warnings.len() == 1
+    assert vm.os_io.warnings[0] == "test warning"
+}
+
+test "e2e Final Spec Polish: string metatable, table.create, load(reader,mode,env), pack f/s/x, format %o/%p, file:seek, debug.getlocal, goto scope check" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        -- 1. String metatable: ("hello"):upper() and s:sub(1, 3)
+        local su = ("hello"):upper()
+        local ss = ("abcdef"):sub(2, 4)
+
+        -- 2. Lua 5.5 table.create(nseq, nrec)
+        local tc = table.create(8, 4)
+        tc[1] = 100
+        tc.k = 200
+
+        -- 3. load(reader_fn, name, mode, custom_env)
+        local parts = { "return ", "x * ", "3" }
+        local idx = 0
+        local fn_loaded = load(function()
+            idx = idx + 1
+            return parts[idx]
+        end, "from_reader", "t", { x = 14 })
+        local r_val = fn_loaded()
+
+        -- 4. string.pack/unpack f (f32), s2 (length-prefixed), x (padding) + format %o
+        local pk = string.pack("<fxs2", 2.5, "lua55")
+        local uf, us = string.unpack("<fxs2", pk)
+        local oct = string.format("%o", 64)
+
+        -- 5. io.tmpfile() + file:seek("set", 0) + file:flush()
+        local tf <close> = io.tmpfile()
+        tf:write("hello seek")
+        tf:flush()
+        tf:seek("set", 6)
+        local tail = tf:read("a")
+
+        -- 6. debug.getlocal / debug.setlocal
+        local function inspect_local(a)
+            local _, v1 = debug.getlocal(1, 1)
+            debug.setlocal(1, 1, v1 + 5)
+            return a
+        end
+        local dl = inspect_local(10)
+
+        -- 7. goto jumping into local scope rejected at compile time
+        local bad_goto, _ = load("goto bad\\nlocal x = 1\\n::bad::\\nreturn x")
+
+        return su, ss, tc[1] + tc.k, r_val, uf, us, oct, tail, dl, bad_goto == nil
+    """
+    let pid = compile_chunk(mut vm, src, "spec_polish_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 10
+    assert vm.value_to_str(res[0])? == "HELLO"
+    assert vm.value_to_str(res[1])? == "bcd"
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(300))
+    assert blood_moon.runtime.value_raw_eq(res[3], .Int(42))
+    assert blood_moon.runtime.value_raw_eq(res[4], .Float(2.5))
+    assert vm.value_to_str(res[5])? == "lua55"
+    assert vm.value_to_str(res[6])? == "100"
+    assert vm.value_to_str(res[7])? == "seek"
+    assert blood_moon.runtime.value_raw_eq(res[8], .Int(15))
+    assert blood_moon.runtime.value_raw_eq(res[9], .Bool(true))
+}
+
+test "e2e debug.sethook/gethook, io.stdout:write, and legacy __gc finalizer" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        -- 1. debug.sethook (count hook) & debug.gethook
+        local ticks = 0
+        local function h(ev) ticks = ticks + 1 end
+        debug.sethook(h, "", 5)
+        local hf, hm, hc = debug.gethook()
+        local s = 0
+        for i = 1, 20 do s = s + i end
+        debug.sethook()
+
+        -- 2. io.stdout:write
+        io.stdout:write("hello_stdout")
+
+        -- 3. Legacy __gc finalizer fired during mem.collect()
+        local gc_ran = 0
+        local function make_dead()
+            local obj = setmetatable({}, {
+                __gc = function() gc_ran = gc_ran + 1 end
+            })
+            return obj ~= nil
+        end
+        make_dead()
+        mem.collect()
+
+        return ticks > 0, hf == h, hc, gc_ran
+    """
+    let pid = compile_chunk(mut vm, src, "hooks_gc_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 4
+    assert blood_moon.runtime.value_raw_eq(res[0], .Bool(true))
+    assert blood_moon.runtime.value_raw_eq(res[1], .Bool(true))
+    assert blood_moon.runtime.value_raw_eq(res[2], .Int(5))
+    assert blood_moon.runtime.value_raw_eq(res[3], .Int(1))
+    assert vm.output.len() == 1
+    assert vm.output[0] == "hello_stdout"
+}
+
+test "e2e debug call/return hooks and exact Gregorian os.date" {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full())?
+    let src = """
+        local calls = 0
+        local rets = 0
+        debug.sethook(function(ev)
+            if ev == "call" then calls = calls + 1
+            elseif ev == "return" then rets = rets + 1 end
+        end, "cr")
+        local function add1(x) return x + 1 end
+        local v = add1(41)
+        debug.sethook()
+
+        -- Unix epoch 0 -> 1970-01-01 00:00:00, and 1704067200 -> 2024-01-01 00:00:00
+        local d0 = os.date("!%Y-%m-%d", 0)
+        local d24 = os.date("!%Y-%m-%d", 1704067200)
+        local dt = os.date("!*t", 1704067200)
+        return v, calls >= 1, rets >= 1, d0, d24, dt.year, dt.month, dt.day
+    """
+    let pid = compile_chunk(mut vm, src, "cr_date_e2e")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 8
+    assert blood_moon.runtime.value_raw_eq(res[0], .Int(42))
+    assert blood_moon.runtime.value_raw_eq(res[1], .Bool(true))
+    assert blood_moon.runtime.value_raw_eq(res[2], .Bool(true))
+    assert vm.value_to_str(res[3])? == "1970-01-01"
+    assert vm.value_to_str(res[4])? == "2024-01-01"
+    assert blood_moon.runtime.value_raw_eq(res[5], .Int(2024))
+    assert blood_moon.runtime.value_raw_eq(res[6], .Int(1))
+    assert blood_moon.runtime.value_raw_eq(res[7], .Int(1))
+}

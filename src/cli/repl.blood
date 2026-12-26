@@ -1,0 +1,242 @@
+namespace blood_moon.cli
+
+priv fn flush_output(mut vm: blood_moon.vm.Vm) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for line in vm.output {
+        std.sys.Stdio.write_out("$line\n")?
+    }
+    vm.output.clear()
+}
+
+priv fn seed_host_env(mut vm: blood_moon.vm.Vm) needs { std.sys.Env } {
+    let keys: Vec<str> = ["HOME", "USER", "PATH", "PWD", "TERM", "LANG", "TMPDIR"]
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            vm.set_env_var(k, v)
+        }
+    }
+}
+
+pub fn eval_source(src: str, name: str, sandbox: bool) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    let vm = blood_moon.vm.Vm.new(cfg) catch {
+        blood_moon.vm.VmError { msg, .. } => {
+            std.sys.Stdio.eprintln("VM init error: $msg")
+            return 1
+        }
+    }
+    if !sandbox { seed_host_env(mut vm) }
+    let pid = blood_moon.compiler.compile_chunk(mut vm, src, name) catch {
+        blood_moon.compiler.CompileError { msg, line } => {
+            std.sys.Stdio.eprintln("Compile error ($name:$line): $msg")
+            return 1
+        }
+    }
+    let res = vm.run_proto(pid) catch {
+        e => {
+            flush_output(mut vm)?
+            std.sys.Stdio.eprintln("Runtime error: ${e.display()}")
+            return 1
+        }
+    }
+    flush_output(mut vm)?
+    if res.len() > 0 && name == "<eval>" {
+        let out: str = ""
+        for i in 0..res.len() {
+            if i > 0 { out.push("\t") }
+            let s = (try vm.value_to_str(res[i])).ok() ?? "?"
+            out.push(s)
+        }
+        std.sys.Stdio.write_out("$out\n")?
+    }
+    0
+}
+
+pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Failed to read file: $path")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("File is not valid UTF-8: $path")
+            return 1
+        }
+    }
+    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    let vm = blood_moon.vm.Vm.new(cfg) catch {
+        blood_moon.vm.VmError { msg, .. } => {
+            std.sys.Stdio.eprintln("VM init error: $msg")
+            return 1
+        }
+    }
+    if !sandbox {
+        seed_host_env(mut vm)
+        // Load sibling `.lua` modules in script directory so `require` / `dofile` work on disk!
+        let dir = std.path.parent(path) catch { _ => "." }
+        let entries = std.sys.Fs.list(dir) catch { _ => [] }
+        for ent in entries {
+            if ent.name.ends_with(".lua") {
+                let full = std.path.join(dir, ent.name)
+                if (try std.sys.Fs.read_text(full)).ok() is .Some(msrc) {
+                    vm.add_module_source(ent.name.clone(), msrc)
+                }
+            }
+        }
+    }
+    let pid = blood_moon.compiler.compile_chunk(mut vm, src, path) catch {
+        blood_moon.compiler.CompileError { msg, line } => {
+            std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
+            return 1
+        }
+    }
+    let _ = vm.run_proto(pid) catch {
+        e => {
+            flush_output(mut vm)?
+            std.sys.Stdio.eprintln("Runtime error: ${e.display()}")
+            return 1
+        }
+    }
+    flush_output(mut vm)?
+    0
+}
+
+pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Failed to read file: $path")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("File is not valid UTF-8: $path")
+            return 1
+        }
+    }
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full()) catch {
+        blood_moon.vm.VmError { msg, .. } => {
+            std.sys.Stdio.eprintln("VM init error: $msg")
+            return 1
+        }
+    }
+    let _ = blood_moon.compiler.compile_chunk(mut vm, src, path) catch {
+        blood_moon.compiler.CompileError { msg, line } => {
+            std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
+            return 1
+        }
+    }
+    for i in 0..vm.protos.len() {
+        let listing = blood_moon.isa.disassemble_proto(vm.protos[i])
+        std.sys.Stdio.write_out("$listing\n")?
+    }
+    0
+}
+
+pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Failed to read file: $path")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("File is not valid UTF-8: $path")
+            return 1
+        }
+    }
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full()) catch {
+        blood_moon.vm.VmError { msg, .. } => {
+            std.sys.Stdio.eprintln("VM init error: $msg")
+            return 1
+        }
+    }
+    let _ = blood_moon.compiler.compile_chunk(mut vm, src, path) catch {
+        blood_moon.compiler.CompileError { msg, line } => {
+            std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
+            return 1
+        }
+    }
+    let rep = blood_moon.isa.inspect_capabilities(vm.protos.clone())
+    std.sys.Stdio.write_out("Capabilities for $path:\n")?
+    std.sys.Stdio.write_out("  globals:     ${std.text.join(rep.globals, ", ")}\n")?
+    std.sys.Stdio.write_out("  methods:     ${std.text.join(rep.methods, ", ")}\n")?
+    std.sys.Stdio.write_out("  dynamic_env: ${rep.uses_dynamic_env}\n")?
+    0
+}
+
+pub fn run_repl(sandbox: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    let vm = blood_moon.vm.Vm.new(cfg) catch {
+        blood_moon.vm.VmError { msg, .. } => {
+            std.sys.Stdio.eprintln("VM init error: $msg")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("Blood Lua 5.5 VM (Two-Tier Zero-GC + Incremental Suspect Tracer)\n")?
+    std.sys.Stdio.write_out("Commands: :stats | :tracer on|off | :disasm <code> | :quit\n")?
+
+    let buf = std.bytes.Bytes.new()
+    while true {
+        std.sys.Stdio.write_out("> ")?
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 { break }
+        let raw = buf.to_str() catch { _ => "" }
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line == ":quit" || line == ":q" { break }
+        if line == ":stats" {
+            std.sys.Stdio.write_out(
+                "tables=${vm.tables.live_count} (scoped=${vm.tables.scoped_count}, young=${vm.tracer.young_suspects.len()}, old=${vm.tables.old_count}) minor=${vm.tracer.minor_cycles} major=${vm.tracer.major_cycles} reclaimed=${vm.tracer.total_reclaimed}\n"
+            )?
+            continue
+        }
+        if line == ":tracer off" {
+            vm.tracer.enabled = false
+            std.sys.Stdio.write_out("Tier 1 suspect tracer: OFF (strict zero-GC)\n")?
+            continue
+        }
+        if line == ":tracer on" {
+            vm.tracer.enabled = true
+            std.sys.Stdio.write_out("Tier 1 suspect tracer: ON\n")?
+            continue
+        }
+        if line.starts_with(":disasm ") {
+            let code = line[8..line.len()].clone()
+            let pid_opt = (try blood_moon.compiler.compile_chunk(mut vm, code, "<repl>")).ok()
+            if pid_opt is .Some(pid) {
+                std.sys.Stdio.write_out(blood_moon.isa.disassemble_proto(vm.protos[pid.to_u64()]))?
+            } else {
+                std.sys.Stdio.eprintln("Compile error in :disasm")
+            }
+            continue
+        }
+
+        let src = if line.starts_with("=") {
+            "return ${line[1..line.len()]}"
+        } else {
+            line.clone()
+        }
+        let pid = blood_moon.compiler.compile_chunk(mut vm, src, "<repl>") catch {
+            blood_moon.compiler.CompileError { msg, .. } => {
+                std.sys.Stdio.eprintln("Compile error: $msg")
+                continue
+            }
+        }
+        let res = vm.run_proto(pid) catch {
+            e => {
+                flush_output(mut vm)?
+                std.sys.Stdio.eprintln("Runtime error: ${e.display()}")
+                continue
+            }
+        }
+        flush_output(mut vm)?
+        if res.len() > 0 {
+            let out: str = ""
+            for i in 0..res.len() {
+                if i > 0 { out.push("\t") }
+                let s = (try vm.value_to_str(res[i])).ok() ?? "?"
+                out.push(s)
+            }
+            std.sys.Stdio.write_out("$out\n")?
+        }
+    }
+    0
+}

@@ -1,0 +1,21 @@
+namespace blood_moon.runtime
+
+@derive(Copy)
+pub enum UpvalueState {
+    Open { owner: blood_moon.mem.Handle, pos: u64 }
+    Closed(Value)
+}
+
+@derive(Copy)
+pub struct Upvalue {
+    pub state: UpvalueState
+}
+
+pub struct Closure {
+    pub proto_id: u32
+    pub upvals: Vec<blood_moon.mem.Handle> = []
+}
+
+pub fn Closure.new(proto_id: u32, move upvals: Vec<blood_moon.mem.Handle>) -> Closure {
+    Closure { proto_id, upvals: move upvals }
+}

@@ -1,0 +1,91 @@
+namespace blood_moon.wasm
+
+priv fn write_to_buf(text: str, mut out: [u8]) -> u64 {
+    let n = if text.len() < out.len() { text.len() } else { out.len() }
+    for i in 0..n {
+        out[i] = text.byte(i)
+    }
+    n
+}
+
+priv fn eval_to_string(src: str, sandbox: bool) -> (bool, str) {
+    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    let vm = blood_moon.vm.Vm.new(cfg) catch {
+        blood_moon.vm.VmError { msg, .. } => return (false, "VM init error: $msg")
+    }
+    let pid = blood_moon.compiler.compile_chunk(mut vm, src, "<wasm>") catch {
+        blood_moon.compiler.CompileError { msg, line } => return (false, "Compile error (line $line): $msg")
+    }
+    let res = vm.run_proto(pid) catch {
+        e => {
+            let partial: str = ""
+            for line in vm.output { partial.push("$line\n") }
+            partial.push("Runtime error: ${e.display()}")
+            return (false, partial)
+        }
+    }
+    let out: str = ""
+    for line in vm.output {
+        out.push("$line\n")
+    }
+    if res.len() > 0 {
+        for i in 0..res.len() {
+            if i > 0 { out.push("\t") }
+            let s = (try vm.value_to_str(res[i])).ok() ?? "?"
+            out.push(s)
+        }
+        out.push("\n")
+    }
+    (true, out)
+}
+
+/// Browser Wasm export: evaluates UTF-8 Lua 5.5 source in `src` and writes UTF-8 output to `out`.
+/// Returns >= 0 (bytes written) on success, or < 0 (-bytes written) on compile/runtime error.
+@export("lua_eval")
+pub fn wasm_eval(src: [u8], mut out: [u8], sandbox: u32) -> i32 {
+    let code = std.text.from_utf8_slice(src) catch {
+        _ => {
+            let n = write_to_buf("Invalid UTF-8 input", mut out)
+            return -(n.to_i32())
+        }
+    }
+    let (ok, text) = eval_to_string(code, sandbox != 0)
+    let written = write_to_buf(text, mut out)
+    if ok { written.to_i32() } else { -(written.to_i32()) }
+}
+
+/// Browser Wasm export: compiles UTF-8 Lua 5.5 source and writes Lua 5.5 bytecode disassembly to `out`.
+@export("lua_disasm")
+pub fn wasm_disasm(src: [u8], mut out: [u8]) -> i32 {
+    let code = std.text.from_utf8_slice(src) catch {
+        _ => {
+            let n = write_to_buf("Invalid UTF-8 input", mut out)
+            return -(n.to_i32())
+        }
+    }
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full()) catch {
+        blood_moon.vm.VmError { msg, .. } => {
+            let n = write_to_buf("VM init error: $msg", mut out)
+            return -(n.to_i32())
+        }
+    }
+    let _ = blood_moon.compiler.compile_chunk(mut vm, code, "<wasm>") catch {
+        blood_moon.compiler.CompileError { msg, line } => {
+            let n = write_to_buf("Compile error (line $line): $msg", mut out)
+            return -(n.to_i32())
+        }
+    }
+    let text: str = ""
+    for i in 0..vm.protos.len() {
+        text.push(blood_moon.isa.disassemble_proto(vm.protos[i]))
+        text.push("\n")
+    }
+    write_to_buf(text, mut out).to_i32()
+}
+
+test "wasm_eval runs Lua 5.5 code and returns output" {
+    let (ok, out) = eval_to_string("global x = 21\nprint('hi', x * 2)\nreturn x", false)
+    assert ok == true
+    assert out.contains("hi\t42")
+    assert out.contains("21")
+}

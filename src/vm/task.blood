@@ -1,0 +1,367 @@
+namespace blood_moon.vm
+
+// Native IDs for structured concurrency (`task.*`, Scope, TaskHandle)
+pub const NAT_TASK_SCOPE: u32 = 120
+pub const NAT_TASK_IO_SPAWN: u32 = 121
+pub const NAT_TASK_COMPUTE_SPAWN: u32 = 122
+pub const NAT_TASK_AWAIT: u32 = 123
+pub const NAT_TASK_CANCEL: u32 = 124
+pub const NAT_TASK_CANCEL_ALL: u32 = 125
+pub const NAT_TASK_RACE: u32 = 126
+
+pub struct TaskMetatables {
+    pub scope_mt: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub handle_mt: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub compute_allowed: bool = true
+}
+
+pub fn register_task_lib(mut vm: Vm, allow_compute: bool) fails { VmError } {
+    vm.task_meta.compute_allowed = allow_compute
+
+    // Scope metatable (`s:io_spawn`, `s:compute_spawn`, `s:cancel_all`)
+    let smt = vm.alloc_table_raw(0, 4, .Pinned)
+    let smethods = vm.alloc_table_raw(0, 4, .Pinned)
+    vm.table_raw_set_str(smethods, "io_spawn", .NativeFn(NAT_TASK_IO_SPAWN))?
+    vm.table_raw_set_str(smethods, "compute_spawn", .NativeFn(NAT_TASK_COMPUTE_SPAWN))?
+    vm.table_raw_set_str(smethods, "cancel_all", .NativeFn(NAT_TASK_CANCEL_ALL))?
+    vm.table_raw_set_str(smt, "__index", .Table(smethods))?
+    vm.task_meta.scope_mt = smt
+
+    // TaskHandle metatable (`h:await`, `h:cancel`)
+    let hmt = vm.alloc_table_raw(0, 4, .Pinned)
+    let hmethods = vm.alloc_table_raw(0, 4, .Pinned)
+    vm.table_raw_set_str(hmethods, "await", .NativeFn(NAT_TASK_AWAIT))?
+    vm.table_raw_set_str(hmethods, "cancel", .NativeFn(NAT_TASK_CANCEL))?
+    vm.table_raw_set_str(hmt, "__index", .Table(hmethods))?
+    vm.task_meta.handle_mt = hmt
+
+    // Global `task` module
+    let tmod = vm.alloc_table_raw(0, 4, .Pinned)
+    vm.table_raw_set_str(tmod, "scope", .NativeFn(NAT_TASK_SCOPE))?
+    vm.table_raw_set_str(tmod, "race", .NativeFn(NAT_TASK_RACE))?
+    vm.table_raw_set_str(tmod, "yield", .NativeFn(NAT_CO_YIELD))?
+    vm.set_global("task", .Table(tmod))?
+}
+
+priv fn make_scope_table(mut vm: Vm) -> blood_moon.mem.Handle fails { VmError } {
+    let s = vm.alloc_table_raw(0, 2, .YoungSuspect)
+    let tasks = vm.alloc_table_raw(4, 0, .YoungSuspect)
+    vm.table_raw_set_str(s, "_tasks", .Table(tasks))?
+    vm.table_set_metatable(s, .Some(vm.task_meta.scope_mt))?
+    s
+}
+
+priv fn cancel_all_in_scope(mut vm: Vm, scope_h: blood_moon.mem.Handle) fails { VmError } {
+    let tasks_val = vm.table_raw_get(scope_h, .Str(vm.intern_str("_tasks")))?
+    let .Table(tasks_h) = tasks_val else { return }
+    let n = vm.table_raw_len(tasks_h)?
+    let i: i64 = n
+    while i >= 1 {
+        let hv = vm.table_raw_get(tasks_h, .Int(i))?
+        if hv is .Table(hh) {
+            let th_val = vm.table_raw_get(hh, .Str(vm.intern_str("_thread")))?
+            if th_val is .Thread(th_h) {
+                let _ = vm.coroutine_close(th_h)?
+                vm.table_raw_set_str(hh, "_done", .Bool(true))?
+            }
+        }
+        i -= 1
+    }
+}
+
+/// Steps one cooperative round across all unfinished `io` tasks in `scope_h`.
+priv fn pump_io_round(mut vm: Vm, scope_h: blood_moon.mem.Handle) -> bool fails { VmError } {
+    let tasks_val = vm.table_raw_get(scope_h, .Str(vm.intern_str("_tasks")))?
+    let .Table(tasks_h) = tasks_val else { return false }
+    let n = vm.table_raw_len(tasks_h)?
+    let any_ran = false
+    let i: i64 = 1
+    while i <= n {
+        let hv = vm.table_raw_get(tasks_h, .Int(i))?
+        if hv is .Table(hh) {
+            let done_v = vm.table_raw_get(hh, .Str(vm.intern_str("_done")))?
+            if done_v.is_falsy() {
+                let th_val = vm.table_raw_get(hh, .Str(vm.intern_str("_thread")))?
+                if th_val is .Thread(th_h) {
+                    if vm.coroutine_status(th_h)? == "suspended" {
+                        any_ran = true
+                        let init_args: Vec<blood_moon.runtime.Value> = []
+                        let started_v = vm.table_raw_get(hh, .Str(vm.intern_str("_started")))?
+                        if started_v.is_falsy() {
+                            vm.table_raw_set_str(hh, "_started", .Bool(true))?
+                            let args_v = vm.table_raw_get(hh, .Str(vm.intern_str("_args")))?
+                            if args_v is .Table(ah) {
+                                let alen = vm.table_raw_len(ah)?
+                                let k: i64 = 1
+                                while k <= alen {
+                                    init_args.push(vm.table_raw_get(ah, .Int(k))?)
+                                    k += 1
+                                }
+                            }
+                        }
+                        let (ok, vals) = vm.coroutine_resume(th_h, init_args)?
+                        if !ok {
+                            vm.table_raw_set_str(hh, "_done", .Bool(true))?
+                            vm.table_raw_set_str(hh, "_ok", .Bool(false))?
+                            let err_v: blood_moon.runtime.Value = if vals.len() > 0 { vals[0] } else { .Str(vm.intern_str("task error")) }
+                            vm.table_raw_set_str(hh, "_err", err_v)?
+                        } else if vm.coroutine_status(th_h)? == "dead" {
+                            vm.table_raw_set_str(hh, "_done", .Bool(true))?
+                            vm.table_raw_set_str(hh, "_ok", .Bool(true))?
+                            let res_tbl = vm.alloc_table_raw(vals.len(), 0, .YoungSuspect)
+                            for r_i in 0..vals.len() {
+                                vm.table_raw_set(res_tbl, .Int((r_i + 1).to_i64()), vals[r_i])?
+                            }
+                            vm.table_raw_set_str(hh, "_res", .Table(res_tbl))?
+                            vm.table_raw_set_str(hh, "_nres", .Int(vals.len().to_i64()))?
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    any_ran
+}
+
+/// Marshals primitive/string values into an isolated worker VM for `s:compute_spawn`.
+priv fn marshal_to_worker(
+    parent: Vm,
+    mut worker: Vm,
+    v: blood_moon.runtime.Value
+) -> blood_moon.runtime.Value fails { VmError } {
+    match v {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Float(f) => .Float(f)
+        .Str(sh) => {
+            let s = parent.get_str(sh)?.to_owned()
+            .Str(worker.intern_str(s))
+        }
+        _ => fail vm_err(.TypeError, "compute_spawn arguments must be nil, boolean, number, or string (got ${v.type_name()})", 0, 0)
+    }
+}
+
+priv fn marshal_from_worker(
+    mut parent: Vm,
+    worker: Vm,
+    v: blood_moon.runtime.Value
+) -> blood_moon.runtime.Value fails { VmError } {
+    match v {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Float(f) => .Float(f)
+        .Str(sh) => {
+            let s = worker.get_str(sh)?.to_owned()
+            .Str(parent.intern_str(s))
+        }
+        _ => .Nil
+    }
+}
+
+pub fn call_task_native(
+    mut vm: Vm,
+    id: u32,
+    args: Vec<blood_moon.runtime.Value>
+) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_TASK_SCOPE => {
+            if args.len() == 0 {
+                fail vm_err(.ArityMismatch, "task.scope expects a function", 0, 0)
+            }
+            let body_fn = args[0]
+            let s_h = make_scope_table(mut vm)?
+            let res = try {
+                vm.call_value(body_fn, [.Table(s_h)])?
+            } catch {
+                e => {
+                    let _ = try cancel_all_in_scope(mut vm, s_h)
+                    fail e
+                }
+            }
+            // Structured guarantee: finish or close all remaining child tasks before scope exits
+            while pump_io_round(mut vm, s_h)? {}
+            cancel_all_in_scope(mut vm, s_h)?
+            res
+        }
+        NAT_TASK_IO_SPAWN => {
+            if args.len() < 2 {
+                fail vm_err(.ArityMismatch, "s:io_spawn expects a Lua function", 0, 0)
+            }
+            let .Table(scope_h) = args[0] else { fail vm_err(.TypeError, "io_spawn expects scope receiver", 0, 0) }
+            let .Closure(cl_h) = args[1] else { fail vm_err(.TypeError, "io_spawn expects a Lua function", 0, 0) }
+            let th_h = vm.coroutine_create(cl_h)
+
+            let h = vm.alloc_table_raw(0, 8, .YoungSuspect)
+            vm.table_raw_set_str(h, "_mode", .Str(vm.intern_str("io")))?
+            vm.table_raw_set_str(h, "_scope", .Table(scope_h))?
+            vm.table_raw_set_str(h, "_thread", .Thread(th_h))?
+            vm.table_raw_set_str(h, "_done", .Bool(false))?
+            vm.table_raw_set_str(h, "_started", .Bool(false))?
+            vm.table_raw_set_str(h, "_ok", .Bool(true))?
+
+            let arg_tbl = vm.alloc_table_raw(if args.len() > 2 { args.len() - 2 } else { 0 }, 0, .YoungSuspect)
+            for i in 2..args.len() {
+                vm.table_raw_set(arg_tbl, .Int((i - 1).to_i64()), args[i])?
+            }
+            vm.table_raw_set_str(h, "_args", .Table(arg_tbl))?
+            vm.table_set_metatable(h, .Some(vm.task_meta.handle_mt))?
+
+            let tasks_v = vm.table_raw_get(scope_h, .Str(vm.intern_str("_tasks")))?
+            if tasks_v is .Table(tasks_h) {
+                let next_i = vm.table_raw_len(tasks_h)? + 1
+                vm.table_raw_set(tasks_h, .Int(next_i), .Table(h))?
+            }
+            [.Table(h)]
+        }
+        NAT_TASK_COMPUTE_SPAWN => {
+            if !vm.task_meta.compute_allowed {
+                fail vm_err(.RuntimeError, "compute_spawn is disabled in this VM configuration", 0, 0)
+            }
+            if args.len() < 2 {
+                fail vm_err(.ArityMismatch, "s:compute_spawn expects a Lua function", 0, 0)
+            }
+            let .Table(scope_h) = args[0] else { fail vm_err(.TypeError, "compute_spawn expects scope receiver", 0, 0) }
+            let .Closure(cl_h) = args[1] else { fail vm_err(.TypeError, "compute_spawn expects a Lua function", 0, 0) }
+
+            let cl_view = vm.closures.get_view(cl_h) catch {
+                blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
+            }
+            let target_pid = cl_view.proto_id
+
+            // Run inside an isolated sandboxed worker VM (zero shared mutable state!)
+            let worker = Vm.new(StdlibConfig.sandbox())?
+            worker.protos = vm.protos.clone()
+            worker.sync_proto_consts()
+            let w_args: Vec<blood_moon.runtime.Value> = []
+            for i in 2..args.len() {
+                w_args.push(marshal_to_worker(vm, mut worker, args[i])?)
+            }
+            let w_env_uv = worker.alloc_upvalue_raw(.Closed(.Table(worker.env)), .Pinned)
+            let w_cl = worker.alloc_closure_raw(target_pid, [w_env_uv], .YoungSuspect)
+
+            let h = vm.alloc_table_raw(0, 6, .YoungSuspect)
+            vm.table_raw_set_str(h, "_mode", .Str(vm.intern_str("compute")))?
+            vm.table_raw_set_str(h, "_scope", .Table(scope_h))?
+            vm.table_raw_set_str(h, "_done", .Bool(true))?
+
+            let w_res: Result<Vec<blood_moon.runtime.Value>, VmError> = try {
+                worker.call_value(.Closure(w_cl), w_args)?
+            }
+            match w_res {
+                .Ok(vals) => {
+                    vm.table_raw_set_str(h, "_ok", .Bool(true))?
+                    let res_tbl = vm.alloc_table_raw(vals.len(), 0, .YoungSuspect)
+                    for i in 0..vals.len() {
+                        let mv = marshal_from_worker(mut vm, worker, vals[i])?
+                        vm.table_raw_set(res_tbl, .Int((i + 1).to_i64()), mv)?
+                    }
+                    vm.table_raw_set_str(h, "_res", .Table(res_tbl))?
+                    vm.table_raw_set_str(h, "_nres", .Int(vals.len().to_i64()))?
+                }
+                .Err(err) => {
+                    vm.table_raw_set_str(h, "_ok", .Bool(false))?
+                    vm.table_raw_set_str(h, "_err", .Str(vm.intern_str(err.display())))?
+                }
+            }
+            vm.table_set_metatable(h, .Some(vm.task_meta.handle_mt))?
+            [.Table(h)]
+        }
+        NAT_TASK_AWAIT => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "handle:await expects handle receiver", 0, 0) }
+            let .Table(hh) = args[0] else { fail vm_err(.TypeError, "await expects task handle", 0, 0) }
+            let scope_v = vm.table_raw_get(hh, .Str(vm.intern_str("_scope")))?
+            if scope_v is .Table(scope_h) {
+                while vm.table_raw_get(hh, .Str(vm.intern_str("_done")))?.is_falsy() {
+                    if !pump_io_round(mut vm, scope_h)? { break }
+                }
+            }
+            let ok_v = vm.table_raw_get(hh, .Str(vm.intern_str("_ok")))?
+            if ok_v.is_falsy() {
+                let err_v = vm.table_raw_get(hh, .Str(vm.intern_str("_err")))?
+                let msg = vm.value_to_str(err_v)?
+                fail vm_err(.RuntimeError, msg, 0, 0)
+            }
+            let nres = vm.table_raw_get(hh, .Str(vm.intern_str("_nres")))?.to_int() ?? 0
+            let res_v = vm.table_raw_get(hh, .Str(vm.intern_str("_res")))?
+            let out: Vec<blood_moon.runtime.Value> = []
+            if res_v is .Table(rt) {
+                let i: i64 = 1
+                while i <= nres {
+                    out.push(vm.table_raw_get(rt, .Int(i))?)
+                    i += 1
+                }
+            }
+            out
+        }
+        NAT_TASK_CANCEL => {
+            if args.len() == 0 { return [.Bool(false)] }
+            let .Table(hh) = args[0] else { return [.Bool(false)] }
+            let th_val = vm.table_raw_get(hh, .Str(vm.intern_str("_thread")))?
+            if th_val is .Thread(th_h) {
+                let (ok, _) = vm.coroutine_close(th_h)?
+                vm.table_raw_set_str(hh, "_done", .Bool(true))?
+                return [.Bool(ok)]
+            }
+            [.Bool(true)]
+        }
+        NAT_TASK_CANCEL_ALL => {
+            if args.len() == 0 { return [] }
+            let .Table(scope_h) = args[0] else { return [] }
+            cancel_all_in_scope(mut vm, scope_h)?
+            []
+        }
+        NAT_TASK_RACE => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "task.race expects a table of functions", 0, 0) }
+            let .Table(fn_tbl) = args[0] else { fail vm_err(.TypeError, "task.race expects a table of functions", 0, 0) }
+            let n = vm.table_raw_len(fn_tbl)?
+            if n == 0 { return [] }
+
+            let threads: Vec<blood_moon.mem.Handle> = []
+            let i: i64 = 1
+            while i <= n {
+                let fv = vm.table_raw_get(fn_tbl, .Int(i))?
+                let .Closure(cl_h) = fv else { fail vm_err(.TypeError, "task.race entries must be Lua functions", 0, 0) }
+                threads.push(vm.coroutine_create(cl_h))
+                i += 1
+            }
+
+            let winner_vals: Option<Vec<blood_moon.runtime.Value>> = .None
+            let winner_err: Option<str> = .None
+            while winner_vals is .None && winner_err is .None {
+                let progressed = false
+                for idx in 0..threads.len() {
+                    let th_h = threads[idx]
+                    if vm.coroutine_status(th_h)? == "suspended" {
+                        progressed = true
+                        let (ok, vals) = vm.coroutine_resume(th_h, [])?
+                        if !ok {
+                            let msg = if vals.len() > 0 { vm.value_to_str(vals[0])? } else { "race branch error" }
+                            winner_err = .Some(msg)
+                            break
+                        }
+                        if vm.coroutine_status(th_h)? == "dead" {
+                            winner_vals = .Some(move vals)
+                            break
+                        }
+                    }
+                }
+                if !progressed { break }
+            }
+
+            // Deterministically cancel all losing branches via coroutine.close (<close> fires!)
+            for th_h in threads {
+                if vm.coroutine_status(th_h)? == "suspended" {
+                    let _ = vm.coroutine_close(th_h)?
+                }
+            }
+            if winner_err is .Some(msg) {
+                fail vm_err(.RuntimeError, msg, 0, 0)
+            }
+            winner_vals ?? []
+        }
+        _ => fail vm_err(.RuntimeError, "unknown task native id $id", 0, 0)
+    }
+}

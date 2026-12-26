@@ -1,0 +1,77 @@
+namespace blood_moon.isa
+
+priv fn format_const(c: ConstVal) -> str {
+    match c {
+        .Nil => "nil"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Float(f) => "$f"
+        .Str(s) => "\"$s\""
+    }
+}
+
+pub fn disassemble_proto(p: Proto) -> str {
+    let out: str = "; proto ${p.name} (params=${p.num_params}, vararg=${p.is_vararg}, maxstack=${p.max_stack}, ops=${p.code.len()})\n"
+    for pc in 0..p.code.len() {
+        let inst = p.code[pc]
+        let line: u32 = if pc < p.lines.len() { p.lines[pc] } else { 0 }
+        let .Some(op) = decode_op(inst) else {
+            out.push("  $pc [$line] INVALID($inst)\n")
+            continue
+        }
+        let nm = op.name()
+        match op.mode() {
+            .IABC => {
+                let a = decode_a(inst)
+                let b = decode_b(inst)
+                let c = decode_c(inst)
+                let k: u8 = if decode_k(inst) { 1 } else { 0 }
+                out.push("  $pc [$line] $nm A=$a B=$b C=$c k=$k\n")
+            }
+            .IvABC => {
+                let a = decode_a(inst)
+                let vb = decode_vb(inst)
+                let vc = decode_vc(inst)
+                let k: u8 = if decode_k(inst) { 1 } else { 0 }
+                out.push("  $pc [$line] $nm A=$a vB=$vb vC=$vc k=$k\n")
+            }
+            .IABx => {
+                let a = decode_a(inst)
+                let bx = decode_bx(inst)
+                if op == .LoadK && bx.to_u64() < p.consts.len() {
+                    let cs = format_const(p.consts[bx.to_u64()].clone())
+                    out.push("  $pc [$line] $nm A=$a Bx=$bx ; $cs\n")
+                } else {
+                    out.push("  $pc [$line] $nm A=$a Bx=$bx\n")
+                }
+            }
+            .IAsBx => {
+                let a = decode_a(inst)
+                let sbx = decode_sbx(inst)
+                out.push("  $pc [$line] $nm A=$a sBx=$sbx\n")
+            }
+            .IAx => {
+                let ax = decode_ax(inst)
+                out.push("  $pc [$line] $nm Ax=$ax\n")
+            }
+            .IsJ => {
+                let sj = decode_sj(inst)
+                let target = pc.to_i32() + 1 + sj
+                out.push("  $pc [$line] $nm sJ=$sj ; to $target\n")
+            }
+        }
+    }
+    out
+}
+
+test "disassemble basic chunk" {
+    let p = Proto.new("demo")
+    let k0 = p.add_const(.Str("hi"))
+    let _ = p.emit(encode_abx(.LoadK, 0, k0), 1)
+    let _ = p.emit(encode_vabc(.NewTable, 1, 2, 8, false), 2)
+    let _ = p.emit(encode_abc(.Return1, 0, 0, 0, false), 3)
+    let text = disassemble_proto(p)
+    assert text.contains("LOADK A=0 Bx=0 ; \"hi\"")
+    assert text.contains("NEWTABLE A=1 vB=2 vC=8 k=0")
+    assert text.contains("RETURN1")
+}

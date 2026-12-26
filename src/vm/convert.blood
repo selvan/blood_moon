@@ -1,0 +1,153 @@
+namespace blood_moon.vm
+
+/// Converts a Blood value into a Lua 5.5 VM `Value`.
+pub trait ToLua {
+    fn to_lua(x: Self, mut vm: Vm) -> blood_moon.runtime.Value from {} fails { VmError };
+}
+
+/// Extracts a Blood value from a Lua 5.5 VM `Value`.
+pub trait FromLua {
+    fn from_lua(v: blood_moon.runtime.Value, mut vm: Vm) -> Self from {} fails { VmError };
+}
+
+// --- ToLua Implementations ---
+
+impl ToLua for blood_moon.runtime.Value {
+    fn to_lua(x: blood_moon.runtime.Value, mut _vm: Vm) -> blood_moon.runtime.Value fails { VmError } {
+        x
+    }
+}
+
+impl ToLua for i64 {
+    fn to_lua(x: i64, mut _vm: Vm) -> blood_moon.runtime.Value fails { VmError } {
+        .Int(x)
+    }
+}
+
+impl ToLua for f64 {
+    fn to_lua(x: f64, mut _vm: Vm) -> blood_moon.runtime.Value fails { VmError } {
+        .Float(x)
+    }
+}
+
+impl ToLua for bool {
+    fn to_lua(x: bool, mut _vm: Vm) -> blood_moon.runtime.Value fails { VmError } {
+        .Bool(x)
+    }
+}
+
+impl ToLua for str {
+    fn to_lua(x: str, mut vm: Vm) -> blood_moon.runtime.Value fails { VmError } {
+        .Str(vm.intern_str(x))
+    }
+}
+
+impl<T: ToLua> ToLua for Option<T> {
+    fn to_lua(x: Option<T>, mut vm: Vm) -> blood_moon.runtime.Value fails { VmError } {
+        match x {
+            .Some(v) => ToLua.to_lua(v, mut vm)?
+            .None => .Nil
+        }
+    }
+}
+
+// --- FromLua Implementations ---
+
+impl FromLua for blood_moon.runtime.Value {
+    fn from_lua(v: blood_moon.runtime.Value, mut _vm: Vm) -> blood_moon.runtime.Value fails { VmError } {
+        v
+    }
+}
+
+impl FromLua for i64 {
+    fn from_lua(v: blood_moon.runtime.Value, mut _vm: Vm) -> i64 fails { VmError } {
+        let .Some(n) = v.to_int() else {
+            fail vm_err(.TypeError, "expected integer, got ${v.type_name()}", 0, 0)
+        }
+        n
+    }
+}
+
+impl FromLua for f64 {
+    fn from_lua(v: blood_moon.runtime.Value, mut _vm: Vm) -> f64 fails { VmError } {
+        let .Some(f) = v.to_float() else {
+            fail vm_err(.TypeError, "expected number, got ${v.type_name()}", 0, 0)
+        }
+        f
+    }
+}
+
+impl FromLua for bool {
+    fn from_lua(v: blood_moon.runtime.Value, mut _vm: Vm) -> bool fails { VmError } {
+        !v.is_falsy()
+    }
+}
+
+impl FromLua for str {
+    fn from_lua(v: blood_moon.runtime.Value, mut vm: Vm) -> str fails { VmError } {
+        match v {
+            .Str(sh) => vm.get_str(sh)?.to_owned()
+            _ => fail vm_err(.TypeError, "expected string, got ${v.type_name()}", 0, 0)
+        }
+    }
+}
+
+impl<T: FromLua> FromLua for Option<T> {
+    fn from_lua(v: blood_moon.runtime.Value, mut vm: Vm) -> Option<T> fails { VmError } {
+        if v is .Nil { return .None }
+        .Some(FromLua.from_lua(v, mut vm)?)
+    }
+}
+
+// --- Ergonomic Callsite Helpers on Vm ---
+
+pub fn Vm.to_lua<T: ToLua>(mut vm: Vm, x: T) -> blood_moon.runtime.Value fails { VmError } {
+    ToLua.to_lua(x, mut vm)?
+}
+
+pub fn Vm.from_lua<T: FromLua>(mut vm: Vm, v: blood_moon.runtime.Value) -> T fails { VmError } {
+    FromLua.from_lua(v, mut vm)?
+}
+
+/// Extracts and converts argument `idx` (treating missing args as `nil`).
+pub fn Vm.arg<T: FromLua>(mut vm: Vm, args: Vec<blood_moon.runtime.Value>, idx: u64) -> T fails { VmError } {
+    let v: blood_moon.runtime.Value = if idx < args.len() { args[idx] } else { .Nil }
+    FromLua.from_lua(v, mut vm)?
+}
+
+/// Converts a single Blood return value into `Result<Vec<Value>, VmError>` for host functions.
+pub fn Vm.ret<T: ToLua>(mut vm: Vm, x: T) -> Result<Vec<blood_moon.runtime.Value>, VmError> {
+    try {
+        [ToLua.to_lua(x, mut vm)?]
+    }
+}
+
+test "ToLua and FromLua round-trip for primitives, str, and Option" {
+    let vm = Vm.new(StdlibConfig.sandbox())?
+
+    let n_in: i64 = 42
+    let vi = vm.to_lua(n_in)?
+    let out_i: i64 = vm.from_lua(vi)?
+    assert out_i == 42
+
+    let f_in: f64 = 3.5
+    let vf = vm.to_lua(f_in)?
+    let out_f: f64 = vm.from_lua(vf)?
+    assert out_f == 3.5
+
+    let vb = vm.to_lua(true)?
+    let out_b: bool = vm.from_lua(vb)?
+    assert out_b == true
+
+    let vs = vm.to_lua("blood-lua")?
+    let out_s: str = vm.from_lua(vs)?
+    assert out_s == "blood-lua"
+
+    let vnone = vm.to_lua(Option<i64>.None)?
+    let out_none: Option<i64> = vm.from_lua(vnone)?
+    assert out_none is .None
+
+    let vsome = vm.to_lua(Option.Some("ok"))?
+    let out_some: Option<str> = vm.from_lua(vsome)?
+    assert out_some == .Some("ok")
+}

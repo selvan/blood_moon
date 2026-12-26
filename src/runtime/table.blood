@@ -1,0 +1,152 @@
+namespace blood_moon.runtime
+
+/// Lua 5.5 hybrid Table: dense 1-based array part + hash part + optional metatable.
+pub struct Table {
+    pub array: Vec<Value> = []
+    pub hash: Map<ValueKey, Value> = Map.new()
+    pub hash_keys: Map<ValueKey, Value> = Map.new()
+    pub metatable: Option<blood_moon.mem.Handle> = .None
+}
+
+pub fn Table.new(arr_hint: u64, _hash_hint: u64) -> Table {
+    let arr: Vec<Value> = if arr_hint > 0 { Vec.with_capacity<Value>(arr_hint) } else { [] }
+    Table { array: move arr }
+}
+
+pub fn Table.geti(t: Table, idx: i64) -> Value {
+    if idx >= 1 && idx.to_u64() <= t.array.len() {
+        return t.array[idx.to_u64() - 1]
+    }
+    if t.hash.lookup(.Int(idx)) is .Some(v) { v } else { .Nil }
+}
+
+pub fn Table.seti(mut t: Table, idx: i64, val: Value) {
+    if idx >= 1 {
+        let pos = idx.to_u64() - 1
+        if pos < t.array.len() {
+            t.array[pos] = val
+            return
+        }
+        if pos == t.array.len() && !(val is .Nil) {
+            t.array.push(val)
+            // Absorb contiguous hash integer keys into array part
+            let next_i = t.array.len().to_i64() + 1
+            while t.hash.lookup(.Int(next_i)) is .Some(hv) {
+                let _ = t.hash.remove(.Int(next_i))
+                let _ = t.hash_keys.remove(.Int(next_i))
+                if hv is .Nil { break }
+                t.array.push(hv)
+                next_i += 1
+            }
+            return
+        }
+    }
+    if val is .Nil {
+        let _ = t.hash.remove(.Int(idx))
+        let _ = t.hash_keys.remove(.Int(idx))
+    } else {
+        t.hash.insert(.Int(idx), val)
+        t.hash_keys.insert(.Int(idx), .Int(idx))
+    }
+}
+
+pub fn Table.get(t: Table, key: Value) -> Value {
+    if Value.to_int(key) is .Some(i) {
+        return t.geti(i)
+    }
+    let .Some(vk) = Value.to_key(key) else { return .Nil }
+    if t.hash.lookup(vk) is .Some(v) { v } else { .Nil }
+}
+
+pub fn Table.set(mut t: Table, key: Value, val: Value) -> bool {
+    if Value.to_int(key) is .Some(i) {
+        t.seti(i, val)
+        return true
+    }
+    let .Some(vk) = Value.to_key(key) else { return false }
+    if val is .Nil {
+        let _ = t.hash.remove(vk)
+        let _ = t.hash_keys.remove(vk)
+    } else {
+        t.hash.insert(vk, val)
+        t.hash_keys.insert(vk, key)
+    }
+    true
+}
+
+/// Lua 5.5 border operator (#t): length of dense 1..n sequence.
+pub fn Table.raw_len(t: Table) -> i64 {
+    let n = t.array.len()
+    while n > 0 && (t.array[n - 1] is .Nil) {
+        n -= 1
+    }
+    let res = n.to_i64()
+    while !(t.geti(res + 1) is .Nil) {
+        res += 1
+    }
+    res
+}
+
+/// Lua `next(t, key)` traversal over array part followed by hash part.
+pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
+    let start_arr: u64 = 0
+    let in_hash: bool = false
+    let target_key: Option<ValueKey> = .None
+
+    if key is .Nil {
+        start_arr = 0
+    } else if Value.to_int(key) is .Some(i) && i >= 1 && i.to_u64() <= t.array.len() {
+        start_arr = i.to_u64()
+    } else {
+        in_hash = true
+        target_key = Value.to_key(key)
+    }
+
+    if !in_hash {
+        for idx in start_arr..t.array.len() {
+            if !(t.array[idx] is .Nil) {
+                return (.Int((idx + 1).to_i64()), t.array[idx])
+            }
+        }
+        // Move to first hash key
+        let ks = t.hash.keys_view()
+        if ks.len() > 0 {
+            let k0 = ks[0]
+            let kv = t.hash_keys.lookup(k0) ?? .Nil
+            let vv = t.hash.lookup(k0) ?? .Nil
+            return (kv, vv)
+        }
+        return (.Nil, .Nil)
+    }
+
+    let .Some(tk) = target_key else { return (.Nil, .Nil) }
+    let ks = t.hash.keys_view()
+    for idx in 0..ks.len() {
+        if ks[idx] == tk {
+            if idx + 1 < ks.len() {
+                let nk = ks[idx + 1]
+                let kv = t.hash_keys.lookup(nk) ?? .Nil
+                let vv = t.hash.lookup(nk) ?? .Nil
+                return (kv, vv)
+            }
+            return (.Nil, .Nil)
+        }
+    }
+    (.Nil, .Nil)
+}
+
+test "hybrid table array + hash + next" {
+    let t = Table.new(4, 2)
+    t.seti(1, .Int(10))
+    t.seti(2, .Int(20))
+    t.seti(3, .Int(30))
+    assert t.raw_len() == 3
+    assert value_raw_eq(t.get(.Float(2.0)), .Int(20))
+
+    let (k1, v1) = t.next_entry(.Nil)
+    assert value_raw_eq(k1, .Int(1))
+    assert value_raw_eq(v1, .Int(10))
+    let (k2, v2) = t.next_entry(k1)
+    assert value_raw_eq(k2, .Int(2))
+    assert value_raw_eq(v2, .Int(20))
+}

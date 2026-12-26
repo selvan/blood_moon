@@ -1,0 +1,18 @@
+# Blood build cache
+.blood/
+
+# Compiled binaries & Wasm artifacts
+/blood_moon
+*.wasm
+*.exe
+*.dll
+*.dylib
+*.so
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# OS / editor noise
+.DS_Store

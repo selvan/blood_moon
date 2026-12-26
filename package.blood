@@ -1,0 +1,8 @@
+Package {
+    name: "blood_moon"
+    version: "0.1.0"
+    entry: "blood_moon.main"
+    ffi: Ffi {
+        symbols: ["lua_eval", "lua_disasm"]
+    }
+}

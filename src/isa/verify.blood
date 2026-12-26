@@ -1,0 +1,150 @@
+namespace blood_moon.isa
+
+pub struct CapViolation {
+    pub symbol: str
+    pub reason: str
+    pub line: u32
+}
+
+pub struct CapReport {
+    pub globals: Vec<str> = []
+    pub methods: Vec<str> = []
+    pub uses_dynamic_env: bool = false
+}
+
+priv fn push_unique(mut xs: Vec<str>, s: str) {
+    for x in xs {
+        if x == s { return }
+    }
+    xs.push(s.clone())
+}
+
+priv fn env_upval_idx(p: Proto) -> Option<u8> {
+    for i in 0..p.upvals.len() {
+        if p.upvals[i].name == "_ENV" {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+/// Statically scans ALL Protos (top-level + every nested closure/callback) for `_ENV` global
+/// accesses (`OP_GETTABUP`/`OP_SETTABUP`) and method calls (`OP_SELF`) before execution.
+pub fn inspect_capabilities(protos: Vec<Proto>) -> CapReport {
+    let rep = CapReport {}
+    for p in protos {
+        let env_uv = env_upval_idx(p)
+        for pc in 0..p.code.len() {
+            let inst = p.code[pc]
+            let .Some(op) = decode_op(inst) else { continue }
+            match op {
+                .GetTabUp => {
+                    let b = decode_b(inst)
+                    let c = decode_c(inst).to_u64()
+                    if env_uv == .Some(b) && c < p.consts.len() {
+                        if p.consts[c] is .Str(gname) {
+                            push_unique(mut rep.globals, gname)
+                            if gname == "_G" || gname == "_ENV" || gname == "load" {
+                                rep.uses_dynamic_env = true
+                            }
+                        }
+                    }
+                }
+                .OpSelf => {
+                    let k = decode_k(inst)
+                    let c = decode_c(inst).to_u64()
+                    if k && c < p.consts.len() {
+                        if p.consts[c] is .Str(mname) {
+                            push_unique(mut rep.methods, mname)
+                        }
+                    }
+                }
+                .GetField => {
+                    let c = decode_c(inst).to_u64()
+                    if c < p.consts.len() {
+                        if p.consts[c] is .Str(fname) {
+                            if fname == "loadlib" {
+                                push_unique(mut rep.methods, "loadlib")
+                                rep.uses_dynamic_env = true
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    rep
+}
+
+/// Checks compiled Protos against capability flags BEFORE executing a single instruction.
+pub fn verify_capabilities(
+    protos: Vec<Proto>,
+    allow_console: bool,
+    allow_mem: bool,
+    allow_meta: bool,
+    allow_coro: bool,
+    allow_task: bool,
+    allow_compute: bool,
+    allow_load: bool,
+    allow_loadlib: bool,
+    allow_dynamic_env: bool
+) -> Vec<CapViolation> {
+    let out: Vec<CapViolation> = []
+    for p in protos {
+        let env_uv = env_upval_idx(p)
+        for pc in 0..p.code.len() {
+            let inst = p.code[pc]
+            let line: u32 = if pc < p.lines.len() { p.lines[pc] } else { 0 }
+            let .Some(op) = decode_op(inst) else { continue }
+            match op {
+                .GetTabUp => {
+                    let b = decode_b(inst)
+                    let c = decode_c(inst).to_u64()
+                    if env_uv == .Some(b) && c < p.consts.len() {
+                        if p.consts[c] is .Str(gname) {
+                            if gname == "print" && !allow_console {
+                                out.push(CapViolation { symbol: gname.clone(), reason: "console capability disabled", line })
+                            } else if gname == "mem" && !allow_mem {
+                                out.push(CapViolation { symbol: gname.clone(), reason: "mem capability disabled", line })
+                            } else if (gname == "setmetatable" || gname == "getmetatable" || gname == "rawget" || gname == "rawset") && !allow_meta {
+                                out.push(CapViolation { symbol: gname.clone(), reason: "meta capability disabled", line })
+                            } else if gname == "coroutine" && !allow_coro {
+                                out.push(CapViolation { symbol: gname.clone(), reason: "coroutine capability disabled", line })
+                            } else if gname == "task" && !allow_task {
+                                out.push(CapViolation { symbol: gname.clone(), reason: "task capability disabled", line })
+                            } else if gname == "load" && !allow_load {
+                                out.push(CapViolation { symbol: gname.clone(), reason: "dynamic load capability disabled", line })
+                            } else if (gname == "_G" || gname == "_ENV") && !allow_dynamic_env {
+                                out.push(CapViolation { symbol: gname.clone(), reason: "dynamic _G/_ENV reflection disabled in strict mode", line })
+                            }
+                        }
+                    }
+                }
+                .OpSelf => {
+                    let k = decode_k(inst)
+                    let c = decode_c(inst).to_u64()
+                    if k && c < p.consts.len() {
+                        if p.consts[c] is .Str(mname) {
+                            if mname == "compute_spawn" && !allow_compute {
+                                out.push(CapViolation { symbol: "compute_spawn", reason: "task_compute capability disabled", line })
+                            }
+                        }
+                    }
+                }
+                .GetField => {
+                    let c = decode_c(inst).to_u64()
+                    if c < p.consts.len() {
+                        if p.consts[c] is .Str(fname) {
+                            if fname == "loadlib" && !allow_loadlib {
+                                out.push(CapViolation { symbol: "package.loadlib", reason: "native loadlib capability disabled", line })
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}

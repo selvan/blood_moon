@@ -1,0 +1,198 @@
+namespace blood_moon.isa
+
+// Lua 5.5 32-bit instruction field sizes & bit positions (exact match to lopcodes.h)
+pub const SIZE_OP: u32 = 7
+pub const POS_OP: u32 = 0
+pub const MASK_OP: u32 = 0x7F
+
+pub const SIZE_A: u32 = 8
+pub const POS_A: u32 = 7
+pub const MASK_A: u32 = 0xFF
+
+pub const SIZE_K: u32 = 1
+pub const POS_K: u32 = 15
+
+pub const SIZE_B: u32 = 8
+pub const POS_B: u32 = 16
+pub const MASK_B: u32 = 0xFF
+
+pub const SIZE_C: u32 = 8
+pub const POS_C: u32 = 24
+pub const MASK_C: u32 = 0xFF
+
+// Lua 5.5 ivABC variant fields: vB (6 bits), vC (10 bits)
+pub const SIZE_VB: u32 = 6
+pub const POS_VB: u32 = 16
+pub const MASK_VB: u32 = 0x3F
+
+pub const SIZE_VC: u32 = 10
+pub const POS_VC: u32 = 22
+pub const MASK_VC: u32 = 0x3FF
+
+pub const SIZE_BX: u32 = 17
+pub const POS_BX: u32 = 15
+pub const MASK_BX: u32 = 0x1FFFF
+pub const OFFSET_SBX: i32 = 65535
+
+pub const SIZE_AX: u32 = 25
+pub const POS_AX: u32 = 7
+pub const MASK_AX: u32 = 0x1FFFFFF
+
+pub const SIZE_SJ: u32 = 25
+pub const POS_SJ: u32 = 7
+pub const MASK_SJ: u32 = 0x1FFFFFF
+pub const OFFSET_SJ: i32 = 16777215
+
+pub const OFFSET_SC: i32 = 127
+
+// --- Encoders ---
+
+pub fn encode_abc(op: OpCode, a: u8, b: u8, c: u8, k: bool) -> u32 {
+    let kv: u32 = if k { 1 } else { 0 }
+    (op.to_u8().to_u32() & MASK_OP)
+        | (a.to_u32() << POS_A)
+        | (kv << POS_K)
+        | (b.to_u32() << POS_B)
+        | (c.to_u32() << POS_C)
+}
+
+pub fn encode_vabc(op: OpCode, a: u8, vb: u8, vc: u16, k: bool) -> u32 {
+    let kv: u32 = if k { 1 } else { 0 }
+    (op.to_u8().to_u32() & MASK_OP)
+        | (a.to_u32() << POS_A)
+        | (kv << POS_K)
+        | ((vb.to_u32() & MASK_VB) << POS_VB)
+        | ((vc.to_u32() & MASK_VC) << POS_VC)
+}
+
+pub fn encode_abx(op: OpCode, a: u8, bx: u32) -> u32 {
+    (op.to_u8().to_u32() & MASK_OP)
+        | (a.to_u32() << POS_A)
+        | ((bx & MASK_BX) << POS_BX)
+}
+
+pub fn encode_asbx(op: OpCode, a: u8, sbx: i32) -> u32 {
+    let raw: u32 = (sbx + OFFSET_SBX).to_u32()
+    encode_abx(op, a, raw)
+}
+
+pub fn encode_ax(op: OpCode, ax: u32) -> u32 {
+    (op.to_u8().to_u32() & MASK_OP) | ((ax & MASK_AX) << POS_AX)
+}
+
+pub fn encode_sj(op: OpCode, sj: i32) -> u32 {
+    let raw: u32 = (sj + OFFSET_SJ).to_u32()
+    (op.to_u8().to_u32() & MASK_OP) | ((raw & MASK_SJ) << POS_SJ)
+}
+
+pub fn int_to_s8(v: i32) -> u8 {
+    (v + OFFSET_SC).to_u8()
+}
+
+// --- Decoders ---
+
+pub fn decode_op_raw(inst: u32) -> u8 {
+    (inst & MASK_OP).to_u8()
+}
+
+pub fn decode_op(inst: u32) -> Option<OpCode> {
+    opcode_from_u8(decode_op_raw(inst))
+}
+
+pub fn decode_a(inst: u32) -> u8 {
+    ((inst >> POS_A) & MASK_A).to_u8()
+}
+
+pub fn decode_k(inst: u32) -> bool {
+    ((inst >> POS_K) & 1) != 0
+}
+
+pub fn decode_b(inst: u32) -> u8 {
+    ((inst >> POS_B) & MASK_B).to_u8()
+}
+
+pub fn decode_sb(inst: u32) -> i32 {
+    decode_b(inst).to_i32() - OFFSET_SC
+}
+
+pub fn decode_c(inst: u32) -> u8 {
+    ((inst >> POS_C) & MASK_C).to_u8()
+}
+
+pub fn decode_sc(inst: u32) -> i32 {
+    decode_c(inst).to_i32() - OFFSET_SC
+}
+
+pub fn decode_vb(inst: u32) -> u8 {
+    ((inst >> POS_VB) & MASK_VB).to_u8()
+}
+
+pub fn decode_vc(inst: u32) -> u16 {
+    ((inst >> POS_VC) & MASK_VC).to_u16()
+}
+
+pub fn decode_bx(inst: u32) -> u32 {
+    (inst >> POS_BX) & MASK_BX
+}
+
+pub fn decode_sbx(inst: u32) -> i32 {
+    decode_bx(inst).to_i32() - OFFSET_SBX
+}
+
+pub fn decode_ax(inst: u32) -> u32 {
+    (inst >> POS_AX) & MASK_AX
+}
+
+pub fn decode_sj(inst: u32) -> i32 {
+    ((inst >> POS_SJ) & MASK_SJ).to_i32() - OFFSET_SJ
+}
+
+test "instruction formats round-trip" {
+    // iABC
+    let i1 = encode_abc(.Add, 7, 42, 199, true)
+    assert decode_op(i1) == .Some(.Add)
+    assert decode_a(i1) == 7
+    assert decode_b(i1) == 42
+    assert decode_c(i1) == 199
+    assert decode_k(i1) == true
+
+    // ivABC (Lua 5.5)
+    let i2 = encode_vabc(.NewTable, 12, 63, 1023, true)
+    assert decode_op(i2) == .Some(.NewTable)
+    assert decode_a(i2) == 12
+    assert decode_vb(i2) == 63
+    assert decode_vc(i2) == 1023
+    assert decode_k(i2) == true
+
+    // iABx
+    let i3 = encode_abx(.LoadK, 255, 131071)
+    assert decode_op(i3) == .Some(.LoadK)
+    assert decode_a(i3) == 255
+    assert decode_bx(i3) == 131071
+
+    // iAsBx (negative & positive)
+    let i4 = encode_asbx(.LoadI, 3, -65535)
+    assert decode_op(i4) == .Some(.LoadI)
+    assert decode_a(i4) == 3
+    assert decode_sbx(i4) == -65535
+
+    let i5 = encode_asbx(.LoadF, 4, 65535)
+    assert decode_sbx(i5) == 65535
+
+    // iAx
+    let i6 = encode_ax(.ExtraArg, 33554431)
+    assert decode_op(i6) == .Some(.ExtraArg)
+    assert decode_ax(i6) == 33554431
+
+    // isJ (negative backward jump & positive forward jump)
+    let i7 = encode_sj(.Jmp, -12345)
+    assert decode_op(i7) == .Some(.Jmp)
+    assert decode_sj(i7) == -12345
+
+    let i8 = encode_sj(.Jmp, 54321)
+    assert decode_sj(i8) == 54321
+
+    // Signed 8-bit immediate (sC)
+    let i9 = encode_abc(.AddI, 1, 2, int_to_s8(-100), false)
+    assert decode_sc(i9) == -100
+}

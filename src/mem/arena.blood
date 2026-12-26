@@ -1,0 +1,225 @@
+namespace blood_moon.mem
+
+@derive(Copy, Eq, Hash)
+pub struct Handle {
+    pub index: u32
+    pub gen: u32
+}
+
+@derive(Copy, Eq)
+pub enum SlotTier {
+    Scoped
+    YoungSuspect
+    Old
+    Pinned
+}
+
+@derive(Copy, Eq)
+pub enum MarkColor {
+    White
+    Gray
+    Black
+}
+
+pub struct StaleHandleError {
+    pub index: u32
+    pub expected_gen: u32
+    pub actual_gen: u32
+}
+
+pub enum SlotState<T> {
+    Occupied(T)
+    Free(Option<u32>)
+}
+
+pub struct Slot<T> {
+    pub gen: u32
+    pub tier: SlotTier
+    pub color: MarkColor
+    pub age: u8
+    pub state: SlotState<T>
+}
+
+pub struct Arena<T> {
+    pub slots: Vec<Slot<T>> = []
+    pub free_head: Option<u32> = .None
+    pub live_count: u32 = 0
+    pub scoped_count: u32 = 0
+    pub young_count: u32 = 0
+    pub old_count: u32 = 0
+    pub total_allocs: u64 = 0
+    pub total_frees: u64 = 0
+}
+
+pub fn Arena.new<T>() -> Arena<T> {
+    Arena<T> {}
+}
+
+priv fn bump_tier_count<T>(mut a: Arena<T>, tier: SlotTier, add: bool) {
+    match tier {
+        .Scoped => if add { a.scoped_count += 1 } else if a.scoped_count > 0 { a.scoped_count -= 1 }
+        .YoungSuspect => if add { a.young_count += 1 } else if a.young_count > 0 { a.young_count -= 1 }
+        .Old => if add { a.old_count += 1 } else if a.old_count > 0 { a.old_count -= 1 }
+        .Pinned => {}
+    }
+}
+
+pub fn Arena.alloc_with_tier<T>(mut a: Arena<T>, move val: T, tier: SlotTier) -> Handle {
+    a.live_count += 1
+    a.total_allocs += 1
+    bump_tier_count(mut a, tier, true)
+
+    if a.free_head is .Some(idx) {
+        let i = idx.to_u64()
+        let next_free: Option<u32> = match a.slots[i].state {
+            .Free(nf) => nf
+            .Occupied(_) => .None
+        }
+        a.free_head = next_free
+        let new_gen = a.slots[i].gen + 1
+        a.slots[i] = Slot<T> {
+            gen: new_gen
+            tier
+            color: .White
+            age: 0
+            state: .Occupied(move val)
+        }
+        return Handle { index: idx, gen: new_gen }
+    }
+
+    let idx = a.slots.len().to_u32()
+    a.slots.push(Slot<T> {
+        gen: 1
+        tier
+        color: .White
+        age: 0
+        state: .Occupied(move val)
+    })
+    Handle { index: idx, gen: 1 }
+}
+
+pub fn Arena.is_alive<T>(a: Arena<T>, h: Handle) -> bool {
+    let i = h.index.to_u64()
+    if i >= a.slots.len() { return false }
+    if a.slots[i].gen != h.gen { return false }
+    a.slots[i].state is .Occupied(_)
+}
+
+pub fn Arena.get_view<T>(a: Arena<T>, h: Handle) -> view T fails { StaleHandleError } {
+    let i = h.index.to_u64()
+    if i >= a.slots.len() {
+        fail StaleHandleError { index: h.index, expected_gen: h.gen, actual_gen: 0 }
+    }
+    if a.slots[i].gen != h.gen {
+        fail StaleHandleError { index: h.index, expected_gen: h.gen, actual_gen: a.slots[i].gen }
+    }
+    match a.slots[i].state {
+        .Occupied(v) => v
+        .Free(_) => fail StaleHandleError { index: h.index, expected_gen: h.gen, actual_gen: a.slots[i].gen }
+    }
+}
+
+pub fn Arena.replace<T>(mut a: Arena<T>, h: Handle, move val: T) fails { StaleHandleError } {
+    let i = h.index.to_u64()
+    if i >= a.slots.len() {
+        fail StaleHandleError { index: h.index, expected_gen: h.gen, actual_gen: 0 }
+    }
+    if a.slots[i].gen != h.gen {
+        fail StaleHandleError { index: h.index, expected_gen: h.gen, actual_gen: a.slots[i].gen }
+    }
+    if !(a.slots[i].state is .Occupied(_)) {
+        fail StaleHandleError { index: h.index, expected_gen: h.gen, actual_gen: a.slots[i].gen }
+    }
+    a.slots[i].state = .Occupied(move val)
+}
+
+pub fn Arena.tier_of<T>(a: Arena<T>, h: Handle) -> Option<SlotTier> {
+    if !a.is_alive(h) { return .None }
+    .Some(a.slots[h.index.to_u64()].tier)
+}
+
+pub fn Arena.set_tier<T>(mut a: Arena<T>, h: Handle, new_tier: SlotTier) {
+    if !a.is_alive(h) { return }
+    let i = h.index.to_u64()
+    let old_tier = a.slots[i].tier
+    if old_tier != new_tier {
+        bump_tier_count(mut a, old_tier, false)
+        bump_tier_count(mut a, new_tier, true)
+        a.slots[i].tier = new_tier
+    }
+}
+
+pub fn Arena.color_of<T>(a: Arena<T>, h: Handle) -> Option<MarkColor> {
+    if !a.is_alive(h) { return .None }
+    .Some(a.slots[h.index.to_u64()].color)
+}
+
+pub fn Arena.set_color<T>(mut a: Arena<T>, h: Handle, c: MarkColor) {
+    if !a.is_alive(h) { return }
+    a.slots[h.index.to_u64()].color = c
+}
+
+pub fn Arena.free<T>(mut a: Arena<T>, h: Handle) -> bool {
+    let i = h.index.to_u64()
+    if i >= a.slots.len() { return false }
+    if a.slots[i].gen != h.gen { return false }
+    if !(a.slots[i].state is .Occupied(_)) { return false }
+
+    let tier = a.slots[i].tier
+    bump_tier_count(mut a, tier, false)
+    a.live_count -= 1
+    a.total_frees += 1
+    let next = a.free_head
+    a.slots[i].gen += 1
+    a.slots[i].state = .Free(next)
+    a.free_head = .Some(h.index)
+    true
+}
+
+/// Reclaims all Tier 0 Scoped slots at or above `from_len`, leaving Young/Old/Pinned intact.
+pub fn Arena.rollback_scoped<T>(mut a: Arena<T>, from_len: u64) -> u64 {
+    let freed: u64 = 0
+    for i in from_len..a.slots.len() {
+        if a.slots[i].tier == .Scoped && a.slots[i].state is .Occupied(_) {
+            let h = Handle { index: i.to_u32(), gen: a.slots[i].gen }
+            if a.free(h) { freed += 1 }
+        }
+    }
+    freed
+}
+
+test "arena generational ABA safety and scoped rollback" {
+    let a = Arena.new<i64>()
+    let h1 = a.alloc_with_tier(42, .Scoped)
+    assert a.live_count == 1
+    let v1 = a.get_view(h1)?
+    assert v1 == 42
+
+    assert a.free(h1) == true
+    assert a.live_count == 0
+    assert a.is_alive(h1) == false
+
+    // Slot reuse bumps generation so h1 remains stale
+    let h2 = a.alloc_with_tier(99, .Scoped)
+    assert h2.index == h1.index
+    assert h2.gen > h1.gen
+    assert a.is_alive(h1) == false
+    assert a.is_alive(h2) == true
+
+    let stale_hit = try {
+        let _ = a.get_view(h1)?
+        false
+    } catch {
+        StaleHandleError { .. } => true
+    }
+    assert stale_hit == true
+
+    // Scoped rollback frees only Scoped slots >= watermark
+    let mark = a.slots.len()
+    let s1 = a.alloc_with_tier(10, .Scoped)
+    let y1 = a.alloc_with_tier(20, .YoungSuspect)
+    let freed = a.rollback_scoped(mark)
+    assert freed == 1
+    assert a.is_alive(s1) == false
+    assert a.is_alive(y1) == true
+}

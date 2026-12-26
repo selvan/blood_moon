@@ -1,0 +1,534 @@
+namespace blood_moon.vm
+
+// Extra Lua 5.5 stdlib IDs: string patterns, table.sort/move, math extras, utf8, debug, collectgarbage
+pub const NAT_STR_FIND: u32 = 140
+pub const NAT_STR_MATCH: u32 = 141
+pub const NAT_STR_GSUB: u32 = 142
+pub const NAT_STR_GMATCH: u32 = 143
+pub const NAT_STR_FORMAT: u32 = 144
+pub const NAT_STR_GMATCH_ITER: u32 = 145
+
+pub const NAT_TBL_SORT: u32 = 150
+pub const NAT_TBL_MOVE: u32 = 151
+pub const NAT_TBL_CREATE: u32 = 152
+
+pub const NAT_MATH_TAN: u32 = 160
+pub const NAT_MATH_ASIN: u32 = 161
+pub const NAT_MATH_ACOS: u32 = 162
+pub const NAT_MATH_ATAN: u32 = 163
+pub const NAT_MATH_EXP: u32 = 164
+pub const NAT_MATH_LOG: u32 = 165
+pub const NAT_MATH_DEG: u32 = 166
+pub const NAT_MATH_RAD: u32 = 167
+pub const NAT_MATH_FMOD: u32 = 168
+pub const NAT_MATH_MODF: u32 = 169
+pub const NAT_MATH_ULT: u32 = 170
+pub const NAT_MATH_RANDOM: u32 = 171
+pub const NAT_MATH_RANDOMSEED: u32 = 172
+
+pub const NAT_UTF8_LEN: u32 = 180
+pub const NAT_UTF8_CODEPOINT: u32 = 181
+pub const NAT_UTF8_CHAR: u32 = 182
+pub const NAT_UTF8_OFFSET: u32 = 183
+
+pub const NAT_DBG_TRACEBACK: u32 = 190
+pub const NAT_DBG_GETINFO: u32 = 191
+
+pub const NAT_COLLECTGARBAGE: u32 = 195
+
+pub fn register_extra_libs(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
+    if cfg.base {
+        vm.set_global("collectgarbage", .NativeFn(NAT_COLLECTGARBAGE))?
+    }
+    if cfg.string {
+        if vm.get_global("string")? is .Table(st) {
+            vm.table_raw_set_str(st, "find", .NativeFn(NAT_STR_FIND))?
+            vm.table_raw_set_str(st, "match", .NativeFn(NAT_STR_MATCH))?
+            vm.table_raw_set_str(st, "gsub", .NativeFn(NAT_STR_GSUB))?
+            vm.table_raw_set_str(st, "gmatch", .NativeFn(NAT_STR_GMATCH))?
+            vm.table_raw_set_str(st, "format", .NativeFn(NAT_STR_FORMAT))?
+        }
+    }
+    if cfg.table {
+        if vm.get_global("table")? is .Table(tt) {
+            vm.table_raw_set_str(tt, "sort", .NativeFn(NAT_TBL_SORT))?
+            vm.table_raw_set_str(tt, "move", .NativeFn(NAT_TBL_MOVE))?
+            vm.table_raw_set_str(tt, "create", .NativeFn(NAT_TBL_CREATE))?
+        }
+    }
+    if cfg.math {
+        if vm.get_global("math")? is .Table(mt) {
+            vm.table_raw_set_str(mt, "tan", .NativeFn(NAT_MATH_TAN))?
+            vm.table_raw_set_str(mt, "asin", .NativeFn(NAT_MATH_ASIN))?
+            vm.table_raw_set_str(mt, "acos", .NativeFn(NAT_MATH_ACOS))?
+            vm.table_raw_set_str(mt, "atan", .NativeFn(NAT_MATH_ATAN))?
+            vm.table_raw_set_str(mt, "exp", .NativeFn(NAT_MATH_EXP))?
+            vm.table_raw_set_str(mt, "log", .NativeFn(NAT_MATH_LOG))?
+            vm.table_raw_set_str(mt, "deg", .NativeFn(NAT_MATH_DEG))?
+            vm.table_raw_set_str(mt, "rad", .NativeFn(NAT_MATH_RAD))?
+            vm.table_raw_set_str(mt, "fmod", .NativeFn(NAT_MATH_FMOD))?
+            vm.table_raw_set_str(mt, "modf", .NativeFn(NAT_MATH_MODF))?
+            vm.table_raw_set_str(mt, "ult", .NativeFn(NAT_MATH_ULT))?
+            vm.table_raw_set_str(mt, "random", .NativeFn(NAT_MATH_RANDOM))?
+            vm.table_raw_set_str(mt, "randomseed", .NativeFn(NAT_MATH_RANDOMSEED))?
+        }
+    }
+    if cfg.string {
+        let u8t = vm.alloc_table_raw(0, 6, .Pinned)
+        vm.table_raw_set_str(u8t, "len", .NativeFn(NAT_UTF8_LEN))?
+        vm.table_raw_set_str(u8t, "codepoint", .NativeFn(NAT_UTF8_CODEPOINT))?
+        vm.table_raw_set_str(u8t, "char", .NativeFn(NAT_UTF8_CHAR))?
+        vm.table_raw_set_str(u8t, "offset", .NativeFn(NAT_UTF8_OFFSET))?
+        vm.set_global("utf8", .Table(u8t))?
+    }
+    if cfg.base {
+        let dt = vm.alloc_table_raw(0, 4, .Pinned)
+        vm.table_raw_set_str(dt, "traceback", .NativeFn(NAT_DBG_TRACEBACK))?
+        vm.table_raw_set_str(dt, "getinfo", .NativeFn(NAT_DBG_GETINFO))?
+        vm.set_global("debug", .Table(dt))?
+    }
+}
+
+priv fn next_rand_u64(mut vm: Vm) -> u64 {
+    // xorshift64* deterministic PRNG
+    let x = vm.rng_state
+    if x == 0 { x = 0x9E37_79B9_7F4A_7C15 }
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    vm.rng_state = x
+    x
+}
+
+priv fn slice_str_bytes(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in a..b { out.push_byte(s.byte(i)) }
+    out.to_str() ?? ""
+}
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        b.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn expand_gsub_repl(repl: str, s: str, mr: MatchResult) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < repl.len() {
+        let c = repl.byte(i)
+        if c == '%' && i + 1 < repl.len() {
+            let nxt = repl.byte(i + 1)
+            if nxt == '%' {
+                out.push("%")
+            } else if nxt == '0' {
+                out.push(slice_str_bytes(s, mr.start, mr.end))
+            } else if nxt >= '1' && nxt <= '9' {
+                let ci = (nxt - '1').to_u64()
+                if ci < mr.caps.len() {
+                    out.push(slice_str_bytes(s, mr.caps[ci].start, mr.caps[ci].end))
+                }
+            } else {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(nxt)
+                out.push(b.to_str() ?? "")
+            }
+            i += 2
+        } else {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(c)
+            out.push(b.to_str() ?? "")
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn call_extra_native(
+    mut vm: Vm,
+    id: u32,
+    args: Vec<blood_moon.runtime.Value>
+) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_COLLECTGARBAGE => {
+            let opt = if args.len() > 0 && !(args[0] is .Nil) { vm.value_to_str(args[0])? } else { "collect" }
+            match opt {
+                "collect" | "step" => {
+                    let _ = vm.tracer_collect_major()
+                    [.Int(0)]
+                }
+                "stop" => {
+                    vm.tracer.enabled = false
+                    [.Int(0)]
+                }
+                "restart" => {
+                    vm.tracer.enabled = true
+                    [.Int(0)]
+                }
+                "isrunning" => [.Bool(vm.tracer.enabled)]
+                "count" => {
+                    let kb = (vm.tables.live_count + vm.closures.live_count + vm.strings.arena.live_count).to_f64() * 0.064
+                    [.Float(kb)]
+                }
+                _ => [.Int(0)]
+            }
+        }
+        NAT_STR_FORMAT => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "string.format expects format string", 0, 0) }
+            let fmt = vm.value_to_str(args[0])?
+            let res = lua_string_format(mut vm, fmt, args)?
+            [.Str(vm.intern_str(res))]
+        }
+        NAT_STR_FIND => {
+            if args.len() < 2 { fail vm_err(.ArityMismatch, "string.find expects (s, pattern)", 0, 0) }
+            let s = vm.value_to_str(args[0])?
+            let pat = vm.value_to_str(args[1])?
+            let slen = s.len().to_i64()
+            let init_1 = if args.len() >= 3 && !(args[2] is .Nil) { args[2].to_int() ?? 1 } else { 1 }
+            let adj = if init_1 < 0 { slen + init_1 + 1 } else { init_1 }
+            let init_0: u64 = if adj <= 1 { 0 } else { (adj - 1).to_u64() }
+            let plain = if args.len() >= 4 { !args[3].is_falsy() } else { false }
+            let .Some(mr) = lua_pattern_find(s, pat, init_0, plain) else { return [.Nil] }
+            let out: Vec<blood_moon.runtime.Value> = [.Int((mr.start + 1).to_i64()), .Int(mr.end.to_i64())]
+            for cap in mr.caps {
+                if cap.is_pos {
+                    out.push(.Int((cap.start + 1).to_i64()))
+                } else {
+                    out.push(.Str(vm.intern_str(slice_str_bytes(s, cap.start, cap.end))))
+                }
+            }
+            out
+        }
+        NAT_STR_MATCH => {
+            if args.len() < 2 { fail vm_err(.ArityMismatch, "string.match expects (s, pattern)", 0, 0) }
+            let s = vm.value_to_str(args[0])?
+            let pat = vm.value_to_str(args[1])?
+            let slen = s.len().to_i64()
+            let init_1 = if args.len() >= 3 && !(args[2] is .Nil) { args[2].to_int() ?? 1 } else { 1 }
+            let adj = if init_1 < 0 { slen + init_1 + 1 } else { init_1 }
+            let init_0: u64 = if adj <= 1 { 0 } else { (adj - 1).to_u64() }
+            let .Some(mr) = lua_pattern_find(s, pat, init_0, false) else { return [.Nil] }
+            if mr.caps.len() == 0 {
+                return [.Str(vm.intern_str(slice_str_bytes(s, mr.start, mr.end)))]
+            }
+            let out: Vec<blood_moon.runtime.Value> = []
+            for cap in mr.caps {
+                if cap.is_pos {
+                    out.push(.Int((cap.start + 1).to_i64()))
+                } else {
+                    out.push(.Str(vm.intern_str(slice_str_bytes(s, cap.start, cap.end))))
+                }
+            }
+            out
+        }
+        NAT_STR_GSUB => {
+            if args.len() < 3 { fail vm_err(.ArityMismatch, "string.gsub expects (s, pattern, repl)", 0, 0) }
+            let s = vm.value_to_str(args[0])?
+            let pat = vm.value_to_str(args[1])?
+            let repl = args[2]
+            let max_n: i64 = if args.len() >= 4 && !(args[3] is .Nil) { args[3].to_int() ?? 2147483647 } else { 2147483647 }
+            let out: str = ""
+            let pos: u64 = 0
+            let count: i64 = 0
+            let slen = s.len()
+            while count < max_n && pos <= slen {
+                let .Some(mr) = lua_pattern_find(s, pat, pos, false) else { break }
+                if mr.start > pos { out.push(slice_str_bytes(s, pos, mr.start)) }
+                let rep_str: str = match repl {
+                    .Str(_) | .Int(_) | .Float(_) => {
+                        let rs = vm.value_to_str(repl)?
+                        expand_gsub_repl(rs, s, mr)
+                    }
+                    .Closure(_) | .NativeFn(_) => {
+                        let cargs: Vec<blood_moon.runtime.Value> = []
+                        if mr.caps.len() == 0 {
+                            cargs.push(.Str(vm.intern_str(slice_str_bytes(s, mr.start, mr.end))))
+                        } else {
+                            for cap in mr.caps {
+                                cargs.push(.Str(vm.intern_str(slice_str_bytes(s, cap.start, cap.end))))
+                            }
+                        }
+                        let rvals = vm.call_value(repl, cargs)?
+                        if rvals.len() > 0 && !rvals[0].is_falsy() {
+                            vm.value_to_str(rvals[0])?
+                        } else {
+                            slice_str_bytes(s, mr.start, mr.end)
+                        }
+                    }
+                    .Table(_) => {
+                        let key_s = if mr.caps.len() > 0 {
+                            slice_str_bytes(s, mr.caps[0].start, mr.caps[0].end)
+                        } else {
+                            slice_str_bytes(s, mr.start, mr.end)
+                        }
+                        let tv = vm.table_get_val(repl, .Str(vm.intern_str(key_s)))?
+                        if !tv.is_falsy() { vm.value_to_str(tv)? } else { slice_str_bytes(s, mr.start, mr.end) }
+                    }
+                    _ => fail vm_err(.TypeError, "invalid replacement value in string.gsub", 0, 0)
+                }
+                out.push(rep_str)
+                count += 1
+                if mr.end > pos {
+                    pos = mr.end
+                } else {
+                    if pos < slen { out.push(slice_str_bytes(s, pos, pos + 1)) }
+                    pos += 1
+                }
+                if pat.len() > 0 && pat.byte(0) == '^' { break }
+            }
+            if pos < slen { out.push(slice_str_bytes(s, pos, slen)) }
+            [.Str(vm.intern_str(out)), .Int(count)]
+        }
+        NAT_STR_GMATCH => {
+            // Returns a Lua closure-free stateful iterator via coroutine.wrap-style or table?
+            // Build an array of all matches and return an iterator + state table + 0 (works with `for ... in string.gmatch(...)`)!
+            if args.len() < 2 { fail vm_err(.ArityMismatch, "string.gmatch expects (s, pattern)", 0, 0) }
+            let s = vm.value_to_str(args[0])?
+            let pat = vm.value_to_str(args[1])?
+            let matches = vm.alloc_table_raw(4, 0, .YoungSuspect)
+            let pos: u64 = 0
+            let idx: i64 = 0
+            while pos <= s.len() {
+                let .Some(mr) = lua_pattern_find(s, pat, pos, false) else { break }
+                idx += 1
+                let val_s = if mr.caps.len() > 0 {
+                    slice_str_bytes(s, mr.caps[0].start, mr.caps[0].end)
+                } else {
+                    slice_str_bytes(s, mr.start, mr.end)
+                }
+                vm.table_raw_set(matches, .Int(idx), .Str(vm.intern_str(val_s)))?
+                pos = if mr.end > pos { mr.end } else { pos + 1 }
+            }
+            // Return ipairs-compatible iterator that yields only the matched string!
+            let state = vm.alloc_table_raw(0, 2, .YoungSuspect)
+            vm.table_raw_set_str(state, "m", .Table(matches))?
+            vm.table_raw_set_str(state, "i", .Int(0))?
+            [.NativeFn(NAT_STR_GMATCH_ITER), .Table(state), .Nil]
+        }
+        NAT_STR_GMATCH_ITER => {
+            let .Table(st) = args[0] else { return [.Nil] }
+            let idx = (vm.table_raw_get(st, .Str(vm.intern_str("i")))?.to_int() ?? 0) + 1
+            vm.table_raw_set_str(st, "i", .Int(idx))?
+            let m_v = vm.table_raw_get(st, .Str(vm.intern_str("m")))?
+            if m_v is .Table(mh) {
+                let v = vm.table_raw_get(mh, .Int(idx))?
+                if !(v is .Nil) { return [v] }
+            }
+            [.Nil]
+        }
+        NAT_TBL_SORT => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "table.sort expects table", 0, 0) }
+            let .Table(th) = args[0] else { fail vm_err(.TypeError, "table.sort expects table", 0, 0) }
+            let has_comp = args.len() >= 2 && !(args[1] is .Nil)
+            let n = vm.table_raw_len(th)?
+            // Insertion/shell sort using Lua comparator or `<`
+            let i: i64 = 2
+            while i <= n {
+                let key = vm.table_raw_get(th, .Int(i))?
+                let j = i - 1
+                while j >= 1 {
+                    let cur = vm.table_raw_get(th, .Int(j))?
+                    let less = if has_comp {
+                        let r = vm.call_value(args[1], [key, cur])?
+                        r.len() > 0 && !r[0].is_falsy()
+                    } else {
+                        vm.val_lt(key, cur)?
+                    }
+                    if less {
+                        vm.table_raw_set(th, .Int(j + 1), cur)?
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+                vm.table_raw_set(th, .Int(j + 1), key)?
+                i += 1
+            }
+            []
+        }
+        NAT_TBL_MOVE => {
+            if args.len() < 4 { fail vm_err(.ArityMismatch, "table.move expects (a1, f, e, t [, a2])", 0, 0) }
+            let .Table(a1) = args[0] else { fail vm_err(.TypeError, "table.move expects table", 0, 0) }
+            let f = args[1].to_int() ?? 1
+            let e = args[2].to_int() ?? 0
+            let t = args[3].to_int() ?? 1
+            let a2 = if args.len() >= 5 && args[4] is .Table(t2) { t2 } else { a1 }
+            if e >= f {
+                let count = e - f + 1
+                if t > f && a1 == a2 {
+                    let k = count - 1
+                    while k >= 0 {
+                        let v = vm.table_raw_get(a1, .Int(f + k))?
+                        vm.table_raw_set(a2, .Int(t + k), v)?
+                        k -= 1
+                    }
+                } else {
+                    let k: i64 = 0
+                    while k < count {
+                        let v = vm.table_raw_get(a1, .Int(f + k))?
+                        vm.table_raw_set(a2, .Int(t + k), v)?
+                        k += 1
+                    }
+                }
+            }
+            [.Table(a2)]
+        }
+        NAT_TBL_CREATE => {
+            // Lua 5.5 table.create(nseq [, nrec]): pre-allocates array/hash capacity
+            let nseq = if args.len() >= 1 { args[0].to_int() ?? 0 } else { 0 }
+            let nrec = if args.len() >= 2 { args[1].to_int() ?? 0 } else { 0 }
+            let arr_h: u64 = if nseq > 0 { nseq.to_u64() } else { 0 }
+            let hash_h: u64 = if nrec > 0 { nrec.to_u64() } else { 0 }
+            let th = vm.alloc_table_raw(arr_h, hash_h, .YoungSuspect)
+            [.Table(th)]
+        }
+        NAT_MATH_TAN => [.Float(std.f64.tan(args[0].to_float() ?? 0.0))]
+        NAT_MATH_ASIN => [.Float(std.f64.asin(args[0].to_float() ?? 0.0))]
+        NAT_MATH_ACOS => [.Float(std.f64.acos(args[0].to_float() ?? 0.0))]
+        NAT_MATH_ATAN => {
+            let y = args[0].to_float() ?? 0.0
+            if args.len() >= 2 && !(args[1] is .Nil) {
+                [.Float(std.f64.atan2(y, args[1].to_float() ?? 1.0))]
+            } else {
+                [.Float(std.f64.atan(y))]
+            }
+        }
+        NAT_MATH_EXP => [.Float(std.f64.exp(args[0].to_float() ?? 0.0))]
+        NAT_MATH_LOG => {
+            let x = args[0].to_float() ?? 1.0
+            if args.len() >= 2 && !(args[1] is .Nil) {
+                let b = args[1].to_float() ?? 10.0
+                [.Float(std.f64.ln(x) / std.f64.ln(b))]
+            } else {
+                [.Float(std.f64.ln(x))]
+            }
+        }
+        NAT_MATH_DEG => [.Float((args[0].to_float() ?? 0.0) * (180.0 / std.f64.PI))]
+        NAT_MATH_RAD => [.Float((args[0].to_float() ?? 0.0) * (std.f64.PI / 180.0))]
+        NAT_MATH_FMOD => {
+            let a = args[0].to_float() ?? 0.0
+            let b = args[1].to_float() ?? 1.0
+            let q = std.f64.trunc(a / b)
+            [.Float(a - q * b)]
+        }
+        NAT_MATH_MODF => {
+            let x = args[0].to_float() ?? 0.0
+            let ip = std.f64.trunc(x)
+            let fp = x - ip
+            if blood_moon.runtime.float_to_exact_int(ip) is .Some(ni) {
+                [.Int(ni), .Float(fp)]
+            } else {
+                [.Float(ip), .Float(fp)]
+            }
+        }
+        NAT_MATH_ULT => {
+            let a = (args[0].to_int() ?? 0).to_u64()
+            let b = (args[1].to_int() ?? 0).to_u64()
+            [.Bool(a < b)]
+        }
+        NAT_MATH_RANDOMSEED => {
+            let seed = if args.len() > 0 { (args[0].to_int() ?? 1).to_u64() } else { 0x9E37_79B9_7F4A_7C15 }
+            vm.rng_state = if seed == 0 { 1 } else { seed }
+            [.Int(vm.rng_state.to_i64())]
+        }
+        NAT_MATH_RANDOM => {
+            let r = next_rand_u64(mut vm)
+            if args.len() == 0 {
+                let f = (r >> 11).to_f64() / 9007199254740992.0
+                return [.Float(f)]
+            }
+            if args.len() == 1 {
+                let m = args[0].to_int() ?? 1
+                if m == 0 { return [.Int(r.to_i64())] }
+                return [.Int((r % m.to_u64()).to_i64() + 1)]
+            }
+            let lo = args[0].to_int() ?? 1
+            let hi = args[1].to_int() ?? 1
+            let span = (hi - lo + 1).to_u64()
+            [.Int(lo + (r % span).to_i64())]
+        }
+        NAT_UTF8_LEN => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "utf8.len expects string", 0, 0) }
+            let s = vm.value_to_str(args[0])?
+            let count: i64 = 0
+            for _ in s.chars() { count += 1 }
+            [.Int(count)]
+        }
+        NAT_UTF8_CODEPOINT => {
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "utf8.codepoint expects string", 0, 0) }
+            let s = vm.value_to_str(args[0])?
+            let i_1 = if args.len() >= 2 { args[1].to_int() ?? 1 } else { 1 }
+            let j_1 = if args.len() >= 3 { args[2].to_int() ?? i_1 } else { i_1 }
+            let out: Vec<blood_moon.runtime.Value> = []
+            let byte_pos: u64 = if i_1 <= 1 { 0 } else { (i_1 - 1).to_u64() }
+            let end_b: u64 = if j_1 < 1 { 0 } else { j_1.to_u64() }
+            while byte_pos < s.len() && byte_pos < end_b {
+                let dec = std.text.decode_char(s, byte_pos)
+                out.push(.Int(dec.c.to_i64()))
+                byte_pos += dec.len
+            }
+            out
+        }
+        NAT_UTF8_CHAR => {
+            let b = std.bytes.Bytes.new()
+            for a in args {
+                let .Some(cp) = a.to_int() else { fail vm_err(.TypeError, "utf8.char expects integer", 0, 0) }
+                push_utf8_cp(mut b, cp.to_u32())
+            }
+            [.Str(vm.intern_str(b.to_str() ?? ""))]
+        }
+        NAT_UTF8_OFFSET => {
+            if args.len() < 2 { fail vm_err(.ArityMismatch, "utf8.offset expects (s, n)", 0, 0) }
+            let s = vm.value_to_str(args[0])?
+            let n = args[1].to_int() ?? 1
+            let idx: i64 = 0
+            let byte_pos: u64 = 0
+            while byte_pos < s.len() {
+                idx += 1
+                if idx == n { return [.Int((byte_pos + 1).to_i64())] }
+                let dec = std.text.decode_char(s, byte_pos)
+                byte_pos += dec.len
+            }
+            if n == idx + 1 { return [.Int((s.len() + 1).to_i64())] }
+            [.Nil]
+        }
+        NAT_DBG_TRACEBACK => {
+            let msg = if args.len() > 0 && !(args[0] is .Nil) { "${vm.value_to_str(args[0])?}\n" } else { "" }
+            let out = "${msg}stack traceback:\n"
+            let i = vm.frames.len()
+            while i > 0 {
+                i -= 1
+                let pid = vm.frames[i].proto_id.to_u64()
+                let pname = vm.protos[pid].name.clone()
+                let pc = if vm.frames[i].pc > 0 { vm.frames[i].pc - 1 } else { 0 }
+                let line: u32 = if pc < vm.protos[pid].lines.len() { vm.protos[pid].lines[pc] } else { 0 }
+                out.push("\t$pname:$line\n")
+            }
+            [.Str(vm.intern_str(out))]
+        }
+        NAT_DBG_GETINFO => {
+            let tbl = vm.alloc_table_raw(0, 4, .YoungSuspect)
+            if vm.frames.len() > 0 {
+                let top_f = vm.frames[vm.frames.len() - 1]
+                let pid = top_f.proto_id.to_u64()
+                vm.table_raw_set_str(tbl, "source", .Str(vm.intern_str(vm.protos[pid].name.clone())))?
+                vm.table_raw_set_str(tbl, "nparams", .Int(vm.protos[pid].num_params.to_i64()))?
+                vm.table_raw_set_str(tbl, "isvararg", .Bool(vm.protos[pid].is_vararg))?
+            }
+            [.Table(tbl)]
+        }
+        _ => fail vm_err(.RuntimeError, "unknown extra stdlib id $id", 0, 0)
+    }
+}

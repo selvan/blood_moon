@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Blood Lua 5.5 VM (WebAssembly)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; background: #0f1117; color: #e6edf3; }
+    textarea { width: 100%; height: 240px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 14px; background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 8px; padding: 12px; box-sizing: border-box; }
+    .bar { display: flex; gap: 10px; align-items: center; margin: 12px 0; }
+    button { background: #238636; color: #fff; border: 0; padding: 8px 16px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    button.sec { background: #30363d; }
+    pre { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; min-height: 120px; overflow-x: auto; white-space: pre-wrap; }
+    .err { color: #f85149; }
+  </style>
+</head>
+<body>
+  <h1>Blood Lua 5.5 VM (WebAssembly)</h1>
+  <textarea id="code">-- Lua 5.5 + Two-Tier Zero-GC Arenas + Incremental Suspect Tracer
+global greeting = "Hello from Blood Lua 5.5 in Wasm!"
+print(greeting)
+
+mem.tracer(false)
+local before = mem.stats().tables
+local sum = 0
+for i = 1, 5000 do
+    local tmp = { x = i, y = i * 2 }
+    sum = sum + tmp.x + tmp.y
+end
+local after = mem.stats()
+print("5000-loop auto-<close> sum =", sum)
+print("tables delta =", after.tables - before, "minor_cycles =", after.minor_cycles)
+</textarea>
+  <div class="bar">
+    <button id="runBtn">Run Lua 5.5</button>
+    <button id="disasmBtn" class="sec">Disassemble</button>
+    <label><input type="checkbox" id="sandboxChk" /> Sandbox mode</label>
+    <span id="status" style="margin-left:auto;opacity:.75;">Loading blood_moon.wasm...</span>
+  </div>
+  <pre id="out"></pre>
+
+  <script type="module">
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const statusEl = document.getElementById("status");
+    const outEl = document.getElementById("out");
+
+    const { instance } = await WebAssembly.instantiateStreaming(fetch("../blood_moon.wasm"), {});
+    const e = instance.exports;
+    if (e.__wasm_call_ctors) e.__wasm_call_ctors();
+    statusEl.textContent = "Ready";
+
+    function callWasm(fn, codeStr, extraArg = null) {
+      const srcBytes = enc.encode(codeStr);
+      const outCap = 64 * 1024;
+      const inPtr = e.blood_alloc(Math.max(1, srcBytes.length), 16) >>> 0;
+      const outPtr = e.blood_alloc(outCap, 16) >>> 0;
+      new Uint8Array(e.memory.buffer, inPtr, srcBytes.length).set(srcBytes);
+
+      const n = extraArg === null
+        ? fn(inPtr, srcBytes.length, outPtr, outCap)
+        : fn(inPtr, srcBytes.length, outPtr, outCap, extraArg);
+
+      const ok = n >= 0;
+      const text = dec.decode(new Uint8Array(e.memory.buffer, outPtr, Math.abs(n)));
+      e.blood_free(inPtr, Math.max(1, srcBytes.length));
+      e.blood_free(outPtr, outCap);
+      outEl.className = ok ? "" : "err";
+      outEl.textContent = text || "(no output)";
+    }
+
+    document.getElementById("runBtn").onclick = () => {
+      const sb = document.getElementById("sandboxChk").checked ? 1 : 0;
+      callWasm(e.lua_eval, document.getElementById("code").value, sb);
+    };
+    document.getElementById("disasmBtn").onclick = () => {
+      callWasm(e.lua_disasm, document.getElementById("code").value);
+    };
+  </script>
+</body>
+</html>

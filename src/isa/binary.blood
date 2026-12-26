@@ -1,0 +1,374 @@
+namespace blood_moon.isa
+
+// Binary chunk format for Lua 5.5 (`\x1bLua` + version 0x55 + format 0)
+pub const LUA_SIGNATURE_0: u8 = 0x1B
+pub const LUA_SIGNATURE_1: u8 = 'L'
+pub const LUA_SIGNATURE_2: u8 = 'u'
+pub const LUA_SIGNATURE_3: u8 = 'a'
+pub const LUA_VERSION_55: u8 = 0x55
+
+priv fn write_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    for i in 0..s.len() { b.push_byte(s.byte(i)) }
+}
+
+priv fn dump_proto_into(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32) {
+    let p = protos[pid.to_u64()]
+    write_str(mut b, p.name)
+    b.push_byte(p.num_params)
+    b.push_byte(if p.is_vararg { 1 } else { 0 })
+    b.push_byte(p.max_stack)
+
+    // Code
+    b.push_u32_le(p.code.len().to_u32())
+    for inst in p.code { b.push_u32_le(inst) }
+
+    // Lines
+    b.push_u32_le(p.lines.len().to_u32())
+    for ln in p.lines { b.push_u32_le(ln) }
+
+    // Constants
+    b.push_u32_le(p.consts.len().to_u32())
+    for c in p.consts {
+        match c {
+            .Nil => b.push_byte(0)
+            .Bool(v) => {
+                b.push_byte(1)
+                b.push_byte(if v { 1 } else { 0 })
+            }
+            .Int(n) => {
+                b.push_byte(2)
+                b.push_u64_le(n.to_u64())
+            }
+            .Float(f) => {
+                b.push_byte(3)
+                b.push_u64_le(std.f64.to_bits(f))
+            }
+            .Str(s) => {
+                b.push_byte(4)
+                write_str(mut b, s)
+            }
+        }
+    }
+
+    // Upvalue descriptors
+    b.push_u32_le(p.upvals.len().to_u32())
+    for u in p.upvals {
+        b.push_byte(if u.in_stack { 1 } else { 0 })
+        b.push_byte(u.idx)
+        b.push_byte(u.kind)
+        write_str(mut b, u.name)
+    }
+
+    // Nested protos (recursive)
+    b.push_u32_le(p.protos.len().to_u32())
+    for child_pid in p.protos {
+        dump_proto_into(mut b, protos, child_pid)
+    }
+}
+
+/// Serializes `protos[root_pid]` (and all nested prototypes) into a Lua 5.5 binary chunk.
+pub fn dump_binary_chunk(protos: Vec<Proto>, root_pid: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(LUA_SIGNATURE_0)
+    b.push_byte(LUA_SIGNATURE_1)
+    b.push_byte(LUA_SIGNATURE_2)
+    b.push_byte(LUA_SIGNATURE_3)
+    b.push_byte(LUA_VERSION_55)
+    b.push_byte(0)
+    dump_proto_into(mut b, protos, root_pid)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn is_binary_chunk(data: [u8]) -> bool {
+    data.len() >= 6
+        && data[0] == LUA_SIGNATURE_0
+        && data[1] == LUA_SIGNATURE_1
+        && data[2] == LUA_SIGNATURE_2
+        && data[3] == LUA_SIGNATURE_3
+}
+
+struct BinReader {
+    data: Vec<u8>
+    pos: u64 = 0
+}
+
+priv fn BinReader.read_u8(mut r: BinReader) -> Option<u8> {
+    if r.pos >= r.data.len() { return .None }
+    let v = r.data[r.pos]
+    r.pos += 1
+    .Some(v)
+}
+
+priv fn BinReader.read_u32_le(mut r: BinReader) -> Option<u32> {
+    if r.pos + 4 > r.data.len() { return .None }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos += 4
+    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+priv fn BinReader.read_u64_le(mut r: BinReader) -> Option<u64> {
+    let .Some(lo) = r.read_u32_le() else { return .None }
+    let .Some(hi) = r.read_u32_le() else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32))
+}
+
+priv fn BinReader.read_str(mut r: BinReader) -> Option<str> {
+    let .Some(len) = r.read_u32_le() else { return .None }
+    let l = len.to_u64()
+    if r.pos + l > r.data.len() { return .None }
+    let b = std.bytes.Bytes.with_capacity(l)
+    for _ in 0..l {
+        b.push_byte(r.data[r.pos])
+        r.pos += 1
+    }
+    .Some(b.to_str() ?? "")
+}
+
+priv fn load_proto_from(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<u32> {
+    let .Some(name) = r.read_str() else { return .None }
+    let .Some(num_params) = r.read_u8() else { return .None }
+    let .Some(va_b) = r.read_u8() else { return .None }
+    let .Some(max_stack) = r.read_u8() else { return .None }
+
+    let p = Proto.new(name)
+    p.num_params = num_params
+    p.is_vararg = va_b != 0
+    p.max_stack = max_stack
+
+    let .Some(clen) = r.read_u32_le() else { return .None }
+    for _ in 0..clen.to_u64() {
+        let .Some(inst) = r.read_u32_le() else { return .None }
+        p.code.push(inst)
+    }
+
+    let .Some(llen) = r.read_u32_le() else { return .None }
+    for _ in 0..llen.to_u64() {
+        let .Some(ln) = r.read_u32_le() else { return .None }
+        p.lines.push(ln)
+    }
+
+    let .Some(klen) = r.read_u32_le() else { return .None }
+    for _ in 0..klen.to_u64() {
+        let .Some(tag) = r.read_u8() else { return .None }
+        match tag {
+            0 => p.consts.push(.Nil)
+            1 => {
+                let .Some(bv) = r.read_u8() else { return .None }
+                p.consts.push(.Bool(bv != 0))
+            }
+            2 => {
+                let .Some(nv) = r.read_u64_le() else { return .None }
+                p.consts.push(.Int(nv.to_i64()))
+            }
+            3 => {
+                let .Some(bits) = r.read_u64_le() else { return .None }
+                p.consts.push(.Float(std.f64.from_bits(bits)))
+            }
+            4 => {
+                let .Some(sv) = r.read_str() else { return .None }
+                p.consts.push(.Str(move sv))
+            }
+            _ => return .None
+        }
+    }
+
+    let .Some(ulen) = r.read_u32_le() else { return .None }
+    for _ in 0..ulen.to_u64() {
+        let .Some(ins) = r.read_u8() else { return .None }
+        let .Some(idx) = r.read_u8() else { return .None }
+        let .Some(kind) = r.read_u8() else { return .None }
+        let .Some(uname) = r.read_str() else { return .None }
+        p.upvals.push(UpvalDesc { in_stack: ins != 0, idx, kind, name: move uname })
+    }
+
+    let .Some(plen) = r.read_u32_le() else { return .None }
+    for _ in 0..plen.to_u64() {
+        let .Some(cpid) = load_proto_from(mut r, mut out_protos) else { return .None }
+        p.protos.push(cpid)
+    }
+
+    let pid = out_protos.len().to_u32()
+    out_protos.push(move p)
+    .Some(pid)
+}
+
+/// Deserializes a Lua 5.5 binary chunk into `out_protos`, returning the root proto ID.
+/// Reads an unsigned LEB128 varint (used by upstream C luac 5.5 chunks).
+pub fn read_leb128(data: [u8], mut pos: u64) -> Option<u64> {
+    let acc: u64 = 0
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1
+        acc = (acc << 7) | (b & 0x7F).to_u64()
+        if (b & 0x80) != 0 { return .Some(acc) }
+    }
+    .None
+}
+
+/// Checks if a binary chunk carries upstream C `luac 5.5` LUAC_DATA header (`\x19\x93\r\n\x1a\n`).
+pub fn is_upstream_luac55(data: [u8]) -> bool {
+    data.len() >= 12
+        && is_binary_chunk(data)
+        && data[4] == LUA_VERSION_55
+        && data[6] == 0x19
+        && data[7] == 0x93
+        && data[8] == 0x0D
+        && data[9] == 0x0A
+        && data[10] == 0x1A
+        && data[11] == 0x0A
+}
+
+priv fn luac_read_varint(mut r: BinReader) -> Option<u64> {
+    let acc: u64 = 0
+    while r.pos < r.data.len() {
+        let b = r.data[r.pos]
+        r.pos += 1
+        acc = (acc << 7) | (b & 0x7F).to_u64()
+        if (b & 0x80) != 0 { return .Some(acc) }
+    }
+    .None
+}
+
+priv fn luac_read_str(mut r: BinReader) -> Option<str> {
+    let .Some(sz) = luac_read_varint(mut r) else { return .None }
+    if sz == 0 { return .Some("") }
+    let len = sz - 1
+    if r.pos + len > r.data.len() { return .None }
+    let b = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        b.push_byte(r.data[r.pos])
+        r.pos += 1
+    }
+    .Some(b.to_str() ?? "")
+}
+
+priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<u32> {
+    let .Some(src_name) = luac_read_str(mut r) else { return .None }
+    let _ = luac_read_varint(mut r)?
+    let _ = luac_read_varint(mut r)?
+    let .Some(num_params) = r.read_u8() else { return .None }
+    let .Some(is_va) = r.read_u8() else { return .None }
+    let .Some(max_stk) = r.read_u8() else { return .None }
+
+    let p = Proto.new(if src_name.is_empty() { "<luac55>" } else { src_name })
+    p.num_params = num_params
+    p.is_vararg = is_va != 0
+    p.max_stack = max_stk
+
+    let .Some(ncode) = luac_read_varint(mut r) else { return .None }
+    for _ in 0..ncode {
+        let .Some(inst) = r.read_u32_le() else { return .None }
+        p.code.push(inst)
+        p.lines.push(0)
+    }
+
+    let .Some(nconsts) = luac_read_varint(mut r) else { return .None }
+    for _ in 0..nconsts {
+        let .Some(tag) = r.read_u8() else { return .None }
+        match tag {
+            0x00 => p.consts.push(.Nil)
+            0x01 => p.consts.push(.Bool(false))
+            0x11 => p.consts.push(.Bool(true))
+            0x03 => {
+                let .Some(nv) = r.read_u64_le() else { return .None }
+                p.consts.push(.Int(nv.to_i64()))
+            }
+            0x13 => {
+                let .Some(bits) = r.read_u64_le() else { return .None }
+                p.consts.push(.Float(std.f64.from_bits(bits)))
+            }
+            0x04 | 0x14 => {
+                let .Some(sv) = luac_read_str(mut r) else { return .None }
+                p.consts.push(.Str(move sv))
+            }
+            _ => return .None
+        }
+    }
+
+    let .Some(nuvs) = luac_read_varint(mut r) else { return .None }
+    for _ in 0..nuvs {
+        let .Some(ins) = r.read_u8() else { return .None }
+        let .Some(idx) = r.read_u8() else { return .None }
+        let .Some(kind) = r.read_u8() else { return .None }
+        p.upvals.push(UpvalDesc { in_stack: ins != 0, idx, kind, name: "" })
+    }
+
+    let .Some(nprotos) = luac_read_varint(mut r) else { return .None }
+    for _ in 0..nprotos {
+        let .Some(cpid) = load_luac55_proto(mut r, mut out_protos) else { return .None }
+        p.protos.push(cpid)
+    }
+
+    if r.pos < r.data.len() {
+        if luac_read_varint(mut r) is .Some(nli) { r.pos += nli }
+        if luac_read_varint(mut r) is .Some(nali) {
+            for _ in 0..nali {
+                let _ = luac_read_varint(mut r)
+                let _ = luac_read_varint(mut r)
+            }
+        }
+        if luac_read_varint(mut r) is .Some(nloc) {
+            for _ in 0..nloc {
+                let _ = luac_read_str(mut r)
+                let _ = luac_read_varint(mut r)
+                let _ = luac_read_varint(mut r)
+            }
+        }
+        if luac_read_varint(mut r) is .Some(nun) {
+            for ui in 0..nun {
+                if luac_read_str(mut r) is .Some(unm) && ui < p.upvals.len() {
+                    p.upvals[ui].name = move unm
+                }
+            }
+        }
+    }
+
+    let pid = out_protos.len().to_u32()
+    out_protos.push(move p)
+    .Some(pid)
+}
+
+pub fn load_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Result<u32, str> {
+    if data.len() < 6 { return .Err("truncated binary chunk") }
+    if data[0] != LUA_SIGNATURE_0 || data[1] != LUA_SIGNATURE_1 || data[2] != LUA_SIGNATURE_2 || data[3] != LUA_SIGNATURE_3 {
+        return .Err("invalid Lua binary signature")
+    }
+    if data[4] != LUA_VERSION_55 {
+        return .Err("version mismatch: expected Lua 5.5 (0x55)")
+    }
+    if is_upstream_luac55(data.view_of()) {
+        if data.len() < 32 { return .Err("truncated upstream luac 5.5 header") }
+        let r = BinReader { data: move data, pos: 32 }
+        return match load_luac55_proto(mut r, mut out_protos) {
+            .Some(pid) => .Ok(pid)
+            .None => .Err("corrupt upstream luac 5.5 chunk")
+        }
+    }
+    let r = BinReader { data: move data, pos: 6 }
+    match load_proto_from(mut r, mut out_protos) {
+        .Some(pid) => .Ok(pid)
+        .None => .Err("corrupt Lua 5.5 binary chunk")
+    }
+}
+
+test "Lua 5.5 binary chunk dump and load round-trip" {
+    let p = Proto.new("bin_test")
+    let k0 = p.add_const(.Str("hello"))
+    let _ = p.emit(encode_abx(.LoadK, 0, k0), 1)
+    let _ = p.emit(encode_abc(.Return1, 0, 0, 0, false), 2)
+    let orig: Vec<Proto> = [move p]
+    let bytes = dump_binary_chunk(orig, 0)
+    assert is_binary_chunk(bytes.view_of())
+
+    let loaded: Vec<Proto> = []
+    let root_pid = match load_binary_chunk(move bytes, mut loaded) {
+        .Ok(id) => id
+        .Err(_) => { assert false; return }
+    }
+    assert loaded[root_pid.to_u64()].name == "bin_test"
+    assert loaded[root_pid.to_u64()].code.len() == 2
+}

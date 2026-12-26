@@ -1,0 +1,61 @@
+namespace blood_moon.isa
+
+pub enum ConstVal {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+}
+
+pub struct UpvalDesc {
+    pub in_stack: bool
+    pub idx: u8
+    pub kind: u8
+    pub name: str = ""
+}
+
+pub struct LocalVar {
+    pub name: str
+    pub reg: u8
+    pub start_pc: u64
+    pub end_pc: u64
+    pub is_const: bool = false
+    pub is_close: bool = false
+    pub auto_close: bool = false
+}
+
+pub struct Proto {
+    pub name: str = "<chunk>"
+    pub code: Vec<u32> = []
+    pub lines: Vec<u32> = []
+    pub consts: Vec<ConstVal> = []
+    pub protos: Vec<u32> = []
+    pub upvals: Vec<UpvalDesc> = []
+    pub locals: Vec<LocalVar> = []
+    pub num_params: u8 = 0
+    pub is_vararg: bool = false
+    pub max_stack: u8 = 2
+}
+
+pub fn Proto.new(name: str) -> Proto {
+    Proto { name: name.clone() }
+}
+
+pub fn Proto.emit(mut p: Proto, inst: u32, line: u32) -> u64 {
+    let pc = p.code.len()
+    p.code.push(inst)
+    p.lines.push(line)
+    pc
+}
+
+pub fn Proto.add_const(mut p: Proto, move c: ConstVal) -> u32 {
+    let idx = p.consts.len().to_u32()
+    p.consts.push(move c)
+    idx
+}
+
+pub fn Proto.patch_jmp(mut p: Proto, pc: u64, target: u64) {
+    let delta: i32 = target.to_i32() - (pc.to_i32() + 1)
+    p.code[pc] = encode_sj(.Jmp, delta)
+}

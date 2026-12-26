@@ -1,0 +1,417 @@
+namespace blood_moon.compiler
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    is_alpha(c) || is_digit(c)
+}
+
+priv fn keyword_or_ident(s: str) -> TokenKind {
+    match s {
+        "and" => .And
+        "break" => .Break
+        "do" => .Do
+        "else" => .Else
+        "elseif" => .ElseIf
+        "end" => .End
+        "false" => .False
+        "for" => .For
+        "function" => .Function
+        "global" => .Global
+        "goto" => .Goto
+        "if" => .If
+        "in" => .In
+        "local" => .Local
+        "nil" => .Nil
+        "not" => .Not
+        "or" => .Or
+        "repeat" => .Repeat
+        "return" => .Return
+        "then" => .Then
+        "true" => .True
+        "until" => .Until
+        "while" => .While
+        _ => .Ident(s.clone())
+    }
+}
+
+priv fn parse_hex_i64(s: str) -> i64 {
+    let acc: u64 = 0
+    for i in 2..s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10).to_u64()
+        } else {
+            (c - 'A' + 10).to_u64()
+        }
+        acc = (acc << 4) | d
+    }
+    acc.to_i64()
+}
+
+priv fn hex_val(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() }
+    else { (c - 'A' + 10).to_u32() }
+}
+
+priv fn push_utf8_byte_cp(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        buf.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        buf.push_byte((0xC0 | (cp >> 6)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        buf.push_byte((0xE0 | (cp >> 12)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        buf.push_byte((0xF0 | (cp >> 18)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Checks for `[===[` at `pos`, returning `.Some((eq_count, body_start))` if matched.
+priv fn match_open_long_bracket(src: str, pos: u64) -> Option<(u64, u64)> {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '[' { return .None }
+    let i = pos + 1
+    let eqs: u64 = 0
+    while i < n && src.byte(i) == '=' {
+        eqs += 1
+        i += 1
+    }
+    if i < n && src.byte(i) == '[' {
+        return .Some((eqs, i + 1))
+    }
+    .None
+}
+
+priv fn read_long_bracket(src: str, body_start: u64, eqs: u64, mut line: u32, start_line: u32) -> (str, u64) fails { CompileError } {
+    let n = src.len()
+    let i = body_start
+    if i < n && src.byte(i) == '\n' {
+        line += 1
+        i += 1
+    }
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        if src.byte(i) == ']' {
+            let j = i + 1
+            let matched: u64 = 0
+            while j < n && matched < eqs && src.byte(j) == '=' {
+                matched += 1
+                j += 1
+            }
+            if matched == eqs && j < n && src.byte(j) == ']' {
+                return (buf.to_str() ?? "", j + 1)
+            }
+        }
+        let ch = src.byte(i)
+        if ch == '\n' { line += 1 }
+        buf.push_byte(ch)
+        i += 1
+    }
+    fail compile_err("unterminated long string/comment", start_line)
+}
+
+pub fn tokenize(src: str) -> Vec<Token> fails { CompileError } {
+    let tokens: Vec<Token> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u32 = 1
+
+    while i < n {
+        let c = src.byte(i)
+        // Whitespace
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+
+        // Comments: -- or --[===[ ... ]===]
+        if c == '-' && i + 1 < n && src.byte(i + 1) == '-' {
+            let start_line = line
+            i += 2
+            if match_open_long_bracket(src, i) is .Some((eqs, body_start)) {
+                let (_, next_i) = read_long_bracket(src, body_start, eqs, mut line, start_line)?
+                i = next_i
+            } else {
+                while i < n && src.byte(i) != '\n' { i += 1 }
+            }
+            continue
+        }
+
+        // Long string [===[ ... ]===]
+        if c == '[' {
+            if match_open_long_bracket(src, i) is .Some((eqs, body_start)) {
+                let start_line = line
+                let (s, next_i) = read_long_bracket(src, body_start, eqs, mut line, start_line)?
+                tokens.push(Token { kind: .Str(move s), line: start_line })
+                i = next_i
+                continue
+            }
+        }
+
+        // Short strings "..." or '...'
+        if c == '"' || c == '\'' {
+            let quote = c
+            let start_line = line
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let ch = src.byte(i)
+                if ch == quote {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if ch == '\n' { fail compile_err("unfinished string", start_line) }
+                if ch == '\\' && i + 1 < n {
+                    i += 1
+                    let esc = src.byte(i)
+                    match esc {
+                        'n' => { buf.push_byte('\n'); i += 1 }
+                        't' => { buf.push_byte('\t'); i += 1 }
+                        'r' => { buf.push_byte('\r'); i += 1 }
+                        '\\' => { buf.push_byte('\\'); i += 1 }
+                        '"' => { buf.push_byte('"'); i += 1 }
+                        '\'' => { buf.push_byte('\''); i += 1 }
+                        'x' => {
+                            if i + 2 < n && is_hex(src.byte(i + 1)) && is_hex(src.byte(i + 2)) {
+                                let b = (hex_val(src.byte(i + 1)) << 4) | hex_val(src.byte(i + 2))
+                                buf.push_byte(b.to_u8())
+                                i += 3
+                            } else {
+                                fail compile_err("invalid \\x escape", start_line)
+                            }
+                        }
+                        'u' => {
+                            if i + 2 < n && src.byte(i + 1) == '{' {
+                                i += 2
+                                let cp: u32 = 0
+                                while i < n && src.byte(i) != '}' {
+                                    if !is_hex(src.byte(i)) { fail compile_err("invalid \\u{...} escape", start_line) }
+                                    cp = (cp << 4) | hex_val(src.byte(i))
+                                    i += 1
+                                }
+                                if i < n && src.byte(i) == '}' { i += 1 }
+                                push_utf8_byte_cp(mut buf, cp)
+                            } else {
+                                fail compile_err("expected '{' in \\u escape", start_line)
+                            }
+                        }
+                        'z' => {
+                            i += 1
+                            while i < n && (src.byte(i) == ' ' || src.byte(i) == '\t' || src.byte(i) == '\r' || src.byte(i) == '\n') {
+                                if src.byte(i) == '\n' { line += 1 }
+                                i += 1
+                            }
+                        }
+                        _ => {
+                            if is_digit(esc) {
+                                // Lua decimal escape \d, \dd, \ddd
+                                let dval: u32 = (esc - '0').to_u32()
+                                i += 1
+                                if i < n && is_digit(src.byte(i)) {
+                                    dval = dval * 10 + (src.byte(i) - '0').to_u32()
+                                    i += 1
+                                    if i < n && is_digit(src.byte(i)) {
+                                        dval = dval * 10 + (src.byte(i) - '0').to_u32()
+                                        i += 1
+                                    }
+                                }
+                                if dval > 255 { fail compile_err("decimal escape too large", start_line) }
+                                buf.push_byte(dval.to_u8())
+                            } else {
+                                buf.push_byte(esc)
+                                i += 1
+                            }
+                        }
+                    }
+                } else {
+                    buf.push_byte(ch)
+                    i += 1
+                }
+            }
+            if !closed { fail compile_err("unterminated string", start_line) }
+            let s = buf.to_str() ?? ""
+            tokens.push(Token { kind: .Str(s), line: start_line })
+            continue
+        }
+
+        // Numbers (decimal, hex, float)
+        if is_digit(c) || (c == '.' && i + 1 < n && is_digit(src.byte(i + 1))) {
+            let start = i
+            if c == '0' && i + 1 < n && (src.byte(i + 1) == 'x' || src.byte(i + 1) == 'X') {
+                i += 2
+                let is_hex_float = false
+                let int_part: f64 = 0.0
+                while i < n && is_hex(src.byte(i)) {
+                    int_part = int_part * 16.0 + hex_val(src.byte(i)).to_f64()
+                    i += 1
+                }
+                let frac_part: f64 = 0.0
+                if i < n && src.byte(i) == '.' && (i + 1 >= n || src.byte(i + 1) != '.') {
+                    is_hex_float = true
+                    i += 1
+                    let scale: f64 = 16.0
+                    while i < n && is_hex(src.byte(i)) {
+                        frac_part += hex_val(src.byte(i)).to_f64() / scale
+                        scale *= 16.0
+                        i += 1
+                    }
+                }
+                let exp_val: i64 = 0
+                if i < n && (src.byte(i) == 'p' || src.byte(i) == 'P') {
+                    is_hex_float = true
+                    i += 1
+                    let neg_exp = false
+                    if i < n && (src.byte(i) == '+' || src.byte(i) == '-') {
+                        neg_exp = src.byte(i) == '-'
+                        i += 1
+                    }
+                    while i < n && is_digit(src.byte(i)) {
+                        exp_val = exp_val * 10 + (src.byte(i) - '0').to_i64()
+                        i += 1
+                    }
+                    if neg_exp { exp_val = -exp_val }
+                }
+                if is_hex_float {
+                    let val = (int_part + frac_part) * std.f64.pow(2.0, exp_val.to_f64())
+                    tokens.push(Token { kind: .Float(val), line })
+                } else {
+                    let raw = src[start..i]
+                    tokens.push(Token { kind: .Int(parse_hex_i64(raw)), line })
+                }
+                continue
+            }
+            let is_float = false
+            while i < n && is_digit(src.byte(i)) { i += 1 }
+            if i < n && src.byte(i) == '.' && (i + 1 >= n || src.byte(i + 1) != '.') {
+                is_float = true
+                i += 1
+                while i < n && is_digit(src.byte(i)) { i += 1 }
+            }
+            if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+                is_float = true
+                i += 1
+                if i < n && (src.byte(i) == '+' || src.byte(i) == '-') { i += 1 }
+                while i < n && is_digit(src.byte(i)) { i += 1 }
+            }
+            let raw = src[start..i]
+            if is_float {
+                let f = std.num.parse_f64(raw) catch { _ => fail compile_err("malformed float '$raw'", line) }
+                tokens.push(Token { kind: .Float(f), line })
+            } else {
+                if (try std.num.parse_i64(raw)).ok() is .Some(nval) {
+                    tokens.push(Token { kind: .Int(nval), line })
+                } else {
+                    let f = std.num.parse_f64(raw) catch { _ => fail compile_err("malformed number '$raw'", line) }
+                    tokens.push(Token { kind: .Float(f), line })
+                }
+            }
+            continue
+        }
+
+        // Identifiers & Keywords
+        if is_alpha(c) {
+            let start = i
+            while i < n && is_alnum(src.byte(i)) { i += 1 }
+            let word = src[start..i].clone()
+            tokens.push(Token { kind: keyword_or_ident(word), line })
+            continue
+        }
+
+        // Multi-char & single-char operators
+        let next_c: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        match c {
+            '+' => { tokens.push(Token { kind: .Plus, line }); i += 1 }
+            '-' => { tokens.push(Token { kind: .Minus, line }); i += 1 }
+            '*' => { tokens.push(Token { kind: .Star, line }); i += 1 }
+            '%' => { tokens.push(Token { kind: .Percent, line }); i += 1 }
+            '^' => { tokens.push(Token { kind: .Caret, line }); i += 1 }
+            '#' => { tokens.push(Token { kind: .Hash, line }); i += 1 }
+            '&' => { tokens.push(Token { kind: .Amp, line }); i += 1 }
+            '|' => { tokens.push(Token { kind: .Pipe, line }); i += 1 }
+            '(' => { tokens.push(Token { kind: .LParen, line }); i += 1 }
+            ')' => { tokens.push(Token { kind: .RParen, line }); i += 1 }
+            '{' => { tokens.push(Token { kind: .LBrace, line }); i += 1 }
+            '}' => { tokens.push(Token { kind: .RBrace, line }); i += 1 }
+            '[' => { tokens.push(Token { kind: .LBracket, line }); i += 1 }
+            ']' => { tokens.push(Token { kind: .RBracket, line }); i += 1 }
+            ',' => { tokens.push(Token { kind: .Comma, line }); i += 1 }
+            ';' => { tokens.push(Token { kind: .Semi, line }); i += 1 }
+            ':' => {
+                if next_c == ':' { tokens.push(Token { kind: .DoubleColon, line }); i += 2 }
+                else { tokens.push(Token { kind: .Colon, line }); i += 1 }
+            }
+            '/' => {
+                if next_c == '/' { tokens.push(Token { kind: .IDiv, line }); i += 2 }
+                else { tokens.push(Token { kind: .Slash, line }); i += 1 }
+            }
+            '~' => {
+                if next_c == '=' { tokens.push(Token { kind: .NotEq, line }); i += 2 }
+                else { tokens.push(Token { kind: .Tilde, line }); i += 1 }
+            }
+            '=' => {
+                if next_c == '=' { tokens.push(Token { kind: .EqEq, line }); i += 2 }
+                else { tokens.push(Token { kind: .Assign, line }); i += 1 }
+            }
+            '<' => {
+                if next_c == '=' { tokens.push(Token { kind: .Le, line }); i += 2 }
+                else if next_c == '<' { tokens.push(Token { kind: .Shl, line }); i += 2 }
+                else { tokens.push(Token { kind: .Lt, line }); i += 1 }
+            }
+            '>' => {
+                if next_c == '=' { tokens.push(Token { kind: .Ge, line }); i += 2 }
+                else if next_c == '>' { tokens.push(Token { kind: .Shr, line }); i += 2 }
+                else { tokens.push(Token { kind: .Gt, line }); i += 1 }
+            }
+            '.' => {
+                if next_c == '.' {
+                    if i + 2 < n && src.byte(i + 2) == '.' {
+                        tokens.push(Token { kind: .Dots, line })
+                        i += 3
+                    } else {
+                        tokens.push(Token { kind: .Concat, line })
+                        i += 2
+                    }
+                } else {
+                    tokens.push(Token { kind: .Dot, line })
+                    i += 1
+                }
+            }
+            _ => fail compile_err("unexpected character byte $c", line)
+        }
+    }
+
+    tokens.push(Token { kind: .Eof, line })
+    tokens
+}
+
+test "lexer tokenizes Lua 5.5 syntax" {
+    let toks = tokenize("global x = 10 // 3\nlocal t <close> = { 1, 2 }\n-- comment\nreturn x .. 'a'")?
+    assert toks.len() > 10
+    assert toks[0].kind is .Global
+}
