@@ -25,6 +25,7 @@
 - **Two-Tier Zero-GC Memory Model (`mem.*`)**: deterministic O(1) scoped arenas + compiler loop-local auto-`<close>`, backed by an incremental generational suspect tracer only for escaping cyclic graphs.
 - **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:io_spawn` (cooperative coroutines) and `s:compute_spawn` (isolated sandboxed worker VMs).
 - **Pre-Execution Static Auditing (`caps`)**: statically inspect every reachable prototype and nested closure in compiled bytecode to see which globals, libraries, and methods a script touches *before* running a single instruction.
+- **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
 - **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~571 KB, zero JS host imports).
 
 ---
@@ -45,6 +46,16 @@ blood build --opt 3 -o blood_moon
 ./blood_moon run examples/showcase.lua
 ./blood_moon -e 'print("hello from Blood Moon", _VERSION)'
 ./blood_moon repl
+```
+
+### Embedded in Blood
+
+```blood
+pub fn main() fails { blood_moon.vm.VmError, blood_moon.compiler.CompileError } {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.embedded())?
+    let pid = blood_moon.compiler.compile_chunk(mut vm, "print('Hello, World!')", "hello")?
+    let _ = vm.run_proto(pid)?
+}
 ```
 
 ### Build Browser WebAssembly (Zero JS Imports)
@@ -124,6 +135,52 @@ end)
 | `s:compute_spawn(fn, ...)` | Fresh sandboxed worker `Vm` (`StdlibConfig.sandbox()`) | Complete memory isolation; worker heap is dropped wholesale on completion (zero cross-thread GC coordination) |
 | `h:await()` / `h:cancel()` | Await result or cancel a spawned task | Guaranteed cleanup when `task.scope` exits (LIFO cancellation on error or early return) |
 | `task.race(h1, h2, ...)` | Returns first completed handle | Remaining tasks can be cancelled deterministically |
+
+---
+
+## Exposing Blood Functions & Modules to Lua
+
+Blood Moon provides direct, type-safe host bindings via `vm.register_fn`, `vm.register_module_fn`, and the `ToLua` / `FromLua` traits (`src/vm/convert.blood`) — no C-style manual stack push/pop boilerplate required:
+
+### 1. Register Global Functions & Modules from Blood
+
+```blood
+priv fn lua_greet(mut vm: blood_moon.vm.Vm, args: Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, blood_moon.vm.VmError> {
+    let who: str = try vm.arg<str>(args, 0) catch { e => return .Err(e) }
+    vm.ret("hello, $who!")
+}
+
+priv fn lua_add_vec(mut vm: blood_moon.vm.Vm, args: Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, blood_moon.vm.VmError> {
+    let x: f64 = try vm.arg<f64>(args, 0) catch { e => return .Err(e) }
+    let y: f64 = try vm.arg<f64>(args, 1) catch { e => return .Err(e) }
+    vm.ret(x + y)
+}
+
+pub fn run_embedded() fails { blood_moon.vm.VmError, blood_moon.compiler.CompileError } {
+    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.embedded())?
+
+    // Expose as a global Lua function: `greet("world")`
+    vm.register_fn("greet", lua_greet)?
+
+    // Expose inside a Lua module table: `engine.add(1.5, 2.5)`
+    // (automatically creates the pinned `engine` table in `_ENV` on first registration)
+    vm.register_module_fn("engine", "add", lua_add_vec)?
+
+    // Optionally expose pure-Lua modules for `require("utils")`
+    vm.add_module_source("utils.lua", "return { double = function(n) return n * 2 end }")
+
+    let pid = blood_moon.compiler.compile_chunk(mut vm, """
+        local utils = require("utils")
+        print(greet("Blood Moon"))
+        return utils.double(engine.add(10, 11))
+    """, "host_demo")?
+    let res = vm.run_proto(pid)?
+}
+```
+
+### 2. Supported Conversions (`ToLua` / `FromLua`)
+
+Built-in trait implementations cover `i64`, `f64`, `bool`, `str`, `Option<T>` (`None` ↔ `nil`), and raw `Value` (`vm.to_lua(x)?`, `vm.from_lua<T>(v)?`, `vm.arg<T>(args, idx)?`, `vm.ret(x)`). You can implement `ToLua` / `FromLua` for your own Blood structs to marshal custom host types directly across the Lua boundary.
 
 ---
 
