@@ -7,6 +7,7 @@ pub struct StdlibConfig {
     pub math: bool = true
     pub string: bool = true
     pub table: bool = true
+    pub utf8: bool = true
     pub coroutine: bool = true
     pub task: bool = true
     pub task_compute: bool = true
@@ -15,12 +16,41 @@ pub struct StdlibConfig {
     pub loadlib: bool = false
     pub io: bool = true
     pub os: bool = true
+    pub debug_lib: bool = true
     pub mem: bool = true
     pub console: bool = true
+    /// Maximum number of `s:compute_spawn` worker VMs allowed per `task.scope` (0 disables compute_spawn).
+    pub max_workers: u32 = 4
+    /// Library preset given to spawned compute workers: 0 = sandbox, 1 = embedded, 2 = inherit parent.
+    pub worker_preset: u8 = 0
 }
 
 pub fn StdlibConfig.full() -> StdlibConfig {
     StdlibConfig {}
+}
+
+pub fn StdlibConfig.none() -> StdlibConfig {
+    StdlibConfig {
+        base: false
+        meta: false
+        math: false
+        string: false
+        table: false
+        utf8: false
+        coroutine: false
+        task: false
+        task_compute: false
+        package: false
+        load: false
+        loadlib: false
+        io: false
+        os: false
+        debug_lib: false
+        mem: false
+        console: false
+        max_workers: 0
+        worker_preset: 0
+    }
 }
 
 pub fn StdlibConfig.sandbox() -> StdlibConfig {
@@ -30,6 +60,7 @@ pub fn StdlibConfig.sandbox() -> StdlibConfig {
         math: true
         string: true
         table: true
+        utf8: true
         coroutine: true
         task: true
         task_compute: false
@@ -38,8 +69,11 @@ pub fn StdlibConfig.sandbox() -> StdlibConfig {
         loadlib: false
         io: false
         os: false
+        debug_lib: false
         mem: false
         console: false
+        max_workers: 0
+        worker_preset: 0
     }
 }
 
@@ -50,6 +84,7 @@ pub fn StdlibConfig.embedded() -> StdlibConfig {
         math: true
         string: true
         table: true
+        utf8: true
         coroutine: true
         task: true
         task_compute: true
@@ -58,9 +93,38 @@ pub fn StdlibConfig.embedded() -> StdlibConfig {
         loadlib: false
         io: false
         os: false
+        debug_lib: false
         mem: true
         console: true
+        max_workers: 2
+        worker_preset: 0
     }
+}
+
+pub fn StdlibConfig.set_lib(mut cfg: StdlibConfig, name: str, enabled: bool) -> bool {
+    if name == "base" { cfg.base = enabled; return true }
+    if name == "meta" { cfg.meta = enabled; return true }
+    if name == "math" { cfg.math = enabled; return true }
+    if name == "string" { cfg.string = enabled; return true }
+    if name == "table" { cfg.table = enabled; return true }
+    if name == "utf8" { cfg.utf8 = enabled; return true }
+    if name == "coroutine" { cfg.coroutine = enabled; return true }
+    if name == "task" { cfg.task = enabled; return true }
+    if name == "compute" || name == "task_compute" {
+        cfg.task_compute = enabled
+        if enabled && cfg.max_workers == 0 { cfg.max_workers = 4 }
+        if !enabled { cfg.max_workers = 0 }
+        return true
+    }
+    if name == "package" { cfg.package = enabled; return true }
+    if name == "load" { cfg.load = enabled; return true }
+    if name == "loadlib" { cfg.loadlib = enabled; return true }
+    if name == "io" { cfg.io = enabled; return true }
+    if name == "os" { cfg.os = enabled; return true }
+    if name == "debug" { cfg.debug_lib = enabled; return true }
+    if name == "mem" { cfg.mem = enabled; return true }
+    if name == "console" { cfg.console = enabled; return true }
+    false
 }
 
 // Native function IDs
@@ -205,7 +269,7 @@ pub fn register_stdlib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
         vm.set_global("coroutine", .Table(co))?
     }
     if cfg.task {
-        register_task_lib(mut vm, cfg.task_compute)?
+        register_task_lib(mut vm, cfg)?
     }
     if cfg.mem {
         let m_tbl = vm.alloc_table_raw(0, 6, .Pinned)

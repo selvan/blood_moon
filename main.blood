@@ -5,11 +5,90 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
         "blood_moon — Lua 5.5 85-opcode VM in Blood (Zero-GC Arenas + Incremental Suspect Tracer)\n"
     )?
     std.sys.Stdio.write_out("Usage:\n")?
-    std.sys.Stdio.write_out("  blood run -- run [--sandbox] <file.lua>   Compile and execute a Lua 5.5 script\n")?
-    std.sys.Stdio.write_out("  blood run -- disasm <file.lua>            Disassemble Lua 5.5 bytecode\n")?
-    std.sys.Stdio.write_out("  blood run -- caps <file.lua>              Inspect static capabilities before running\n")?
-    std.sys.Stdio.write_out("  blood run -- -e [--sandbox] <code>        Evaluate inline Lua 5.5 code\n")?
-    std.sys.Stdio.write_out("  blood run -- repl [--sandbox]             Start interactive REPL\n")?
+    std.sys.Stdio.write_out("  blood_moon run [options] <file.lua>       Compile and execute a Lua 5.5 script\n")?
+    std.sys.Stdio.write_out("  blood_moon disasm <file.lua>              Disassemble Lua 5.5 bytecode\n")?
+    std.sys.Stdio.write_out("  blood_moon caps <file.lua>                Inspect static capabilities before running\n")?
+    std.sys.Stdio.write_out("  blood_moon -e [options] <code>            Evaluate inline Lua 5.5 code\n")?
+    std.sys.Stdio.write_out("  blood_moon repl [options]                 Start interactive REPL\n")?
+    std.sys.Stdio.write_out("Options:\n")?
+    std.sys.Stdio.write_out("  --sandbox                                 Shorthand for --preset sandbox\n")?
+    std.sys.Stdio.write_out("  --preset <full|sandbox|embedded>          Base library & worker preset\n")?
+    std.sys.Stdio.write_out("  --libs <a,b,c>                            Enable ONLY the listed libraries\n")?
+    std.sys.Stdio.write_out("  --allow <a,b,c>                           Enable individual libraries on top of preset\n")?
+    std.sys.Stdio.write_out("  --deny <a,b,c>                            Disable individual libraries from preset\n")?
+    std.sys.Stdio.write_out("  --workers <N>                             Max compute_spawn workers per scope (0 disables)\n")?
+    std.sys.Stdio.write_out("  --worker-libs <sandbox|embedded|inherit>  Library preset for spawned compute workers\n")?
+}
+
+priv fn apply_lib_list(mut cfg: blood_moon.vm.StdlibConfig, csv: str, enabled: bool) -> Result<(), str> {
+    let parts = std.text.split(csv, ",")
+    for raw in parts {
+        let name = raw.trim()
+        if name.is_empty() { continue }
+        if !cfg.set_lib(name, enabled) {
+            return .Err("unknown library '$name'")
+        }
+    }
+    .Ok(())
+}
+
+priv fn parse_runtime_args(args: Vec<str>, start: u64) -> Result<(blood_moon.vm.StdlibConfig, Vec<str>), str> {
+    let cfg = blood_moon.vm.StdlibConfig.full()
+    let pos: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--sandbox" {
+            cfg = blood_moon.vm.StdlibConfig.sandbox()
+            i += 1
+        } else if a == "--preset" && i + 1 < args.len() {
+            let p = args[i + 1].clone()
+            if p == "full" {
+                cfg = blood_moon.vm.StdlibConfig.full()
+            } else if p == "sandbox" {
+                cfg = blood_moon.vm.StdlibConfig.sandbox()
+            } else if p == "embedded" {
+                cfg = blood_moon.vm.StdlibConfig.embedded()
+            } else {
+                return .Err("unknown preset '$p' (expected full, sandbox, or embedded)")
+            }
+            i += 2
+        } else if a == "--libs" && i + 1 < args.len() {
+            cfg = blood_moon.vm.StdlibConfig.none()
+            if apply_lib_list(mut cfg, args[i + 1].clone(), true) is .Err(e) { return .Err(e) }
+            i += 2
+        } else if a == "--allow" && i + 1 < args.len() {
+            if apply_lib_list(mut cfg, args[i + 1].clone(), true) is .Err(e) { return .Err(e) }
+            i += 2
+        } else if a == "--deny" && i + 1 < args.len() {
+            if apply_lib_list(mut cfg, args[i + 1].clone(), false) is .Err(e) { return .Err(e) }
+            i += 2
+        } else if a == "--workers" && i + 1 < args.len() {
+            let n = std.text.parse_i64(args[i + 1].clone()) catch {
+                _ => return .Err("invalid --workers value '${args[i + 1]}'")
+            }
+            if n < 0 { return .Err("--workers must be >= 0") }
+            cfg.max_workers = n.to_u32()
+            cfg.task_compute = n > 0
+            i += 2
+        } else if a == "--worker-libs" && i + 1 < args.len() {
+            let wp = args[i + 1].clone()
+            if wp == "sandbox" {
+                cfg.worker_preset = 0
+            } else if wp == "embedded" {
+                cfg.worker_preset = 1
+            } else if wp == "inherit" {
+                cfg.worker_preset = 2
+            } else {
+                return .Err("unknown --worker-libs '$wp' (expected sandbox, embedded, or inherit)")
+            }
+            i += 2
+        } else {
+            pos.push(a)
+            i += 1
+        }
+    }
+    .Ok((cfg, move pos))
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
@@ -21,14 +100,19 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         }
         let cmd = args[0].clone()
         if cmd == "run" {
-            if args.len() < 2 {
-                print_usage()?
-                return 1
+            match parse_runtime_args(args, 1) {
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Option error: $e")
+                    return 1
+                }
+                .Ok((cfg, pos)) => {
+                    if pos.len() < 1 {
+                        print_usage()?
+                        return 1
+                    }
+                    return blood_moon.cli.run_script_file_cfg(pos[0].clone(), cfg)?
+                }
             }
-            if args[1] == "--sandbox" && args.len() >= 3 {
-                return blood_moon.cli.run_script_file(args[2].clone(), true)?
-            }
-            return blood_moon.cli.run_script_file(args[1].clone(), false)?
         }
         if cmd == "disasm" {
             if args.len() < 2 {
@@ -45,18 +129,30 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return blood_moon.cli.caps_script_file(args[1].clone())?
         }
         if cmd == "-e" {
-            if args.len() < 2 {
-                print_usage()?
-                return 1
+            match parse_runtime_args(args, 1) {
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Option error: $e")
+                    return 1
+                }
+                .Ok((cfg, pos)) => {
+                    if pos.len() < 1 {
+                        print_usage()?
+                        return 1
+                    }
+                    return blood_moon.cli.eval_source_cfg(pos[0].clone(), "<eval>", cfg)?
+                }
             }
-            if args[1] == "--sandbox" && args.len() >= 3 {
-                return blood_moon.cli.eval_source(args[2].clone(), "<eval>", true)?
-            }
-            return blood_moon.cli.eval_source(args[1].clone(), "<eval>", false)?
         }
         if cmd == "repl" {
-            let sandbox = args.len() >= 2 && args[1] == "--sandbox"
-            return blood_moon.cli.run_repl(sandbox)?
+            match parse_runtime_args(args, 1) {
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Option error: $e")
+                    return 1
+                }
+                .Ok((cfg, _)) => {
+                    return blood_moon.cli.run_repl_cfg(cfg)?
+                }
+            }
         }
         print_usage()?
         0

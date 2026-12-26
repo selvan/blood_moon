@@ -18,13 +18,17 @@ priv fn seed_host_env(mut vm: blood_moon.vm.Vm) needs { std.sys.Env } {
 
 pub fn eval_source(src: str, name: str, sandbox: bool) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    eval_source_cfg(src, name, cfg)?
+}
+
+pub fn eval_source_cfg(src: str, name: str, cfg: blood_moon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let vm = blood_moon.vm.Vm.new(cfg) catch {
         blood_moon.vm.VmError { msg, .. } => {
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
     }
-    if !sandbox { seed_host_env(mut vm) }
+    if cfg.os { seed_host_env(mut vm) }
     let pid = blood_moon.compiler.compile_chunk(mut vm, src, name) catch {
         blood_moon.compiler.CompileError { msg, line } => {
             std.sys.Stdio.eprintln("Compile error ($name:$line): $msg")
@@ -52,6 +56,11 @@ pub fn eval_source(src: str, name: str, sandbox: bool) -> u8 needs { std.sys.Std
 }
 
 pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    run_script_file_cfg(path, cfg)?
+}
+
+pub fn run_script_file_cfg(path: str, cfg: blood_moon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let src = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Failed to read file: $path")
@@ -62,15 +71,16 @@ pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.s
             return 1
         }
     }
-    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
     let vm = blood_moon.vm.Vm.new(cfg) catch {
         blood_moon.vm.VmError { msg, .. } => {
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
     }
-    if !sandbox {
+    if cfg.os {
         seed_host_env(mut vm)
+    }
+    if cfg.io || cfg.package {
         // Load sibling `.lua` modules in script directory so `require` / `dofile` work on disk!
         let dir = std.path.parent(path) catch { _ => "." }
         let entries = std.sys.Fs.list(dir) catch { _ => [] }
@@ -163,13 +173,17 @@ pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
 
 pub fn run_repl(sandbox: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    run_repl_cfg(cfg)?
+}
+
+pub fn run_repl_cfg(cfg: blood_moon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let vm = blood_moon.vm.Vm.new(cfg) catch {
         blood_moon.vm.VmError { msg, .. } => {
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
     }
-    std.sys.Stdio.write_out("Blood Lua 5.5 VM (Two-Tier Zero-GC + Incremental Suspect Tracer)\n")?
+    std.sys.Stdio.write_out("Blood Moon — Lua 5.5 VM (Two-Tier Zero-GC + Incremental Suspect Tracer)\n")?
     std.sys.Stdio.write_out("Commands: :stats | :tracer on|off | :disasm <code> | :quit\n")?
 
     let buf = std.bytes.Bytes.new()

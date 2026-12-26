@@ -73,7 +73,7 @@ pub fn register_extra_libs(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
             vm.table_raw_set_str(mt, "randomseed", .NativeFn(NAT_MATH_RANDOMSEED))?
         }
     }
-    if cfg.string {
+    if cfg.utf8 {
         let u8t = vm.alloc_table_raw(0, 6, .Pinned)
         vm.table_raw_set_str(u8t, "len", .NativeFn(NAT_UTF8_LEN))?
         vm.table_raw_set_str(u8t, "codepoint", .NativeFn(NAT_UTF8_CODEPOINT))?
@@ -81,7 +81,7 @@ pub fn register_extra_libs(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
         vm.table_raw_set_str(u8t, "offset", .NativeFn(NAT_UTF8_OFFSET))?
         vm.set_global("utf8", .Table(u8t))?
     }
-    if cfg.base {
+    if cfg.debug_lib {
         let dt = vm.alloc_table_raw(0, 4, .Pinned)
         vm.table_raw_set_str(dt, "traceback", .NativeFn(NAT_DBG_TRACEBACK))?
         vm.table_raw_set_str(dt, "getinfo", .NativeFn(NAT_DBG_GETINFO))?

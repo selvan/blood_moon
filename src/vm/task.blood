@@ -13,10 +13,16 @@ pub struct TaskMetatables {
     pub scope_mt: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
     pub handle_mt: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
     pub compute_allowed: bool = true
+    pub max_workers: u32 = 4
+    pub worker_preset: u8 = 0
+    pub parent_cfg: StdlibConfig = StdlibConfig.sandbox()
 }
 
-pub fn register_task_lib(mut vm: Vm, allow_compute: bool) fails { VmError } {
-    vm.task_meta.compute_allowed = allow_compute
+pub fn register_task_lib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
+    vm.task_meta.compute_allowed = cfg.task_compute && cfg.max_workers > 0
+    vm.task_meta.max_workers = cfg.max_workers
+    vm.task_meta.worker_preset = cfg.worker_preset
+    vm.task_meta.parent_cfg = cfg
 
     // Scope metatable (`s:io_spawn`, `s:compute_spawn`, `s:cancel_all`)
     let smt = vm.alloc_table_raw(0, 4, .Pinned)
@@ -217,7 +223,7 @@ pub fn call_task_native(
             [.Table(h)]
         }
         NAT_TASK_COMPUTE_SPAWN => {
-            if !vm.task_meta.compute_allowed {
+            if !vm.task_meta.compute_allowed || vm.task_meta.max_workers == 0 {
                 fail vm_err(.RuntimeError, "compute_spawn is disabled in this VM configuration", 0, 0)
             }
             if args.len() < 2 {
@@ -226,13 +232,31 @@ pub fn call_task_native(
             let .Table(scope_h) = args[0] else { fail vm_err(.TypeError, "compute_spawn expects scope receiver", 0, 0) }
             let .Closure(cl_h) = args[1] else { fail vm_err(.TypeError, "compute_spawn expects a Lua function", 0, 0) }
 
+            // Enforce per-scope worker thread limit (`max_workers`)
+            let cur_w = vm.table_raw_get(scope_h, .Str(vm.intern_str("_worker_count")))?.to_int() ?? 0
+            if cur_w >= vm.task_meta.max_workers.to_i64() {
+                fail vm_err(.RuntimeError, "worker limit exceeded (max_workers=${vm.task_meta.max_workers})", 0, 0)
+            }
+            vm.table_raw_set_str(scope_h, "_worker_count", .Int(cur_w + 1))?
+
             let cl_view = vm.closures.get_view(cl_h) catch {
                 blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
             }
             let target_pid = cl_view.proto_id
 
-            // Run inside an isolated sandboxed worker VM (zero shared mutable state!)
-            let worker = Vm.new(StdlibConfig.sandbox())?
+            // Select worker VM stdlib policy (always disable nested compute_spawn to prevent fork bombs)
+            let w_cfg = if vm.task_meta.worker_preset == 1 {
+                StdlibConfig.embedded()
+            } else if vm.task_meta.worker_preset == 2 {
+                vm.task_meta.parent_cfg
+            } else {
+                StdlibConfig.sandbox()
+            }
+            w_cfg.task_compute = false
+            w_cfg.max_workers = 0
+
+            // Run inside an isolated worker VM (zero shared mutable state!)
+            let worker = Vm.new(w_cfg)?
             worker.protos = vm.protos.clone()
             worker.sync_proto_consts()
             let w_args: Vec<blood_moon.runtime.Value> = []
