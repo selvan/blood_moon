@@ -1,4 +1,4 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 @derive(Copy, Eq)
 pub struct StdlibConfig {
@@ -287,11 +287,11 @@ pub fn register_stdlib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
     register_os_io_and_extras(mut vm, cfg)?
 }
 
-priv fn arg_or_nil(args: Vec<blood_moon.runtime.Value>, idx: u64) -> blood_moon.runtime.Value {
+priv fn arg_or_nil(args: Vec<bloodmoon.runtime.Value>, idx: u64) -> bloodmoon.runtime.Value {
     if idx < args.len() { args[idx] } else { .Nil }
 }
 
-priv fn expect_num(args: Vec<blood_moon.runtime.Value>, idx: u64, fname: str) -> f64 fails { VmError } {
+priv fn expect_num(args: Vec<bloodmoon.runtime.Value>, idx: u64, fname: str) -> f64 fails { VmError } {
     let v = arg_or_nil(args, idx)
     let .Some(f) = v.to_float() else {
         fail vm_err(.TypeError, "bad argument #${idx + 1} to '$fname' (number expected, got ${v.type_name()})", 0, 0)
@@ -325,7 +325,7 @@ priv fn ascii_lower(s: str) -> str {
     b.to_str() ?? s.clone()
 }
 
-pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     if id >= WRAP_FN_BASE {
         let idx = (id - WRAP_FN_BASE).to_u64()
         if idx >= vm.wrapped_threads.len() {
@@ -405,13 +405,13 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
                 fail vm_err(.ArityMismatch, "bad argument #1 to 'pcall' (value expected)", 0, 0)
             }
             let callee = args[0]
-            let call_args: Vec<blood_moon.runtime.Value> = []
+            let call_args: Vec<bloodmoon.runtime.Value> = []
             for i in 1..args.len() { call_args.push(args[i]) }
             let saved_depth = vm.frames.len()
             let saved_top = vm.top
             try {
                 let res = vm.call_value(callee, call_args)?
-                let out: Vec<blood_moon.runtime.Value> = [.Bool(true)]
+                let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
                 for r in res { out.push(r) }
                 out
             } catch {
@@ -428,13 +428,13 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
             }
             let callee = args[0]
             let handler = args[1]
-            let call_args: Vec<blood_moon.runtime.Value> = []
+            let call_args: Vec<bloodmoon.runtime.Value> = []
             for i in 2..args.len() { call_args.push(args[i]) }
             let saved_depth = vm.frames.len()
             let saved_top = vm.top
             try {
                 let res = vm.call_value(callee, call_args)?
-                let out: Vec<blood_moon.runtime.Value> = [.Bool(true)]
+                let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
                 for r in res { out.push(r) }
                 out
             } catch {
@@ -442,7 +442,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
                     vm.unwind_to_depth(saved_depth, saved_top)
                     let eh = vm.intern_str(msg)
                     let hres = (try vm.call_value(handler, [.Str(eh)])).ok() ?? [.Str(eh)]
-                    let err_val: blood_moon.runtime.Value = if hres.len() > 0 { hres[0] } else { .Str(eh) }
+                    let err_val: bloodmoon.runtime.Value = if hres.len() > 0 { hres[0] } else { .Str(eh) }
                     [.Bool(false), err_val]
                 }
             }
@@ -460,7 +460,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
             }
             let n = (args.len() - 1).to_i64()
             let start = if idx_i < 0 { n + idx_i + 1 } else { idx_i }
-            let out: Vec<blood_moon.runtime.Value> = []
+            let out: Vec<bloodmoon.runtime.Value> = []
             if start >= 1 && start <= n {
                 for i in start.to_u64()..args.len() { out.push(args[i]) }
             }
@@ -505,7 +505,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
             [.Table(th)]
         }
         NAT_RAWEQUAL => {
-            [.Bool(blood_moon.runtime.value_raw_eq(arg_or_nil(args, 0), arg_or_nil(args, 1)))]
+            [.Bool(bloodmoon.runtime.value_raw_eq(arg_or_nil(args, 0), arg_or_nil(args, 1)))]
         }
         NAT_RAWLEN => {
             let v = arg_or_nil(args, 0)
@@ -558,7 +558,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
                 .Int(n) => [.Int(n)]
                 .Float(f) => {
                     let fl = std.f64.floor(f)
-                    if blood_moon.runtime.float_to_exact_int(fl) is .Some(ni) { [.Int(ni)] } else { [.Float(fl)] }
+                    if bloodmoon.runtime.float_to_exact_int(fl) is .Some(ni) { [.Int(ni)] } else { [.Float(fl)] }
                 }
                 _ => fail vm_err(.TypeError, "math.floor expects number", 0, 0)
             }
@@ -569,7 +569,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
                 .Int(n) => [.Int(n)]
                 .Float(f) => {
                     let cl = std.f64.ceil(f)
-                    if blood_moon.runtime.float_to_exact_int(cl) is .Some(ni) { [.Int(ni)] } else { [.Float(cl)] }
+                    if bloodmoon.runtime.float_to_exact_int(cl) is .Some(ni) { [.Int(ni)] } else { [.Float(cl)] }
                 }
                 _ => fail vm_err(.TypeError, "math.ceil expects number", 0, 0)
             }
@@ -739,7 +739,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
             let .Table(th) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "table.unpack expects table", 0, 0) }
             let i = if args.len() >= 2 { args[1].to_int() ?? 1 } else { 1 }
             let j = if args.len() >= 3 { args[2].to_int() ?? vm.table_raw_len(th)? } else { vm.table_raw_len(th)? }
-            let out: Vec<blood_moon.runtime.Value> = []
+            let out: Vec<bloodmoon.runtime.Value> = []
             let cur = i
             while cur <= j {
                 out.push(vm.table_raw_get(th, .Int(cur))?)
@@ -815,10 +815,10 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<blood_moon.runtime.Value>) -> 
             let .Thread(th_h) = arg_or_nil(args, 0) else {
                 fail vm_err(.TypeError, "bad argument #1 to 'coroutine.resume' (thread expected)", 0, 0)
             }
-            let rargs: Vec<blood_moon.runtime.Value> = []
+            let rargs: Vec<bloodmoon.runtime.Value> = []
             for i in 1..args.len() { rargs.push(args[i]) }
             let (ok, vals) = vm.coroutine_resume(th_h, rargs)?
-            let out: Vec<blood_moon.runtime.Value> = [.Bool(ok)]
+            let out: Vec<bloodmoon.runtime.Value> = [.Bool(ok)]
             for v in vals { out.push(v) }
             out
         }

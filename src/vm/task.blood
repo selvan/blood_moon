@@ -1,4 +1,4 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 // Native IDs for structured concurrency (`task.*`, Scope, TaskHandle)
 pub const NAT_TASK_SCOPE: u32 = 120
@@ -10,8 +10,8 @@ pub const NAT_TASK_CANCEL_ALL: u32 = 125
 pub const NAT_TASK_RACE: u32 = 126
 
 pub struct TaskMetatables {
-    pub scope_mt: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
-    pub handle_mt: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub scope_mt: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
+    pub handle_mt: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
     pub compute_allowed: bool = true
     pub max_workers: u32 = 4
     pub worker_preset: u8 = 0
@@ -49,7 +49,7 @@ pub fn register_task_lib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
     vm.set_global("task", .Table(tmod))?
 }
 
-priv fn make_scope_table(mut vm: Vm) -> blood_moon.mem.Handle fails { VmError } {
+priv fn make_scope_table(mut vm: Vm) -> bloodmoon.mem.Handle fails { VmError } {
     let s = vm.alloc_table_raw(0, 2, .YoungSuspect)
     let tasks = vm.alloc_table_raw(4, 0, .YoungSuspect)
     vm.table_raw_set_str(s, "_tasks", .Table(tasks))?
@@ -57,7 +57,7 @@ priv fn make_scope_table(mut vm: Vm) -> blood_moon.mem.Handle fails { VmError } 
     s
 }
 
-priv fn cancel_all_in_scope(mut vm: Vm, scope_h: blood_moon.mem.Handle) fails { VmError } {
+priv fn cancel_all_in_scope(mut vm: Vm, scope_h: bloodmoon.mem.Handle) fails { VmError } {
     let tasks_val = vm.table_raw_get(scope_h, .Str(vm.intern_str("_tasks")))?
     let .Table(tasks_h) = tasks_val else { return }
     let n = vm.table_raw_len(tasks_h)?
@@ -76,7 +76,7 @@ priv fn cancel_all_in_scope(mut vm: Vm, scope_h: blood_moon.mem.Handle) fails { 
 }
 
 /// Steps one cooperative round across all unfinished `io` tasks in `scope_h`.
-priv fn pump_io_round(mut vm: Vm, scope_h: blood_moon.mem.Handle) -> bool fails { VmError } {
+priv fn pump_io_round(mut vm: Vm, scope_h: bloodmoon.mem.Handle) -> bool fails { VmError } {
     let tasks_val = vm.table_raw_get(scope_h, .Str(vm.intern_str("_tasks")))?
     let .Table(tasks_h) = tasks_val else { return false }
     let n = vm.table_raw_len(tasks_h)?
@@ -91,7 +91,7 @@ priv fn pump_io_round(mut vm: Vm, scope_h: blood_moon.mem.Handle) -> bool fails 
                 if th_val is .Thread(th_h) {
                     if vm.coroutine_status(th_h)? == "suspended" {
                         any_ran = true
-                        let init_args: Vec<blood_moon.runtime.Value> = []
+                        let init_args: Vec<bloodmoon.runtime.Value> = []
                         let started_v = vm.table_raw_get(hh, .Str(vm.intern_str("_started")))?
                         if started_v.is_falsy() {
                             vm.table_raw_set_str(hh, "_started", .Bool(true))?
@@ -109,7 +109,7 @@ priv fn pump_io_round(mut vm: Vm, scope_h: blood_moon.mem.Handle) -> bool fails 
                         if !ok {
                             vm.table_raw_set_str(hh, "_done", .Bool(true))?
                             vm.table_raw_set_str(hh, "_ok", .Bool(false))?
-                            let err_v: blood_moon.runtime.Value = if vals.len() > 0 { vals[0] } else { .Str(vm.intern_str("task error")) }
+                            let err_v: bloodmoon.runtime.Value = if vals.len() > 0 { vals[0] } else { .Str(vm.intern_str("task error")) }
                             vm.table_raw_set_str(hh, "_err", err_v)?
                         } else if vm.coroutine_status(th_h)? == "dead" {
                             vm.table_raw_set_str(hh, "_done", .Bool(true))?
@@ -134,8 +134,8 @@ priv fn pump_io_round(mut vm: Vm, scope_h: blood_moon.mem.Handle) -> bool fails 
 priv fn marshal_to_worker(
     parent: Vm,
     mut worker: Vm,
-    v: blood_moon.runtime.Value
-) -> blood_moon.runtime.Value fails { VmError } {
+    v: bloodmoon.runtime.Value
+) -> bloodmoon.runtime.Value fails { VmError } {
     match v {
         .Nil => .Nil
         .Bool(b) => .Bool(b)
@@ -152,8 +152,8 @@ priv fn marshal_to_worker(
 priv fn marshal_from_worker(
     mut parent: Vm,
     worker: Vm,
-    v: blood_moon.runtime.Value
-) -> blood_moon.runtime.Value fails { VmError } {
+    v: bloodmoon.runtime.Value
+) -> bloodmoon.runtime.Value fails { VmError } {
     match v {
         .Nil => .Nil
         .Bool(b) => .Bool(b)
@@ -170,8 +170,8 @@ priv fn marshal_from_worker(
 pub fn call_task_native(
     mut vm: Vm,
     id: u32,
-    args: Vec<blood_moon.runtime.Value>
-) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    args: Vec<bloodmoon.runtime.Value>
+) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     match id {
         NAT_TASK_SCOPE => {
             if args.len() == 0 {
@@ -240,7 +240,7 @@ pub fn call_task_native(
             vm.table_raw_set_str(scope_h, "_worker_count", .Int(cur_w + 1))?
 
             let cl_view = vm.closures.get_view(cl_h) catch {
-                blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
+                bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
             }
             let target_pid = cl_view.proto_id
 
@@ -259,7 +259,7 @@ pub fn call_task_native(
             let worker = Vm.new(w_cfg)?
             worker.protos = vm.protos.clone()
             worker.sync_proto_consts()
-            let w_args: Vec<blood_moon.runtime.Value> = []
+            let w_args: Vec<bloodmoon.runtime.Value> = []
             for i in 2..args.len() {
                 w_args.push(marshal_to_worker(vm, mut worker, args[i])?)
             }
@@ -271,7 +271,7 @@ pub fn call_task_native(
             vm.table_raw_set_str(h, "_scope", .Table(scope_h))?
             vm.table_raw_set_str(h, "_done", .Bool(true))?
 
-            let w_res: Result<Vec<blood_moon.runtime.Value>, VmError> = try {
+            let w_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
                 worker.call_value(.Closure(w_cl), w_args)?
             }
             match w_res {
@@ -310,7 +310,7 @@ pub fn call_task_native(
             }
             let nres = vm.table_raw_get(hh, .Str(vm.intern_str("_nres")))?.to_int() ?? 0
             let res_v = vm.table_raw_get(hh, .Str(vm.intern_str("_res")))?
-            let out: Vec<blood_moon.runtime.Value> = []
+            let out: Vec<bloodmoon.runtime.Value> = []
             if res_v is .Table(rt) {
                 let i: i64 = 1
                 while i <= nres {
@@ -343,7 +343,7 @@ pub fn call_task_native(
             let n = vm.table_raw_len(fn_tbl)?
             if n == 0 { return [] }
 
-            let threads: Vec<blood_moon.mem.Handle> = []
+            let threads: Vec<bloodmoon.mem.Handle> = []
             let i: i64 = 1
             while i <= n {
                 let fv = vm.table_raw_get(fn_tbl, .Int(i))?
@@ -352,7 +352,7 @@ pub fn call_task_native(
                 i += 1
             }
 
-            let winner_vals: Option<Vec<blood_moon.runtime.Value>> = .None
+            let winner_vals: Option<Vec<bloodmoon.runtime.Value>> = .None
             let winner_err: Option<str> = .None
             while winner_vals is .None && winner_err is .None {
                 let progressed = false

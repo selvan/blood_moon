@@ -1,11 +1,11 @@
-namespace blood_moon.runtime
+namespace bloodmoon.runtime
 
 /// Lua 5.5 hybrid Table: dense 1-based array part + hash part + optional metatable.
 pub struct Table {
     pub array: Vec<Value> = []
     pub hash: Map<ValueKey, Value> = Map.new()
     pub hash_keys: Map<ValueKey, Value> = Map.new()
-    pub metatable: Option<blood_moon.mem.Handle> = .None
+    pub metatable: Option<bloodmoon.mem.Handle> = .None
 }
 
 pub fn Table.new(arr_hint: u64, _hash_hint: u64) -> Table {

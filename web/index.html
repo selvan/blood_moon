@@ -34,7 +34,7 @@ print("tables delta =", after.tables - before, "minor_cycles =", after.minor_cyc
     <button id="runBtn">Run Lua 5.5</button>
     <button id="disasmBtn" class="sec">Disassemble</button>
     <label><input type="checkbox" id="sandboxChk" /> Sandbox mode</label>
-    <span id="status" style="margin-left:auto;opacity:.75;">Loading blood_moon.wasm...</span>
+    <span id="status" style="margin-left:auto;opacity:.75;">Loading bloodmoon.wasm...</span>
   </div>
   <pre id="out"></pre>
 
@@ -44,7 +44,7 @@ print("tables delta =", after.tables - before, "minor_cycles =", after.minor_cyc
     const statusEl = document.getElementById("status");
     const outEl = document.getElementById("out");
 
-    const { instance } = await WebAssembly.instantiateStreaming(fetch("../blood_moon.wasm"), {});
+    const { instance } = await WebAssembly.instantiateStreaming(fetch("../bloodmoon.wasm"), {});
     const e = instance.exports;
     if (e.__wasm_call_ctors) e.__wasm_call_ctors();
     statusEl.textContent = "Ready";

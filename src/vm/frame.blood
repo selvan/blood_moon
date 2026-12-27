@@ -1,7 +1,7 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 pub struct CallFrame {
-    pub closure: blood_moon.mem.Handle
+    pub closure: bloodmoon.mem.Handle
     pub proto_id: u32
     pub base: u64
     pub pc: u64 = 0
@@ -15,7 +15,7 @@ pub struct CallFrame {
 }
 
 pub fn CallFrame.new(
-    closure: blood_moon.mem.Handle,
+    closure: bloodmoon.mem.Handle,
     proto_id: u32,
     base: u64,
     num_results: i32,

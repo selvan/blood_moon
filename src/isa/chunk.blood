@@ -1,4 +1,4 @@
-namespace blood_moon.isa
+namespace bloodmoon.isa
 
 pub enum ConstVal {
     Nil

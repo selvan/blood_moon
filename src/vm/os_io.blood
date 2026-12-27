@@ -1,4 +1,4 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 // Native IDs for io.*, os.*, loadfile/dofile, warn, string.dump/pack, utf8.codes, debug extras (200..249)
 pub const NAT_WARN: u32 = 200
@@ -56,7 +56,7 @@ pub struct OpenFile {
 
 pub struct OsIoState {
     pub files: Vec<OpenFile> = []
-    pub file_mt: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub file_mt: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
     pub env_vars: Map<str, str> = Map.new()
     pub warnings_on: bool = false
     pub warnings: Vec<str> = []
@@ -154,7 +154,7 @@ pub fn Vm.set_env_var(mut vm: Vm, key: str, val: str) {
     vm.os_io.env_vars.insert(key.clone(), val.clone())
 }
 
-pub fn Vm.intern_bytes(mut vm: Vm, move bytes: Vec<u8>) -> blood_moon.mem.Handle {
+pub fn Vm.intern_bytes(mut vm: Vm, move bytes: Vec<u8>) -> bloodmoon.mem.Handle {
     let tag_id = vm.bin_blobs.len()
     let placeholder = std.text.from_utf8(bytes.clone()) ?? "<bin#$tag_id:${bytes.len()}>"
     let h = vm.strings.arena.alloc_with_tier(move placeholder, .Pinned)
@@ -162,7 +162,7 @@ pub fn Vm.intern_bytes(mut vm: Vm, move bytes: Vec<u8>) -> blood_moon.mem.Handle
     h
 }
 
-pub fn Vm.get_raw_bytes(vm: Vm, h: blood_moon.mem.Handle) -> Vec<u8> fails { VmError } {
+pub fn Vm.get_raw_bytes(vm: Vm, h: bloodmoon.mem.Handle) -> Vec<u8> fails { VmError } {
     if vm.bin_blobs.lookup(h) is .Some(bv) {
         return bv
     }
@@ -185,8 +185,8 @@ priv fn file_close_by_id(mut vm: Vm, fid: u64) -> bool {
 pub fn call_os_io_native(
     mut vm: Vm,
     id: u32,
-    args: Vec<blood_moon.runtime.Value>
-) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    args: Vec<bloodmoon.runtime.Value>
+) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     match id {
         NAT_WARN => {
             if args.len() == 0 { return [] }
@@ -229,9 +229,9 @@ pub fn call_os_io_native(
                 fail vm_err(.TypeError, "bad argument #1 to 'string.dump' (Lua function expected)", 0, 0)
             }
             let cl = vm.closures.get_view(cl_h) catch {
-                blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
+                bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
             }
-            let bytes = blood_moon.isa.dump_binary_chunk(vm.protos.clone(), cl.proto_id)
+            let bytes = bloodmoon.isa.dump_binary_chunk(vm.protos.clone(), cl.proto_id)
             let h = vm.intern_bytes(move bytes)
             [.Str(h)]
         }
@@ -288,7 +288,7 @@ pub fn call_os_io_native(
             let pid = cl.proto_id.to_u64()
             let uname = if i0 < vm.protos[pid].upvals.len() { vm.protos[pid].upvals[i0].name.clone() } else { "" }
             let uv = vm.upvalues.get_view(uh) catch { _ => return [.Nil] }
-            let val: blood_moon.runtime.Value = match uv.state {
+            let val: bloodmoon.runtime.Value = match uv.state {
                 .Open { owner, pos } => {
                     if owner == vm.active_thread && pos < vm.stack.len() { vm.stack[pos] } else { .Nil }
                 }
@@ -308,7 +308,7 @@ pub fn call_os_io_native(
             let pid = cl.proto_id.to_u64()
             let uname = if i0 < vm.protos[pid].upvals.len() { vm.protos[pid].upvals[i0].name.clone() } else { "" }
             let new_val = args[2]
-            let _ = try vm.upvalues.replace(uh, blood_moon.runtime.Upvalue { state: .Closed(new_val) })
+            let _ = try vm.upvalues.replace(uh, bloodmoon.runtime.Upvalue { state: .Closed(new_val) })
             [.Str(vm.intern_str(uname))]
         }
         NAT_DBG_GETMETATABLE => {
@@ -324,7 +324,7 @@ pub fn call_os_io_native(
         }
         NAT_DBG_SETMETATABLE => {
             if args.len() < 2 { fail vm_err(.ArityMismatch, "debug.setmetatable expects (val, mt)", 0, 0) }
-            let mt_opt: Option<blood_moon.mem.Handle> = match args[1] {
+            let mt_opt: Option<bloodmoon.mem.Handle> = match args[1] {
                 .Table(mth) => .Some(mth)
                 _ => .None
             }
@@ -354,13 +354,13 @@ pub fn call_os_io_native(
                 vm.os_io.base_epoch
             }
             // Howard Hinnant civil-from-days algorithm (exact Gregorian UTC calendar)
-            let days = blood_moon.runtime.lua_idiv(epoch, 86400)
-            let rem = blood_moon.runtime.lua_imod(epoch, 86400)
+            let days = bloodmoon.runtime.lua_idiv(epoch, 86400)
+            let rem = bloodmoon.runtime.lua_imod(epoch, 86400)
             let hour = rem / 3600
             let min = (rem % 3600) / 60
             let sec = rem % 60
             let z = days + 719468
-            let era = blood_moon.runtime.lua_idiv(z, 146097)
+            let era = bloodmoon.runtime.lua_idiv(z, 146097)
             let doe = z - era * 146097
             let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
             let y0 = yoe + era * 400
@@ -602,7 +602,7 @@ pub fn call_os_io_native(
             []
         }
         NAT_DBG_GETHOOK => {
-            let fn_v: blood_moon.runtime.Value = vm.hook_fn ?? .Nil
+            let fn_v: bloodmoon.runtime.Value = vm.hook_fn ?? .Nil
             [fn_v, .Str(vm.intern_str(vm.hook_mask.clone())), .Int(vm.hook_count.to_i64())]
         }
         _ => fail vm_err(.RuntimeError, "unknown os/io native id $id", 0, 0)
@@ -639,8 +639,8 @@ priv fn lua_string_unpack_bytes(
     fmt: str,
     data: Vec<u8>,
     start_0: u64
-) -> Vec<blood_moon.runtime.Value> fails { VmError } {
-    let out: Vec<blood_moon.runtime.Value> = []
+) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let out: Vec<bloodmoon.runtime.Value> = []
     let le = true
     let i: u64 = 0
     let p = start_0

@@ -1,4 +1,4 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 @derive(Copy, Eq)
 pub enum ThreadStatus {
@@ -18,17 +18,17 @@ pub fn ThreadStatus.name(s: ThreadStatus) -> str {
 }
 
 pub struct Thread {
-    pub stack: Vec<blood_moon.runtime.Value> = []
+    pub stack: Vec<bloodmoon.runtime.Value> = []
     pub top: u64 = 0
     pub frames: Vec<CallFrame> = []
-    pub open_upvals: Vec<blood_moon.mem.Handle> = []
+    pub open_upvals: Vec<bloodmoon.mem.Handle> = []
     pub status: ThreadStatus = .Suspended
-    pub entry_closure: blood_moon.mem.Handle
+    pub entry_closure: bloodmoon.mem.Handle
     pub started: bool = false
     pub yield_a: u8 = 0
     pub yield_c: u8 = 0
 }
 
-pub fn Thread.new(entry_closure: blood_moon.mem.Handle) -> Thread {
+pub fn Thread.new(entry_closure: bloodmoon.mem.Handle) -> Thread {
     Thread { entry_closure }
 }

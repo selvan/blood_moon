@@ -1,4 +1,4 @@
-namespace blood_moon.compiler
+namespace bloodmoon.compiler
 
 struct Parser {
     tokens: Vec<Token>

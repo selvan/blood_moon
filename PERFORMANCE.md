@@ -64,12 +64,12 @@ PUC-Rio C Lua 5.5 (`lvm.c`, `lobject.h`, `ltable.c`) trades memory safety for ba
 
 ```bash
 # Build Blood Moon native binary
-blood build --opt 3 -o blood_moon
+blood build --opt 3 -o bloodmoon
 
 # Run the 77-check conformance suite
-./blood_moon run tests/lua55_conformance.lua
+./bloodmoon run tests/lua55_conformance.lua
 
 # Compare against C Lua 5.5.0 (after building lua-5.5.0 from lua.org/ftp)
-time ./blood_moon run /tmp/lua_bench_shared.lua
+time ./bloodmoon run /tmp/lua_bench_shared.lua
 time /tmp/lua-5.5.0/src/lua /tmp/lua_bench_shared.lua
 ```

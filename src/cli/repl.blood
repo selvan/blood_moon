@@ -1,13 +1,13 @@
-namespace blood_moon.cli
+namespace bloodmoon.cli
 
-priv fn flush_output(mut vm: blood_moon.vm.Vm) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn flush_output(mut vm: bloodmoon.vm.Vm) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for line in vm.output {
         std.sys.Stdio.write_out("$line\n")?
     }
     vm.output.clear()
 }
 
-priv fn seed_host_env(mut vm: blood_moon.vm.Vm) needs { std.sys.Env } {
+priv fn seed_host_env(mut vm: bloodmoon.vm.Vm) needs { std.sys.Env } {
     let keys: Vec<str> = ["HOME", "USER", "PATH", "PWD", "TERM", "LANG", "TMPDIR"]
     for k in keys {
         if std.sys.Env.var(k) is .Some(v) {
@@ -17,20 +17,20 @@ priv fn seed_host_env(mut vm: blood_moon.vm.Vm) needs { std.sys.Env } {
 }
 
 pub fn eval_source(src: str, name: str, sandbox: bool) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
     eval_source_cfg(src, name, cfg)?
 }
 
-pub fn eval_source_cfg(src: str, name: str, cfg: blood_moon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    let vm = blood_moon.vm.Vm.new(cfg) catch {
-        blood_moon.vm.VmError { msg, .. } => {
+pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let vm = bloodmoon.vm.Vm.new(cfg) catch {
+        bloodmoon.vm.VmError { msg, .. } => {
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
     }
     if cfg.os { seed_host_env(mut vm) }
-    let pid = blood_moon.compiler.compile_chunk(mut vm, src, name) catch {
-        blood_moon.compiler.CompileError { msg, line } => {
+    let pid = bloodmoon.compiler.compile_chunk(mut vm, src, name) catch {
+        bloodmoon.compiler.CompileError { msg, line } => {
             std.sys.Stdio.eprintln("Compile error ($name:$line): $msg")
             return 1
         }
@@ -56,11 +56,11 @@ pub fn eval_source_cfg(src: str, name: str, cfg: blood_moon.vm.StdlibConfig) -> 
 }
 
 pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
     run_script_file_cfg(path, cfg)?
 }
 
-pub fn run_script_file_cfg(path: str, cfg: blood_moon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let src = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Failed to read file: $path")
@@ -71,8 +71,8 @@ pub fn run_script_file_cfg(path: str, cfg: blood_moon.vm.StdlibConfig) -> u8 nee
             return 1
         }
     }
-    let vm = blood_moon.vm.Vm.new(cfg) catch {
-        blood_moon.vm.VmError { msg, .. } => {
+    let vm = bloodmoon.vm.Vm.new(cfg) catch {
+        bloodmoon.vm.VmError { msg, .. } => {
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
@@ -93,8 +93,8 @@ pub fn run_script_file_cfg(path: str, cfg: blood_moon.vm.StdlibConfig) -> u8 nee
             }
         }
     }
-    let pid = blood_moon.compiler.compile_chunk(mut vm, src, path) catch {
-        blood_moon.compiler.CompileError { msg, line } => {
+    let pid = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
+        bloodmoon.compiler.CompileError { msg, line } => {
             std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
             return 1
         }
@@ -121,20 +121,20 @@ pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
             return 1
         }
     }
-    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full()) catch {
-        blood_moon.vm.VmError { msg, .. } => {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full()) catch {
+        bloodmoon.vm.VmError { msg, .. } => {
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
     }
-    let _ = blood_moon.compiler.compile_chunk(mut vm, src, path) catch {
-        blood_moon.compiler.CompileError { msg, line } => {
+    let _ = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
+        bloodmoon.compiler.CompileError { msg, line } => {
             std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
             return 1
         }
     }
     for i in 0..vm.protos.len() {
-        let listing = blood_moon.isa.disassemble_proto(vm.protos[i])
+        let listing = bloodmoon.isa.disassemble_proto(vm.protos[i])
         std.sys.Stdio.write_out("$listing\n")?
     }
     0
@@ -151,19 +151,19 @@ pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
             return 1
         }
     }
-    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.full()) catch {
-        blood_moon.vm.VmError { msg, .. } => {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full()) catch {
+        bloodmoon.vm.VmError { msg, .. } => {
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
     }
-    let _ = blood_moon.compiler.compile_chunk(mut vm, src, path) catch {
-        blood_moon.compiler.CompileError { msg, line } => {
+    let _ = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
+        bloodmoon.compiler.CompileError { msg, line } => {
             std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
             return 1
         }
     }
-    let rep = blood_moon.isa.inspect_capabilities(vm.protos.clone())
+    let rep = bloodmoon.isa.inspect_capabilities(vm.protos.clone())
     std.sys.Stdio.write_out("Capabilities for $path:\n")?
     std.sys.Stdio.write_out("  globals:     ${std.text.join(rep.globals, ", ")}\n")?
     std.sys.Stdio.write_out("  methods:     ${std.text.join(rep.methods, ", ")}\n")?
@@ -172,13 +172,13 @@ pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
 }
 
 pub fn run_repl(sandbox: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let cfg = if sandbox { blood_moon.vm.StdlibConfig.sandbox() } else { blood_moon.vm.StdlibConfig.full() }
+    let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
     run_repl_cfg(cfg)?
 }
 
-pub fn run_repl_cfg(cfg: blood_moon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let vm = blood_moon.vm.Vm.new(cfg) catch {
-        blood_moon.vm.VmError { msg, .. } => {
+pub fn run_repl_cfg(cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let vm = bloodmoon.vm.Vm.new(cfg) catch {
+        bloodmoon.vm.VmError { msg, .. } => {
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
@@ -214,9 +214,9 @@ pub fn run_repl_cfg(cfg: blood_moon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio
         }
         if line.starts_with(":disasm ") {
             let code = line[8..line.len()].clone()
-            let pid_opt = (try blood_moon.compiler.compile_chunk(mut vm, code, "<repl>")).ok()
+            let pid_opt = (try bloodmoon.compiler.compile_chunk(mut vm, code, "<repl>")).ok()
             if pid_opt is .Some(pid) {
-                std.sys.Stdio.write_out(blood_moon.isa.disassemble_proto(vm.protos[pid.to_u64()]))?
+                std.sys.Stdio.write_out(bloodmoon.isa.disassemble_proto(vm.protos[pid.to_u64()]))?
             } else {
                 std.sys.Stdio.eprintln("Compile error in :disasm")
             }
@@ -228,8 +228,8 @@ pub fn run_repl_cfg(cfg: blood_moon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio
         } else {
             line.clone()
         }
-        let pid = blood_moon.compiler.compile_chunk(mut vm, src, "<repl>") catch {
-            blood_moon.compiler.CompileError { msg, .. } => {
+        let pid = bloodmoon.compiler.compile_chunk(mut vm, src, "<repl>") catch {
+            bloodmoon.compiler.CompileError { msg, .. } => {
                 std.sys.Stdio.eprintln("Compile error: $msg")
                 continue
             }

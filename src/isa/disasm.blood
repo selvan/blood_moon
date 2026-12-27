@@ -1,4 +1,4 @@
-namespace blood_moon.isa
+namespace bloodmoon.isa
 
 priv fn format_const(c: ConstVal) -> str {
     match c {

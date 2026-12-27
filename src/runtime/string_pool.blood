@@ -1,16 +1,16 @@
-namespace blood_moon.runtime
+namespace bloodmoon.runtime
 
 /// Interned string arena (acyclic: strings never enter the Tier 1 suspect tracer).
 pub struct StringPool {
-    pub arena: blood_moon.mem.Arena<str> = blood_moon.mem.Arena.new<str>()
-    pub intern: Map<str, blood_moon.mem.Handle> = Map.new()
+    pub arena: bloodmoon.mem.Arena<str> = bloodmoon.mem.Arena.new<str>()
+    pub intern: Map<str, bloodmoon.mem.Handle> = Map.new()
 }
 
 pub fn StringPool.new() -> StringPool {
     StringPool {}
 }
 
-pub fn StringPool.intern_str(mut pool: StringPool, s: str) -> blood_moon.mem.Handle {
+pub fn StringPool.intern_str(mut pool: StringPool, s: str) -> bloodmoon.mem.Handle {
     if pool.intern.lookup(s) is .Some(h) {
         if pool.arena.is_alive(h) { return h }
     }
@@ -19,7 +19,7 @@ pub fn StringPool.intern_str(mut pool: StringPool, s: str) -> blood_moon.mem.Han
     h
 }
 
-pub fn StringPool.get_view(pool: StringPool, h: blood_moon.mem.Handle) -> view str fails { blood_moon.mem.StaleHandleError } {
+pub fn StringPool.get_view(pool: StringPool, h: bloodmoon.mem.Handle) -> view str fails { bloodmoon.mem.StaleHandleError } {
     pool.arena.get_view(h)?
 }
 

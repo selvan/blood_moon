@@ -1,4 +1,4 @@
-namespace blood_moon.mem
+namespace bloodmoon.mem
 
 @derive(Copy, Eq, Hash)
 pub struct Handle {

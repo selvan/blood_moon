@@ -1,4 +1,4 @@
-namespace blood_moon.isa
+namespace bloodmoon.isa
 
 // Lua 5.5 32-bit instruction field sizes & bit positions (exact match to lopcodes.h)
 pub const SIZE_OP: u32 = 7

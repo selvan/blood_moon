@@ -1,4 +1,4 @@
-namespace blood_moon.runtime
+namespace bloodmoon.runtime
 
 @derive(Copy)
 pub enum Value {
@@ -6,12 +6,12 @@ pub enum Value {
     Bool(bool)
     Int(i64)
     Float(f64)
-    Str(blood_moon.mem.Handle)
-    Table(blood_moon.mem.Handle)
-    Closure(blood_moon.mem.Handle)
+    Str(bloodmoon.mem.Handle)
+    Table(bloodmoon.mem.Handle)
+    Closure(bloodmoon.mem.Handle)
     NativeFn(u32)
-    Thread(blood_moon.mem.Handle)
-    UserData(blood_moon.mem.Handle)
+    Thread(bloodmoon.mem.Handle)
+    UserData(bloodmoon.mem.Handle)
 }
 
 @derive(Copy, Eq, Hash)
@@ -19,12 +19,12 @@ pub enum ValueKey {
     Bool(bool)
     Int(i64)
     FloatBits(u64)
-    Str(blood_moon.mem.Handle)
-    Table(blood_moon.mem.Handle)
-    Closure(blood_moon.mem.Handle)
+    Str(bloodmoon.mem.Handle)
+    Table(bloodmoon.mem.Handle)
+    Closure(bloodmoon.mem.Handle)
     NativeFn(u32)
-    Thread(blood_moon.mem.Handle)
-    UserData(blood_moon.mem.Handle)
+    Thread(bloodmoon.mem.Handle)
+    UserData(bloodmoon.mem.Handle)
 }
 
 pub fn Value.is_falsy(v: Value) -> bool {

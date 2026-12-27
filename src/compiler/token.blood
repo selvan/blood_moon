@@ -1,4 +1,4 @@
-namespace blood_moon.compiler
+namespace bloodmoon.compiler
 
 pub struct CompileError {
     pub msg: str

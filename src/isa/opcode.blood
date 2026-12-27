@@ -1,4 +1,4 @@
-namespace blood_moon.isa
+namespace bloodmoon.isa
 
 @derive(Copy, Eq)
 pub enum OpMode {

@@ -2,7 +2,7 @@
 .blood/
 
 # Compiled binaries & Wasm artifacts
-/blood_moon
+/bloodmoon
 *.wasm
 *.exe
 *.dll

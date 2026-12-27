@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/blood_moon.png" alt="Blood Moon — Lua 5.5 VM in Blood" width="180" />
+  <img src="assets/bloodmoon.png" alt="Blood Moon — Lua 5.5 VM in Blood" width="180" />
 </p>
 
 <h1 align="center">Blood Moon</h1>
@@ -12,7 +12,7 @@
 
 - **Game Engines & Real-Time Interactive Apps**: wrap per-frame updates in `mem.scope(...)` with `<close>` and compiler loop-local auto-`<close>` so per-tick temporary tables, sprite batches, draw descriptors, and transient texture/GPU handles are released deterministically in O(1) inside tight 60–120 FPS game loops—eliminating GC stutter and VRAM/handle lag.
 - **Safe Plugin & Extension Systems**: audit untrusted plugins before execution with `caps` / `verify_capabilities`, restrict APIs with `StdlibConfig.sandbox()` or `StdlibConfig.embedded()`, and expose typed host functions via `ToLua` / `FromLua`.
-- **Browser-Side Scripting & Edge Workers**: deploy `blood_moon.wasm` (~571 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
+- **Browser-Side Scripting & Edge Workers**: deploy `bloodmoon.wasm` (~571 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
 - **Multi-Tenant Rules, Webhooks & Automation**: run untrusted user compute inside isolated `s:compute_spawn` worker VMs (heap dropped wholesale on exit) and orchestrate cooperative I/O with `s:io_spawn` and `task.race`.
 - **Dynamic / REPL-Driven UI & Live Configuration**: iterate on UI layouts, shaders, or app configs at runtime using ~3 ms startup, interactive `repl`, and dynamic host bindings.
 - **Memory-Safe Scripting for Blood Applications**: native Blood-first Lua 5.5 scripting without C FFI impedance mismatch or raw-pointer UB.
@@ -40,20 +40,20 @@ blood check
 blood test
 
 # Build optimized native binary
-blood build --opt 3 -o blood_moon
+blood build --opt 3 -o bloodmoon
 
 # Run a script, inline code, or interactive REPL
-./blood_moon run examples/showcase.lua
-./blood_moon -e 'print("hello from Blood Moon", _VERSION)'
-./blood_moon repl
+./bloodmoon run examples/showcase.lua
+./bloodmoon -e 'print("hello from Blood Moon", _VERSION)'
+./bloodmoon repl
 ```
 
 ### Embedded in Blood
 
 ```blood
-pub fn main() fails { blood_moon.vm.VmError, blood_moon.compiler.CompileError } {
-    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.embedded())?
-    let pid = blood_moon.compiler.compile_chunk(mut vm, "print('Hello, World!')", "hello")?
+pub fn main() fails { bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())?
+    let pid = bloodmoon.compiler.compile_chunk(mut vm, "print('Hello, World!')", "hello")?
     let _ = vm.run_proto(pid)?
 }
 ```
@@ -61,7 +61,7 @@ pub fn main() fails { blood_moon.vm.VmError, blood_moon.compiler.CompileError } 
 ### Build Browser WebAssembly (Zero JS Imports)
 
 ```bash
-blood build blood_moon.wasm --target wasm32 --emit cdylib --opt z -o blood_moon.wasm
+blood build bloodmoon.wasm --target wasm32 --emit cdylib --opt z -o bloodmoon.wasm
 ```
 
 Open `web/index.html` via any static HTTP server to run and disassemble Lua 5.5 directly in the browser.
@@ -145,19 +145,19 @@ Blood Moon provides direct, type-safe host bindings via `vm.register_fn`, `vm.re
 ### 1. Register Global Functions & Modules from Blood
 
 ```blood
-priv fn lua_greet(mut vm: blood_moon.vm.Vm, args: Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, blood_moon.vm.VmError> {
+priv fn lua_greet(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
     let who: str = try vm.arg<str>(args, 0) catch { e => return .Err(e) }
     vm.ret("hello, $who!")
 }
 
-priv fn lua_add_vec(mut vm: blood_moon.vm.Vm, args: Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, blood_moon.vm.VmError> {
+priv fn lua_add_vec(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
     let x: f64 = try vm.arg<f64>(args, 0) catch { e => return .Err(e) }
     let y: f64 = try vm.arg<f64>(args, 1) catch { e => return .Err(e) }
     vm.ret(x + y)
 }
 
-pub fn run_embedded() fails { blood_moon.vm.VmError, blood_moon.compiler.CompileError } {
-    let vm = blood_moon.vm.Vm.new(blood_moon.vm.StdlibConfig.embedded())?
+pub fn run_embedded() fails { bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())?
 
     // Expose as a global Lua function: `greet("world")`
     vm.register_fn("greet", lua_greet)?
@@ -169,7 +169,7 @@ pub fn run_embedded() fails { blood_moon.vm.VmError, blood_moon.compiler.Compile
     // Optionally expose pure-Lua modules for `require("utils")`
     vm.add_module_source("utils.lua", "return { double = function(n) return n * 2 end }")
 
-    let pid = blood_moon.compiler.compile_chunk(mut vm, """
+    let pid = bloodmoon.compiler.compile_chunk(mut vm, """
         local utils = require("utils")
         print(greet("Blood Moon"))
         return utils.double(engine.add(10, 11))
@@ -202,7 +202,7 @@ Blood Moon ships with two layers of automated verification:
 Run the full conformance suite:
 
 ```bash
-./blood_moon run tests/lua55_conformance.lua
+./bloodmoon run tests/lua55_conformance.lua
 # ALL LUA 5.5 CONFORMANCE CHECKS PASSED: 77
 ```
 
@@ -215,7 +215,7 @@ Before executing untrusted or plugin Lua scripts, Blood Moon lets you **statical
 ### 1. CLI Capability Inspection (`caps`)
 
 ```bash
-./blood_moon caps untrusted_plugin.lua
+./bloodmoon caps untrusted_plugin.lua
 ```
 
 `caps` compiles the script into Lua 5.5 bytecode **without executing it**, then walks **every prototype** (top-level chunk + every nested closure and callback) via `inspect_capabilities` (`src/isa/verify.blood`):
@@ -227,7 +227,7 @@ Before executing untrusted or plugin Lua scripts, Blood Moon lets you **statical
 ### 2. Disassembly Inspection (`disasm`)
 
 ```bash
-./blood_moon disasm untrusted_plugin.lua
+./bloodmoon disasm untrusted_plugin.lua
 ```
 
 Prints the full Lua 5.5 instruction listing, constants, and upvalue table for every prototype.
@@ -240,31 +240,31 @@ You have fine-grained control over **which libraries**, **whether `compute_spawn
 
 ```bash
 # Preset-based sandboxing (no os, io, debug, load, mem, or compute_spawn workers)
-./blood_moon run --sandbox untrusted_plugin.lua
-./blood_moon repl --preset embedded --workers 2
+./bloodmoon run --sandbox untrusted_plugin.lua
+./bloodmoon repl --preset embedded --workers 2
 
 # Fine-grained library allow / deny on top of any preset
-./blood_moon run --deny os,io,debug --workers 2 script.lua
-./blood_moon run --sandbox --allow mem,console plugin.lua
+./bloodmoon run --deny os,io,debug --workers 2 script.lua
+./bloodmoon run --sandbox --allow mem,console plugin.lua
 
 # Strict whitelist: enable ONLY the listed libraries
-./blood_moon run --libs base,math,string,table,task --workers 1 rule.lua
+./bloodmoon run --libs base,math,string,table,task --workers 1 rule.lua
 
 # Control compute worker count and worker library policy (sandbox | embedded | inherit)
-./blood_moon run --workers 0 script.lua                      # disable compute_spawn
-./blood_moon run --workers 4 --worker-libs embedded job.lua  # allow up to 4 embedded workers
+./bloodmoon run --workers 0 script.lua                      # disable compute_spawn
+./bloodmoon run --workers 4 --worker-libs embedded job.lua  # allow up to 4 embedded workers
 ```
 
 #### Blood Host API (`StdlibConfig`)
 
 ```blood
-let cfg = blood_moon.vm.StdlibConfig.sandbox()
+let cfg = bloodmoon.vm.StdlibConfig.sandbox()
 cfg.set_lib("mem", true)        // selectively enable Zero-GC arenas
 cfg.set_lib("compute", true)    // allow s:compute_spawn
 cfg.max_workers = 2             // cap compute workers per task.scope (0 = disabled)
 cfg.worker_preset = 0           // 0 = sandbox, 1 = embedded, 2 = inherit parent
 
-let vm = blood_moon.vm.Vm.new(cfg)?
+let vm = bloodmoon.vm.Vm.new(cfg)?
 ```
 
 #### Preset Comparison (`full` vs. `embedded` vs. `sandbox`)
@@ -290,23 +290,23 @@ Every preset is just a starting point—you can start from `full`, `embedded`, `
 
 - **Game engine per-frame scripts** (Zero-GC arenas + metatables + `print`, no OS/IO, up to 2 compute workers):
   ```bash
-  ./blood_moon run --preset embedded --deny load --workers 2 game_loop.lua
+  ./bloodmoon run --preset embedded --deny load --workers 2 game_loop.lua
   ```
 - **Multi-tenant SaaS rules engine** (strict whitelist, 1 sandboxed worker, no dynamic `load` or `meta`):
   ```bash
-  ./blood_moon run --libs base,math,string,table,task --workers 1 --worker-libs sandbox rule.lua
+  ./bloodmoon run --libs base,math,string,table,task --workers 1 --worker-libs sandbox rule.lua
   ```
 - **Untrusted plugin with Zero-GC arenas & logging** (start from `sandbox`, opt in `mem` and `console`):
   ```blood
-  let cfg = blood_moon.vm.StdlibConfig.sandbox()
+  let cfg = bloodmoon.vm.StdlibConfig.sandbox()
   cfg.set_lib("mem", true)        // allow deterministic mem.scope(...)
   cfg.set_lib("console", true)    // capture print() into vm.output
   cfg.max_workers = 0             // keep compute_spawn disabled
-  let vm = blood_moon.vm.Vm.new(cfg)?
+  let vm = bloodmoon.vm.Vm.new(cfg)?
   ```
 - **Trusted internal ETL / batch jobs** (full stdlib, 8 workers that inherit parent libraries):
   ```bash
-  ./blood_moon run --preset full --workers 8 --worker-libs inherit pipeline.lua
+  ./bloodmoon run --preset full --workers 8 --worker-libs inherit pipeline.lua
   ```
 
 Disabled libraries are never registered into `_ENV` at all, so even dynamic `_G["os"]` lookups resolve to `nil`, and spawned compute workers always have nested `compute_spawn` disabled to prevent fork bombs.
@@ -316,11 +316,11 @@ Disabled libraries are never registered into `_ENV` at all, so even dynamic `_G[
 ## Project Layout
 
 ```text
-blood_moon/
+bloodmoon/
 ├── package.blood              # Package manifest & Wasm FFI exports
 ├── main.blood                 # CLI entry point (run, disasm, caps, -e, repl)
 ├── assets/
-│   └── blood_moon.png         # Project emblem
+│   └── bloodmoon.png         # Project emblem
 ├── src/
 │   ├── isa/                   # 85 opcodes, ivABC codec, disasm, binary chunks, verifier
 │   ├── mem/                   # Generational arena & Tier 1 suspect tracer

@@ -1,4 +1,4 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 // Extra Lua 5.5 stdlib IDs: string patterns, table.sort/move, math extras, utf8, debug, collectgarbage
 pub const NAT_STR_FIND: u32 = 140
@@ -159,8 +159,8 @@ priv fn expand_gsub_repl(repl: str, s: str, mr: MatchResult) -> str {
 pub fn call_extra_native(
     mut vm: Vm,
     id: u32,
-    args: Vec<blood_moon.runtime.Value>
-) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    args: Vec<bloodmoon.runtime.Value>
+) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     match id {
         NAT_COLLECTGARBAGE => {
             let opt = if args.len() > 0 && !(args[0] is .Nil) { vm.value_to_str(args[0])? } else { "collect" }
@@ -201,7 +201,7 @@ pub fn call_extra_native(
             let init_0: u64 = if adj <= 1 { 0 } else { (adj - 1).to_u64() }
             let plain = if args.len() >= 4 { !args[3].is_falsy() } else { false }
             let .Some(mr) = lua_pattern_find(s, pat, init_0, plain) else { return [.Nil] }
-            let out: Vec<blood_moon.runtime.Value> = [.Int((mr.start + 1).to_i64()), .Int(mr.end.to_i64())]
+            let out: Vec<bloodmoon.runtime.Value> = [.Int((mr.start + 1).to_i64()), .Int(mr.end.to_i64())]
             for cap in mr.caps {
                 if cap.is_pos {
                     out.push(.Int((cap.start + 1).to_i64()))
@@ -223,7 +223,7 @@ pub fn call_extra_native(
             if mr.caps.len() == 0 {
                 return [.Str(vm.intern_str(slice_str_bytes(s, mr.start, mr.end)))]
             }
-            let out: Vec<blood_moon.runtime.Value> = []
+            let out: Vec<bloodmoon.runtime.Value> = []
             for cap in mr.caps {
                 if cap.is_pos {
                     out.push(.Int((cap.start + 1).to_i64()))
@@ -252,7 +252,7 @@ pub fn call_extra_native(
                         expand_gsub_repl(rs, s, mr)
                     }
                     .Closure(_) | .NativeFn(_) => {
-                        let cargs: Vec<blood_moon.runtime.Value> = []
+                        let cargs: Vec<bloodmoon.runtime.Value> = []
                         if mr.caps.len() == 0 {
                             cargs.push(.Str(vm.intern_str(slice_str_bytes(s, mr.start, mr.end))))
                         } else {
@@ -427,7 +427,7 @@ pub fn call_extra_native(
             let x = args[0].to_float() ?? 0.0
             let ip = std.f64.trunc(x)
             let fp = x - ip
-            if blood_moon.runtime.float_to_exact_int(ip) is .Some(ni) {
+            if bloodmoon.runtime.float_to_exact_int(ip) is .Some(ni) {
                 [.Int(ni), .Float(fp)]
             } else {
                 [.Float(ip), .Float(fp)]
@@ -471,7 +471,7 @@ pub fn call_extra_native(
             let s = vm.value_to_str(args[0])?
             let i_1 = if args.len() >= 2 { args[1].to_int() ?? 1 } else { 1 }
             let j_1 = if args.len() >= 3 { args[2].to_int() ?? i_1 } else { i_1 }
-            let out: Vec<blood_moon.runtime.Value> = []
+            let out: Vec<bloodmoon.runtime.Value> = []
             let byte_pos: u64 = if i_1 <= 1 { 0 } else { (i_1 - 1).to_u64() }
             let end_b: u64 = if j_1 < 1 { 0 } else { j_1.to_u64() }
             while byte_pos < s.len() && byte_pos < end_b {

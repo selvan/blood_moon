@@ -1,4 +1,4 @@
-namespace blood_moon.isa
+namespace bloodmoon.isa
 
 // Binary chunk format for Lua 5.5 (`\x1bLua` + version 0x55 + format 0)
 pub const LUA_SIGNATURE_0: u8 = 0x1B

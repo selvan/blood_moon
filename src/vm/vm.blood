@@ -1,41 +1,41 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 pub const MAX_CALL_DEPTH: u64 = 256
 pub const HOST_FN_BASE: u32 = 10000
 pub const WRAP_FN_BASE: u32 = 20000
 
 pub struct Vm {
-    pub stack: Vec<blood_moon.runtime.Value> = []
+    pub stack: Vec<bloodmoon.runtime.Value> = []
     pub top: u64 = 0
     pub frames: Vec<CallFrame> = []
-    pub open_upvals: Vec<blood_moon.mem.Handle> = []
-    pub protos: Vec<blood_moon.isa.Proto> = []
-    pub proto_consts: Vec<Vec<blood_moon.runtime.Value>> = []
-    pub strings: blood_moon.runtime.StringPool = blood_moon.runtime.StringPool.new()
-    pub tables: blood_moon.mem.Arena<blood_moon.runtime.Table> = blood_moon.mem.Arena.new<blood_moon.runtime.Table>()
-    pub closures: blood_moon.mem.Arena<blood_moon.runtime.Closure> = blood_moon.mem.Arena.new<blood_moon.runtime.Closure>()
-    pub upvalues: blood_moon.mem.Arena<blood_moon.runtime.Upvalue> = blood_moon.mem.Arena.new<blood_moon.runtime.Upvalue>()
-    pub threads: blood_moon.mem.Arena<Thread> = blood_moon.mem.Arena.new<Thread>()
-    pub userdata: blood_moon.mem.Arena<blood_moon.runtime.UserData> = blood_moon.mem.Arena.new<blood_moon.runtime.UserData>()
-    pub tracer: blood_moon.mem.Tracer = blood_moon.mem.Tracer.new()
-    pub env: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub open_upvals: Vec<bloodmoon.mem.Handle> = []
+    pub protos: Vec<bloodmoon.isa.Proto> = []
+    pub proto_consts: Vec<Vec<bloodmoon.runtime.Value>> = []
+    pub strings: bloodmoon.runtime.StringPool = bloodmoon.runtime.StringPool.new()
+    pub tables: bloodmoon.mem.Arena<bloodmoon.runtime.Table> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Table>()
+    pub closures: bloodmoon.mem.Arena<bloodmoon.runtime.Closure> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Closure>()
+    pub upvalues: bloodmoon.mem.Arena<bloodmoon.runtime.Upvalue> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Upvalue>()
+    pub threads: bloodmoon.mem.Arena<Thread> = bloodmoon.mem.Arena.new<Thread>()
+    pub userdata: bloodmoon.mem.Arena<bloodmoon.runtime.UserData> = bloodmoon.mem.Arena.new<bloodmoon.runtime.UserData>()
+    pub tracer: bloodmoon.mem.Tracer = bloodmoon.mem.Tracer.new()
+    pub env: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
     pub output: Vec<str> = []
     pub in_arena_scope: bool = false
-    pub host_fns: Vec<fn(mut Vm, Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, VmError>> = []
-    pub active_thread: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
-    pub main_thread: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
-    pub yield_signal: Option<Vec<blood_moon.runtime.Value>> = .None
+    pub host_fns: Vec<fn(mut Vm, Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, VmError>> = []
+    pub active_thread: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
+    pub main_thread: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
+    pub yield_signal: Option<Vec<bloodmoon.runtime.Value>> = .None
     pub yield_a: u8 = 0
     pub yield_c: u8 = 0
-    pub wrapped_threads: Vec<blood_moon.mem.Handle> = []
+    pub wrapped_threads: Vec<bloodmoon.mem.Handle> = []
     pub task_meta: TaskMetatables = TaskMetatables {}
     pub pkg: PackageState = PackageState {}
     pub compile_hook: Option<fn(mut Vm, str, str) -> Result<u32, str>> = .None
     pub rng_state: u64 = 0x9E37_79B9_7F4A_7C15
     pub os_io: OsIoState = OsIoState {}
-    pub bin_blobs: Map<blood_moon.mem.Handle, Vec<u8>> = Map.new()
-    pub string_mt: Option<blood_moon.mem.Handle> = .None
-    pub hook_fn: Option<blood_moon.runtime.Value> = .None
+    pub bin_blobs: Map<bloodmoon.mem.Handle, Vec<u8>> = Map.new()
+    pub string_mt: Option<bloodmoon.mem.Handle> = .None
+    pub hook_fn: Option<bloodmoon.runtime.Value> = .None
     pub hook_mask: str = ""
     pub hook_count: u64 = 0
     pub hook_counter: u64 = 0
@@ -45,7 +45,7 @@ pub struct Vm {
 
 pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
     let vm = Vm {}
-    let dummy_cl = blood_moon.mem.Handle { index: 0, gen: 0 }
+    let dummy_cl = bloodmoon.mem.Handle { index: 0, gen: 0 }
     let main_th = Thread { entry_closure: dummy_cl, status: .Running, started: true }
     let mth = vm.threads.alloc_with_tier(move main_th, .Pinned)
     vm.main_thread = mth
@@ -57,21 +57,21 @@ pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
     vm
 }
 
-pub fn Vm.intern_str(mut vm: Vm, s: str) -> blood_moon.mem.Handle {
+pub fn Vm.intern_str(mut vm: Vm, s: str) -> bloodmoon.mem.Handle {
     vm.strings.intern_str(s)
 }
 
-pub fn Vm.get_str(vm: Vm, h: blood_moon.mem.Handle) -> view str fails { VmError } {
+pub fn Vm.get_str(vm: Vm, h: bloodmoon.mem.Handle) -> view str fails { VmError } {
     vm.strings.get_view(h) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale string handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale string handle #$index", 0, 0)
     }
 }
 
-pub fn Vm.add_proto(mut vm: Vm, move p: blood_moon.isa.Proto) -> u32 {
+pub fn Vm.add_proto(mut vm: Vm, move p: bloodmoon.isa.Proto) -> u32 {
     let id = vm.protos.len().to_u32()
-    let cvals: Vec<blood_moon.runtime.Value> = Vec.with_capacity<blood_moon.runtime.Value>(p.consts.len())
+    let cvals: Vec<bloodmoon.runtime.Value> = Vec.with_capacity<bloodmoon.runtime.Value>(p.consts.len())
     for i in 0..p.consts.len() {
-        let cv: blood_moon.runtime.Value = match p.consts[i] {
+        let cv: bloodmoon.runtime.Value = match p.consts[i] {
             .Nil => .Nil
             .Bool(b) => .Bool(b)
             .Int(n) => .Int(n)
@@ -89,10 +89,10 @@ pub fn Vm.sync_proto_consts(mut vm: Vm) {
     while vm.proto_consts.len() < vm.protos.len() {
         let pi = vm.proto_consts.len()
         let n = vm.protos[pi].consts.len()
-        let cvals: Vec<blood_moon.runtime.Value> = Vec.with_capacity<blood_moon.runtime.Value>(n)
+        let cvals: Vec<bloodmoon.runtime.Value> = Vec.with_capacity<bloodmoon.runtime.Value>(n)
         for i in 0..n {
             let c = vm.protos[pi].consts[i].clone()
-            let cv: blood_moon.runtime.Value = match c {
+            let cv: bloodmoon.runtime.Value = match c {
                 .Nil => .Nil
                 .Bool(b) => .Bool(b)
                 .Int(v) => .Int(v)
@@ -105,12 +105,12 @@ pub fn Vm.sync_proto_consts(mut vm: Vm) {
     }
 }
 
-pub fn Vm.alloc_table_raw(mut vm: Vm, arr_hint: u64, hash_hint: u64, tier: blood_moon.mem.SlotTier) -> blood_moon.mem.Handle {
-    let actual_tier: blood_moon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
+pub fn Vm.alloc_table_raw(mut vm: Vm, arr_hint: u64, hash_hint: u64, tier: bloodmoon.mem.SlotTier) -> bloodmoon.mem.Handle {
+    let actual_tier: bloodmoon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
     if actual_tier == .YoungSuspect && vm.tracer.should_step_minor() {
         let _ = vm.tracer_collect_minor()
     }
-    let t = blood_moon.runtime.Table.new(arr_hint, hash_hint)
+    let t = bloodmoon.runtime.Table.new(arr_hint, hash_hint)
     let h = vm.tables.alloc_with_tier(move t, actual_tier)
     if actual_tier == .YoungSuspect {
         vm.tracer.register_young(.Table, h)
@@ -118,9 +118,9 @@ pub fn Vm.alloc_table_raw(mut vm: Vm, arr_hint: u64, hash_hint: u64, tier: blood
     h
 }
 
-pub fn Vm.alloc_closure_raw(mut vm: Vm, proto_id: u32, move upvals: Vec<blood_moon.mem.Handle>, tier: blood_moon.mem.SlotTier) -> blood_moon.mem.Handle {
-    let actual_tier: blood_moon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
-    let c = blood_moon.runtime.Closure.new(proto_id, move upvals)
+pub fn Vm.alloc_closure_raw(mut vm: Vm, proto_id: u32, move upvals: Vec<bloodmoon.mem.Handle>, tier: bloodmoon.mem.SlotTier) -> bloodmoon.mem.Handle {
+    let actual_tier: bloodmoon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
+    let c = bloodmoon.runtime.Closure.new(proto_id, move upvals)
     let h = vm.closures.alloc_with_tier(move c, actual_tier)
     if actual_tier == .YoungSuspect {
         vm.tracer.register_young(.Closure, h)
@@ -128,9 +128,9 @@ pub fn Vm.alloc_closure_raw(mut vm: Vm, proto_id: u32, move upvals: Vec<blood_mo
     h
 }
 
-pub fn Vm.alloc_upvalue_raw(mut vm: Vm, state: blood_moon.runtime.UpvalueState, tier: blood_moon.mem.SlotTier) -> blood_moon.mem.Handle {
-    let actual_tier: blood_moon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
-    let u = blood_moon.runtime.Upvalue { state }
+pub fn Vm.alloc_upvalue_raw(mut vm: Vm, state: bloodmoon.runtime.UpvalueState, tier: bloodmoon.mem.SlotTier) -> bloodmoon.mem.Handle {
+    let actual_tier: bloodmoon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
+    let u = bloodmoon.runtime.Upvalue { state }
     let h = vm.upvalues.alloc_with_tier(move u, actual_tier)
     if actual_tier == .YoungSuspect {
         vm.tracer.register_young(.Upvalue, h)
@@ -138,7 +138,7 @@ pub fn Vm.alloc_upvalue_raw(mut vm: Vm, state: blood_moon.runtime.UpvalueState, 
     h
 }
 
-priv fn val_tier(vm: Vm, v: blood_moon.runtime.Value) -> Option<blood_moon.mem.SlotTier> {
+priv fn val_tier(vm: Vm, v: bloodmoon.runtime.Value) -> Option<bloodmoon.mem.SlotTier> {
     match v {
         .Table(h) => vm.tables.tier_of(h)
         .Closure(h) => vm.closures.tier_of(h)
@@ -146,7 +146,7 @@ priv fn val_tier(vm: Vm, v: blood_moon.runtime.Value) -> Option<blood_moon.mem.S
     }
 }
 
-priv fn vm_write_barrier(mut vm: Vm, parent_kind: blood_moon.mem.SuspectKind, parent_h: blood_moon.mem.Handle, child: blood_moon.runtime.Value) {
+priv fn vm_write_barrier(mut vm: Vm, parent_kind: bloodmoon.mem.SuspectKind, parent_h: bloodmoon.mem.Handle, child: bloodmoon.runtime.Value) {
     if !vm.tracer.enabled { return }
     let .Some(ct) = val_tier(vm, child) else { return }
     if ct != .YoungSuspect { return }
@@ -160,11 +160,11 @@ priv fn vm_write_barrier(mut vm: Vm, parent_kind: blood_moon.mem.SuspectKind, pa
     }
 }
 
-pub fn Vm.set_global(mut vm: Vm, name: str, val: blood_moon.runtime.Value) fails { VmError } {
+pub fn Vm.set_global(mut vm: Vm, name: str, val: bloodmoon.runtime.Value) fails { VmError } {
     vm.table_raw_set_str(vm.env, name, val)?
 }
 
-pub fn Vm.get_global(mut vm: Vm, name: str) -> blood_moon.runtime.Value fails { VmError } {
+pub fn Vm.get_global(mut vm: Vm, name: str) -> bloodmoon.runtime.Value fails { VmError } {
     let kh = vm.intern_str(name)
     vm.table_raw_get(vm.env, .Str(kh))?
 }
@@ -173,7 +173,7 @@ pub fn Vm.get_global(mut vm: Vm, name: str) -> blood_moon.runtime.Value fails { 
 pub fn Vm.register_fn(
     mut vm: Vm,
     name: str,
-    f: fn(mut Vm, Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, VmError>
+    f: fn(mut Vm, Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, VmError>
 ) fails { VmError } {
     let id = HOST_FN_BASE + vm.host_fns.len().to_u32()
     vm.host_fns.push(f)
@@ -186,7 +186,7 @@ pub fn Vm.register_module_fn(
     mut vm: Vm,
     mod_name: str,
     fn_name: str,
-    f: fn(mut Vm, Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, VmError>
+    f: fn(mut Vm, Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, VmError>
 ) fails { VmError } {
     let id = HOST_FN_BASE + vm.host_fns.len().to_u32()
     vm.host_fns.push(f)
@@ -202,14 +202,14 @@ pub fn Vm.register_module_fn(
     vm.table_raw_set_str(mod_tbl, fn_name, .NativeFn(id))?
 }
 
-pub fn Vm.table_raw_get(vm: Vm, th: blood_moon.mem.Handle, key: blood_moon.runtime.Value) -> blood_moon.runtime.Value fails { VmError } {
+pub fn Vm.table_raw_get(vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
     let t = vm.tables.get_view(th) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
     }
     t.get(key)
 }
 
-pub fn Vm.table_raw_set(mut vm: Vm, th: blood_moon.mem.Handle, key: blood_moon.runtime.Value, val: blood_moon.runtime.Value) fails { VmError } {
+pub fn Vm.table_raw_set(mut vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.runtime.Value, val: bloodmoon.runtime.Value) fails { VmError } {
     if !vm.tables.is_alive(th) {
         fail vm_err(.StaleHandle, "stale table handle #${th.index}", 0, 0)
     }
@@ -232,33 +232,33 @@ pub fn Vm.table_raw_set(mut vm: Vm, th: blood_moon.mem.Handle, key: blood_moon.r
     }
 }
 
-pub fn Vm.table_raw_set_str(mut vm: Vm, th: blood_moon.mem.Handle, key: str, val: blood_moon.runtime.Value) fails { VmError } {
+pub fn Vm.table_raw_set_str(mut vm: Vm, th: bloodmoon.mem.Handle, key: str, val: bloodmoon.runtime.Value) fails { VmError } {
     let kh = vm.intern_str(key)
     vm.table_raw_set(th, .Str(kh), val)?
 }
 
-pub fn Vm.table_raw_len(vm: Vm, th: blood_moon.mem.Handle) -> i64 fails { VmError } {
+pub fn Vm.table_raw_len(vm: Vm, th: bloodmoon.mem.Handle) -> i64 fails { VmError } {
     let t = vm.tables.get_view(th) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
     }
     t.raw_len()
 }
 
-pub fn Vm.table_next(vm: Vm, th: blood_moon.mem.Handle, key: blood_moon.runtime.Value) -> (blood_moon.runtime.Value, blood_moon.runtime.Value) fails { VmError } {
+pub fn Vm.table_next(vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.runtime.Value) -> (bloodmoon.runtime.Value, bloodmoon.runtime.Value) fails { VmError } {
     let t = vm.tables.get_view(th) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
     }
     t.next_entry(key)
 }
 
-pub fn Vm.table_get_metatable(vm: Vm, th: blood_moon.mem.Handle) -> Option<blood_moon.mem.Handle> fails { VmError } {
+pub fn Vm.table_get_metatable(vm: Vm, th: bloodmoon.mem.Handle) -> Option<bloodmoon.mem.Handle> fails { VmError } {
     let t = vm.tables.get_view(th) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
     }
     t.metatable
 }
 
-pub fn Vm.table_set_metatable(mut vm: Vm, th: blood_moon.mem.Handle, mt: Option<blood_moon.mem.Handle>) fails { VmError } {
+pub fn Vm.table_set_metatable(mut vm: Vm, th: bloodmoon.mem.Handle, mt: Option<bloodmoon.mem.Handle>) fails { VmError } {
     if !vm.tables.is_alive(th) {
         fail vm_err(.StaleHandle, "stale table handle #${th.index}", 0, 0)
     }
@@ -283,16 +283,16 @@ pub fn Vm.alloc_userdata(
     mut vm: Vm,
     type_tag: str,
     payload_id: u64,
-    metatable: Option<blood_moon.mem.Handle>,
-    tier: blood_moon.mem.SlotTier
-) -> blood_moon.mem.Handle {
-    let ud = blood_moon.runtime.UserData.new(type_tag, payload_id, metatable)
+    metatable: Option<bloodmoon.mem.Handle>,
+    tier: bloodmoon.mem.SlotTier
+) -> bloodmoon.mem.Handle {
+    let ud = bloodmoon.runtime.UserData.new(type_tag, payload_id, metatable)
     vm.userdata.alloc_with_tier(move ud, tier)
 }
 
-pub fn Vm.get_userdata_id(vm: Vm, h: blood_moon.mem.Handle, expected_tag: str) -> u64 fails { VmError } {
+pub fn Vm.get_userdata_id(vm: Vm, h: bloodmoon.mem.Handle, expected_tag: str) -> u64 fails { VmError } {
     let ud = vm.userdata.get_view(h) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale userdata handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale userdata handle #$index", 0, 0)
     }
     if ud.type_tag != expected_tag {
         fail vm_err(.TypeError, "expected userdata '$expected_tag', got '${ud.type_tag}'", 0, 0)
@@ -300,13 +300,13 @@ pub fn Vm.get_userdata_id(vm: Vm, h: blood_moon.mem.Handle, expected_tag: str) -
     ud.payload_id
 }
 
-pub fn Vm.get_metamethod(mut vm: Vm, v: blood_moon.runtime.Value, tag: u8) -> Option<blood_moon.runtime.Value> fails { VmError } {
-    let mt_opt: Option<blood_moon.mem.Handle> = match v {
+pub fn Vm.get_metamethod(mut vm: Vm, v: bloodmoon.runtime.Value, tag: u8) -> Option<bloodmoon.runtime.Value> fails { VmError } {
+    let mt_opt: Option<bloodmoon.mem.Handle> = match v {
         .Table(th) => vm.table_get_metatable(th)?
         .Str(_) => vm.string_mt
         .UserData(uh) => {
             let ud = vm.userdata.get_view(uh) catch {
-                blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale userdata handle #$index", 0, 0)
+                bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale userdata handle #$index", 0, 0)
             }
             ud.metatable
         }
@@ -318,7 +318,7 @@ pub fn Vm.get_metamethod(mut vm: Vm, v: blood_moon.runtime.Value, tag: u8) -> Op
     if mm is .Nil { .None } else { .Some(mm) }
 }
 
-pub fn Vm.table_get_val(mut vm: Vm, obj: blood_moon.runtime.Value, key: blood_moon.runtime.Value) -> blood_moon.runtime.Value fails { VmError } {
+pub fn Vm.table_get_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
     let cur = obj
     for _ in 0..64 {
         if cur is .Table(th) {
@@ -357,7 +357,7 @@ pub fn Vm.table_get_val(mut vm: Vm, obj: blood_moon.runtime.Value, key: blood_mo
     fail vm_err(.RuntimeError, "'__index' chain too long; possible loop", 0, 0)
 }
 
-pub fn Vm.table_set_val(mut vm: Vm, obj: blood_moon.runtime.Value, key: blood_moon.runtime.Value, val: blood_moon.runtime.Value) fails { VmError } {
+pub fn Vm.table_set_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.runtime.Value, val: bloodmoon.runtime.Value) fails { VmError } {
     let cur = obj
     for _ in 0..64 {
         if cur is .Table(th) {
@@ -391,7 +391,7 @@ pub fn Vm.table_set_val(mut vm: Vm, obj: blood_moon.runtime.Value, key: blood_mo
     fail vm_err(.RuntimeError, "'__newindex' chain too long; possible loop", 0, 0)
 }
 
-pub fn Vm.value_to_str(mut vm: Vm, v: blood_moon.runtime.Value) -> str fails { VmError } {
+pub fn Vm.value_to_str(mut vm: Vm, v: bloodmoon.runtime.Value) -> str fails { VmError } {
     if vm.get_metamethod(v, TM_TOSTRING)? is .Some(mm) {
         let res = vm.call_value(mm, [v])?
         if res.len() > 0 {
@@ -420,12 +420,12 @@ priv fn ensure_stack(mut vm: Vm, needed: u64) {
     }
 }
 
-priv fn get_reg(vm: Vm, base: u64, r: u8) -> blood_moon.runtime.Value {
+priv fn get_reg(vm: Vm, base: u64, r: u8) -> bloodmoon.runtime.Value {
     let idx = base + r.to_u64()
     if idx < vm.stack.len() { vm.stack[idx] } else { .Nil }
 }
 
-priv fn set_reg(mut vm: Vm, base: u64, r: u8, v: blood_moon.runtime.Value) {
+priv fn set_reg(mut vm: Vm, base: u64, r: u8, v: bloodmoon.runtime.Value) {
     let idx = base + r.to_u64()
     if idx >= vm.stack.len() {
         ensure_stack(mut vm, idx + 1)
@@ -433,7 +433,7 @@ priv fn set_reg(mut vm: Vm, base: u64, r: u8, v: blood_moon.runtime.Value) {
     vm.stack[idx] = v
 }
 
-priv fn const_to_value(mut vm: Vm, proto_id: u32, idx: u32) -> blood_moon.runtime.Value {
+priv fn const_to_value(mut vm: Vm, proto_id: u32, idx: u32) -> bloodmoon.runtime.Value {
     vm.proto_consts[proto_id.to_u64()][idx.to_u64()]
 }
 
@@ -444,7 +444,7 @@ priv fn pc_line(vm: Vm, pid: u32, pc: u64) -> u32 {
 
 // --- Open Upvalues & TBC (<close>) ---
 
-priv fn capture_upval(mut vm: Vm, stack_idx: u64) -> blood_moon.mem.Handle {
+priv fn capture_upval(mut vm: Vm, stack_idx: u64) -> bloodmoon.mem.Handle {
     let owner = vm.active_thread
     for uh in vm.open_upvals {
         if vm.upvalues.is_alive(uh) {
@@ -459,7 +459,7 @@ priv fn capture_upval(mut vm: Vm, stack_idx: u64) -> blood_moon.mem.Handle {
     h
 }
 
-priv fn read_open_upval(vm: Vm, owner: blood_moon.mem.Handle, pos: u64) -> blood_moon.runtime.Value {
+priv fn read_open_upval(vm: Vm, owner: bloodmoon.mem.Handle, pos: u64) -> bloodmoon.runtime.Value {
     if owner == vm.active_thread {
         return if pos < vm.stack.len() { vm.stack[pos] } else { .Nil }
     }
@@ -470,7 +470,7 @@ priv fn read_open_upval(vm: Vm, owner: blood_moon.mem.Handle, pos: u64) -> blood
     .Nil
 }
 
-priv fn write_open_upval(mut vm: Vm, owner: blood_moon.mem.Handle, pos: u64, val: blood_moon.runtime.Value) {
+priv fn write_open_upval(mut vm: Vm, owner: bloodmoon.mem.Handle, pos: u64, val: bloodmoon.runtime.Value) {
     if owner == vm.active_thread {
         ensure_stack(mut vm, pos + 1)
         vm.stack[pos] = val
@@ -486,14 +486,14 @@ priv fn write_open_upval(mut vm: Vm, owner: blood_moon.mem.Handle, pos: u64, val
 }
 
 priv fn close_upvals_from(mut vm: Vm, from_idx: u64) {
-    let remaining: Vec<blood_moon.mem.Handle> = []
+    let remaining: Vec<bloodmoon.mem.Handle> = []
     for uh in vm.open_upvals {
         if !vm.upvalues.is_alive(uh) { continue }
         let uv_opt = (try vm.upvalues.get_view(uh)).ok()
         let .Some(uv) = uv_opt else { continue }
         if uv.state is .Open { owner, pos } && owner == vm.active_thread && pos >= from_idx {
-            let val: blood_moon.runtime.Value = if pos < vm.stack.len() { vm.stack[pos] } else { .Nil }
-            let _ = try vm.upvalues.replace(uh, blood_moon.runtime.Upvalue { state: .Closed(val) })
+            let val: bloodmoon.runtime.Value = if pos < vm.stack.len() { vm.stack[pos] } else { .Nil }
+            let _ = try vm.upvalues.replace(uh, bloodmoon.runtime.Upvalue { state: .Closed(val) })
             vm_write_barrier(mut vm, .Upvalue, uh, val)
         } else {
             remaining.push(uh)
@@ -515,7 +515,7 @@ priv fn close_tbc_from(mut vm: Vm, frame_idx: u64, from_abs: u64) fails { VmErro
     while i > 0 {
         i -= 1
         let abs_slot = to_close[i]
-        let val: blood_moon.runtime.Value = if abs_slot < vm.stack.len() { vm.stack[abs_slot] } else { .Nil }
+        let val: bloodmoon.runtime.Value = if abs_slot < vm.stack.len() { vm.stack[abs_slot] } else { .Nil }
         if !(val is .Nil) && !(val is .Bool(false)) {
             if vm.get_metamethod(val, TM_CLOSE)? is .Some(mm) {
                 let _ = vm.call_value(mm, [val, .Nil])?
@@ -556,7 +556,7 @@ pub fn Vm.unwind_to_depth(mut vm: Vm, target_depth: u64, target_top: u64) {
 
 // --- Tier 1 Incremental Generational Suspect Tracer ---
 
-priv fn mark_value(mut vm: Vm, v: blood_moon.runtime.Value, minor_only: bool) {
+priv fn mark_value(mut vm: Vm, v: bloodmoon.runtime.Value, minor_only: bool) {
     match v {
         .Table(h) => {
             if !vm.tables.is_alive(h) { return }
@@ -582,7 +582,7 @@ priv fn mark_value(mut vm: Vm, v: blood_moon.runtime.Value, minor_only: bool) {
     }
 }
 
-priv fn mark_upval(mut vm: Vm, uh: blood_moon.mem.Handle, minor_only: bool) {
+priv fn mark_upval(mut vm: Vm, uh: bloodmoon.mem.Handle, minor_only: bool) {
     if !vm.upvalues.is_alive(uh) { return }
     let .Some(tier) = vm.upvalues.tier_of(uh) else { return }
     if tier == .Scoped || tier == .Pinned { return }
@@ -593,7 +593,7 @@ priv fn mark_upval(mut vm: Vm, uh: blood_moon.mem.Handle, minor_only: bool) {
     }
 }
 
-priv fn table_weak_flags(vm: Vm, mt: Option<blood_moon.mem.Handle>) -> (bool, bool) {
+priv fn table_weak_flags(vm: Vm, mt: Option<bloodmoon.mem.Handle>) -> (bool, bool) {
     let .Some(mth) = mt else { return (false, false) }
     if !vm.tables.is_alive(mth) { return (false, false) }
     let t_opt = (try vm.tables.get_view(mth)).ok()
@@ -608,7 +608,7 @@ priv fn table_weak_flags(vm: Vm, mt: Option<blood_moon.mem.Handle>) -> (bool, bo
     (false, false)
 }
 
-priv fn val_is_alive_ref(vm: Vm, v: blood_moon.runtime.Value) -> bool {
+priv fn val_is_alive_ref(vm: Vm, v: bloodmoon.runtime.Value) -> bool {
     match v {
         .Table(h) => vm.tables.is_alive(h)
         .Closure(h) => vm.closures.is_alive(h)
@@ -620,7 +620,7 @@ priv fn val_is_alive_ref(vm: Vm, v: blood_moon.runtime.Value) -> bool {
 priv fn clear_weak_tables(mut vm: Vm) {
     for i in 0..vm.tables.slots.len() {
         if !(vm.tables.slots[i].state is .Occupied(_)) { continue }
-        let h = blood_moon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
+        let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
         let t_opt = (try vm.tables.get_view(h)).ok()
         let .Some(t) = t_opt else { continue }
         let (weak_k, weak_v) = table_weak_flags(vm, t.metatable)
@@ -653,14 +653,14 @@ priv fn clear_weak_tables(mut vm: Vm) {
     }
 }
 
-priv fn trace_table_children(mut vm: Vm, th: blood_moon.mem.Handle, minor_only: bool) {
+priv fn trace_table_children(mut vm: Vm, th: bloodmoon.mem.Handle, minor_only: bool) {
     let t_opt = (try vm.tables.get_view(th)).ok()
     let .Some(t) = t_opt else { return }
     let mt = t.metatable
     let (weak_k, weak_v) = table_weak_flags(vm, mt)
-    let arr_copy: Vec<blood_moon.runtime.Value> = if t.array.len() > 0 && !weak_v { t.array.clone() } else { [] }
-    let hash_vals: Vec<blood_moon.runtime.Value> = []
-    let hash_keys: Vec<blood_moon.runtime.Value> = []
+    let arr_copy: Vec<bloodmoon.runtime.Value> = if t.array.len() > 0 && !weak_v { t.array.clone() } else { [] }
+    let hash_vals: Vec<bloodmoon.runtime.Value> = []
+    let hash_keys: Vec<bloodmoon.runtime.Value> = []
     if t.hash.len() > 0 {
         let ks = t.hash.keys_view()
         for k in ks {
@@ -720,7 +720,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
         mark_value(mut vm, vm.stack[i], minor_only)
     }
     // 2. Active CallFrame closures
-    let f_closures: Vec<blood_moon.mem.Handle> = []
+    let f_closures: Vec<bloodmoon.mem.Handle> = []
     for f in vm.frames { f_closures.push(f.closure) }
     for ch in f_closures { mark_value(mut vm, .Closure(ch), minor_only) }
     // 3. Open upvalues
@@ -733,7 +733,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
             let th_stk = th.stack.clone()
             let th_top = th.top
             let th_uvs = th.open_upvals.clone()
-            let th_fcls: Vec<blood_moon.mem.Handle> = []
+            let th_fcls: Vec<bloodmoon.mem.Handle> = []
             for f in th.frames { th_fcls.push(f.closure) }
             mark_value(mut vm, .Closure(entry_cl), minor_only)
             let tlim = if th_top < th_stk.len() { th_top } else { th_stk.len() }
@@ -747,7 +747,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     if !minor_only {
         for i in 0..vm.tables.slots.len() {
             if vm.tables.slots[i].tier == .Scoped && vm.tables.slots[i].state is .Occupied(_) {
-                let sh = blood_moon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
+                let sh = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
                 trace_table_children(mut vm, sh, false)
             }
         }
@@ -797,7 +797,7 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
     propagate_gray(mut vm, true)
 
     // Run legacy __gc finalizers on unmarked young tables before freeing them (O(young))
-    let gc_targets: Vec<blood_moon.mem.Handle> = []
+    let gc_targets: Vec<bloodmoon.mem.Handle> = []
     for sr in vm.tracer.young_suspects {
         if sr.kind == .Table && vm.tables.is_alive(sr.handle) {
             if vm.tables.tier_of(sr.handle) == .Some(.YoungSuspect) && vm.tables.color_of(sr.handle) == .Some(.White) {
@@ -881,7 +881,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     propagate_gray(mut vm, false)
 
     // Run legacy __gc finalizers on unmarked young tables before freeing them (O(young))
-    let gc_targets: Vec<blood_moon.mem.Handle> = []
+    let gc_targets: Vec<bloodmoon.mem.Handle> = []
     for sr in vm.tracer.young_suspects {
         if sr.kind == .Table && vm.tables.is_alive(sr.handle) {
             if vm.tables.tier_of(sr.handle) == .Some(.YoungSuspect) && vm.tables.color_of(sr.handle) == .Some(.White) {
@@ -902,7 +902,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
         let t = vm.tables.slots[i].tier
         if (t == .YoungSuspect || t == .Old) && vm.tables.slots[i].state is .Occupied(_) {
             if vm.tables.slots[i].color == .White {
-                let h = blood_moon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
+                let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
                 if vm.tables.free(h) { freed += 1 }
             }
         }
@@ -911,7 +911,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
         let t = vm.closures.slots[i].tier
         if (t == .YoungSuspect || t == .Old) && vm.closures.slots[i].state is .Occupied(_) {
             if vm.closures.slots[i].color == .White {
-                let h = blood_moon.mem.Handle { index: i.to_u32(), gen: vm.closures.slots[i].gen }
+                let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.closures.slots[i].gen }
                 if vm.closures.free(h) { freed += 1 }
             }
         }
@@ -920,7 +920,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
         let t = vm.upvalues.slots[i].tier
         if (t == .YoungSuspect || t == .Old) && vm.upvalues.slots[i].state is .Occupied(_) {
             if vm.upvalues.slots[i].color == .White {
-                let h = blood_moon.mem.Handle { index: i.to_u32(), gen: vm.upvalues.slots[i].gen }
+                let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.upvalues.slots[i].gen }
                 if vm.upvalues.free(h) { freed += 1 }
             }
         }
@@ -935,7 +935,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
 
 // --- Arithmetic & Comparison Helpers ---
 
-priv fn try_arith(op: u8, a: blood_moon.runtime.Value, b: blood_moon.runtime.Value) -> Option<blood_moon.runtime.Value> fails { VmError } {
+priv fn try_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> Option<bloodmoon.runtime.Value> fails { VmError } {
     // Integer fast path for +, -, *, %, //
     if a is .Int(x) && b is .Int(y) {
         match op {
@@ -944,11 +944,11 @@ priv fn try_arith(op: u8, a: blood_moon.runtime.Value, b: blood_moon.runtime.Val
             TM_MUL => return .Some(.Int(x * y))
             TM_MOD => {
                 if y == 0 { fail vm_err(.DivisionByZero, "attempt to perform 'n%0'", 0, 0) }
-                return .Some(.Int(blood_moon.runtime.lua_imod(x, y)))
+                return .Some(.Int(bloodmoon.runtime.lua_imod(x, y)))
             }
             TM_IDIV => {
                 if y == 0 { fail vm_err(.DivisionByZero, "attempt to divide by zero", 0, 0) }
-                return .Some(.Int(blood_moon.runtime.lua_idiv(x, y)))
+                return .Some(.Int(bloodmoon.runtime.lua_idiv(x, y)))
             }
             TM_DIV => return .Some(.Float(x.to_f64() / y.to_f64()))
             TM_POW => return .Some(.Float(std.f64.pow(x.to_f64(), y.to_f64())))
@@ -963,8 +963,8 @@ priv fn try_arith(op: u8, a: blood_moon.runtime.Value, b: blood_moon.runtime.Val
             TM_BAND => return .Some(.Int(x & y))
             TM_BOR => return .Some(.Int(x | y))
             TM_BXOR => return .Some(.Int(x ^ y))
-            TM_SHL => return .Some(.Int(blood_moon.runtime.lua_shl(x, y)))
-            TM_SHR => return .Some(.Int(blood_moon.runtime.lua_shr(x, y)))
+            TM_SHL => return .Some(.Int(bloodmoon.runtime.lua_shl(x, y)))
+            TM_SHR => return .Some(.Int(bloodmoon.runtime.lua_shr(x, y)))
             _ => {}
         }
     }
@@ -983,7 +983,7 @@ priv fn try_arith(op: u8, a: blood_moon.runtime.Value, b: blood_moon.runtime.Val
     }
 }
 
-priv fn call_bin_mm(mut vm: Vm, tag: u8, a: blood_moon.runtime.Value, b: blood_moon.runtime.Value) -> blood_moon.runtime.Value fails { VmError } {
+priv fn call_bin_mm(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
     if vm.get_metamethod(a, tag)? is .Some(mm) {
         let res = vm.call_value(mm, [a, b])?
         return if res.len() > 0 { res[0] } else { .Nil }
@@ -995,8 +995,8 @@ priv fn call_bin_mm(mut vm: Vm, tag: u8, a: blood_moon.runtime.Value, b: blood_m
     fail vm_err(.TypeError, "attempt to perform '${tm_name(tag)}' on ${a.type_name()} and ${b.type_name()}", 0, 0)
 }
 
-pub fn Vm.val_eq(mut vm: Vm, a: blood_moon.runtime.Value, b: blood_moon.runtime.Value) -> bool fails { VmError } {
-    if blood_moon.runtime.value_raw_eq(a, b) { return true }
+pub fn Vm.val_eq(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
+    if bloodmoon.runtime.value_raw_eq(a, b) { return true }
     if a is .Table(_) && b is .Table(_) {
         if vm.get_metamethod(a, TM_EQ)? is .Some(mm) {
             let res = vm.call_value(mm, [a, b])?
@@ -1010,7 +1010,7 @@ pub fn Vm.val_eq(mut vm: Vm, a: blood_moon.runtime.Value, b: blood_moon.runtime.
     false
 }
 
-pub fn Vm.val_lt(mut vm: Vm, a: blood_moon.runtime.Value, b: blood_moon.runtime.Value) -> bool fails { VmError } {
+pub fn Vm.val_lt(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
     if a is .Int(x) && b is .Int(y) { return x < y }
     if a.to_float() is .Some(fa) && b.to_float() is .Some(fb) { return fa < fb }
     if a is .Str(ha) && b is .Str(hb) {
@@ -1020,7 +1020,7 @@ pub fn Vm.val_lt(mut vm: Vm, a: blood_moon.runtime.Value, b: blood_moon.runtime.
     !res.is_falsy()
 }
 
-pub fn Vm.val_le(mut vm: Vm, a: blood_moon.runtime.Value, b: blood_moon.runtime.Value) -> bool fails { VmError } {
+pub fn Vm.val_le(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
     if a is .Int(x) && b is .Int(y) { return x <= y }
     if a.to_float() is .Some(fa) && b.to_float() is .Some(fb) { return fa <= fb }
     if a is .Str(ha) && b is .Str(hb) {
@@ -1040,7 +1040,7 @@ pub fn Vm.val_le(mut vm: Vm, a: blood_moon.runtime.Value, b: blood_moon.runtime.
 
 // --- Execution & Call Dispatch ---
 
-pub fn Vm.run_proto(mut vm: Vm, proto_id: u32) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+pub fn Vm.run_proto(mut vm: Vm, proto_id: u32) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     let env_uv = vm.alloc_upvalue_raw(.Closed(.Table(vm.env)), .Pinned)
     let cl_h = vm.alloc_closure_raw(proto_id, [env_uv], .YoungSuspect)
     vm.call_value(.Closure(cl_h), [])?
@@ -1048,8 +1048,8 @@ pub fn Vm.run_proto(mut vm: Vm, proto_id: u32) -> Vec<blood_moon.runtime.Value> 
 
 priv fn push_closure_frame(
     mut vm: Vm,
-    cl_h: blood_moon.mem.Handle,
-    args: Vec<blood_moon.runtime.Value>,
+    cl_h: bloodmoon.mem.Handle,
+    args: Vec<bloodmoon.runtime.Value>,
     ret_a: u8,
     ret_c: u8
 ) fails { VmError } {
@@ -1057,7 +1057,7 @@ priv fn push_closure_frame(
         fail vm_err(.StackOverflow, "Lua call stack overflow", 0, 0)
     }
     let cl = vm.closures.get_view(cl_h) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure handle #$index", 0, 0)
     }
     let pid = cl.proto_id
     let nparams = vm.protos[pid.to_u64()].num_params.to_u64()
@@ -1094,7 +1094,7 @@ priv fn push_closure_frame(
 /// Zero-allocation closure call copying args directly from `vm.stack[src_start .. src_start + nargs]`.
 priv fn push_closure_frame_from_stack(
     mut vm: Vm,
-    cl_h: blood_moon.mem.Handle,
+    cl_h: bloodmoon.mem.Handle,
     src_start: u64,
     nargs: u64,
     ret_a: u8,
@@ -1104,7 +1104,7 @@ priv fn push_closure_frame_from_stack(
         fail vm_err(.StackOverflow, "Lua call stack overflow", 0, 0)
     }
     let cl = vm.closures.get_view(cl_h) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure handle #$index", 0, 0)
     }
     let pid = cl.proto_id
     let nparams = vm.protos[pid.to_u64()].num_params.to_u64()
@@ -1142,7 +1142,7 @@ priv fn push_closure_frame_from_stack(
 }
 
 /// Zero-allocation fast path for OP_RETURN1 when returning to a parent Lua frame.
-priv fn finish_frame_one(mut vm: Vm, stop_depth: u64, val: blood_moon.runtime.Value) -> Option<Vec<blood_moon.runtime.Value>> {
+priv fn finish_frame_one(mut vm: Vm, stop_depth: u64, val: bloodmoon.runtime.Value) -> Option<Vec<bloodmoon.runtime.Value>> {
     let finished = vm.frames.pop() catch { _ => return .Some([val]) }
     if vm.frames.len() <= stop_depth {
         vm.top = finished.saved_top
@@ -1169,7 +1169,7 @@ priv fn finish_frame_one(mut vm: Vm, stop_depth: u64, val: blood_moon.runtime.Va
 }
 
 /// Zero-allocation fast path for OP_RETURN0 when returning to a parent Lua frame.
-priv fn finish_frame_zero(mut vm: Vm, stop_depth: u64) -> Option<Vec<blood_moon.runtime.Value>> {
+priv fn finish_frame_zero(mut vm: Vm, stop_depth: u64) -> Option<Vec<bloodmoon.runtime.Value>> {
     let finished = vm.frames.pop() catch { _ => return .Some([]) }
     if vm.frames.len() <= stop_depth {
         vm.top = finished.saved_top
@@ -1191,7 +1191,7 @@ priv fn finish_frame_zero(mut vm: Vm, stop_depth: u64) -> Option<Vec<blood_moon.
     .None
 }
 
-priv fn finish_frame(mut vm: Vm, stop_depth: u64, move out: Vec<blood_moon.runtime.Value>) -> Option<Vec<blood_moon.runtime.Value>> {
+priv fn finish_frame(mut vm: Vm, stop_depth: u64, move out: Vec<bloodmoon.runtime.Value>) -> Option<Vec<bloodmoon.runtime.Value>> {
     let finished = vm.frames.pop() catch { _ => return .Some(out) }
     if vm.frames.len() <= stop_depth {
         vm.top = finished.saved_top
@@ -1209,7 +1209,7 @@ priv fn finish_frame(mut vm: Vm, stop_depth: u64, move out: Vec<blood_moon.runti
     } else {
         let want = (c - 1).to_u64()
         for i in 0..want {
-            let v: blood_moon.runtime.Value = if i < out.len() { out[i] } else { .Nil }
+            let v: bloodmoon.runtime.Value = if i < out.len() { out[i] } else { .Nil }
             set_reg(mut vm, parent_base, (a.to_u64() + i).to_u8(), v)
         }
         vm.top = finished.saved_top
@@ -1219,28 +1219,28 @@ priv fn finish_frame(mut vm: Vm, stop_depth: u64, move out: Vec<blood_moon.runti
 
 // --- Stackful Coroutine Operations ---
 
-pub fn Vm.coroutine_create(mut vm: Vm, cl_h: blood_moon.mem.Handle) -> blood_moon.mem.Handle {
+pub fn Vm.coroutine_create(mut vm: Vm, cl_h: bloodmoon.mem.Handle) -> bloodmoon.mem.Handle {
     let th = Thread.new(cl_h)
     vm.threads.alloc_with_tier(move th, .Pinned)
 }
 
-pub fn Vm.coroutine_status(vm: Vm, th_h: blood_moon.mem.Handle) -> str fails { VmError } {
+pub fn Vm.coroutine_status(vm: Vm, th_h: bloodmoon.mem.Handle) -> str fails { VmError } {
     let th = vm.threads.get_view(th_h) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     th.status.name()
 }
 
-pub fn Vm.coroutine_wrap(mut vm: Vm, cl_h: blood_moon.mem.Handle) -> u32 {
+pub fn Vm.coroutine_wrap(mut vm: Vm, cl_h: bloodmoon.mem.Handle) -> u32 {
     let th_h = vm.coroutine_create(cl_h)
     let id = WRAP_FN_BASE + vm.wrapped_threads.len().to_u32()
     vm.wrapped_threads.push(th_h)
     id
 }
 
-pub fn Vm.coroutine_close(mut vm: Vm, th_h: blood_moon.mem.Handle) -> (bool, str) fails { VmError } {
+pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str) fails { VmError } {
     let th = vm.threads.get_view(th_h) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     if th.status == .Running || th.status == .Normal {
         return (false, "cannot close a ${th.status.name()} coroutine")
@@ -1261,7 +1261,7 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: blood_moon.mem.Handle) -> (bool, str
         if vm.threads.is_alive(caller_th) && vm.threads.slots[idx].state is .Occupied(cobj) {
             cobj.entry_closure
         } else {
-            blood_moon.mem.Handle { index: 0, gen: 0 }
+            bloodmoon.mem.Handle { index: 0, gen: 0 }
         }
     }
     let saved_caller = Thread {
@@ -1284,7 +1284,7 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: blood_moon.mem.Handle) -> (bool, str
     vm.unwind_to_depth(0, 0)
 
     let restored_caller = vm.threads.get_view(caller_th) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale caller thread #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale caller thread #$index", 0, 0)
     }
     let rc_stack = restored_caller.stack.clone()
     let rc_top = restored_caller.top
@@ -1304,18 +1304,18 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: blood_moon.mem.Handle) -> (bool, str
         started: true
     }
     vm.threads.replace(th_h, move dead_th) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     (true, "")
 }
 
 pub fn Vm.coroutine_resume(
     mut vm: Vm,
-    th_h: blood_moon.mem.Handle,
-    args: Vec<blood_moon.runtime.Value>
-) -> (bool, Vec<blood_moon.runtime.Value>) fails { VmError } {
+    th_h: bloodmoon.mem.Handle,
+    args: Vec<bloodmoon.runtime.Value>
+) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
     let th_snap = vm.threads.get_view(th_h) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     if th_snap.status != .Suspended {
         let eh = vm.intern_str("cannot resume ${th_snap.status.name()} coroutine")
@@ -1336,7 +1336,7 @@ pub fn Vm.coroutine_resume(
         if vm.threads.is_alive(caller_th) && vm.threads.slots[idx].state is .Occupied(cobj) {
             cobj.entry_closure
         } else {
-            blood_moon.mem.Handle { index: 0, gen: 0 }
+            bloodmoon.mem.Handle { index: 0, gen: 0 }
         }
     }
     let saved_caller = Thread {
@@ -1364,7 +1364,7 @@ pub fn Vm.coroutine_resume(
     vm.active_thread = th_h
     vm.yield_signal = .None
 
-    let run_res: Result<Vec<blood_moon.runtime.Value>, VmError> = try {
+    let run_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
         if !co_started {
             push_closure_frame(mut vm, co_entry, args, 0, 0)?
         } else if vm.frames.len() > 0 {
@@ -1377,7 +1377,7 @@ pub fn Vm.coroutine_resume(
             } else {
                 let want = (co_yc - 1).to_u64()
                 for i in 0..want {
-                    let v: blood_moon.runtime.Value = if i < args.len() { args[i] } else { .Nil }
+                    let v: bloodmoon.runtime.Value = if i < args.len() { args[i] } else { .Nil }
                     set_reg(mut vm, fbase, (co_ya.to_u64() + i).to_u8(), v)
                 }
             }
@@ -1391,7 +1391,7 @@ pub fn Vm.coroutine_resume(
     let yc = vm.yield_c
 
     let ok_flag = true
-    let out_vals: Vec<blood_moon.runtime.Value> = []
+    let out_vals: Vec<bloodmoon.runtime.Value> = []
 
     if yielded is .Some(yvals) {
         let susp_th = Thread {
@@ -1427,7 +1427,7 @@ pub fn Vm.coroutine_resume(
     }
 
     let restored_caller = vm.threads.get_view(caller_th) catch {
-        blood_moon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale caller thread #$index", 0, 0)
+        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale caller thread #$index", 0, 0)
     }
     let rc_stack = restored_caller.stack.clone()
     let rc_top = restored_caller.top
@@ -1443,7 +1443,7 @@ pub fn Vm.coroutine_resume(
     (ok_flag, move out_vals)
 }
 
-pub fn Vm.call_value(mut vm: Vm, callee: blood_moon.runtime.Value, args: Vec<blood_moon.runtime.Value>) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+pub fn Vm.call_value(mut vm: Vm, callee: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     match callee {
         .NativeFn(id) => return call_native(mut vm, id, args)?
         .Closure(cl_h) => {
@@ -1453,7 +1453,7 @@ pub fn Vm.call_value(mut vm: Vm, callee: blood_moon.runtime.Value, args: Vec<blo
         }
         .Table(_) => {
             if vm.get_metamethod(callee, TM_CALL)? is .Some(mm) {
-                let all_args: Vec<blood_moon.runtime.Value> = [callee]
+                let all_args: Vec<bloodmoon.runtime.Value> = [callee]
                 for a in args { all_args.push(a) }
                 return vm.call_value(mm, all_args)?
             }
@@ -1476,7 +1476,7 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
         push_closure_frame_from_stack(mut vm, cl_h, base + a.to_u64() + 1, nargs, a, c)?
         return false
     }
-    let args: Vec<blood_moon.runtime.Value> = []
+    let args: Vec<bloodmoon.runtime.Value> = []
     for i in 0..nargs {
         args.push(get_reg(vm, base, (a.to_u64() + 1 + i).to_u8()))
     }
@@ -1499,7 +1499,7 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
     } else {
         let want = (c - 1).to_u64()
         for i in 0..want {
-            let v: blood_moon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
+            let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
             set_reg(mut vm, base, (a.to_u64() + i).to_u8(), v)
         }
     }
@@ -1507,7 +1507,7 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
 }
 
 /// Main Lua 5.5 85-opcode Fetch-Decode-Execute Dispatch Loop.
-priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     while vm.frames.len() > stop_depth {
         let fidx = vm.frames.len() - 1
         let pid = vm.frames[fidx].proto_id
@@ -1548,54 +1548,54 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
             }
         }
 
-        let .Some(op) = blood_moon.isa.decode_op(inst) else {
-            fail vm_err(.InvalidOpcode, "unknown opcode ${blood_moon.isa.decode_op_raw(inst)}", pc, pc_line(vm, pid, pc))
+        let .Some(op) = bloodmoon.isa.decode_op(inst) else {
+            fail vm_err(.InvalidOpcode, "unknown opcode ${bloodmoon.isa.decode_op_raw(inst)}", pc, pc_line(vm, pid, pc))
         }
 
         match op {
             // --- Loads & Moves (9) ---
             .Move => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 set_reg(mut vm, base, a, get_reg(vm, base, b))
             }
             .LoadI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let sbx = blood_moon.isa.decode_sbx(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let sbx = bloodmoon.isa.decode_sbx(inst)
                 set_reg(mut vm, base, a, .Int(sbx.to_i64()))
             }
             .LoadF => {
-                let a = blood_moon.isa.decode_a(inst)
-                let sbx = blood_moon.isa.decode_sbx(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let sbx = bloodmoon.isa.decode_sbx(inst)
                 set_reg(mut vm, base, a, .Float(sbx.to_f64()))
             }
             .LoadK => {
-                let a = blood_moon.isa.decode_a(inst)
-                let bx = blood_moon.isa.decode_bx(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let bx = bloodmoon.isa.decode_bx(inst)
                 let v = const_to_value(mut vm, pid, bx)
                 set_reg(mut vm, base, a, v)
             }
             .LoadKX => {
-                let a = blood_moon.isa.decode_a(inst)
+                let a = bloodmoon.isa.decode_a(inst)
                 let next_inst = vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]
                 vm.frames[fidx].pc += 1
-                let ax = blood_moon.isa.decode_ax(next_inst)
+                let ax = bloodmoon.isa.decode_ax(next_inst)
                 let v = const_to_value(mut vm, pid, ax)
                 set_reg(mut vm, base, a, v)
             }
             .LoadFalse => {
-                set_reg(mut vm, base, blood_moon.isa.decode_a(inst), .Bool(false))
+                set_reg(mut vm, base, bloodmoon.isa.decode_a(inst), .Bool(false))
             }
             .LFalseSkip => {
-                set_reg(mut vm, base, blood_moon.isa.decode_a(inst), .Bool(false))
+                set_reg(mut vm, base, bloodmoon.isa.decode_a(inst), .Bool(false))
                 vm.frames[fidx].pc += 1
             }
             .LoadTrue => {
-                set_reg(mut vm, base, blood_moon.isa.decode_a(inst), .Bool(true))
+                set_reg(mut vm, base, bloodmoon.isa.decode_a(inst), .Bool(true))
             }
             .LoadNil => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 for i in 0..=b.to_u64() {
                     set_reg(mut vm, base, (a.to_u64() + i).to_u8(), .Nil)
                 }
@@ -1603,21 +1603,21 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
 
             // --- Upvalues & Tables (12) ---
             .GetUpval => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 let cl_h = vm.frames[fidx].closure
                 let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
                 let uh = cl.upvals[b.to_u64()]
                 let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc, pc_line(vm, pid, pc)) }
-                let val: blood_moon.runtime.Value = match uv.state {
+                let val: bloodmoon.runtime.Value = match uv.state {
                     .Open { owner, pos } => read_open_upval(vm, owner, pos)
                     .Closed(v) => v
                 }
                 set_reg(mut vm, base, a, val)
             }
             .SetUpval => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 let val = get_reg(vm, base, a)
                 let cl_h = vm.frames[fidx].closure
                 let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
@@ -1626,20 +1626,20 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 match uv.state {
                     .Open { owner, pos } => write_open_upval(mut vm, owner, pos, val)
                     .Closed(_) => {
-                        let _ = try vm.upvalues.replace(uh, blood_moon.runtime.Upvalue { state: .Closed(val) })
+                        let _ = try vm.upvalues.replace(uh, bloodmoon.runtime.Upvalue { state: .Closed(val) })
                         vm_write_barrier(mut vm, .Upvalue, uh, val)
                     }
                 }
             }
             .GetTabUp => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let cl_h = vm.frames[fidx].closure
                 let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
                 let uh = cl.upvals[b.to_u64()]
                 let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc, pc_line(vm, pid, pc)) }
-                let tab: blood_moon.runtime.Value = match uv.state {
+                let tab: bloodmoon.runtime.Value = match uv.state {
                     .Open { owner, pos } => read_open_upval(vm, owner, pos)
                     .Closed(v) => v
                 }
@@ -1648,37 +1648,37 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 set_reg(mut vm, base, a, res)
             }
             .GetTable => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let res = vm.table_get_val(get_reg(vm, base, b), get_reg(vm, base, c))?
                 set_reg(mut vm, base, a, res)
             }
             .GetI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let res = vm.table_get_val(get_reg(vm, base, b), .Int(c.to_i64()))?
                 set_reg(mut vm, base, a, res)
             }
             .GetField => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let key = const_to_value(mut vm, pid, c.to_u32())
                 let res = vm.table_get_val(get_reg(vm, base, b), key)?
                 set_reg(mut vm, base, a, res)
             }
             .SetTabUp => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let cl_h = vm.frames[fidx].closure
                 let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
                 let uh = cl.upvals[a.to_u64()]
                 let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc, pc_line(vm, pid, pc)) }
-                let tab: blood_moon.runtime.Value = match uv.state {
+                let tab: bloodmoon.runtime.Value = match uv.state {
                     .Open { owner, pos } => read_open_upval(vm, owner, pos)
                     .Closed(v) => v
                 }
@@ -1687,51 +1687,51 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 vm.table_set_val(tab, key, val)?
             }
             .SetTable => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let val = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
                 vm.table_set_val(get_reg(vm, base, a), get_reg(vm, base, b), val)?
             }
             .SetI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let val = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
                 vm.table_set_val(get_reg(vm, base, a), .Int(b.to_i64()), val)?
             }
             .SetField => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let key = const_to_value(mut vm, pid, b.to_u32())
                 let val = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
                 vm.table_set_val(get_reg(vm, base, a), key, val)?
             }
             .NewTable => {
                 // Lua 5.5 ivABC format: vB (6 bits hash hint), vC (10 bits array hint), k (extraarg)
-                let a = blood_moon.isa.decode_a(inst)
-                let vb = blood_moon.isa.decode_vb(inst)
-                let vc = blood_moon.isa.decode_vc(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let vb = bloodmoon.isa.decode_vb(inst)
+                let vc = bloodmoon.isa.decode_vc(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let arr_hint: u64 = vc.to_u64()
                 if k {
                     let extra = vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]
                     vm.frames[fidx].pc += 1
-                    arr_hint += blood_moon.isa.decode_ax(extra).to_u64() * 1024
+                    arr_hint += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
                 }
                 let hash_hint: u64 = if vb > 0 { 1 << (vb - 1).to_u64() } else { 0 }
                 let th = vm.alloc_table_raw(arr_hint, hash_hint, .YoungSuspect)
                 set_reg(mut vm, base, a, .Table(th))
             }
             .OpSelf => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let obj = get_reg(vm, base, b)
                 set_reg(mut vm, base, a + 1, obj)
                 let key = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
@@ -1741,9 +1741,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
 
             // --- Immediate & Constant ALU (13) ---
             .AddI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let sc = blood_moon.isa.decode_sc(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let sc = bloodmoon.isa.decode_sc(inst)
                 let lhs = vm.stack[base + b.to_u64()]
                 if lhs is .Int(n) {
                     vm.stack[base + a.to_u64()] = .Int(n + sc.to_i64())
@@ -1759,9 +1759,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 }
             }
             .AddK | .SubK | .MulK | .ModK | .PowK | .DivK | .IDivK | .BAndK | .BOrK | .BXorK => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let lhs = vm.stack[base + b.to_u64()]
                 let rhs = vm.proto_consts[pid.to_u64()][c.to_u64()]
                 let done = false
@@ -1806,39 +1806,39 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 }
             }
             .ShlI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let sc = blood_moon.isa.decode_sc(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let sc = bloodmoon.isa.decode_sc(inst)
                 let rhs = get_reg(vm, base, b)
                 let res = match try_arith(TM_SHL, .Int(sc.to_i64()), rhs)? {
                     .Some(r) => r
                     .None => call_bin_mm(mut vm, TM_SHL, .Int(sc.to_i64()), rhs)?
                 }
                 set_reg(mut vm, base, a, res)
-                if vm.frames[fidx].pc < code_len && blood_moon.isa.decode_op(vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]) == .Some(.MmBinI) {
+                if vm.frames[fidx].pc < code_len && bloodmoon.isa.decode_op(vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]) == .Some(.MmBinI) {
                     vm.frames[fidx].pc += 1
                 }
             }
             .ShrI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let sc = blood_moon.isa.decode_sc(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let sc = bloodmoon.isa.decode_sc(inst)
                 let lhs = get_reg(vm, base, b)
                 let res = match try_arith(TM_SHR, lhs, .Int(sc.to_i64()))? {
                     .Some(r) => r
                     .None => call_bin_mm(mut vm, TM_SHR, lhs, .Int(sc.to_i64()))?
                 }
                 set_reg(mut vm, base, a, res)
-                if vm.frames[fidx].pc < code_len && blood_moon.isa.decode_op(vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]) == .Some(.MmBinI) {
+                if vm.frames[fidx].pc < code_len && bloodmoon.isa.decode_op(vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]) == .Some(.MmBinI) {
                     vm.frames[fidx].pc += 1
                 }
             }
 
             // --- Register ALU (12) ---
             .Add | .Sub | .Mul | .Mod | .Pow | .Div | .IDiv | .BAnd | .BOr | .BXor | .Shl | .Shr => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let lhs = vm.stack[base + b.to_u64()]
                 let rhs = vm.stack[base + c.to_u64()]
                 let done = false
@@ -1879,27 +1879,27 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
 
             // --- Standalone Metamethod Fallbacks (3) ---
             .MmBin => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let res = call_bin_mm(mut vm, c, get_reg(vm, base, a), get_reg(vm, base, b))?
                 set_reg(mut vm, base, a, res)
             }
             .MmBinI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let sb = blood_moon.isa.decode_sb(inst)
-                let c = blood_moon.isa.decode_c(inst)
-                let flip = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let sb = bloodmoon.isa.decode_sb(inst)
+                let c = bloodmoon.isa.decode_c(inst)
+                let flip = bloodmoon.isa.decode_k(inst)
                 let ra = get_reg(vm, base, a)
-                let imm = blood_moon.runtime.Value.Int(sb.to_i64())
+                let imm = bloodmoon.runtime.Value.Int(sb.to_i64())
                 let res = if flip { call_bin_mm(mut vm, c, imm, ra)? } else { call_bin_mm(mut vm, c, ra, imm)? }
                 set_reg(mut vm, base, a, res)
             }
             .MmBinK => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
-                let flip = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
+                let flip = bloodmoon.isa.decode_k(inst)
                 let ra = get_reg(vm, base, a)
                 let kb = const_to_value(mut vm, pid, b.to_u32())
                 let res = if flip { call_bin_mm(mut vm, c, kb, ra)? } else { call_bin_mm(mut vm, c, ra, kb)? }
@@ -1908,10 +1908,10 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
 
             // --- Unary, Length, Concat (5) ---
             .Unm => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 let v = get_reg(vm, base, b)
-                let res: blood_moon.runtime.Value = match v {
+                let res: bloodmoon.runtime.Value = match v {
                     .Int(n) => .Int(-n)
                     .Float(f) => .Float(-f)
                     _ => call_bin_mm(mut vm, TM_UNM, v, v)?
@@ -1919,25 +1919,25 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 set_reg(mut vm, base, a, res)
             }
             .BNot => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 let v = get_reg(vm, base, b)
                 let res = match v.to_int() {
-                    .Some(n) => blood_moon.runtime.Value.Int(n ^ -1)
+                    .Some(n) => bloodmoon.runtime.Value.Int(n ^ -1)
                     .None => call_bin_mm(mut vm, TM_BNOT, v, v)?
                 }
                 set_reg(mut vm, base, a, res)
             }
             .Not => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 set_reg(mut vm, base, a, .Bool(get_reg(vm, base, b).is_falsy()))
             }
             .Len => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 let v = get_reg(vm, base, b)
-                let res: blood_moon.runtime.Value = match v {
+                let res: bloodmoon.runtime.Value = match v {
                     .Str(sh) => .Int(vm.get_str(sh)?.len().to_i64())
                     .Table(th) => {
                         if vm.get_metamethod(v, TM_LEN)? is .Some(mm) {
@@ -1952,8 +1952,8 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 set_reg(mut vm, base, a, res)
             }
             .Concat => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
                 let acc = get_reg(vm, base, (a.to_u64() + b.to_u64() - 1).to_u8())
                 let idx = b.to_u64() - 1
                 while idx > 0 {
@@ -1974,13 +1974,13 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
 
             // --- TBC & Upvalue Close (2) ---
             .Close => {
-                let a = blood_moon.isa.decode_a(inst)
+                let a = bloodmoon.isa.decode_a(inst)
                 let abs_a = base + a.to_u64()
                 close_upvals_from(mut vm, abs_a)
                 close_tbc_from(mut vm, fidx, abs_a)?
             }
             .Tbc => {
-                let a = blood_moon.isa.decode_a(inst)
+                let a = bloodmoon.isa.decode_a(inst)
                 let abs_a = base + a.to_u64()
                 let v = get_reg(vm, base, a)
                 // Promote Table/Closure to Tier 0 Scoped so OP_CLOSE frees it deterministically!
@@ -1994,84 +1994,84 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
 
             // --- Jumps & Comparisons (12) ---
             .Jmp => {
-                let sj = blood_moon.isa.decode_sj(inst)
+                let sj = bloodmoon.isa.decode_sj(inst)
                 let next_pc = vm.frames[fidx].pc.to_i64() + sj.to_i64()
                 vm.frames[fidx].pc = next_pc.to_u64()
             }
             .Eq => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let eq = vm.val_eq(get_reg(vm, base, a), get_reg(vm, base, b))?
                 if eq != k { vm.frames[fidx].pc += 1 }
             }
             .Lt => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let lt = vm.val_lt(get_reg(vm, base, a), get_reg(vm, base, b))?
                 if lt != k { vm.frames[fidx].pc += 1 }
             }
             .Le => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let le = vm.val_le(get_reg(vm, base, a), get_reg(vm, base, b))?
                 if le != k { vm.frames[fidx].pc += 1 }
             }
             .EqK => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let kb = const_to_value(mut vm, pid, b.to_u32())
                 let eq = vm.val_eq(get_reg(vm, base, a), kb)?
                 if eq != k { vm.frames[fidx].pc += 1 }
             }
             .EqI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let sb = blood_moon.isa.decode_sb(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let sb = bloodmoon.isa.decode_sb(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let eq = vm.val_eq(get_reg(vm, base, a), .Int(sb.to_i64()))?
                 if eq != k { vm.frames[fidx].pc += 1 }
             }
             .LtI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let sb = blood_moon.isa.decode_sb(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let sb = bloodmoon.isa.decode_sb(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let res = vm.val_lt(get_reg(vm, base, a), .Int(sb.to_i64()))?
                 if res != k { vm.frames[fidx].pc += 1 }
             }
             .LeI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let sb = blood_moon.isa.decode_sb(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let sb = bloodmoon.isa.decode_sb(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let res = vm.val_le(get_reg(vm, base, a), .Int(sb.to_i64()))?
                 if res != k { vm.frames[fidx].pc += 1 }
             }
             .GtI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let sb = blood_moon.isa.decode_sb(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let sb = bloodmoon.isa.decode_sb(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let res = vm.val_lt(.Int(sb.to_i64()), get_reg(vm, base, a))?
                 if res != k { vm.frames[fidx].pc += 1 }
             }
             .GeI => {
-                let a = blood_moon.isa.decode_a(inst)
-                let sb = blood_moon.isa.decode_sb(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let sb = bloodmoon.isa.decode_sb(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let res = vm.val_le(.Int(sb.to_i64()), get_reg(vm, base, a))?
                 if res != k { vm.frames[fidx].pc += 1 }
             }
             .Test => {
-                let a = blood_moon.isa.decode_a(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let truthy = !get_reg(vm, base, a).is_falsy()
                 if truthy != k { vm.frames[fidx].pc += 1 }
             }
             .TestSet => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let vb = get_reg(vm, base, b)
                 let truthy = !vb.is_falsy()
                 if truthy != k {
@@ -2083,9 +2083,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
 
             // --- Calls & Returns (5) ---
             .Call => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 if vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("c") {
                     vm.in_hook = true
                     let _ = try vm.call_value(hfn, [.Str(vm.intern_str("call"))])
@@ -2096,9 +2096,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 }
             }
             .TailCall => {
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let callee = get_reg(vm, base, a)
                 let nargs: u64 = if b == 0 {
                     let func_abs = base + a.to_u64()
@@ -2106,7 +2106,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 } else {
                     (b - 1).to_u64()
                 }
-                let args: Vec<blood_moon.runtime.Value> = []
+                let args: Vec<bloodmoon.runtime.Value> = []
                 for i in 0..nargs {
                     args.push(get_reg(vm, base, (a.to_u64() + 1 + i).to_u8()))
                 }
@@ -2144,7 +2144,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 } else {
                     let want = (popped.ret_c - 1).to_u64()
                     for i in 0..want {
-                        let v: blood_moon.runtime.Value = if i < tres.len() { tres[i] } else { .Nil }
+                        let v: bloodmoon.runtime.Value = if i < tres.len() { tres[i] } else { .Nil }
                         set_reg(mut vm, parent_base, (popped.ret_a.to_u64() + i).to_u8(), v)
                     }
                 }
@@ -2155,16 +2155,16 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                     let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
                     vm.in_hook = false
                 }
-                let a = blood_moon.isa.decode_a(inst)
-                let b = blood_moon.isa.decode_b(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let b = bloodmoon.isa.decode_b(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let nres: u64 = if b == 0 {
                     let start = base + a.to_u64()
                     if vm.top > start { vm.top - start } else { 0 }
                 } else {
                     (b - 1).to_u64()
                 }
-                let out: Vec<blood_moon.runtime.Value> = []
+                let out: Vec<bloodmoon.runtime.Value> = []
                 for i in 0..nres {
                     out.push(get_reg(vm, base, (a.to_u64() + i).to_u8()))
                 }
@@ -2200,7 +2200,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                     let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
                     vm.in_hook = false
                 }
-                let a = blood_moon.isa.decode_a(inst)
+                let a = bloodmoon.isa.decode_a(inst)
                 let v = get_reg(vm, base, a)
                 if vm.open_upvals.len() > 0 {
                     close_upvals_from(mut vm, base)
@@ -2215,8 +2215,8 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
 
             // --- Loops (5) ---
             .ForPrep => {
-                let a = blood_moon.isa.decode_a(inst)
-                let bx = blood_moon.isa.decode_bx(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let bx = bloodmoon.isa.decode_bx(inst)
                 let init = get_reg(vm, base, a)
                 let limit = get_reg(vm, base, a + 1)
                 let step = get_reg(vm, base, a + 2)
@@ -2249,8 +2249,8 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 }
             }
             .ForLoop => {
-                let a = blood_moon.isa.decode_a(inst).to_u64()
-                let bx = blood_moon.isa.decode_bx(inst)
+                let a = bloodmoon.isa.decode_a(inst).to_u64()
+                let bx = bloodmoon.isa.decode_bx(inst)
                 let ba = base + a
                 let cur = vm.stack[ba]
                 let limit = vm.stack[ba + 1]
@@ -2274,8 +2274,8 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 }
             }
             .TForPrep => {
-                let a = blood_moon.isa.decode_a(inst)
-                let bx = blood_moon.isa.decode_bx(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let bx = bloodmoon.isa.decode_bx(inst)
                 // Mark R[A+3] as TBC if non-nil
                 let close_var = get_reg(vm, base, a + 3)
                 if !(close_var is .Nil) {
@@ -2284,20 +2284,20 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 vm.frames[fidx].pc += bx.to_u64()
             }
             .TForCall => {
-                let a = blood_moon.isa.decode_a(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let iter_fn = get_reg(vm, base, a)
                 let state = get_reg(vm, base, a + 1)
                 let ctrl = get_reg(vm, base, a + 2)
                 let res = vm.call_value(iter_fn, [state, ctrl])?
                 for i in 0..c.to_u64() {
-                    let v: blood_moon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
+                    let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
                     set_reg(mut vm, base, (a.to_u64() + 4 + i).to_u8(), v)
                 }
             }
             .TForLoop => {
-                let a = blood_moon.isa.decode_a(inst)
-                let bx = blood_moon.isa.decode_bx(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let bx = bloodmoon.isa.decode_bx(inst)
                 let ctrl = get_reg(vm, base, a + 4)
                 if !(ctrl is .Nil) {
                     set_reg(mut vm, base, a + 2, ctrl)
@@ -2308,15 +2308,15 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
             // --- Lists, Closures, Varargs, Lua 5.5 Globals (7) ---
             .SetList => {
                 // Lua 5.5 ivABC format: vB (count, 0 = up to top), vC (last index offset), k (extraarg)
-                let a = blood_moon.isa.decode_a(inst)
-                let vb = blood_moon.isa.decode_vb(inst)
-                let vc = blood_moon.isa.decode_vc(inst)
-                let k = blood_moon.isa.decode_k(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let vb = bloodmoon.isa.decode_vb(inst)
+                let vc = bloodmoon.isa.decode_vc(inst)
+                let k = bloodmoon.isa.decode_k(inst)
                 let last: u64 = vc.to_u64()
                 if k {
                     let extra = vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]
                     vm.frames[fidx].pc += 1
-                    last += blood_moon.isa.decode_ax(extra).to_u64() * 1024
+                    last += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
                 }
                 let n: u64 = if vb == 0 {
                     let start = base + a.to_u64() + 1
@@ -2333,8 +2333,8 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 }
             }
             .Closure => {
-                let a = blood_moon.isa.decode_a(inst)
-                let bx = blood_moon.isa.decode_bx(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let bx = bloodmoon.isa.decode_bx(inst)
                 let child_pid = vm.protos[pid.to_u64()].protos[bx.to_u64()]
                 let descs = vm.protos[child_pid.to_u64()].upvals.clone()
                 let parent_cl_h = vm.frames[fidx].closure
@@ -2342,7 +2342,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                     let pcl = vm.closures.get_view(parent_cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
                     pcl.upvals.clone()
                 }
-                let child_uvs: Vec<blood_moon.mem.Handle> = []
+                let child_uvs: Vec<bloodmoon.mem.Handle> = []
                 for d in descs {
                     if d.in_stack {
                         child_uvs.push(capture_upval(mut vm, base + d.idx.to_u64()))
@@ -2354,8 +2354,8 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 set_reg(mut vm, base, a, .Closure(ch))
             }
             .VarArg => {
-                let a = blood_moon.isa.decode_a(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let va_base = vm.frames[fidx].vararg_base
                 let nva = vm.frames[fidx].num_varargs
                 if c == 0 {
@@ -2366,15 +2366,15 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
                 } else {
                     let want = (c - 1).to_u64()
                     for i in 0..want {
-                        let v: blood_moon.runtime.Value = if i < nva { vm.stack[va_base + i] } else { .Nil }
+                        let v: bloodmoon.runtime.Value = if i < nva { vm.stack[va_base + i] } else { .Nil }
                         set_reg(mut vm, base, (a.to_u64() + i).to_u8(), v)
                     }
                 }
             }
             .GetVArg => {
                 // Lua 5.5 OP_GETVARG: R[A] := vararg[R[C]] (1-based integer index or "n")
-                let a = blood_moon.isa.decode_a(inst)
-                let c = blood_moon.isa.decode_c(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let c = bloodmoon.isa.decode_c(inst)
                 let key = get_reg(vm, base, c)
                 let va_base = vm.frames[fidx].vararg_base
                 let nva = vm.frames[fidx].num_varargs
@@ -2388,8 +2388,8 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<blood_moon.runtime.Valu
             }
             .ErrNNil => {
                 // Lua 5.5 OP_ERRNNIL: raise error if R[A] ~= nil (K[Bx - 1] is global name)
-                let a = blood_moon.isa.decode_a(inst)
-                let bx = blood_moon.isa.decode_bx(inst)
+                let a = bloodmoon.isa.decode_a(inst)
+                let bx = bloodmoon.isa.decode_bx(inst)
                 let val = get_reg(vm, base, a)
                 if !(val is .Nil) {
                     let gname = if bx > 0 {
@@ -2423,27 +2423,27 @@ test "vm arithmetic, loops, tables (ivABC), TBC zero-GC, and ErrNNil" {
     //   R6 = 42; SETLIST R5[1] = 42
     //   TBC R5; CLOSE R5 (frees R5 deterministically!)
     //   return R0
-    let p = blood_moon.isa.Proto.new("loop_test")
+    let p = bloodmoon.isa.Proto.new("loop_test")
     p.max_stack = 10
-    let _ = p.emit(blood_moon.isa.encode_asbx(.LoadI, 0, 0), 1)   // pc 0: R0 = 0
-    let _ = p.emit(blood_moon.isa.encode_asbx(.LoadI, 1, 1), 2)   // pc 1: R1 = 1 (init)
-    let _ = p.emit(blood_moon.isa.encode_asbx(.LoadI, 2, 10), 2)  // pc 2: R2 = 10 (limit)
-    let _ = p.emit(blood_moon.isa.encode_asbx(.LoadI, 3, 1), 2)   // pc 3: R3 = 1 (step)
-    let _ = p.emit(blood_moon.isa.encode_abx(.ForPrep, 1, 1), 2)  // pc 4: FORPREP -> skip 1+1 to pc 7
-    let _ = p.emit(blood_moon.isa.encode_abc(.Add, 0, 0, 4, false), 3) // pc 5: R0 = R0 + R4
-    let _ = p.emit(blood_moon.isa.encode_abx(.ForLoop, 1, 2), 4)  // pc 6: FORLOOP -> back 2 to pc 5
-    let _ = p.emit(blood_moon.isa.encode_vabc(.NewTable, 5, 0, 4, false), 5) // pc 7
-    let _ = p.emit(blood_moon.isa.encode_asbx(.LoadI, 6, 42), 5)  // pc 8
-    let _ = p.emit(blood_moon.isa.encode_vabc(.SetList, 5, 1, 0, false), 5)  // pc 9
-    let _ = p.emit(blood_moon.isa.encode_abc(.Tbc, 5, 0, 0, false), 6)       // pc 10
-    let _ = p.emit(blood_moon.isa.encode_abc(.Close, 5, 0, 0, false), 7)     // pc 11
-    let _ = p.emit(blood_moon.isa.encode_abc(.Return1, 0, 0, 0, false), 8)   // pc 12
+    let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 0, 0), 1)   // pc 0: R0 = 0
+    let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 1, 1), 2)   // pc 1: R1 = 1 (init)
+    let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 2, 10), 2)  // pc 2: R2 = 10 (limit)
+    let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 3, 1), 2)   // pc 3: R3 = 1 (step)
+    let _ = p.emit(bloodmoon.isa.encode_abx(.ForPrep, 1, 1), 2)  // pc 4: FORPREP -> skip 1+1 to pc 7
+    let _ = p.emit(bloodmoon.isa.encode_abc(.Add, 0, 0, 4, false), 3) // pc 5: R0 = R0 + R4
+    let _ = p.emit(bloodmoon.isa.encode_abx(.ForLoop, 1, 2), 4)  // pc 6: FORLOOP -> back 2 to pc 5
+    let _ = p.emit(bloodmoon.isa.encode_vabc(.NewTable, 5, 0, 4, false), 5) // pc 7
+    let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 6, 42), 5)  // pc 8
+    let _ = p.emit(bloodmoon.isa.encode_vabc(.SetList, 5, 1, 0, false), 5)  // pc 9
+    let _ = p.emit(bloodmoon.isa.encode_abc(.Tbc, 5, 0, 0, false), 6)       // pc 10
+    let _ = p.emit(bloodmoon.isa.encode_abc(.Close, 5, 0, 0, false), 7)     // pc 11
+    let _ = p.emit(bloodmoon.isa.encode_abc(.Return1, 0, 0, 0, false), 8)   // pc 12
 
     let before_tables = vm.tables.live_count
     let pid = vm.add_proto(move p)
     let res = vm.run_proto(pid)?
     assert res.len() == 1
-    assert blood_moon.runtime.value_raw_eq(res[0], .Int(55))
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(55))
     // R5 was marked TBC -> Scoped and freed by OP_CLOSE!
     assert vm.tables.live_count == before_tables
 }
@@ -2465,11 +2465,11 @@ test "vm Tier 1 suspect tracer collects self-cycles (Dog.__index = Dog) and resp
 
 test "vm ErrNNil raises GlobalAlreadyDefined" {
     let vm = Vm.new(StdlibConfig.full())?
-    let p = blood_moon.isa.Proto.new("errnnil_test")
+    let p = bloodmoon.isa.Proto.new("errnnil_test")
     let k0 = p.add_const(.Str("x"))
-    let _ = p.emit(blood_moon.isa.encode_asbx(.LoadI, 0, 123), 1)
-    let _ = p.emit(blood_moon.isa.encode_abx(.ErrNNil, 0, k0 + 1), 2)
-    let _ = p.emit(blood_moon.isa.encode_abc(.Return0, 0, 0, 0, false), 3)
+    let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 0, 123), 1)
+    let _ = p.emit(bloodmoon.isa.encode_abx(.ErrNNil, 0, k0 + 1), 2)
+    let _ = p.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), 3)
     let pid = vm.add_proto(move p)
 
     let caught = try {

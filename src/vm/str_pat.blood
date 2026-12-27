@@ -1,4 +1,4 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 // --- Lua 5.5 Pattern Matching Engine (string.find, match, gsub, gmatch) ---
 
@@ -284,7 +284,7 @@ priv fn format_octal(n: u64) -> str {
     out.to_str() ?? "0"
 }
 
-pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<blood_moon.runtime.Value>) -> str fails { VmError } {
+pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<bloodmoon.runtime.Value>) -> str fails { VmError } {
     let out: str = ""
     let i: u64 = 0
     let n = fmt.len()
@@ -330,7 +330,7 @@ pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<blood_moon.runtime.Valu
         if i >= n { break }
         let spec = fmt.byte(i)
         i += 1
-        let val: blood_moon.runtime.Value = if arg_idx < args.len() { args[arg_idx] } else { .Nil }
+        let val: bloodmoon.runtime.Value = if arg_idx < args.len() { args[arg_idx] } else { .Nil }
         arg_idx += 1
 
         let piece: str = match spec {
@@ -426,7 +426,7 @@ priv fn push_u64_ord(mut b: std.bytes.Bytes, v: u64, le: bool) {
     if le { b.push_u64_le(v) } else { b.push_u64_be(v) }
 }
 
-pub fn lua_string_pack(mut vm: Vm, fmt: str, args: Vec<blood_moon.runtime.Value>) -> Vec<u8> fails { VmError } {
+pub fn lua_string_pack(mut vm: Vm, fmt: str, args: Vec<bloodmoon.runtime.Value>) -> Vec<u8> fails { VmError } {
     let b = std.bytes.Bytes.new()
     let le = true
     let i: u64 = 0
@@ -536,8 +536,8 @@ priv fn read_u64_ord(s: str, p: u64, le: bool) -> u64 {
     if le { lo | (hi << 32) } else { (lo << 32) | hi }
 }
 
-pub fn lua_string_unpack(mut vm: Vm, fmt: str, data: str, start_0: u64) -> Vec<blood_moon.runtime.Value> fails { VmError } {
-    let out: Vec<blood_moon.runtime.Value> = []
+pub fn lua_string_unpack(mut vm: Vm, fmt: str, data: str, start_0: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let out: Vec<bloodmoon.runtime.Value> = []
     let le = true
     let i: u64 = 0
     let p = start_0

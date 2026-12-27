@@ -1,4 +1,4 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 @derive(Copy, Eq)
 pub enum VmErrorKind {

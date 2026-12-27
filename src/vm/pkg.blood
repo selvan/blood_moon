@@ -1,4 +1,4 @@
-namespace blood_moon.vm
+namespace bloodmoon.vm
 
 pub const NAT_REQUIRE: u32 = 130
 pub const NAT_LOAD: u32 = 131
@@ -6,9 +6,9 @@ pub const NAT_PKG_LOADLIB: u32 = 132
 pub const NAT_PKG_SEARCHPATH: u32 = 133
 
 pub struct PackageState {
-    pub loaded_tbl: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
-    pub preload_tbl: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
-    pub pkg_tbl: blood_moon.mem.Handle = blood_moon.mem.Handle { index: 0, gen: 0 }
+    pub loaded_tbl: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
+    pub preload_tbl: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
+    pub pkg_tbl: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
     pub load_allowed: bool = true
     pub loadlib_allowed: bool = false
     pub virtual_files: Map<str, str> = Map.new()
@@ -61,7 +61,7 @@ pub fn Vm.register_loadlib_symbol(
     mut vm: Vm,
     libname: str,
     funcname: str,
-    f: fn(mut Vm, Vec<blood_moon.runtime.Value>) -> Result<Vec<blood_moon.runtime.Value>, VmError>
+    f: fn(mut Vm, Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, VmError>
 ) {
     let id = HOST_FN_BASE + vm.host_fns.len().to_u32()
     vm.host_fns.push(f)
@@ -90,8 +90,8 @@ priv fn search_virtual_path(vm: Vm, modname: str, path_pattern: str) -> Option<s
 pub fn call_package_native(
     mut vm: Vm,
     id: u32,
-    args: Vec<blood_moon.runtime.Value>
-) -> Vec<blood_moon.runtime.Value> fails { VmError } {
+    args: Vec<bloodmoon.runtime.Value>
+) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     match id {
         NAT_PKG_SEARCHPATH => {
             if args.len() < 2 { fail vm_err(.ArityMismatch, "package.searchpath expects (name, path)", 0, 0) }
@@ -136,7 +136,7 @@ pub fn call_package_native(
             if args.len() == 0 { fail vm_err(.ArityMismatch, "load expects chunk string or reader function", 0, 0) }
             let cname = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "<load>" }
             let mode = if args.len() >= 3 && !(args[2] is .Nil) { vm.value_to_str(args[2])? } else { "bt" }
-            let env_val: blood_moon.runtime.Value = if args.len() >= 4 { args[3] } else { .Table(vm.env) }
+            let env_val: bloodmoon.runtime.Value = if args.len() >= 4 { args[3] } else { .Table(vm.env) }
 
             // Collect chunk bytes from either a string or a reader function!
             let raw_bytes: Vec<u8> = []
@@ -144,7 +144,7 @@ pub fn call_package_native(
             match args[0] {
                 .Str(sh) => {
                     raw_bytes = vm.get_raw_bytes(sh)?
-                    is_bin = blood_moon.isa.is_binary_chunk(raw_bytes.view_of())
+                    is_bin = bloodmoon.isa.is_binary_chunk(raw_bytes.view_of())
                 }
                 .Closure(_) | .NativeFn(_) => {
                     let acc: str = ""
@@ -156,7 +156,7 @@ pub fn call_package_native(
                         acc.push(piece)
                     }
                     raw_bytes = std.bytes.of_str(acc)
-                    is_bin = blood_moon.isa.is_binary_chunk(raw_bytes.view_of())
+                    is_bin = bloodmoon.isa.is_binary_chunk(raw_bytes.view_of())
                 }
                 _ => return [.Nil, .Str(vm.intern_str("bad argument #1 to 'load' (string or function expected)"))]
             }
@@ -165,7 +165,7 @@ pub fn call_package_native(
                 if !mode.contains("b") {
                     return [.Nil, .Str(vm.intern_str("attempt to load a binary chunk (mode is '$mode')"))]
                 }
-                match blood_moon.isa.load_binary_chunk(move raw_bytes, mut vm.protos) {
+                match bloodmoon.isa.load_binary_chunk(move raw_bytes, mut vm.protos) {
                     .Ok(pid) => {
                         vm.sync_proto_consts()
                         let env_uv = vm.alloc_upvalue_raw(.Closed(env_val), .Pinned)
@@ -206,7 +206,7 @@ pub fn call_package_native(
             let preloader = vm.table_raw_get(vm.pkg.preload_tbl, .Str(vm.intern_str(modname)))?
             if !(preloader is .Nil) {
                 let res = vm.call_value(preloader, [.Str(vm.intern_str(modname))])?
-                let mod_val: blood_moon.runtime.Value = if res.len() > 0 && !(res[0] is .Nil) { res[0] } else { .Bool(true) }
+                let mod_val: bloodmoon.runtime.Value = if res.len() > 0 && !(res[0] is .Nil) { res[0] } else { .Bool(true) }
                 vm.table_raw_set_str(vm.pkg.loaded_tbl, modname, mod_val)?
                 return [mod_val]
             }
@@ -227,7 +227,7 @@ pub fn call_package_native(
                 let env_uv = vm.alloc_upvalue_raw(.Closed(.Table(vm.env)), .Pinned)
                 let cl_h = vm.alloc_closure_raw(pid, [env_uv], .YoungSuspect)
                 let res = vm.call_value(.Closure(cl_h), [.Str(vm.intern_str(modname))])?
-                let mod_val: blood_moon.runtime.Value = if res.len() > 0 && !(res[0] is .Nil) { res[0] } else { .Bool(true) }
+                let mod_val: bloodmoon.runtime.Value = if res.len() > 0 && !(res[0] is .Nil) { res[0] } else { .Bool(true) }
                 vm.table_raw_set_str(vm.pkg.loaded_tbl, modname, mod_val)?
                 return [mod_val]
             }
