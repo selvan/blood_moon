@@ -293,7 +293,7 @@ pub fn Vm.table_raw_set(mut vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.run
             let ok = tbl.set(key, val)
             vm.tables.slots[idx].state = .Occupied(move tbl)
             if !ok {
-                fail vm_err(.TypeError, "table index is nil or NaN", 0, 0)
+                fail vm_err(.TypeError, if key is .Nil { "table index is nil" } else { "table index is NaN" }, 0, 0)
             }
             vm_write_barrier(mut vm, .Table, th, key)
             vm_write_barrier(mut vm, .Table, th, val)
@@ -1370,7 +1370,32 @@ priv fn call_bin_mm(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoo
             if try_arith(tag, x, y)? is .Some(res) { return res }
         }
     }
-    fail vm_err(.TypeError, "attempt to perform '${tm_name(tag)}' on ${a.type_name()} and ${b.type_name()}", 0, 0)
+    // C Lua leaves these to the string library, which words them differently.
+    if arith_on_strings(tag) && (a is .Str(_) || b is .Str(_)) {
+        let name = tm_name(tag)
+        fail vm_err(.TypeError, "attempt to ${name[2..name.len()]} a '${a.type_name()}' with a '${b.type_name()}'", 0, 0)
+    }
+    fail vm_err(.TypeError, operand_message(mut vm, tag, a, b), 0, 0)
+}
+
+/// What C Lua says about operands that an operator can't take, without the variable's name.
+priv fn operand_message(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> str {
+    let ta = a.type_name()
+    let tb = b.type_name()
+    let a_num = a is .Int(_) || a is .Float(_)
+    let b_num = b is .Int(_) || b is .Float(_)
+    match tag {
+        TM_LT | TM_LE => if ta == tb { "attempt to compare two $ta values" } else { "attempt to compare $ta with $tb" }
+        TM_LEN => "attempt to get length of a $ta value"
+        TM_CONCAT => "attempt to concatenate a ${if a_num || a is .Str(_) { tb } else { ta }} value"
+        TM_BAND | TM_BOR | TM_BXOR | TM_SHL | TM_SHR | TM_BNOT => {
+            if a_num && b_num { "number has no integer representation" } else { "attempt to perform bitwise operation on a ${if a_num { tb } else { ta }} value" }
+        }
+        _ => {
+            let a_ok = a_num || (a is .Str(_) && ((try vm.to_number(a)).ok() ?? .None) is .Some(_))
+            "attempt to perform arithmetic on a ${if a_ok { tb } else { ta }} value"
+        }
+    }
 }
 
 pub fn Vm.val_eq(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
@@ -1439,7 +1464,9 @@ priv fn push_closure_frame(
     for i in 0..args.len() { vm.stack[src + i] = args[i] }
     vm.top = src + args.len()
     push_frame(mut vm, cl_h, src, args.len(), ret_a, ret_c)?
-    vm.frames[vm.frames.len() - 1].saved_top = saved_top
+    let at = vm.frames.len() - 1
+    vm.frames[at].saved_top = saved_top
+    vm.frames[at].nested = true
 }
 
 @cold
@@ -1724,7 +1751,7 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
     // Special case 1: coroutine.yield(...) suspends active thread without popping Lua frames!
     if callee is .NativeFn(id) && id == NAT_CO_YIELD {
         if vm.active_thread == vm.main_thread {
-            fail vm_err(.RuntimeError, "attempt to yield from outside a coroutine", 0, 0)
+            fail VmError { kind: .RuntimeError, msg: "attempt to yield from outside a coroutine", pc: 0, line: 0, located: true }
         }
         vm.yield_a = a
         vm.yield_c = c
@@ -1737,12 +1764,22 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
     false
 }
 
+/// Runs until `stop_depth` frames are left. An error gets its position here, while the frame that
+/// raised it is still the active one.
+priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try run_loop(mut vm, stop_depth)
+    match move res {
+        .Ok(vals) => move vals
+        .Err(e) => fail vm.locate(e)
+    }
+}
+
 /// Main Lua 5.5 85-opcode Fetch-Decode-Execute Dispatch Loop.
 /// Mirrors PUC-Rio C Lua's `luaV_execute`: hoists `pid`, `base`, `pc`, `code_len`
 /// into locals (`savepc` on frame-changing ops), dispatches on raw `u32` opcode,
 /// and uses `@overflow(wrap)` to match Lua 5.5 two's-complement integer math.
 @overflow(wrap)
-priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     while vm.frames.len() > stop_depth {
         let fidx = vm.frames.len() - 1
         let pid = vm.frames[fidx].proto_id
@@ -1842,12 +1879,13 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
 
                 // --- Upvalues & Tables (9..20) ---
                 9 => { // GetUpval
+                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let cl_h = vm.frames[fidx].closure
-                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
                     let uh = cl.upvals[b]
-                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", 0, 0) }
                     let val: bloodmoon.runtime.Value = match uv.state {
                         .Open { owner, pos } => read_open_upval(vm, owner, pos)
                         .Closed(v) => v
@@ -1855,13 +1893,14 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     vm.stack[base + a] = val
                 }
                 10 => { // SetUpval
+                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let val = vm.stack[base + a]
                     let cl_h = vm.frames[fidx].closure
-                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
                     let uh = cl.upvals[b]
-                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", 0, 0) }
                     match uv.state {
                         .Open { owner, pos } => write_open_upval(mut vm, owner, pos, val)
                         .Closed(_) => {
@@ -1871,13 +1910,14 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     }
                 }
                 11 => { // GetTabUp
+                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let cl_h = vm.frames[fidx].closure
-                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
                     let uh = cl.upvals[b]
-                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", 0, 0) }
                     let tab: bloodmoon.runtime.Value = match uv.state {
                         .Open { owner, pos } => read_open_upval(vm, owner, pos)
                         .Closed(v) => v
@@ -1913,14 +1953,15 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     vm.stack[base + a] = res
                 }
                 15 => { // SetTabUp
+                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
                     let cl_h = vm.frames[fidx].closure
-                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
                     let uh = cl.upvals[a]
-                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", 0, 0) }
                     let tab: bloodmoon.runtime.Value = match uv.state {
                         .Open { owner, pos } => read_open_upval(vm, owner, pos)
                         .Closed(v) => v
@@ -2041,12 +2082,10 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                             30 => TM_BOR
                             _ => TM_BXOR
                         }
+                        vm.frames[fidx].pc = pc
                         let res = match try_arith(tag, lhs, rhs)? {
                             .Some(r) => r
-                            .None => {
-                                vm.frames[fidx].pc = pc
-                                call_bin_mm(mut vm, tag, lhs, rhs)?
-                            }
+                            .None => call_bin_mm(mut vm, tag, lhs, rhs)?
                         }
                         vm.stack[base + a] = res
                     }
@@ -2059,12 +2098,10 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let sc = bloodmoon.isa.decode_sc(inst)
                     let rhs = vm.stack[base + b]
+                    vm.frames[fidx].pc = pc
                     let res = match try_arith(TM_SHL, .Int(sc.to_i64()), rhs)? {
                         .Some(r) => r
-                        .None => {
-                            vm.frames[fidx].pc = pc
-                            call_bin_mm(mut vm, TM_SHL, .Int(sc.to_i64()), rhs)?
-                        }
+                        .None => call_bin_mm(mut vm, TM_SHL, .Int(sc.to_i64()), rhs)?
                     }
                     vm.stack[base + a] = res
                     if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
@@ -2076,12 +2113,10 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let sc = bloodmoon.isa.decode_sc(inst)
                     let lhs = vm.stack[base + b]
+                    vm.frames[fidx].pc = pc
                     let res = match try_arith(TM_SHR, lhs, .Int(sc.to_i64()))? {
                         .Some(r) => r
-                        .None => {
-                            vm.frames[fidx].pc = pc
-                            call_bin_mm(mut vm, TM_SHR, lhs, .Int(sc.to_i64()))?
-                        }
+                        .None => call_bin_mm(mut vm, TM_SHR, lhs, .Int(sc.to_i64()))?
                     }
                     vm.stack[base + a] = res
                     if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
@@ -2120,12 +2155,10 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                             44 => TM_SHL
                             _ => TM_SHR
                         }
+                        vm.frames[fidx].pc = pc
                         let res = match try_arith(tag, lhs, rhs)? {
                             .Some(r) => r
-                            .None => {
-                                vm.frames[fidx].pc = pc
-                                call_bin_mm(mut vm, tag, lhs, rhs)?
-                            }
+                            .None => call_bin_mm(mut vm, tag, lhs, rhs)?
                         }
                         vm.stack[base + a] = res
                     }
@@ -2267,6 +2300,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
+                    vm.frames[fidx].pc = pc
                     let eq = vm.val_eq(vm.stack[base + a], vm.stack[base + b])?
                     if eq != k { pc += 1 }
                 }
@@ -2298,6 +2332,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
+                    vm.frames[fidx].pc = pc
                     let eq = vm.val_eq(vm.stack[base + a], vm.proto_consts[pid_u][b])?
                     if eq != k { pc += 1 }
                 }
@@ -2479,6 +2514,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     }
                 }
                 74 => { // ForPrep (Lua 5.5 3-register layout: R[A]=count/limit, R[A+1]=step, R[A+2]=var)
+                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let bx = (inst >> 15).to_u64()
                     let ba = base + a
@@ -2486,9 +2522,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let limit = vm.stack[ba + 1]
                     let step = vm.stack[ba + 2]
                     if init is .Int(i0) && step is .Int(st) {
-                        if st == 0 { fail vm_err(.RuntimeError, "'for' step is zero", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        if st == 0 { fail vm_err(.RuntimeError, "'for' step is zero", 0, 0) }
                         let .Some(fl) = limit.to_float() else {
-                            fail vm_err(.TypeError, "'for' limit must be a number", pc - 1, pc_line(vm, pid, pc - 1))
+                            fail vm_err(.TypeError, "bad 'for' limit (number expected, got ${limit.type_name()})", 0, 0)
                         }
                         let lim: i64 = if limit is .Int(n) { n } else { clip_for_limit(fl, st) }
                         let skip = std.f64.is_nan(fl) || (if st > 0 { i0 > lim } else { i0 < lim })
@@ -2508,10 +2544,10 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                             vm.stack[ba + 2] = .Int(i0)
                         }
                     } else {
-                        let .Some(fi) = init.to_float() else { fail vm_err(.TypeError, "'for' initial value must be a number", pc - 1, pc_line(vm, pid, pc - 1)) }
-                        let .Some(fl) = limit.to_float() else { fail vm_err(.TypeError, "'for' limit must be a number", pc - 1, pc_line(vm, pid, pc - 1)) }
-                        let .Some(fs) = step.to_float() else { fail vm_err(.TypeError, "'for' step must be a number", pc - 1, pc_line(vm, pid, pc - 1)) }
-                        if fs == 0.0 { fail vm_err(.RuntimeError, "'for' step is zero", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        let .Some(fi) = init.to_float() else { fail vm_err(.TypeError, "bad 'for' initial value (number expected, got ${init.type_name()})", 0, 0) }
+                        let .Some(fl) = limit.to_float() else { fail vm_err(.TypeError, "bad 'for' limit (number expected, got ${limit.type_name()})", 0, 0) }
+                        let .Some(fs) = step.to_float() else { fail vm_err(.TypeError, "bad 'for' step (number expected, got ${step.type_name()})", 0, 0) }
+                        if fs == 0.0 { fail vm_err(.RuntimeError, "'for' step is zero", 0, 0) }
                         let skip = if fs > 0.0 { fi > fl } else { fi < fl }
                         if skip {
                             pc += bx + 1
@@ -2557,6 +2593,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
 
                 // --- Lists, Closures, Varargs, Lua 5.5 Globals (78..84) ---
                 78 => { // SetList
+                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let vb = bloodmoon.isa.decode_vb(inst)
                     let vc = bloodmoon.isa.decode_vc(inst)
@@ -2574,7 +2611,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         vb.to_u64()
                     }
                     let .Table(th) = vm.stack[base + a] else {
-                        fail vm_err(.TypeError, "SETLIST expects table", pc - 1, pc_line(vm, pid, pc - 1))
+                        fail vm_err(.TypeError, "SETLIST expects table", 0, 0)
                     }
                     for i in 1..=n {
                         let v = get_slot(vm, base + a + i)
@@ -2582,13 +2619,14 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     }
                 }
                 79 => { // Closure
+                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let bx = (inst >> 15).to_u64()
                     let child_pid = vm.protos[pid_u].protos[bx]
                     let descs = vm.protos[child_pid.to_u64()].upvals.clone()
                     let parent_cl_h = vm.frames[fidx].closure
                     let parent_upvals = {
-                        let pcl = vm.closures.get_view(parent_cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        let pcl = vm.closures.get_view(parent_cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
                         pcl.upvals.clone()
                     }
                     safe_point(mut vm)
@@ -2636,6 +2674,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     }
                 }
                 82 => { // ErrNNil
+                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let bx: u32 = inst >> 15
                     let val = vm.stack[base + a]
@@ -2645,13 +2684,14 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         } else {
                             "?"
                         }
-                        fail vm_err(.GlobalAlreadyDefined, "global '$gname' already defined", pc - 1, pc_line(vm, pid, pc - 1))
+                        fail vm_err(.GlobalAlreadyDefined, "global '$gname' already defined", 0, 0)
                     }
                 }
                 83 | 84 => { // VarArgPrep | ExtraArg
                 }
                 _ => {
-                    fail vm_err(.InvalidOpcode, "unknown opcode $op_raw", pc - 1, pc_line(vm, pid, pc - 1))
+                    vm.frames[fidx].pc = pc
+                    fail vm_err(.InvalidOpcode, "unknown opcode $op_raw", 0, 0)
                 }
             }
         }

@@ -27,6 +27,8 @@ pub struct LocalVar {
 
 pub struct Proto {
     pub name: str = "<chunk>"
+    /// The chunk's name as messages show it, such as `main.lua` or `[string "x = 1"]`.
+    pub source: str = "?"
     pub code: Vec<u32> = []
     pub lines: Vec<u32> = []
     pub consts: Vec<ConstVal> = []
@@ -58,4 +60,30 @@ pub fn Proto.add_const(mut p: Proto, move c: ConstVal) -> u32 {
 pub fn Proto.patch_jmp(mut p: Proto, pc: u64, target: u64) {
     let delta: i32 = target.to_i32() - (pc.to_i32() + 1)
     p.code[pc] = encode_sj(.Jmp, delta)
+}
+
+/// A chunk's name as messages show it: `@file` and `=name` without their mark, else `[string "..."]`
+/// with the first line of the text. Same limits as C Lua.
+pub fn chunk_id(name: str) -> str {
+    let n = name.len()
+    if n > 0 && name.byte(0) == '=' {
+        return cut_text(name, 1, 60)
+    }
+    if n > 0 && name.byte(0) == '@' {
+        if n <= 60 { return name[1..n] }
+        let from = n - 56
+        while from < n && (name.byte(from) & 0xC0) == 0x80 { from += 1 }
+        return "...${name[from..n]}"
+    }
+    let line: u64 = 0
+    while line < n && name.byte(line) != '\n' { line += 1 }
+    if line == n && n < 45 { return "[string \"$name\"]" }
+    "[string \"${cut_text(name, 0, if line < 45 { line } else { 45 })}...\"]"
+}
+
+/// Bytes `from..to` of `s`, or fewer at its end. Never half of a character.
+priv fn cut_text(s: str, from: u64, to: u64) -> str {
+    let end = if to < s.len() { to } else { s.len() }
+    while end > from && end < s.len() && (s.byte(end) & 0xC0) == 0x80 { end -= 1 }
+    s[from..end]
 }

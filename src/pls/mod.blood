@@ -17,6 +17,12 @@ priv fn pls_or_lua_compile_hook(mut vm: bloodmoon.vm.Vm, src: str, name: str) ->
     }
 }
 
+/// Records the file name that error messages show, in the functions from `first` on.
+priv fn name_source(mut vm: bloodmoon.vm.Vm, first: u64, name: str) {
+    let source = bloodmoon.isa.chunk_id("@$name").clone()
+    for i in first..vm.protos.len() { vm.protos[i].source = source.clone() }
+}
+
 pub fn compile_pls_module(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32, PlsEffectReport, PlsModuleInfo) fails { PlsError } {
     vm.compile_hook = .Some(pls_or_lua_compile_hook)
     let tokens = tokenize(src)?
@@ -27,7 +33,9 @@ pub fn compile_pls_module(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32,
     inline_small_fns(mut prog)
     let dp = analyze_drops(prog)
     check_no_alloc_drops(prog, dp)?
+    let first = vm.protos.len()
     let pid = emit_module(mut vm, prog, dp, name)?
+    name_source(mut vm, first, name)
     (pid, report, info)
 }
 
@@ -65,7 +73,9 @@ pub fn compile_pls_chunk_with_modules(
     inline_small_fns(mut prog)
     let dp = analyze_drops(prog)
     check_no_alloc_drops(prog, dp)?
+    let first = vm.protos.len()
     let pid = emit_program(mut vm, prog, dp, name)?
+    name_source(mut vm, first, name)
     (pid, report)
 }
 

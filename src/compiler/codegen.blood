@@ -1336,6 +1336,7 @@ priv fn compile_func(
     line: u32
 ) -> u32 fails { CompileError } {
     let fc = FuncCompiler.new(name, false)
+    fc.proto.source = stack[0].proto.source.clone()
     fc.proto.num_params = params.len().to_u8()
     fc.proto.is_vararg = is_vararg
     fc.vararg_name = vararg_name.clone()
@@ -1375,6 +1376,7 @@ pub fn compile_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> u32 fails 
     }
     let (ast, root_stmts) = parse_source(src)?
     let stack: Vec<FuncCompiler> = [FuncCompiler.new(name, true)]
+    stack[0].proto.source = name.clone()
     emit_stmts(mut vm, ast, mut stack, root_stmts, false)?
     let finished = stack.pop() catch { _ => fail compile_err("internal compiler error", 1) }
     finish_gotos(mut finished)?
@@ -2583,7 +2585,7 @@ test "recursion is deep, and endless recursion is an error" {
         local ok3 = pcall(call)
         local function nest(n) return coroutine.wrap(function() return n == 0 and 0 or 1 + nest(n - 1) end)() end
         local ok4 = pcall(nest, 1000)
-        return sum(150000), ok, msg == "stack overflow", depth > 150000, ok2, msg2 == "C stack overflow", ok3, nest(30), ok4, sum(1000)
+        return sum(150000), ok, msg == "deep:3: stack overflow", depth > 150000, ok2, msg2 == "deep:5: C stack overflow", ok3, nest(30), ok4, sum(1000)
     """
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     vm.max_native_depth = 40
@@ -2735,4 +2737,73 @@ test "a full collection keeps what the program can still reach" {
         return ok, ("  t"):trim() == "t", table.extra[1][1] == "lib", weak[1] == "weak", weak.co == nil, gen("b") == "a!b", get() == "kept"
     """
     assert run_ints(src)? == [1, 1, 1, 1, 1, 1, 1]
+}
+
+test "errors say where they happened, as in C Lua" {
+    let src = """
+        local seen = {}
+        local function try(f, ...) local _, e = pcall(f, ...); seen[#seen + 1] = tostring(e) end
+        try(function() error("one") end)
+        try(function() error("none", 0) end)
+        local function two() error("two", 2) end
+        try(function()
+            two()
+        end)
+        try(two)
+        try(error, "direct")
+        try(error, "caller", 2)
+        try(function() error({}) end)
+        seen[#seen] = nil
+        try(function() assert(false, "said") end)
+        try(assert, false, "said")
+        try(function() local x = 1
+            return x + nil end)
+        try(function() local t = nil; t.x = 1 end)
+        try(function() return {} < {} end)
+        try(function() for i = 1, "x" do end end)
+        try(coroutine.wrap(function() error("co") end))
+        try(function() coroutine.wrap(function() error("co") end)() end)
+        local _, e = coroutine.resume(coroutine.create(function() error("co") end)); seen[#seen + 1] = e
+        local mm = setmetatable({}, { __index = function() error("mm", 2) end })
+        try(function()
+            return mm.x end)
+        try(table.sort, { 1, "x" })
+        try(load("\\n\\nerror('in')", "@dir/file.lua"))
+        try(load("error('in')", "=name"))
+        try(load("error('text')"))
+        try(load("local a = 1\\nerror('long')"))
+        seen[#seen + 1] = select(2, load("x x"))
+        try(function() string.rep("x", 1 << 40) end)
+        return table.concat(seen, "\\n")
+    """
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let res = vm.run_proto(compile_chunk(mut vm, src, "t")?)?
+    let .Str(h) = res[0] else { fail compile_err("no text", 0) }
+    let want = """
+        t:3: one
+        none
+        t:7: two
+        two
+        direct
+        t:2: caller
+        t:14: said
+        said
+        t:17: attempt to perform arithmetic on a nil value
+        t:18: attempt to index a nil value
+        t:19: attempt to compare two table values
+        t:20: bad 'for' limit (number expected, got string)
+        t:21: co
+        t:22: t:22: co
+        t:23: co
+        t:26: mm
+        attempt to compare string with number
+        dir/file.lua:3: in
+        name:1: in
+        [string "error('text')"]:1: text
+        [string "local a = 1..."]:2: long
+        [string "x x"]:1: syntax error: a statement must be a call or an assignment
+        t:33: resulting string too large
+        """
+    let got = vm.get_str(h)?.to_owned()
+    assert got.trim() == want.trim()
 }

@@ -382,7 +382,21 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
     .Some(pid)
 }
 
+/// Adds the functions of a chunk from `string.dump` or C Lua's `luac`. Returns the main one.
 pub fn load_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Result<u32, str> {
+    let first = out_protos.len()
+    let pid = match read_binary_chunk(move data, mut out_protos) {
+        .Ok(p) => p
+        .Err(msg) => return .Err(msg.clone())
+    }
+    // Only the main function carries the name of the source.
+    let name = out_protos[pid.to_u64()].name.clone()
+    let source = if name.len() > 0 && (name.byte(0) == '@' || name.byte(0) == '=') { chunk_id(name).clone() } else { name.clone() }
+    for i in first..out_protos.len() { out_protos[i].source = source.clone() }
+    .Ok(pid)
+}
+
+priv fn read_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Result<u32, str> {
     if data.len() < 6 { return .Err("truncated binary chunk") }
     if data[0] != LUA_SIGNATURE_0 || data[1] != LUA_SIGNATURE_1 || data[2] != LUA_SIGNATURE_2 || data[3] != LUA_SIGNATURE_3 {
         return .Err("invalid Lua binary signature")

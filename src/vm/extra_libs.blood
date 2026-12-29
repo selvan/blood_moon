@@ -348,7 +348,16 @@ pub fn call_extra_native(
                         let r = vm.call_value(args[1], [key, cur])?
                         r.len() > 0 && !r[0].is_falsy()
                     } else {
-                        vm.val_lt(key, cur)?
+                        let less: Result<bool, VmError> = try vm.val_lt(key, cur)
+                        match less {
+                            .Ok(b) => b
+                            // Like C Lua: no position for what `sort` itself does.
+                            .Err(e) => {
+                                let out = e.clone()
+                                out.located = true
+                                fail out
+                            }
+                        }
                     }
                     if less {
                         vm.table_raw_set(th, .Int(j + 1), cur)?

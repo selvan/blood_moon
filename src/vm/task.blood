@@ -349,8 +349,7 @@ pub fn call_task_native(
             let ok_v = vm.table_raw_get(hh, .Str(vm.intern_str("_ok")))?
             if ok_v.is_falsy() {
                 let err_v = vm.table_raw_get(hh, .Str(vm.intern_str("_err")))?
-                let msg = vm.value_to_str(err_v)?
-                fail vm_err(.RuntimeError, msg, 0, 0)
+                fail vm.raise_at(err_v, 0)
             }
             let nres = vm.table_raw_get(hh, .Str(vm.intern_str("_nres")))?.to_int() ?? 0
             let res_v = vm.table_raw_get(hh, .Str(vm.intern_str("_res")))?
@@ -429,7 +428,7 @@ pub fn call_task_native(
                 }
             }
             vm.held.truncate(held)
-            if winner_err is .Some(v) { fail vm.raise(v) }
+            if winner_err is .Some(v) { fail vm.raise_at(v, 0) }
             winner_vals ?? []
         }
         _ => fail vm_err(.RuntimeError, "unknown task native id $id", 0, 0)

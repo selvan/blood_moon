@@ -287,6 +287,22 @@ pub fn register_stdlib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
     register_os_io_and_extras(mut vm, cfg)?
 }
 
+/// The longest result of `string.rep`, in bytes.
+const MAX_REP: f64 = 2147483648.0
+
+/// Whether the active Lua function calls `error` itself, and not through another native function.
+priv fn calls_error(vm: Vm) -> bool {
+    if vm.frames.len() == 0 { return false }
+    let f = vm.frames[vm.frames.len() - 1]
+    let pid = f.proto_id.to_u64()
+    if f.pc == 0 || f.pc > vm.protos[pid].code.len() { return true }
+    let inst = vm.protos[pid].code[f.pc - 1]
+    let op = inst & 0x7F
+    if op != 68 && op != 69 { return true }
+    let at = f.base + ((inst >> 7) & 0xFF).to_u64()
+    if at < vm.stack.len() && vm.stack[at] is .NativeFn(id) { id == NAT_ERROR } else { false }
+}
+
 priv fn arg_or_nil(args: Vec<bloodmoon.runtime.Value>, idx: u64) -> bloodmoon.runtime.Value {
     if idx < args.len() { args[idx] } else { .Nil }
 }
@@ -387,7 +403,11 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             args.clone()
         }
         NAT_ERROR => {
-            fail vm.raise(arg_or_nil(args, 0))
+            let level = arg_or_nil(args, 1).to_int() ?? 1
+            let v = arg_or_nil(args, 0)
+            // In `pcall(error, "x")`, level 1 is `pcall`, which has no position.
+            if calls_error(vm) { fail vm.raise_at(v, level) }
+            fail vm.raise_at(v, if level > 0 { level - 1 } else { 0 })
         }
         NAT_PCALL => {
             if args.len() == 0 {
@@ -637,6 +657,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             let sep = if args.len() > 2 { vm.value_to_str(args[2])? } else { "" }
             let base = vm.get_str(sh)?.clone()
             let out: str = ""
+            if n > 0 && n.to_f64() * (base.len() + sep.len()).to_f64() > MAX_REP { fail vm_err(.RuntimeError, "resulting string too large", 0, 0) }
             if n > 0 {
                 for i in 0..n.to_u64() {
                     if i > 0 && !sep.is_empty() { out.push(sep) }

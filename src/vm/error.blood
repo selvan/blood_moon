@@ -19,6 +19,8 @@ pub struct VmError {
     pub line: u32 = 0
     /// What the program passed to `error`, if that isn't a string.
     pub value: Option<bloodmoon.runtime.Value> = .None
+    /// The message has its final form: a position in front, or none on purpose.
+    pub located: bool = false
 }
 
 pub fn vm_err(kind: VmErrorKind, msg: str, pc: u64, line: u32) -> VmError {
@@ -54,6 +56,57 @@ pub fn Vm.raise(mut vm: Vm, v: bloodmoon.runtime.Value) -> VmError {
         .Nil => VmError { kind: .RuntimeError, msg: "<no error object>", value: .Some(.Nil) }
         _ => VmError { kind: .RuntimeError, msg: "(error object is a ${v.type_name()} value)", value: .Some(v) }
     }
+}
+
+/// Puts the position that the active function has reached in front of the message, as in
+/// `main.lua:3: message`. For errors of an instruction, or of a native function it calls.
+pub fn Vm.locate(vm: Vm, e: VmError) -> VmError {
+    if e.located || e.value is .Some(_) { return e.clone() }
+    let out = vm_err(e.kind, "${vm.position(1)}${e.msg}", 0, 0)
+    out.located = true
+    out
+}
+
+/// `error(v, level)`. Level 1 is the active Lua function, 2 its caller. 0 adds no position.
+pub fn Vm.raise_at(mut vm: Vm, v: bloodmoon.runtime.Value, level: i64) -> VmError {
+    let e = vm.raise(v)
+    if e.value is .Some(_) { return e }
+    if level > 0 { e.msg = "${vm.position(level.to_u64())}${e.msg}" }
+    e.located = true
+    e
+}
+
+/// Where the function `level` calls up is, as `name:line: `. Empty for a native function.
+/// Level 1 is the active Lua function.
+priv fn Vm.position(vm: Vm, level: u64) -> str {
+    let i = vm.frames.len()
+    let left = level - 1
+    while left > 0 {
+        if i < 2 { return "" }
+        if vm.frames[i - 1].nested && calls_native(vm, i - 2) {
+            left -= 1
+            if left == 0 { return "" }
+        }
+        i -= 1
+        left -= 1
+    }
+    if i == 0 { return "" }
+    let f = vm.frames[i - 1]
+    let line = pc_line(vm, f.proto_id, if f.pc > 0 { f.pc - 1 } else { 0 })
+    let at = if line > 0 { "$line" } else { "?" }
+    "${vm.protos[f.proto_id.to_u64()].source}:$at: "
+}
+
+/// Whether frame `i` waits for a native function, and not for a metamethod.
+priv fn calls_native(vm: Vm, i: u64) -> bool {
+    let f = vm.frames[i]
+    let code = vm.protos[f.proto_id.to_u64()].code.len()
+    if f.pc == 0 || f.pc > code { return false }
+    let inst = vm.protos[f.proto_id.to_u64()].code[f.pc - 1]
+    let at = f.base + ((inst >> 7) & 0xFF).to_u64()
+    // Call, TailCall and TForCall.
+    let op = inst & 0x7F
+    (op == 68 || op == 69 || op == 76) && at < vm.stack.len() && vm.stack[at] is .NativeFn(_)
 }
 
 /// The value a program sees when it catches `e`.

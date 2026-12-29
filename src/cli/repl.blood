@@ -189,7 +189,8 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
         }
         p
     } else {
-        bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
+        let cname = bloodmoon.isa.chunk_id("@$path").clone()
+        bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {
             bloodmoon.compiler.CompileError { msg, line } => {
                 std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
                 return 1
@@ -285,7 +286,8 @@ pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
             }
         }
     } else {
-        let _ = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
+        let cname = bloodmoon.isa.chunk_id("@$path").clone()
+        let _ = bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {
             bloodmoon.compiler.CompileError { msg, line } => {
                 std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
                 return 1
@@ -332,7 +334,8 @@ pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
         std.sys.Stdio.write_out("  dynamic_env: ${rep.uses_dynamic_env}\n")?
         return 0
     }
-    let _ = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
+    let cname = bloodmoon.isa.chunk_id("@$path").clone()
+    let _ = bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {
         bloodmoon.compiler.CompileError { msg, line } => {
             std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
             return 1

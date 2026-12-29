@@ -480,6 +480,11 @@ priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
                 let values = parse_expr_list(mut p)?
                 p.ast.add_stmt(.Assign { targets: move targets, values: move values, line })
             } else {
+                let is_call = match p.ast.exprs[first.to_u64()] {
+                    .Call { .. } | .MethodCall { .. } => true
+                    _ => false
+                }
+                if !is_call { fail compile_err("syntax error: a statement must be a call or an assignment", p.cur_line()) }
                 p.ast.add_stmt(.ExprStmt { expr: first, line })
             }
         }

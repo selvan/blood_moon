@@ -134,7 +134,7 @@ pub fn call_package_native(
                 fail vm_err(.RuntimeError, "load() is disabled in this VM configuration", 0, 0)
             }
             if args.len() == 0 { fail vm_err(.ArityMismatch, "load expects chunk string or reader function", 0, 0) }
-            let cname = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "<load>" }
+            let given: Option<str> = if args.len() >= 2 && !(args[1] is .Nil) { .Some(vm.value_to_str(args[1])?) } else { .None }
             let mode = if args.len() >= 3 && !(args[2] is .Nil) { vm.value_to_str(args[2])? } else { "bt" }
             let env_val: bloodmoon.runtime.Value = if args.len() >= 4 { args[3] } else { .Table(vm.env) }
 
@@ -182,6 +182,13 @@ pub fn call_package_native(
             let .Some(compiler) = vm.compile_hook else {
                 return [.Nil, .Str(vm.intern_str("compiler hook not attached to VM"))]
             }
+            // A chunk from a string is named after its text, one from a reader function isn't.
+            let cname = "(load)"
+            if given is .Some(name) {
+                cname = bloodmoon.isa.chunk_id(name).clone()
+            } else if args[0] is .Str(_) {
+                cname = bloodmoon.isa.chunk_id(src).clone()
+            }
             let cres = compiler(mut vm, src, cname).clone()
             match cres {
                 .Ok(pid) => {
@@ -223,7 +230,8 @@ pub fn call_package_native(
                 let .Some(compiler) = vm.compile_hook else {
                     fail vm_err(.RuntimeError, "cannot require '$modname': compiler hook not attached", 0, 0)
                 }
-                let cres = compiler(mut vm, src, found_path).clone()
+                let cname = bloodmoon.isa.chunk_id("@$found_path").clone()
+                let cres = compiler(mut vm, src, cname).clone()
                 let pid = match cres {
                     .Ok(p) => p
                     .Err(msg) => fail vm_err(.RuntimeError, "error loading module '$modname': $msg", 0, 0)
