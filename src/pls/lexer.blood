@@ -44,7 +44,7 @@ priv fn keyword_or_ident(s: str) -> PlsTokenKind {
         "fails" => .Fails
         "try" => .Try
         "catch" => .Catch
-        "throw" => .Throw
+        "fail" => .Fail
         "scope" => .Scope
         "as" => .As
         "true" => .True

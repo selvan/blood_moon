@@ -20,6 +20,7 @@ pub struct VarBinding {
 
 pub struct FnSig {
     pub name: str
+    pub type_params: Vec<str> = []
     pub params: Vec<Param>
     pub ret_ty_name: str
     pub needs: Vec<str>

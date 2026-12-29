@@ -488,11 +488,11 @@ priv fn parse_stmt(mut p: PlsParser) -> u32 fails { PlsError } {
             p.eat_semi()
             p.prog.add_stmt(.Return { value: val, line: tok.line })
         }
-        .Throw => {
+        .Fail => {
             let _ = p.advance()
             let val = parse_expr(mut p, 0)?
             p.eat_semi()
-            p.prog.add_stmt(.Throw { value: val, line: tok.line })
+            p.prog.add_stmt(.Fail { value: val, line: tok.line })
         }
         .Break => { let _ = p.advance(); p.eat_semi(); p.prog.add_stmt(.Break { line: tok.line }) }
         .Continue => { let _ = p.advance(); p.eat_semi(); p.prog.add_stmt(.Continue { line: tok.line }) }
@@ -631,10 +631,26 @@ priv fn parse_stmt_inline_assign(mut p: PlsParser) -> u32 fails { PlsError } {
     p.prog.add_stmt(.ExprStmt { expr: lhs, line })
 }
 
+priv fn parse_type_params(mut p: PlsParser) -> Vec<str> fails { PlsError } {
+    let tps: Vec<str> = []
+    if !(p.cur_kind() is .Lt) { return tps }
+    let _ = p.advance()
+    while !(p.cur_kind() is .Gt) && !(p.cur_kind() is .Eof) {
+        tps.push(p.expect_ident()?)
+        if p.cur_kind() is .Comma { let _ = p.advance() }
+    }
+    if !(p.cur_kind() is .Gt) {
+        fail pls_err("expected '>' in type parameter list", p.cur_line(), p.cur_col())
+    }
+    let _ = p.advance()
+    tps
+}
+
 priv fn parse_fn_decl(mut p: PlsParser) -> FnDecl fails { PlsError } {
     let line = p.cur_line()
     let _ = p.advance() // 'function'
     let name = p.expect_ident()?
+    let type_params = parse_type_params(mut p)?
     let params = parse_params(mut p)?
     let ret_ty = if p.cur_kind() is .Colon {
         let _ = p.advance()
@@ -656,13 +672,14 @@ priv fn parse_fn_decl(mut p: PlsParser) -> FnDecl fails { PlsError } {
         } else { break }
     }
     let body = parse_block(mut p)?
-    FnDecl { name: move name, params: move params, ret_ty: move ret_ty, needs: move needs, fails: move fails_list, body: move body, line }
+    FnDecl { name: move name, type_params: move type_params, params: move params, ret_ty: move ret_ty, needs: move needs, fails: move fails_list, body: move body, line }
 }
 
 priv fn parse_struct_decl(mut p: PlsParser) -> StructDecl fails { PlsError } {
     let line = p.cur_line()
     let _ = p.advance() // 'struct'
     let name = p.expect_ident()?
+    let type_params = parse_type_params(mut p)?
     if !(p.cur_kind() is .LBrace) { fail pls_err("expected '{'", p.cur_line(), p.cur_col()) }
     let _ = p.advance()
     let fields: Vec<StructField> = []
@@ -676,7 +693,7 @@ priv fn parse_struct_decl(mut p: PlsParser) -> StructDecl fails { PlsError } {
     }
     if !(p.cur_kind() is .RBrace) { fail pls_err("expected '}'", p.cur_line(), p.cur_col()) }
     let _ = p.advance()
-    StructDecl { name: move name, fields: move fields, line }
+    StructDecl { name: move name, type_params: move type_params, fields: move fields, line }
 }
 
 priv fn parse_effect_decl(mut p: PlsParser) -> EffectDecl fails { PlsError } {
@@ -710,19 +727,49 @@ priv fn parse_type_alias(mut p: PlsParser) -> TypeAliasDecl fails { PlsError } {
     if !(p.cur_kind() is .Eq) { fail pls_err("expected '='", p.cur_line(), p.cur_col()) }
     let _ = p.advance()
     let variants: Vec<str> = []
-    // Skip tokens until ';' while collecting quoted kind tags or identifiers for union summary
-    while !(p.cur_kind() is .Semi) && !(p.cur_kind() is .Eof) {
-        match p.cur_kind() {
-            .Str(s) => variants.push(s)
-            .Ident(s) => if s != "kind" && s != "string" && s != "i64" && s != "u64" && s != "f64" && s != "bool" {
-                variants.push(s)
+    let union_variants: Vec<UnionVariant> = []
+    // Parse optional leading '|' and structured discriminated union variants `{ kind: "Tag"; field: Type; ... }`
+    if p.cur_kind() is .Pipe { let _ = p.advance() }
+    if p.cur_kind() is .LBrace {
+        while p.cur_kind() is .LBrace {
+            let _ = p.advance()
+            let tag = ""
+            let fields: Vec<StructField> = []
+            while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
+                let fname = p.expect_ident()?
+                if !(p.cur_kind() is .Colon) { fail pls_err("expected ':'", p.cur_line(), p.cur_col()) }
+                let _ = p.advance()
+                if fname == "kind" && p.cur_kind() is .Str(tname) {
+                    tag = tname.clone()
+                    let _ = p.advance()
+                } else {
+                    let fty = parse_type_ref(mut p)?
+                    fields.push(StructField { name: move fname, ty: move fty })
+                }
+                if (p.cur_kind() is .Semi) || (p.cur_kind() is .Comma) { let _ = p.advance() }
             }
-            _ => {}
+            if !(p.cur_kind() is .RBrace) { fail pls_err("expected '}'", p.cur_line(), p.cur_col()) }
+            let _ = p.advance()
+            if !tag.is_empty() {
+                variants.push(tag.clone())
+                union_variants.push(UnionVariant { tag: move tag, fields: move fields })
+            }
+            if p.cur_kind() is .Pipe { let _ = p.advance() } else { break }
         }
-        let _ = p.advance()
+    } else {
+        while !(p.cur_kind() is .Semi) && !(p.cur_kind() is .Eof) {
+            match p.cur_kind() {
+                .Str(s) => variants.push(s)
+                .Ident(s) => if s != "kind" && s != "string" && s != "i64" && s != "u64" && s != "f64" && s != "bool" {
+                    variants.push(s)
+                }
+                _ => {}
+            }
+            let _ = p.advance()
+        }
     }
     p.eat_semi()
-    TypeAliasDecl { name: move name, variants: move variants, line }
+    TypeAliasDecl { name: move name, variants: move variants, union_variants: move union_variants, line }
 }
 
 pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {

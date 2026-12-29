@@ -13,14 +13,16 @@ function addVec(a: Vec2, b: Vec2): Vec2 {
     return { x: a.x + b.x, y: a.y + b.y };
 }
 
-function safeDiv(a: i64, b: i64): i64 fails { DivZero } {
+type DivError = | { kind: "DivZero" };
+
+function safeDiv(a: i64, b: i64): i64 fails { DivError } {
     if (b === 0) {
-        throw "DivZero";
+        fail { kind: "DivZero" };
     }
     return a / b;
 }
 
-function compute(n: i64): i64 needs { Logger } fails { DivZero } {
+function compute(n: i64): i64 needs { Logger } fails { DivError } {
     perform Logger.log("computing");
     const v1: Vec2 = { x: n, y: 2 };
     const v2: Vec2 = { x: 3, y: 4 };

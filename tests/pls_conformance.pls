@@ -18,7 +18,7 @@ function consumeBuf(move b: OwnedBuf): i64 {
 
 function fallible(x: i64): i64 fails { BadInput } {
     if (x < 0) {
-        throw "BadInput";
+        fail "BadInput";
     }
     return x * 2;
 }

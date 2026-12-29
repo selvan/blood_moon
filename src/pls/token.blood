@@ -42,7 +42,7 @@ pub enum PlsTokenKind {
     Fails
     Try
     Catch
-    Throw
+    Fail
     Scope
     As
     True

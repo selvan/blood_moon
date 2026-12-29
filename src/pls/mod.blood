@@ -16,7 +16,7 @@ test "pls e2e compiles and runs arithmetic, structs, and typed errors" {
             return a.x * b.x + a.y * b.y;
         }
         function safeDiv(a: i64, b: i64): i64 fails { DivZero } {
-            if (b === 0) { throw "DivZero"; }
+            if (b === 0) { fail "DivZero"; }
             return a / b;
         }
         function run(): i64 needs { std.sys.Stdio } {

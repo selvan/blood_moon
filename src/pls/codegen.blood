@@ -684,7 +684,7 @@ priv fn emit_pls_stmt(
                 }
             }
         }
-        .Throw { value, line } => {
+        .Fail { value, line } => {
             let ok_r = stack[cur].alloc_reg()
             let er = stack[cur].alloc_reg()
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadFalse, ok_r, 0, 0, false), line)
