@@ -784,6 +784,7 @@ priv fn emit_block(
 }
 
 /// Where an assignment stores its value, with the table and key already evaluated.
+@derive(Copy)
 enum Place {
     Local(u8)
     Upval(u8)
@@ -793,14 +794,12 @@ enum Place {
     Keyed { obj: u8, key: u8 }
 }
 
-/// Evaluates an assignment target. `assigned` holds the locals the same statement assigns: a table or
-/// key in one of them is copied, since Lua reads it before any store.
+/// Evaluates an assignment target up to the store.
 priv fn emit_place(
     mut vm: bloodmoon.vm.Vm,
     ast: Ast,
     mut stack: Vec<FuncCompiler>,
     target: u32,
-    assigned: Vec<u8>,
     line: u32
 ) -> Place fails { CompileError } {
     let cur = stack.len() - 1
@@ -823,33 +822,42 @@ priv fn emit_place(
             .Global { env, name: stack[cur].add_str_const(nm) }
         }
         .Field { obj, name } => {
-            let or = emit_stable_operand(mut vm, ast, mut stack, obj, assigned, line)?
+            let or = emit_operand(mut vm, ast, mut stack, obj, line)?
             .Named { obj: or, name: stack[cur].add_str_const(name) }
         }
         .Index { obj, key } => {
-            let or = emit_stable_operand(mut vm, ast, mut stack, obj, assigned, line)?
+            let or = emit_operand(mut vm, ast, mut stack, obj, line)?
             if index_literal(ast, key) is .Some(i) { return .Slot { obj: or, index: i } }
-            .Keyed { obj: or, key: emit_stable_operand(mut vm, ast, mut stack, key, assigned, line)? }
+            .Keyed { obj: or, key: emit_operand(mut vm, ast, mut stack, key, line)? }
         }
         _ => fail compile_err("invalid assignment target", line)
     }
 }
 
-/// [[emit_operand]], but never in a register of `assigned`.
-priv fn emit_stable_operand(
-    mut vm: bloodmoon.vm.Vm,
-    ast: Ast,
-    mut stack: Vec<FuncCompiler>,
-    eid: u32,
-    assigned: Vec<u8>,
-    line: u32
-) -> u8 fails { CompileError } {
-    let cur = stack.len() - 1
-    let r = emit_operand(mut vm, ast, mut stack, eid, line)?
-    if !assigned.contains(r) { return r }
-    let copy = stack[cur].alloc_reg()
-    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, copy, r, 0, false), line)
-    copy
+/// Local `r` is about to be a target too. Places before it that use it as table or key are stored
+/// later, so they get a copy of its value from now.
+priv fn protect_places(mut fc: FuncCompiler, mut places: Vec<Place>, r: u8, line: u32) {
+    let copy: Option<u8> = .None
+    for i in 0..places.len() {
+        let uses = match places[i] {
+            .Named { obj, .. } | .Slot { obj, .. } => obj == r
+            .Keyed { obj, key } => obj == r || key == r
+            _ => false
+        }
+        if !uses { continue }
+        if copy is .None {
+            let c = fc.alloc_reg()
+            let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.Move, c, r, 0, false), line)
+            copy = .Some(c)
+        }
+        let c = copy ?? r
+        places[i] = match places[i] {
+            .Named { name, .. } => .Named { obj: c, name }
+            .Slot { index, .. } => .Slot { obj: c, index }
+            .Keyed { obj, key } => .Keyed { obj: if obj == r { c } else { obj }, key: if key == r { c } else { key } }
+            _ => places[i]
+        }
+    }
 }
 
 priv fn emit_store(mut fc: FuncCompiler, place: Place, val: u8, line: u32) {
@@ -899,7 +907,7 @@ priv fn emit_assign_one(
             return
         }
     }
-    let place = emit_place(mut vm, ast, mut stack, target, [], line)?
+    let place = emit_place(mut vm, ast, mut stack, target, line)?
     let vr = emit_operand(mut vm, ast, mut stack, value, line)?
     emit_store(mut stack[cur], place, vr, line)
     // Clear a temporary that may hold the last reference to an object the tracer should free.
@@ -1002,14 +1010,12 @@ priv fn emit_stmt(
                 stack[cur].free_reg = saved
                 return
             }
-            let assigned: Vec<u8> = []
-            for t in targets {
-                if ast.exprs[t.to_u64()] is .Var(nm) && (stack[cur].resolve_local(nm) is .Some(l)) {
-                    assigned.push(stack[cur].locals[l].reg)
-                }
-            }
             let places: Vec<Place> = []
-            for t in targets { places.push(emit_place(mut vm, ast, mut stack, t, assigned, line)?) }
+            for t in targets {
+                let place = emit_place(mut vm, ast, mut stack, t, line)?
+                if place is .Local(r) { protect_places(mut stack[cur], mut places, r, line) }
+                places.push(place)
+            }
             let tmp_base = stack[cur].free_reg
             for _ in 0..targets.len() { let _ = stack[cur].alloc_reg() }
             emit_value_list(mut vm, ast, mut stack, values, tmp_base, targets.len(), line)?
@@ -2261,6 +2267,11 @@ test "integer arithmetic wraps at the ends of its range" {
         return lo % m, lo % -1, lo // m == lo, 1 << lo, 1 >> lo, 1 << -1, 1 >> -1, math.abs(lo) == lo, passes
     """
     assert run_ints(src)? == [0, 0, 1, 0, 0, 0, 2, 1, 10]
+    let strings = """
+        local hi, lo = math.maxinteger, math.mininteger
+        return "1" + hi == lo, lo - "1" == hi, hi * "2", lo // "-1" == lo, lo % "-1"
+    """
+    assert run_ints(strings)? == [1, 1, -2, 1, 0]
 }
 
 test "for takes a float limit" {
