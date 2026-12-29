@@ -283,17 +283,23 @@ pub fn call_task_native(
             }
             let body_fn = args[0]
             let s_h = make_scope_table(mut vm)?
+            let held = vm.held.len()
+            vm.held.push(.Table(s_h))
             let res = try {
                 vm.call_value(body_fn, [.Table(s_h)])?
             } catch {
                 e => {
+                    if e.value is .Some(v) { vm.held.push(v) }
                     let _ = try cancel_all_in_scope(mut vm, s_h)
+                    vm.held.truncate(held)
                     fail e
                 }
             }
             // Structured guarantee: finish or close all remaining child tasks before scope exits
+            for v in res { vm.held.push(v) }
             while pump_io_round(mut vm, s_h)? {}
             cancel_all_in_scope(mut vm, s_h)?
+            vm.held.truncate(held)
             res
         }
         NAT_TASK_SPAWN => {
@@ -390,6 +396,8 @@ pub fn call_task_native(
                 i += 1
             }
 
+            let held = vm.held.len()
+            for th_h in threads { vm.held.push(.Thread(th_h)) }
             let winner_vals: Option<Vec<bloodmoon.runtime.Value>> = .None
             let winner_err: Option<bloodmoon.runtime.Value> = .None
             while winner_vals is .None && winner_err is .None {
@@ -413,7 +421,6 @@ pub fn call_task_native(
             }
 
             // Deterministically cancel all losing branches via coroutine.close (<close> fires!)
-            let held = vm.held.len()
             if winner_err is .Some(v) { vm.held.push(v) }
             if winner_vals is .Some(vals) { for v in vals { vm.held.push(v) } }
             for th_h in threads {

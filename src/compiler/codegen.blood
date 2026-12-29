@@ -2687,3 +2687,52 @@ test "old garbage and garbage closures are collected without being asked" {
     assert vm.tables.live_count < 150000
     assert vm.closures.live_count < 100000
 }
+
+test "strings and coroutines are freed" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        local n = 0
+        for i = 1, 150000 do local s = "key" .. i; n = n + #s end
+        for i = 1, 150000 do n = n + #tostring(i) end
+        for i = 1, 20000 do
+            local c = coroutine.wrap(function(a) local t = { a }; local b = coroutine.yield(t[1]); return b end)
+            n = n + c(1)
+            if i % 2 == 0 then n = n + c(2) end
+        end
+        return n
+    """
+    let res = vm.run_proto(compile_chunk(mut vm, src, "churn")?)?
+    assert res[0] is .Int(2067790)
+    assert vm.strings.arena.live_count < 100000
+    assert vm.threads.live_count < 12000
+    assert vm.wrapped_threads.len() < 12000
+    let _ = vm.tracer_collect_major()
+    assert vm.strings.arena.live_count < 1000
+    assert vm.threads.live_count == 1
+}
+
+test "a full collection keeps what the program can still reach" {
+    let src = """
+        function string.trim(s) return (s:gsub("^%s+", "")) end
+        table.extra = { { "li" .. "b" } }
+        local keys, weak = {}, setmetatable({}, { __mode = "kv" })
+        for i = 1, 50 do keys["k" .. i] = "v" .. i end
+        weak[1] = "wea" .. "k"
+        weak.co = coroutine.create(function() end)
+        local gen = coroutine.wrap(function(p) local q = p .. "!"; while true do p = coroutine.yield(q .. p) end end)
+        gen("a")
+        local get
+        do local co = coroutine.create(function() local x = "ke" .. "pt"; get = function() return x end; coroutine.yield() end); coroutine.resume(co) end
+        local function churn() for i = 1, 60000 do local s = "x" .. i; keep = { { i } } end; collectgarbage() end
+        churn()
+        churn()
+        local ok = true
+        for i = 1, 50 do ok = ok and keys["k" .. i] == "v" .. i end
+        local list = {}
+        for i = 1, 40 do list[i] = { (i * 7) % 41 } end
+        table.sort(list, function(a, b) for i = 1, 40 do keep = { { i } } end; return a[1] < b[1] end)
+        for i = 1, 40 do ok = ok and list[i][1] == i end
+        return ok, ("  t"):trim() == "t", table.extra[1][1] == "lib", weak[1] == "weak", weak.co == nil, gen("b") == "a!b", get() == "kept"
+    """
+    assert run_ints(src)? == [1, 1, 1, 1, 1, 1, 1]
+}

@@ -6,6 +6,9 @@ pub const MAX_STACK_SLOTS: u64 = 4000000
 pub const ERROR_ROOM: u64 = 200
 /// Promoted objects before the first major collection.
 pub const FIRST_MAJOR: u64 = 32768
+/// Rough sizes in bytes, to weigh tables and coroutines against strings.
+pub const OBJECT_COST: u64 = 128
+pub const THREAD_COST: u64 = 1024
 pub const HOST_FN_BASE: u32 = 10000
 pub const WRAP_FN_BASE: u32 = 20000
 
@@ -61,6 +64,8 @@ pub struct Vm {
     pub held: Vec<bloodmoon.runtime.Value> = []
     /// Tables whose `__gc` handler hasn't run, oldest first.
     pub finalizable: Vec<bloodmoon.mem.Handle> = []
+    /// Places in `wrapped_threads` whose coroutine is gone.
+    pub free_wraps: Vec<u32> = []
 }
 
 pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
@@ -128,16 +133,28 @@ pub fn Vm.sync_proto_consts(mut vm: Vm) {
     }
 }
 
-/// The collection that allocation starts. Old objects have their turn once enough have piled up.
+/// Collects if enough has been allocated. Only the interpreter calls this, between instructions or
+/// before it calls a native function: everything in use must be on a stack or in `vm.held`, and a
+/// native function may hold values that are in neither.
+@inline(always)
+priv fn safe_point(mut vm: Vm) {
+    if vm.tracer.young_suspects.len() >= vm.tracer.minor_threshold || vm.strings.fresh >= vm.strings.allowance {
+        collect_step(mut vm)
+    }
+}
+
+/// Objects that aren't young have their turn once enough have piled up.
 @cold
 priv fn collect_step(mut vm: Vm) {
-    let _ = vm.tracer_collect_minor()
-    if vm.tracer.promoted >= vm.tracer.major_threshold { let _ = vm.tracer_collect_major() }
+    if !vm.tracer.enabled || vm.tracer.busy { return }
+    if vm.tracer.should_step_minor() { let _ = vm.tracer_collect_minor() }
+    if vm.tracer.promoted >= vm.tracer.major_threshold || vm.strings.fresh >= vm.strings.allowance {
+        let _ = vm.tracer_collect_major()
+    }
 }
 
 pub fn Vm.alloc_table_raw(mut vm: Vm, arr_hint: u64, hash_hint: u64, tier: bloodmoon.mem.SlotTier) -> bloodmoon.mem.Handle {
     let actual_tier: bloodmoon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
-    if actual_tier == .YoungSuspect && vm.tracer.should_step_minor() { collect_step(mut vm) }
     let t = bloodmoon.runtime.Table.new(arr_hint, hash_hint)
     let h = vm.tables.alloc_with_tier(move t, actual_tier)
     if actual_tier == .YoungSuspect {
@@ -207,6 +224,7 @@ priv fn vm_write_barrier(mut vm: Vm, parent_kind: bloodmoon.mem.SuspectKind, par
         .Table => vm.tables.tier_of(parent_h)
         .Closure => vm.closures.tier_of(parent_h)
         .Upvalue => vm.upvalues.tier_of(parent_h)
+        .Thread => Option<bloodmoon.mem.SlotTier>.None
     }
     if pt_opt is .Some(pt) {
         vm.tracer.write_barrier(pt, parent_kind, parent_h, ct)
@@ -751,7 +769,41 @@ priv fn mark_value(mut vm: Vm, v: bloodmoon.runtime.Value, minor_only: bool) {
                 vm.tracer.push_gray(.Closure, h)
             }
         }
+        // Minor collections neither free strings nor coroutines, and look at every coroutine.
+        .Str(h) => if !minor_only { vm.strings.arena.set_color(h, .Black) }
+        .Thread(h) => if !minor_only { mark_thread(mut vm, h) }
+        .NativeFn(id) => {
+            if !minor_only && id >= WRAP_FN_BASE {
+                let idx = (id - WRAP_FN_BASE).to_u64()
+                if idx < vm.wrapped_threads.len() { mark_thread(mut vm, vm.wrapped_threads[idx]) }
+            }
+        }
         _ => {}
+    }
+}
+
+priv fn mark_thread(mut vm: Vm, h: bloodmoon.mem.Handle) {
+    if vm.threads.color_of(h) == .Some(.White) {
+        vm.threads.set_color(h, .Gray)
+        vm.tracer.push_gray(.Thread, h)
+    }
+}
+
+/// Marks what the coroutine in slot `i` holds.
+priv fn trace_thread(mut vm: Vm, i: u64, minor_only: bool) {
+    if vm.threads.slots[i].state is .Occupied(th) {
+        let entry_cl = th.entry_closure
+        let th_err = th.err
+        let th_stk: Vec<bloodmoon.runtime.Value> = []
+        for j in 0..live_slots(th.stack, th.top, th.frames) { th_stk.push(th.stack[j]) }
+        let th_uvs = th.open_upvals.clone()
+        let th_fcls: Vec<bloodmoon.mem.Handle> = []
+        for f in th.frames { th_fcls.push(f.closure) }
+        mark_value(mut vm, .Closure(entry_cl), minor_only)
+        for v in th_stk { mark_value(mut vm, v, minor_only) }
+        for ch in th_fcls { mark_value(mut vm, .Closure(ch), minor_only) }
+        for open in th_uvs { mark_upval(mut vm, open.upval, minor_only) }
+        if th_err is .Some(v) { mark_value(mut vm, v, minor_only) }
     }
 }
 
@@ -786,6 +838,12 @@ priv fn val_is_alive_ref(vm: Vm, v: bloodmoon.runtime.Value) -> bool {
         .Table(h) => vm.tables.is_alive(h)
         .Closure(h) => vm.closures.is_alive(h)
         .UserData(h) => vm.userdata.is_alive(h)
+        .Thread(h) => vm.threads.is_alive(h)
+        .NativeFn(id) => {
+            if id < WRAP_FN_BASE { return true }
+            let idx = (id - WRAP_FN_BASE).to_u64()
+            idx < vm.wrapped_threads.len() && vm.threads.is_alive(vm.wrapped_threads[idx])
+        }
         _ => true
     }
 }
@@ -837,28 +895,23 @@ priv fn clear_weak_tables(mut vm: Vm, doomed: bool) {
 }
 
 priv fn trace_table_children(mut vm: Vm, th: bloodmoon.mem.Handle, minor_only: bool) {
-    let t_opt = (try vm.tables.get_view(th)).ok()
-    let .Some(t) = t_opt else { return }
+    let .Some(t) = (try vm.tables.get_view(th)).ok() else { return }
     let mt = t.metatable
     // Minor collections keep weak entries. Finding every weak table would cost a scan of the heap.
     let (weak_k, weak_v) = if minor_only { (false, false) } else { table_weak_flags(vm, mt) }
-    let arr_copy: Vec<bloodmoon.runtime.Value> = if t.array.len() > 0 && !weak_v { t.array.clone() } else { [] }
-    let hash_vals: Vec<bloodmoon.runtime.Value> = []
-    let hash_keys: Vec<bloodmoon.runtime.Value> = []
+    let found: Vec<bloodmoon.runtime.Value> = []
+    // Strings count as values, so a weak table keeps them.
+    for i in 0..t.array.len() {
+        if !weak_v || t.array[i] is .Str(_) { found.push(t.array[i]) }
+    }
     if t.hash_len > 0 {
         for nd in t.nodes {
             if (nd.key is .Nil) || (nd.val is .Nil) { continue }
-            if !weak_v { hash_vals.push(nd.val) }
-            if !weak_k { hash_keys.push(nd.key) }
+            if !weak_v || nd.val is .Str(_) { found.push(nd.val) }
+            if !weak_k || nd.key is .Str(_) { found.push(nd.key) }
         }
     }
-    if !weak_v {
-        for v in arr_copy { mark_value(mut vm, v, minor_only) }
-        for v in hash_vals { mark_value(mut vm, v, minor_only) }
-    }
-    if !weak_k {
-        for kv in hash_keys { mark_value(mut vm, kv, minor_only) }
-    }
+    for v in found { mark_value(mut vm, v, minor_only) }
     if mt is .Some(mth) { mark_value(mut vm, .Table(mth), minor_only) }
 }
 
@@ -884,10 +937,16 @@ priv fn propagate_gray(mut vm: Vm, minor_only: bool) {
                 vm.upvalues.set_color(sr.handle, .Black)
                 let u_opt = (try vm.upvalues.get_view(sr.handle)).ok()
                 if u_opt is .Some(u) {
-                    if u.state is .Closed(cv) {
-                        mark_value(mut vm, cv, minor_only)
+                    match u.state {
+                        .Closed(cv) => mark_value(mut vm, cv, minor_only)
+                        // The variable is on that coroutine's stack.
+                        .Open { owner, .. } => if !minor_only { mark_thread(mut vm, owner) }
                     }
                 }
+            }
+            .Thread => {
+                vm.threads.set_color(sr.handle, .Black)
+                trace_thread(mut vm, sr.handle.index.to_u64(), minor_only)
             }
         }
     }
@@ -914,30 +973,52 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     // 3. Open upvalues
     let open_u = vm.open_upvals.clone()
     for open in open_u { mark_upval(mut vm, open.upval, minor_only) }
-    // 4. Suspended/active coroutine thread stacks & entry closures
+    // 4. Coroutines: every one for a minor collection, as nothing records what goes on their stacks.
+    // A full one starts from those that wait for another to return, and finds the rest.
     for i in 0..vm.threads.slots.len() {
         if vm.threads.slots[i].state is .Occupied(th) {
-            let entry_cl = th.entry_closure
-            let th_err = th.err
-            let th_stk: Vec<bloodmoon.runtime.Value> = []
-            for j in 0..live_slots(th.stack, th.top, th.frames) { th_stk.push(th.stack[j]) }
-            let th_uvs = th.open_upvals.clone()
-            let th_fcls: Vec<bloodmoon.mem.Handle> = []
-            for f in th.frames { th_fcls.push(f.closure) }
-            mark_value(mut vm, .Closure(entry_cl), minor_only)
-            for v in th_stk { mark_value(mut vm, v, minor_only) }
-            for ch in th_fcls { mark_value(mut vm, .Closure(ch), minor_only) }
-            for open in th_uvs { mark_upval(mut vm, open.upval, minor_only) }
-            if th_err is .Some(v) { mark_value(mut vm, v, minor_only) }
+            let in_use = th.status == .Running || th.status == .Normal
+            if minor_only {
+                trace_thread(mut vm, i, true)
+            } else if in_use {
+                mark_thread(mut vm, bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.threads.slots[i].gen })
+            }
         }
     }
-    // 5. Pinned _ENV table children (and live Scoped tables during major sweep)
     trace_table_children(mut vm, vm.env, minor_only)
+    if vm.hook_fn is .Some(hook) { mark_value(mut vm, hook, minor_only) }
+    if vm.string_mt is .Some(mt) { mark_value(mut vm, .Table(mt), minor_only) }
+    for i in 0..vm.userdata.slots.len() {
+        if vm.userdata.slots[i].state is .Occupied(ud) && ud.metatable is .Some(mt) {
+            mark_value(mut vm, .Table(mt), minor_only)
+        }
+    }
     if !minor_only {
+        // What the collector never frees: library tables, and locals that their scope frees.
         for i in 0..vm.tables.slots.len() {
-            if vm.tables.slots[i].tier == .Scoped && vm.tables.slots[i].state is .Occupied(_) {
-                let sh = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
-                trace_table_children(mut vm, sh, false)
+            let tier = vm.tables.slots[i].tier
+            if (tier == .Scoped || tier == .Pinned) && vm.tables.slots[i].state is .Occupied(_) {
+                trace_table_children(mut vm, bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }, false)
+            }
+        }
+        for i in 0..vm.closures.slots.len() {
+            let tier = vm.closures.slots[i].tier
+            if !(tier == .Scoped || tier == .Pinned) { continue }
+            let uvs: Vec<bloodmoon.mem.Handle> = []
+            if vm.closures.slots[i].state is .Occupied(c) { uvs = c.upvals.clone() }
+            for uh in uvs { mark_upval(mut vm, uh, false) }
+        }
+        for i in 0..vm.upvalues.slots.len() {
+            let tier = vm.upvalues.slots[i].tier
+            if !(tier == .Scoped || tier == .Pinned) { continue }
+            let held: bloodmoon.runtime.Value = .Nil
+            if vm.upvalues.slots[i].state is .Occupied(u) && u.state is .Closed(cv) { held = cv }
+            mark_value(mut vm, held, false)
+        }
+        for i in 0..vm.tm_handles.len() { vm.strings.arena.set_color(vm.tm_handles[i], .Black) }
+        for i in 0..vm.proto_consts.len() {
+            for j in 0..vm.proto_consts[i].len() {
+                if vm.proto_consts[i][j] is .Str(h) { vm.strings.arena.set_color(h, .Black) }
             }
         }
     }
@@ -966,6 +1047,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
                         }
                     }
                 }
+                .Thread => {}
             }
         }
     }
@@ -1034,6 +1116,7 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
             .Table => vm.tables.set_color(sr.handle, .White)
             .Closure => vm.closures.set_color(sr.handle, .White)
             .Upvalue => vm.upvalues.set_color(sr.handle, .White)
+            .Thread => {}
         }
     }
     mark_roots(mut vm, true)
@@ -1073,6 +1156,7 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
                     vm.upvalues.set_tier(sr.handle, .Old)
                 }
             }
+            .Thread => {}
         }
     }
     vm.tracer.minor_cycles += 1
@@ -1088,6 +1172,34 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
     vm.tracer.promoted += survived
     run_finalizers(mut vm, doomed)
     vm.tracer.busy = false
+    freed
+}
+
+/// Frees the coroutines that nothing can resume.
+priv fn sweep_threads(mut vm: Vm) -> u64 {
+    let freed: u64 = 0
+    for i in 0..vm.threads.slots.len() {
+        if vm.threads.slots[i].color != .White { continue }
+        let scoped: Vec<bloodmoon.runtime.Value> = []
+        if vm.threads.slots[i].state is .Occupied(th) {
+            for slot in th.tbc_slots { if slot < th.stack.len() { scoped.push(th.stack[slot]) } }
+        } else {
+            continue
+        }
+        // Its scopes won't end, so what they would free is the collector's now.
+        for v in scoped {
+            match v {
+                .Table(h) => if vm.tables.tier_of(h) == .Some(.Scoped) { vm.tables.set_tier(h, .Old) }
+                .Closure(h) => if vm.closures.tier_of(h) == .Some(.Scoped) { vm.closures.set_tier(h, .Old) }
+                _ => {}
+            }
+        }
+        if vm.threads.free(bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.threads.slots[i].gen }) { freed += 1 }
+    }
+    vm.free_wraps.clear()
+    for i in 0..vm.wrapped_threads.len() {
+        if !vm.threads.is_alive(vm.wrapped_threads[i]) { vm.free_wraps.push(i.to_u32()) }
+    }
     freed
 }
 
@@ -1110,6 +1222,8 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
             vm.upvalues.slots[i].color = .White
         }
     }
+    for i in 0..vm.strings.arena.slots.len() { vm.strings.arena.slots[i].color = .White }
+    for i in 0..vm.threads.slots.len() { vm.threads.slots[i].color = .White }
     mark_roots(mut vm, false)
     propagate_gray(mut vm, false)
 
@@ -1143,12 +1257,17 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
             }
         }
     }
+    freed += sweep_threads(mut vm)
+    let (lost, text_bytes) = vm.strings.sweep()
+    freed += lost.len()
+    if vm.bin_blobs.len() > 0 { for h in lost { let _ = vm.bin_blobs.remove(h) } }
     // What is left counts as old.
     for sr in vm.tracer.young_suspects {
         match sr.kind {
             .Table => if vm.tables.tier_of(sr.handle) == .Some(.YoungSuspect) { vm.tables.set_tier(sr.handle, .Old) }
             .Closure => if vm.closures.tier_of(sr.handle) == .Some(.YoungSuspect) { vm.closures.set_tier(sr.handle, .Old) }
             .Upvalue => if vm.upvalues.tier_of(sr.handle) == .Some(.YoungSuspect) { vm.upvalues.set_tier(sr.handle, .Old) }
+            .Thread => {}
         }
     }
     vm.tracer.young_suspects.clear()
@@ -1161,6 +1280,9 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     let live = vm.tables.live_count.to_u64() + vm.closures.live_count.to_u64() + vm.upvalues.live_count.to_u64()
     vm.tracer.promoted = 0
     vm.tracer.major_threshold = if live > FIRST_MAJOR { live } else { FIRST_MAJOR }
+    vm.strings.fresh = 0
+    let heap = text_bytes + live * OBJECT_COST
+    vm.strings.allowance = if heap > bloodmoon.runtime.MIN_ALLOWANCE { heap } else { bloodmoon.runtime.MIN_ALLOWANCE }
     run_finalizers(mut vm, doomed)
     vm.tracer.busy = false
     freed
@@ -1378,6 +1500,7 @@ priv fn finish_frame(mut vm: Vm, stop_depth: u64, move out: Vec<bloodmoon.runtim
 // --- Stackful Coroutine Operations ---
 
 pub fn Vm.coroutine_create(mut vm: Vm, cl_h: bloodmoon.mem.Handle) -> bloodmoon.mem.Handle {
+    vm.strings.fresh += THREAD_COST
     let th = Thread.new(cl_h)
     vm.threads.alloc_with_tier(move th, .Pinned)
 }
@@ -1391,6 +1514,10 @@ pub fn Vm.coroutine_status(vm: Vm, th_h: bloodmoon.mem.Handle) -> str fails { Vm
 
 pub fn Vm.coroutine_wrap(mut vm: Vm, cl_h: bloodmoon.mem.Handle) -> u32 {
     let th_h = vm.coroutine_create(cl_h)
+    if (try vm.free_wraps.pop()).ok() is .Some(slot) {
+        vm.wrapped_threads[slot.to_u64()] = th_h
+        return WRAP_FN_BASE + slot
+    }
     let id = WRAP_FN_BASE + vm.wrapped_threads.len().to_u32()
     vm.wrapped_threads.push(th_h)
     id
@@ -1488,6 +1615,7 @@ pub fn Vm.coroutine_resume(
     enter_thread(mut vm, th_h)
     vm.yield_signal = .None
     vm.native_depth += 1
+    let held = vm.held.len()
     let run_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
         if !started {
             push_closure_frame(mut vm, entry, args, 0, 0)?
@@ -1498,6 +1626,7 @@ pub fn Vm.coroutine_resume(
         execute_loop(mut vm, 0)?
     }
     vm.native_depth -= 1
+    vm.held.truncate(held)
 
     let yielded = vm.yield_signal.clone()
     vm.yield_signal = .None
@@ -1602,6 +1731,7 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
         vm.yield_signal = .Some(move args)
         return true
     }
+    safe_point(mut vm)
     let res = vm.call_value(callee, args)?
     put_results(mut vm, func, c, res)
     false
@@ -1841,6 +1971,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         arr_hint += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
                     }
                     let hash_hint: u64 = if vb > 0 { 1 << (vb - 1).to_u64() } else { 0 }
+                    safe_point(mut vm)
                     let th = vm.alloc_table_raw(arr_hint, hash_hint, .YoungSuspect)
                     vm.stack[base + a] = .Table(th)
                 }
@@ -2091,6 +2222,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     vm.frames[fidx].pc = pc
+                    safe_point(mut vm)
                     let acc = vm.stack[base + a + b - 1]
                     let idx = b - 1
                     while idx > 0 {
@@ -2406,6 +2538,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let iter_fn = vm.stack[base + a]
                     let state = vm.stack[base + a + 1]
                     let ctrl = vm.stack[base + a + 2]
+                    safe_point(mut vm)
                     let res = vm.call_value(iter_fn, [state, ctrl])?
                     for i in 0..c {
                         let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
@@ -2458,7 +2591,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         let pcl = vm.closures.get_view(parent_cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
                         pcl.upvals.clone()
                     }
-                    if vm.tracer.should_step_minor() { collect_step(mut vm) }
+                    safe_point(mut vm)
                     let child_uvs: Vec<bloodmoon.mem.Handle> = []
                     for d in descs {
                         if d.in_stack {

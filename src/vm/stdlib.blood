@@ -398,6 +398,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             for i in 1..args.len() { call_args.push(args[i]) }
             let saved_depth = vm.frames.len()
             let saved_top = vm.top
+            let held = vm.held.len()
             try {
                 let res = vm.call_value(callee, call_args)?
                 let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
@@ -406,6 +407,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             } catch {
                 first => {
                     let e = vm.unwind_to_depth(saved_depth, saved_top, .Some(first.clone())) ?? first
+                    vm.held.truncate(held)
                     [.Bool(false), vm.error_value(e)]
                 }
             }
@@ -423,6 +425,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             }
             let saved_depth = vm.frames.len()
             let saved_top = vm.top
+            let held = vm.held.len()
             try {
                 let res = vm.call_value(callee, call_args)?
                 let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
@@ -433,6 +436,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
                     // The handler runs where the error happened, before anything is closed.
                     let first = vm.handle_error(raised, handler)
                     let e = vm.unwind_with(saved_depth, saved_top, .Some(first.clone()), .Some(handler)) ?? first
+                    vm.held.truncate(held)
                     [.Bool(false), vm.error_value(e)]
                 }
             }

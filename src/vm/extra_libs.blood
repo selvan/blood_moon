@@ -335,8 +335,12 @@ pub fn call_extra_native(
             let n = vm.table_raw_len(th)?
             // Insertion/shell sort using Lua comparator or `<`
             let i: i64 = 2
+            // While it moves, `key` isn't in the table.
+            let held = vm.held.len()
+            vm.held.push(.Nil)
             while i <= n {
                 let key = vm.table_raw_get(th, .Int(i))?
+                vm.held[held] = key
                 let j = i - 1
                 while j >= 1 {
                     let cur = vm.table_raw_get(th, .Int(j))?
@@ -356,6 +360,7 @@ pub fn call_extra_native(
                 vm.table_raw_set(th, .Int(j + 1), key)?
                 i += 1
             }
+            vm.held.truncate(held)
             []
         }
         NAT_TBL_MOVE => {

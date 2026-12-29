@@ -1,9 +1,15 @@
 namespace bloodmoon.runtime
 
-/// Interned string arena (acyclic: strings never enter the Tier 1 suspect tracer).
+/// Full collections start at this many bytes of new strings and coroutines, or later in a big heap.
+pub const MIN_ALLOWANCE: u64 = 4194304
+
+/// Interned strings. They hold nothing, so only full collections mark and free them.
 pub struct StringPool {
     pub arena: bloodmoon.mem.Arena<str> = bloodmoon.mem.Arena.new<str>()
     pub intern: Map<str, bloodmoon.mem.Handle> = Map.new()
+    /// Bytes made since the last full collection, and how many start the next one.
+    pub fresh: u64 = 0
+    pub allowance: u64 = MIN_ALLOWANCE
 }
 
 pub fn StringPool.new() -> StringPool {
@@ -16,7 +22,34 @@ pub fn StringPool.intern_str(mut pool: StringPool, s: str) -> bloodmoon.mem.Hand
     }
     let h = pool.arena.alloc_with_tier(s.clone(), .Pinned)
     pool.intern.insert(s.clone(), h)
+    pool.fresh += STRING_COST + s.len()
     h
+}
+
+/// What a string takes besides its bytes, roughly.
+pub const STRING_COST: u64 = 96
+
+/// Frees the unmarked strings. Returns their handles and the size of the rest.
+pub fn StringPool.sweep(mut pool: StringPool) -> (Vec<bloodmoon.mem.Handle>, u64) {
+    let freed: Vec<bloodmoon.mem.Handle> = []
+    let kept: u64 = 0
+    for i in 0..pool.arena.slots.len() {
+        let text = ""
+        if pool.arena.slots[i].state is .Occupied(s) {
+            if pool.arena.slots[i].color != .White {
+                kept += STRING_COST + s.len()
+                continue
+            }
+            text = s.clone()
+        } else {
+            continue
+        }
+        let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: pool.arena.slots[i].gen }
+        if pool.intern.lookup(text) == .Some(h) { let _ = pool.intern.remove(text) }
+        let _ = pool.arena.free(h)
+        freed.push(h)
+    }
+    (move freed, kept)
 }
 
 pub fn StringPool.get_view(pool: StringPool, h: bloodmoon.mem.Handle) -> view str fails { bloodmoon.mem.StaleHandleError } {

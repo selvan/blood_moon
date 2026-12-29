@@ -5,6 +5,8 @@ pub enum SuspectKind {
     Table
     Closure
     Upvalue
+    /// Only while marking. Coroutines are never young.
+    Thread
 }
 
 @derive(Copy, Eq, Hash)
