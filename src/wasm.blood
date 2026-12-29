@@ -20,7 +20,7 @@ priv fn eval_to_string(src: str, sandbox: bool) -> (bool, str) {
         e => {
             let partial: str = ""
             for line in vm.output { partial.push("$line\n") }
-            partial.push("Runtime error: ${e.display()}")
+            partial.push("Runtime error: ${vm.error_text(e)}")
             return (false, partial)
         }
     }

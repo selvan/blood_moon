@@ -12,6 +12,8 @@ pub struct Vm {
     pub open_upvals: Vec<OpenUpval> = []
     /// Stack slots to close when their scope ends, newest last.
     pub tbc_slots: Vec<u64> = []
+    /// Values that only native code holds while Lua code runs, kept for the collector.
+    pub held: Vec<bloodmoon.runtime.Value> = []
     pub protos: Vec<bloodmoon.isa.Proto> = []
     pub proto_consts: Vec<Vec<bloodmoon.runtime.Value>> = []
     pub strings: bloodmoon.runtime.StringPool = bloodmoon.runtime.StringPool.new()
@@ -555,11 +557,11 @@ priv fn close_open_upvals(mut vm: Vm, from: u64) {
 }
 
 /// Runs the pending `__close` handlers for slots from `from` up, newest first, and frees what only
-/// those slots held. If a handler fails, the older slots stay pending for the unwinding.
+/// those slots held. Handlers get `err`. If a handler fails, the older slots stay pending for the unwinding.
 @inline(always)
-priv fn close_tbc_from(mut vm: Vm, from: u64) fails { VmError } {
+priv fn close_tbc_from(mut vm: Vm, from: u64, err: bloodmoon.runtime.Value) fails { VmError } {
     let n = vm.tbc_slots.len()
-    if n > 0 && vm.tbc_slots[n - 1] >= from { close_tbc_slots(mut vm, from)? }
+    if n > 0 && vm.tbc_slots[n - 1] >= from { close_tbc_slots(mut vm, from, err)? }
 }
 
 /// Whether a `__close` handler is waiting for a slot from `from` up.
@@ -572,7 +574,7 @@ priv fn has_close_handler(mut vm: Vm, from: u64) -> bool fails { VmError } {
     false
 }
 
-priv fn close_tbc_slots(mut vm: Vm, from: u64) fails { VmError } {
+priv fn close_tbc_slots(mut vm: Vm, from: u64, err: bloodmoon.runtime.Value) fails { VmError } {
     while vm.tbc_slots.len() > 0 {
         let slot = vm.tbc_slots[vm.tbc_slots.len() - 1]
         if slot < from { return }
@@ -580,7 +582,7 @@ priv fn close_tbc_slots(mut vm: Vm, from: u64) fails { VmError } {
         let val = get_slot(vm, slot)
         if val.is_falsy() { continue }
         if vm.get_metamethod(val, TM_CLOSE)? is .Some(mm) {
-            let _ = vm.call_value(mm, [val, .Nil])?
+            let _ = vm.call_value(mm, [val, err])?
         }
         match val {
             .Table(th) => {
@@ -603,25 +605,38 @@ priv fn close_tbc_slots(mut vm: Vm, from: u64) fails { VmError } {
     }
 }
 
-/// Drops the frames above `target_depth` after an error, closing what they hold. If a `__close`
-/// handler fails, its error replaces the one before.
-pub fn Vm.unwind_to_depth(mut vm: Vm, target_depth: u64, target_top: u64) -> Option<VmError> {
-    let last: Option<VmError> = .None
+/// Drops the frames above `target_depth` after `err`, closing what they hold. If a `__close`
+/// handler fails, its error replaces the one before. Returns the error that is left.
+pub fn Vm.unwind_to_depth(mut vm: Vm, target_depth: u64, target_top: u64, err: Option<VmError>) -> Option<VmError> {
+    let held = vm.held.len()
+    let last = err.clone()
+    let val: bloodmoon.runtime.Value = .Nil
+    if last is .Some(e) {
+        val = vm.error_value(e)
+        vm.held.push(val)
+    }
     while vm.frames.len() > target_depth {
         let depth = vm.frames.len()
         let base = vm.frames[depth - 1].base
         close_upvals_from(mut vm, base)
         // Each failure takes at least one slot off the list.
         while true {
-            let res: Result<(), VmError> = try close_tbc_from(mut vm, base)
+            let res: Result<(), VmError> = try close_tbc_from(mut vm, base, val)
             match res {
                 .Ok(_) => break
-                .Err(e) => last = .Some(vm.unwind_to_depth(depth, target_top) ?? e)
+                .Err(failed) => {
+                    vm.held.push(vm.error_value(failed))
+                    let e = vm.unwind_to_depth(depth, target_top, .Some(failed.clone())) ?? failed
+                    val = vm.error_value(e)
+                    vm.held.push(val)
+                    last = .Some(move e)
+                }
             }
         }
         vm.frames.truncate(depth - 1)
     }
     vm.top = target_top
+    vm.held.truncate(held)
     last
 }
 
@@ -792,6 +807,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     for i in 0..live_slots(vm.stack, vm.top, vm.frames) {
         mark_value(mut vm, vm.stack[i], minor_only)
     }
+    for i in 0..vm.held.len() { mark_value(mut vm, vm.held[i], minor_only) }
     // 2. Active CallFrame closures
     let f_closures: Vec<bloodmoon.mem.Handle> = []
     for f in vm.frames { f_closures.push(f.closure) }
@@ -1229,15 +1245,15 @@ pub fn Vm.coroutine_wrap(mut vm: Vm, cl_h: bloodmoon.mem.Handle) -> u32 {
     id
 }
 
-pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str) fails { VmError } {
+pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, bloodmoon.runtime.Value) fails { VmError } {
     let th = vm.threads.get_view(th_h) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     if th.status == .Running || th.status == .Normal {
-        return (false, "cannot close a ${th.status.name()} coroutine")
+        return (false, .Str(vm.intern_str("cannot close a ${th.status.name()} coroutine")))
     }
     if th.status == .Dead {
-        return (true, "")
+        return (true, .Nil)
     }
     // Swap in thread state to deterministically unwind TBC <close> variables and upvalues
     let entry_cl = th.entry_closure
@@ -1275,7 +1291,7 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str)
     vm.tbc_slots = move th_tbc
     vm.active_thread = th_h
 
-    let close_err = vm.unwind_to_depth(0, 0)
+    let close_err = vm.unwind_to_depth(0, 0, .None)
 
     let restored_caller = vm.threads.get_view(caller_th) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale caller thread #$index", 0, 0)
@@ -1302,8 +1318,8 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str)
     vm.threads.replace(th_h, move dead_th) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
-    if close_err is .Some(e) { return (false, e.display()) }
-    (true, "")
+    if close_err is .Some(e) { return (false, vm.error_value(e)) }
+    (true, .Nil)
 }
 
 pub fn Vm.coroutine_resume(
@@ -1400,18 +1416,17 @@ pub fn Vm.coroutine_resume(
     } else {
         match run_res {
             .Ok(rvals) => {
-                let _ = vm.unwind_to_depth(0, 0)
+                let _ = vm.unwind_to_depth(0, 0, .None)
                 let dead_th = Thread { entry_closure: co_entry, status: .Dead, started: true }
                 let _ = try vm.threads.replace(th_h, move dead_th)
                 out_vals = move rvals
             }
             .Err(first) => {
-                let err = vm.unwind_to_depth(0, 0) ?? first
+                let err = vm.unwind_to_depth(0, 0, .Some(first.clone())) ?? first
                 let dead_th = Thread { entry_closure: co_entry, status: .Dead, started: true }
                 let _ = try vm.threads.replace(th_h, move dead_th)
                 ok_flag = false
-                let eh = vm.intern_str(err.display())
-                out_vals = [.Str(eh)]
+                out_vals = [vm.error_value(err)]
             }
         }
     }
@@ -1506,7 +1521,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
             if pc >= code_len {
                 vm.frames[fidx].pc = pc
                 close_upvals_from(mut vm, base)
-                close_tbc_from(mut vm, base)?
+                close_tbc_from(mut vm, base, .Nil)?
                 if finish_frame(mut vm, stop_depth, []) is .Some(ret) {
                     return ret
                 }
@@ -1995,7 +2010,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let abs_a = base + a
                     vm.frames[fidx].pc = pc
                     close_upvals_from(mut vm, abs_a)
-                    close_tbc_from(mut vm, abs_a)?
+                    close_tbc_from(mut vm, abs_a, .Nil)?
                 }
                 55 => { // Tbc
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -2148,7 +2163,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     if vm.stack[func] is .Closure(cl_h) && !has_close_handler(mut vm, base)? {
                         let args = copy_slots(vm, func + 1, arg_count(vm, func + 1, b))
                         close_upvals_from(mut vm, base)
-                        close_tbc_from(mut vm, base)?
+                        close_tbc_from(mut vm, base, .Nil)?
                         let popped = vm.frames.pop() catch { _ => return [] }
                         vm.top = popped.saved_top
                         push_closure_frame(mut vm, cl_h, args, popped.ret_a, popped.ret_c)?
@@ -2169,7 +2184,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let b = bloodmoon.isa.decode_b(inst)
                     let out = copy_slots(vm, base + a.to_u64(), arg_count(vm, base + a.to_u64(), b))
                     close_upvals_from(mut vm, base)
-                    close_tbc_from(mut vm, base)?
+                    close_tbc_from(mut vm, base, .Nil)?
                     if finish_frame(mut vm, stop_depth, move out) is .Some(ret) {
                         return ret
                     }
@@ -2183,7 +2198,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         vm.in_hook = false
                     }
                     close_upvals_from(mut vm, base)
-                    close_tbc_from(mut vm, base)?
+                    close_tbc_from(mut vm, base, .Nil)?
                     if finish_frame(mut vm, stop_depth, []) is .Some(ret) {
                         return ret
                     }
@@ -2199,7 +2214,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let v = vm.stack[base + a]
                     close_upvals_from(mut vm, base)
-                    close_tbc_from(mut vm, base)?
+                    close_tbc_from(mut vm, base, .Nil)?
                     if finish_frame(mut vm, stop_depth, [v]) is .Some(ret) {
                         return ret
                     }

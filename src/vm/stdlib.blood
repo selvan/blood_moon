@@ -334,8 +334,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
         let th_h = vm.wrapped_threads[idx]
         let (ok, vals) = vm.coroutine_resume(th_h, args)?
         if !ok {
-            let msg = if vals.len() > 0 { vm.value_to_str(vals[0])? } else { "coroutine error" }
-            fail vm_err(.RuntimeError, msg, 0, 0)
+            fail vm.raise(arg_or_nil(vals, 0))
         }
         return vals
     }
@@ -382,14 +381,13 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
         NAT_ASSERT => {
             let cond = arg_or_nil(args, 0)
             if cond.is_falsy() {
-                let msg = if args.len() > 1 { vm.value_to_str(args[1])? } else { "assertion failed!" }
-                fail vm_err(.RuntimeError, msg, 0, 0)
+                if args.len() > 1 { fail vm.raise(args[1]) }
+                fail vm_err(.RuntimeError, "assertion failed!", 0, 0)
             }
             args.clone()
         }
         NAT_ERROR => {
-            let msg = if args.len() > 0 { vm.value_to_str(args[0])? } else { "error" }
-            fail vm_err(.RuntimeError, msg, 0, 0)
+            fail vm.raise(arg_or_nil(args, 0))
         }
         NAT_PCALL => {
             if args.len() == 0 {
@@ -406,9 +404,9 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
                 for r in res { out.push(r) }
                 out
             } catch {
-                VmError { msg, .. } => {
-                    let eh = if vm.unwind_to_depth(saved_depth, saved_top) is .Some(e) { vm.intern_str(e.msg) } else { vm.intern_str(msg) }
-                    [.Bool(false), .Str(eh)]
+                first => {
+                    let e = vm.unwind_to_depth(saved_depth, saved_top, .Some(first.clone())) ?? first
+                    [.Bool(false), vm.error_value(e)]
                 }
             }
         }
@@ -428,11 +426,11 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
                 for r in res { out.push(r) }
                 out
             } catch {
-                VmError { msg, .. } => {
-                    let eh = if vm.unwind_to_depth(saved_depth, saved_top) is .Some(e) { vm.intern_str(e.msg) } else { vm.intern_str(msg) }
-                    let hres = (try vm.call_value(handler, [.Str(eh)])).ok() ?? [.Str(eh)]
-                    let err_val: bloodmoon.runtime.Value = if hres.len() > 0 { hres[0] } else { .Str(eh) }
-                    [.Bool(false), err_val]
+                first => {
+                    let e = vm.unwind_to_depth(saved_depth, saved_top, .Some(first.clone())) ?? first
+                    let v = vm.error_value(e)
+                    let hres = (try vm.call_value(handler, [v])).ok() ?? [v]
+                    [.Bool(false), if hres.len() > 0 { hres[0] } else { .Nil }]
                 }
             }
         }
@@ -832,8 +830,8 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             let .Thread(th_h) = arg_or_nil(args, 0) else {
                 fail vm_err(.TypeError, "bad argument #1 to 'coroutine.close' (thread expected)", 0, 0)
             }
-            let (ok, msg) = vm.coroutine_close(th_h)?
-            if ok { [.Bool(true)] } else { [.Bool(false), .Str(vm.intern_str(msg))] }
+            let (ok, err) = vm.coroutine_close(th_h)?
+            if ok { [.Bool(true)] } else { [.Bool(false), err] }
         }
         NAT_CO_ISYIELDABLE => {
             [.Bool(vm.active_thread != vm.main_thread)]

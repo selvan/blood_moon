@@ -2515,3 +2515,48 @@ test "labels belong to their block, and goto closes what it leaves" {
     """
     assert run_ints(src)? == [4, 6, 2, 3, 4, 3, 1, 2, 3, 1, 1, 1, 1, 0, 1]
 }
+
+test "an error keeps its value" {
+    let src = """
+        local t = {}
+        local function throw() error(t) end
+        local _, a = pcall(error, t)
+        local _, b = xpcall(throw, function(m) return m == t and 5 or 0 end)
+        local _, c = coroutine.resume(coroutine.create(throw))
+        local _, d = pcall(coroutine.wrap(throw))
+        local _, e = pcall(assert, false, t)
+        local _, f = pcall(error, 42)
+        local _, g = pcall(error)
+        local seen, plain = 0, 0
+        local function tbc(f) return setmetatable({}, { __close = f }) end
+        local _, h = pcall(function()
+            local x <close> = tbc(function(_, err) seen = err; for i = 1, 3000 do local u = { {} }; seen2 = u end end)
+            error({ 7 })
+        end)
+        do local x <close> = tbc(function(_, err) plain = err == nil end) end
+        local _, i = pcall(function()
+            local x <close> = tbc(function(_, err) seen = err[1] end)
+            local y <close> = tbc(function(_, err) error({ err[1] + 1 }) end)
+            error({ 1 })
+        end)
+        local co = coroutine.create(function() local x <close> = tbc(function() error(t) end); coroutine.yield() end)
+        coroutine.resume(co)
+        local ok, j = coroutine.close(co)
+        return a == t, b, c == t, d == t, e == t, f, #g, h[1], seen, plain, i[1], ok, j == t
+    """
+    assert run_ints(src)? == [1, 5, 1, 1, 1, 42, 17, 7, 2, 1, 2, 0, 1]
+}
+
+test "an uncaught error shows its value's text" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let cases: Vec<(str, str)> = [
+        ("error('x', 0)", "[RuntimeError]: x"), ("error({})", "[RuntimeError]: (error object is a table value)"), ("error(5)", "[RuntimeError]: 5"),
+        ("error(setmetatable({}, { __tostring = function() return 'mine' end }))", "[RuntimeError]: mine"),
+    ]
+    for (src, want) in cases {
+        let pid = compile_chunk(mut vm, src, "t")?
+        let res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try vm.run_proto(pid)
+        let text = if res is .Err(e) { vm.error_text(e) } else { "no error" }
+        assert text == want
+    }
+}

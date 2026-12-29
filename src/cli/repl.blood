@@ -79,7 +79,7 @@ pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u
     let res = vm.run_proto(pid) catch {
         e => {
             flush_output(mut vm)?
-            std.sys.Stdio.eprintln("Runtime error: ${e.display()}")
+            std.sys.Stdio.eprintln("Runtime error: ${vm.error_text(e)}")
             return 1
         }
     }
@@ -195,7 +195,7 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
     let _ = vm.run_proto(pid) catch {
         e => {
             flush_output(mut vm)?
-            std.sys.Stdio.eprintln("Runtime error: ${e.display()}")
+            std.sys.Stdio.eprintln("Runtime error: ${vm.error_text(e)}")
             return 1
         }
     }
@@ -405,7 +405,7 @@ pub fn run_repl_cfg(cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio 
         let res = vm.run_proto(pid) catch {
             e => {
                 flush_output(mut vm)?
-                std.sys.Stdio.eprintln("Runtime error: ${e.display()}")
+                std.sys.Stdio.eprintln("Runtime error: ${vm.error_text(e)}")
                 continue
             }
         }

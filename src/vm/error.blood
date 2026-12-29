@@ -17,6 +17,8 @@ pub struct VmError {
     pub msg: str
     pub pc: u64 = 0
     pub line: u32 = 0
+    /// What the program passed to `error`, if that isn't a string.
+    pub value: Option<bloodmoon.runtime.Value> = .None
 }
 
 pub fn vm_err(kind: VmErrorKind, msg: str, pc: u64, line: u32) -> VmError {
@@ -39,4 +41,34 @@ pub fn VmError.display(e: VmError) -> str {
     } else {
         "[$k]: ${e.msg}"
     }
+}
+
+/// The error that `error(v)` raises.
+pub fn Vm.raise(mut vm: Vm, v: bloodmoon.runtime.Value) -> VmError {
+    match v {
+        .Str(h) => {
+            let msg: str = "?".clone()
+            if (try vm.get_str(h)).ok() is .Some(text) { msg = text.to_owned() }
+            vm_err(.RuntimeError, msg, 0, 0)
+        }
+        // As in Lua 5.5, so that a caught error is never nil.
+        .Nil => vm_err(.RuntimeError, "<no error object>", 0, 0)
+        _ => VmError { kind: .RuntimeError, msg: "(error object is a ${v.type_name()} value)", value: .Some(v) }
+    }
+}
+
+/// The value a program sees when it catches `e`.
+pub fn Vm.error_value(mut vm: Vm, e: VmError) -> bloodmoon.runtime.Value {
+    if e.value is .Some(v) { return v }
+    .Str(vm.intern_str(e.msg))
+}
+
+/// Text for an error that nothing caught. Uses the error value's `__tostring`.
+pub fn Vm.error_text(mut vm: Vm, e: VmError) -> str {
+    if e.value is .Some(v) {
+        let plain = v is .Int(_) || v is .Float(_)
+        let has_text = plain || ((try vm.get_metamethod(v, TM_TOSTRING)).ok() ?? .None) is .Some(_)
+        if has_text && (try vm.value_to_str(v)).ok() is .Some(text) { return vm_err(e.kind, text, e.pc, e.line).display() }
+    }
+    e.display()
 }

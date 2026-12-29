@@ -264,7 +264,7 @@ priv fn spawn_compute_task(
         }
         .Err(err) => {
             vm.table_raw_set_str(h, "_ok", .Bool(false))?
-            vm.table_raw_set_str(h, "_err", .Str(vm.intern_str(err.display())))?
+            vm.table_raw_set_str(h, "_err", marshal_from_worker(mut vm, worker, worker.error_value(err))?)?
         }
     }
     vm.table_set_metatable(h, .Some(vm.task_meta.handle_mt))?
@@ -391,7 +391,7 @@ pub fn call_task_native(
             }
 
             let winner_vals: Option<Vec<bloodmoon.runtime.Value>> = .None
-            let winner_err: Option<str> = .None
+            let winner_err: Option<bloodmoon.runtime.Value> = .None
             while winner_vals is .None && winner_err is .None {
                 let progressed = false
                 for idx in 0..threads.len() {
@@ -400,8 +400,7 @@ pub fn call_task_native(
                         progressed = true
                         let (ok, vals) = vm.coroutine_resume(th_h, [])?
                         if !ok {
-                            let msg = if vals.len() > 0 { vm.value_to_str(vals[0])? } else { "race branch error" }
-                            winner_err = .Some(msg)
+                            winner_err = .Some(if vals.len() > 0 { vals[0] } else { .Nil })
                             break
                         }
                         if vm.coroutine_status(th_h)? == "dead" {
@@ -414,14 +413,16 @@ pub fn call_task_native(
             }
 
             // Deterministically cancel all losing branches via coroutine.close (<close> fires!)
+            let held = vm.held.len()
+            if winner_err is .Some(v) { vm.held.push(v) }
+            if winner_vals is .Some(vals) { for v in vals { vm.held.push(v) } }
             for th_h in threads {
                 if vm.coroutine_status(th_h)? == "suspended" {
                     let _ = vm.coroutine_close(th_h)?
                 }
             }
-            if winner_err is .Some(msg) {
-                fail vm_err(.RuntimeError, msg, 0, 0)
-            }
+            vm.held.truncate(held)
+            if winner_err is .Some(v) { fail vm.raise(v) }
             winner_vals ?? []
         }
         _ => fail vm_err(.RuntimeError, "unknown task native id $id", 0, 0)
