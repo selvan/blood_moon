@@ -1397,6 +1397,65 @@ priv fn call_bin_mm(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoo
     fail vm_err(.TypeError, operand_message(mut vm, tag, a, b), 0, 0)
 }
 
+/// The metamethod for arithmetic with a constant. C Lua turns `x - 1` into `x + -1` and `1 + x` into
+/// `x + 1`. Its next instruction then has the operator, the constant and the order of the source.
+/// Without it, the metamethod is `tag` with `a` and `b`. `operand` is the one that isn't constant.
+priv fn const_arith_mm(
+    mut vm: Vm,
+    pid: u64,
+    pc: u64,
+    operand: bloodmoon.runtime.Value,
+    tag: u8,
+    a: bloodmoon.runtime.Value,
+    b: bloodmoon.runtime.Value
+) -> bloodmoon.runtime.Value fails { VmError } {
+    if pc >= vm.protos[pid].code.len() { return call_bin_mm(mut vm, tag, a, b)? }
+    let next = vm.protos[pid].code[pc]
+    let op = next & 0x7F
+    if op != 47 && op != 48 { return call_bin_mm(mut vm, tag, a, b)? }
+    let k: bloodmoon.runtime.Value = if op == 47 {
+        .Int(bloodmoon.isa.decode_sb(next).to_i64())
+    } else {
+        vm.proto_consts[pid][bloodmoon.isa.decode_b(next).to_u64()]
+    }
+    let source_tag = bloodmoon.isa.decode_c(next)
+    if bloodmoon.isa.decode_k(next) { return call_bin_mm(mut vm, source_tag, k, operand)? }
+    call_bin_mm(mut vm, source_tag, operand, k)?
+}
+
+/// The constant of a comparison such as `x < 1`. C Lua sets C if the source has a float.
+priv fn compare_operand(inst: u32) -> bloodmoon.runtime.Value {
+    let n = bloodmoon.isa.decode_sb(inst).to_i64()
+    if bloodmoon.isa.decode_c(inst) != 0 { .Float(n.to_f64()) } else { .Int(n) }
+}
+
+/// Puts the extra arguments into a table for `function(...t)`, in the register after the parameters.
+priv fn make_vararg_table(mut vm: Vm, fidx: u64) fails { VmError } {
+    let f = vm.frames[fidx]
+    safe_point(mut vm)
+    let th = vm.alloc_table_raw(f.num_varargs, 1, .YoungSuspect)
+    vm.stack[f.base + vm.protos[f.proto_id.to_u64()].num_params.to_u64()] = .Table(th)
+    for i in 0..f.num_varargs { vm.table_raw_set(th, .Int((i + 1).to_i64()), vm.stack[f.vararg_base() + i])? }
+    vm.table_raw_set_str(th, "n", .Int(f.num_varargs.to_i64()))?
+}
+
+/// `...` in a function that has its extra arguments in a table. `c` is one more than the number of
+/// values wanted, or 0 for all of them.
+priv fn spread_vararg_table(mut vm: Vm, from: bloodmoon.runtime.Value, at: u64, c: u64) fails { VmError } {
+    let .Table(th) = from else { fail vm_err(.TypeError, "vararg table has no proper 'n'", 0, 0) }
+    let n: u64 = match vm.table_raw_get(th, .Str(vm.intern_str("n")))? {
+        .Int(x) => if x >= 0 && x <= 0x3FFFFFFF { x.to_u64() } else { fail vm_err(.TypeError, "vararg table has no proper 'n'", 0, 0) }
+        _ => fail vm_err(.TypeError, "vararg table has no proper 'n'", 0, 0)
+    }
+    if c == 0 && at + n > MAX_STACK_SLOTS { fail stack_overflow("stack overflow") }
+    let want = if c == 0 { n } else { c - 1 }
+    for i in 0..want {
+        let v: bloodmoon.runtime.Value = if i < n { vm.table_raw_get(th, .Int((i + 1).to_i64()))? } else { .Nil }
+        set_slot(mut vm, at + i, v)
+    }
+    if c == 0 { vm.top = at + n }
+}
+
 /// What C Lua says about operands that an operator can't take, without the variable's name.
 priv fn operand_message(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> str {
     let ta = a.type_name()
@@ -2081,7 +2140,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         vm.stack[base + a] = res
                     } else {
                         vm.frames[fidx].pc = pc
-                        let res = call_bin_mm(mut vm, TM_ADD, lhs, .Int(sc.to_i64()))?
+                        let res = const_arith_mm(mut vm, pid_u, pc, lhs, TM_ADD, lhs, .Int(sc.to_i64()))?
                         vm.stack[base + a] = res
                     }
                     if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
@@ -2125,7 +2184,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         vm.frames[fidx].pc = pc
                         let res = match try_arith(tag, lhs, rhs)? {
                             .Some(r) => r
-                            .None => call_bin_mm(mut vm, tag, lhs, rhs)?
+                            .None => const_arith_mm(mut vm, pid_u, pc, lhs, tag, lhs, rhs)?
                         }
                         vm.stack[base + a] = res
                     }
@@ -2141,7 +2200,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     vm.frames[fidx].pc = pc
                     let res = match try_arith(TM_SHL, .Int(sc.to_i64()), rhs)? {
                         .Some(r) => r
-                        .None => call_bin_mm(mut vm, TM_SHL, .Int(sc.to_i64()), rhs)?
+                        .None => const_arith_mm(mut vm, pid_u, pc, rhs, TM_SHL, .Int(sc.to_i64()), rhs)?
                     }
                     vm.stack[base + a] = res
                     if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
@@ -2156,7 +2215,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     vm.frames[fidx].pc = pc
                     let res = match try_arith(TM_SHR, lhs, .Int(sc.to_i64()))? {
                         .Some(r) => r
-                        .None => call_bin_mm(mut vm, TM_SHR, lhs, .Int(sc.to_i64()))?
+                        .None => const_arith_mm(mut vm, pid_u, pc, lhs, TM_SHR, lhs, .Int(sc.to_i64()))?
                     }
                     vm.stack[base + a] = res
                     if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
@@ -2391,7 +2450,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let va = vm.stack[base + a]
                     let res = if va is .Int(x) { x < sb } else {
                         vm.frames[fidx].pc = pc
-                        vm.val_lt(va, .Int(sb))?
+                        vm.val_lt(va, compare_operand(inst))?
                     }
                     if res != k { pc += 1 }
                 }
@@ -2402,7 +2461,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let va = vm.stack[base + a]
                     let res = if va is .Int(x) { x <= sb } else {
                         vm.frames[fidx].pc = pc
-                        vm.val_le(va, .Int(sb))?
+                        vm.val_le(va, compare_operand(inst))?
                     }
                     if res != k { pc += 1 }
                 }
@@ -2413,7 +2472,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let va = vm.stack[base + a]
                     let res = if va is .Int(x) { sb < x } else {
                         vm.frames[fidx].pc = pc
-                        vm.val_lt(.Int(sb), va)?
+                        vm.val_lt(compare_operand(inst), va)?
                     }
                     if res != k { pc += 1 }
                 }
@@ -2424,7 +2483,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let va = vm.stack[base + a]
                     let res = if va is .Int(x) { sb <= x } else {
                         vm.frames[fidx].pc = pc
-                        vm.val_le(.Int(sb), va)?
+                        vm.val_le(compare_operand(inst), va)?
                     }
                     if res != k { pc += 1 }
                 }
@@ -2598,12 +2657,16 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         }
                     }
                 }
+                // Generic `for`: R[A]=iterator, R[A+1]=state, then the value to close and the control
+                // variable, which is the first loop variable. Before TForPrep, those two are swapped.
                 75 => { // TForPrep
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let bx = (inst >> 15).to_u64()
                     let close_var = vm.stack[base + a + 3]
+                    vm.stack[base + a + 3] = vm.stack[base + a + 2]
+                    vm.stack[base + a + 2] = close_var
                     if !(close_var is .Nil) {
-                        vm.tbc_slots.push(base + a + 3)
+                        vm.tbc_slots.push(base + a + 2)
                     }
                     pc += bx
                 }
@@ -2613,22 +2676,18 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     vm.frames[fidx].pc = pc
                     let iter_fn = vm.stack[base + a]
                     let state = vm.stack[base + a + 1]
-                    let ctrl = vm.stack[base + a + 2]
+                    let ctrl = vm.stack[base + a + 3]
                     safe_point(mut vm)
                     let res = vm.call_value(iter_fn, [state, ctrl])?
                     for i in 0..c {
                         let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
-                        set_slot(mut vm, base + a + 4 + i, v)
+                        set_slot(mut vm, base + a + 3 + i, v)
                     }
                 }
                 77 => { // TForLoop
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let bx = (inst >> 15).to_u64()
-                    let ctrl = vm.stack[base + a + 4]
-                    if !(ctrl is .Nil) {
-                        vm.stack[base + a + 2] = ctrl
-                        pc -= bx
-                    }
+                    if !(vm.stack[base + a + 3] is .Nil) { pc -= bx }
                 }
 
                 // --- Lists, Closures, Varargs, Lua 5.5 Globals (78..84) ---
@@ -2686,7 +2745,11 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let va_base = vm.frames[fidx].vararg_base()
                     let nva = vm.frames[fidx].num_varargs
-                    if c == 0 {
+                    if ((inst >> 15) & 1) != 0 {
+                        vm.frames[fidx].pc = pc
+                        let from = vm.stack[base + ((inst >> 16) & 0xFF).to_u64()]
+                        spread_vararg_table(mut vm, from, base + a, c)?
+                    } else if c == 0 {
                         for i in 0..nva {
                             set_slot(mut vm, base + a + i, vm.stack[va_base + i])
                         }
@@ -2727,7 +2790,13 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         fail vm_err(.GlobalAlreadyDefined, "global '$gname' already defined", 0, 0)
                     }
                 }
-                83 | 84 => { // VarArgPrep | ExtraArg
+                83 => { // VarArgPrep
+                    if ((inst >> 15) & 1) != 0 {
+                        vm.frames[fidx].pc = pc
+                        make_vararg_table(mut vm, fidx)?
+                    }
+                }
+                84 => { // ExtraArg
                 }
                 _ => {
                     vm.frames[fidx].pc = pc

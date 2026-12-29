@@ -9,7 +9,7 @@ struct LocalSlot {
     is_vararg_param: bool = false
     /// A closure holds this local, so leaving its scope must close the upvalue.
     captured: bool = false
-    /// The variable of a numeric `for`: always a number, so it needs no clearing.
+    /// The variable that a `for` reads again for its next pass, so it must not be cleared.
     is_counter: bool = false
 }
 
@@ -1209,7 +1209,6 @@ priv fn emit_stmt(
             let body_start = stack[cur].proto.code.len()
             stack[cur].loops.push(LoopCtx { base_reg: r_var })
             stack[cur].depth += 1
-            // FORLOOP reads the variable again, so `close_scope` must not clear it: `is_counter`.
             stack[cur].locals.push(LocalSlot {
                 name: var_name.clone()
                 reg: r_var
@@ -1234,27 +1233,28 @@ priv fn emit_stmt(
         }
         .ForIn { vars, iters, body, line } => {
             let base = stack[cur].free_reg
-            // R[base..base+3]: iter_fn, state, ctrl, closing_var
+            // R[base..base+3]: iterator, state, first control value, value to close. TForPrep swaps the last
+            // two, so that the control value is the first loop variable, as in C Lua.
             for _ in 0..4 { let _ = stack[cur].alloc_reg() }
             emit_value_list(mut vm, ast, mut stack, iters, base, 4, line)?
-            // Reserve loop variables at R[base+4..]
-            let var_base = base + 4
-            for _ in 0..vars.len() { let _ = stack[cur].alloc_reg() }
+            let var_base = base + 3
+            for _ in 1..vars.len() { let _ = stack[cur].alloc_reg() }
 
             let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.TForPrep, base, 0), line)
             let body_start = stack[cur].proto.code.len()
-            // `break` and `goto` out of the loop close its fourth value.
-            stack[cur].loops.push(LoopCtx { base_reg: base + 3 })
+            // `break` and `goto` out of the loop close the value to close.
+            stack[cur].loops.push(LoopCtx { base_reg: base + 2 })
             stack[cur].depth += 1
-            stack[cur].locals.push(LocalSlot { name: "(for state)", reg: base + 3, depth: stack[cur].depth, is_const: true, is_close: true })
+            stack[cur].locals.push(LocalSlot { name: "(for state)", reg: base + 2, depth: stack[cur].depth, is_const: true, is_close: true })
             stack[cur].depth += 1
             for i in 0..vars.len() {
                 stack[cur].locals.push(LocalSlot {
                     name: vars[i].clone()
                     reg: (var_base.to_u64() + i).to_u8()
                     depth: stack[cur].depth
-                    is_const: false
+                    is_const: i == 0
                     is_close: false
+                    is_counter: i == 0
                 })
             }
             emit_stmts(mut vm, ast, mut stack, body, false)?
@@ -2830,4 +2830,17 @@ test "a tail call of a closure that its own frame would free" {
     let res = vm.run_proto(pid)?
     std.testing.assert_eq_str("closure result", vm.value_to_str(res[0])?, "9")
     std.testing.assert_eq_str("deep tail calls", vm.value_to_str(res[1])?, "deep")
+}
+
+test "string.dump and load keep a function's captured variables apart, and loops running" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        local a, b = 1, 2
+        local copy = load(string.dump(function() local each = ipairs b = 5 local s = 0 for k, v in each({ 3, 4 }) do s = s + k * v end return b, s end))
+        local x, y = copy()
+        local assigned = load("for k in pairs({}) do k = 1 end")
+        return x == 5 and y == 11 and b == 2 and assigned == nil
+    """
+    let res = vm.run_proto(compile_chunk(mut vm, src, "dump.lua")?)?
+    assert res[0] is .Bool(true)
 }

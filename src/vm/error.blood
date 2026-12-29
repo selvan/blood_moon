@@ -71,7 +71,11 @@ pub fn Vm.locate(vm: Vm, e: VmError) -> VmError {
 pub fn Vm.raise_at(mut vm: Vm, v: bloodmoon.runtime.Value, level: i64) -> VmError {
     let e = vm.raise(v)
     if e.value is .Some(_) { return e }
-    if level > 0 { e.msg = "${vm.position(level.to_u64())}${e.msg}" }
+    if level > 0 {
+        // As in C Lua, no position without line information, which `string.dump` can leave out.
+        let at = vm.position(level.to_u64())
+        if !at.ends_with(":?: ") { e.msg = "$at${e.msg}" }
+    }
     e.located = true
     e
 }

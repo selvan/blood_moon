@@ -6,6 +6,8 @@ pub const LUA_SIGNATURE_1: u8 = 'L'
 pub const LUA_SIGNATURE_2: u8 = 'u'
 pub const LUA_SIGNATURE_3: u8 = 'a'
 pub const LUA_VERSION_55: u8 = 0x55
+/// The format byte of `string.dump`. C Lua has 0. Goes up when the instructions change.
+const DUMP_FORMAT: u8 = 1
 
 priv fn write_str(mut b: std.bytes.Bytes, s: str) {
     b.push_u32_le(s.len().to_u32())
@@ -75,7 +77,7 @@ pub fn dump_binary_chunk(protos: Vec<Proto>, root_pid: u32) -> Vec<u8> {
     b.push_byte(LUA_SIGNATURE_2)
     b.push_byte(LUA_SIGNATURE_3)
     b.push_byte(LUA_VERSION_55)
-    b.push_byte(0)
+    b.push_byte(DUMP_FORMAT)
     dump_proto_into(mut b, protos, root_pid)
     std.bytes.Bytes.into_vec(move b)
 }
@@ -91,6 +93,14 @@ pub fn is_binary_chunk(data: [u8]) -> bool {
 struct BinReader {
     data: Vec<u8>
     pos: u64 = 0
+    /// The strings that a chunk of C Lua had so far.
+    strings: Vec<Option<str>> = []
+    /// Whether reading stopped at a string constant that isn't UTF-8.
+    not_text: bool = false
+}
+
+struct LuacStr {
+    text: Option<str> = .None
 }
 
 priv fn BinReader.read_u8(mut r: BinReader) -> Option<u8> {
@@ -247,38 +257,56 @@ priv fn luac_read_align(mut r: BinReader, align: u64) {
     if rem != 0 { r.pos += align - rem }
 }
 
-priv fn luac_read_str(mut r: BinReader) -> Option<str> {
+/// Reads a string. One that the chunk already had is stored as its number, counted from 1.
+/// `text` is none for no string, and for bytes that aren't UTF-8, which also sets `r.not_text`.
+priv fn luac_read_str(mut r: BinReader) -> Option<LuacStr> {
     let .Some(sz) = luac_read_varint(mut r) else { return .None }
-    if sz == 0 { return .Some("") }
-    let len = sz - 1
-    if r.pos + len > r.data.len() { return .None }
-    let b = std.bytes.Bytes.with_capacity(len)
-    for _ in 0..len {
-        b.push_byte(r.data[r.pos])
-        r.pos += 1
+    if sz == 0 {
+        let .Some(idx) = luac_read_varint(mut r) else { return .None }
+        if idx == 0 { return .Some(LuacStr {}) }
+        if idx > r.strings.len() { return .None }
+        return .Some(LuacStr { text: r.strings[idx - 1].clone() })
     }
-    if r.pos < r.data.len() && r.data[r.pos] == 0 { r.pos += 1 }
-    .Some(b.to_str() ?? "")
+    // A zero byte follows the text.
+    if sz > r.data.len() - r.pos { return .None }
+    let b = std.bytes.Bytes.with_capacity(sz - 1)
+    for i in 0..sz - 1 { b.push_byte(r.data[r.pos + i]) }
+    r.pos += sz
+    let text = (try b.to_str()).ok()
+    r.strings.push(text.clone())
+    .Some(LuacStr { text: move text })
+}
+
+/// An instruction of C Lua in Blood Moon's form, where a bit tells apart what only Blood Moon has.
+priv fn from_c_lua(inst: u32, vararg_table: bool) -> u32 {
+    match decode_op(inst) {
+        // The method's name is always a constant.
+        .Some(.OpSelf) => inst | (1 << 15)
+        // A `<close>` variable, and not a table that its scope frees.
+        .Some(.Tbc) => inst | (1 << 16)
+        .Some(.VarArgPrep) => if vararg_table { inst | (1 << 15) } else { inst }
+        _ => inst
+    }
 }
 
 priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<u32> {
-    let _ = luac_read_varint(mut r)? // linedefined
-    let _ = luac_read_varint(mut r)? // lastlinedefined
+    let .Some(first_line) = luac_read_varint(mut r) else { return .None }
+    let .Some(_) = luac_read_varint(mut r) else { return .None } // last line
     let .Some(num_params) = r.read_u8() else { return .None }
-    let .Some(is_va) = r.read_u8() else { return .None }
+    let .Some(flags) = r.read_u8() else { return .None }
     let .Some(max_stk) = r.read_u8() else { return .None }
 
-    let p = Proto.new("<luac55>")
+    let p = Proto.new("=?")
     p.num_params = num_params
-    p.is_vararg = is_va != 0
+    // Bit 1: extra arguments on the stack. Bit 2: in a table.
+    p.is_vararg = (flags & 3) != 0
     p.max_stack = max_stk
 
     let .Some(ncode) = luac_read_varint(mut r) else { return .None }
     luac_read_align(mut r, 4)
     for _ in 0..ncode {
         let .Some(inst) = r.read_u32_le() else { return .None }
-        p.code.push(inst)
-        p.lines.push(0)
+        p.code.push(from_c_lua(inst, (flags & 2) != 0))
     }
 
     let .Some(nconsts) = luac_read_varint(mut r) else { return .None }
@@ -298,7 +326,11 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
             }
             0x04 | 0x14 => {
                 let .Some(sv) = luac_read_str(mut r) else { return .None }
-                p.consts.push(.Str(move sv))
+                let .Some(text) = sv.text else {
+                    r.not_text = true
+                    return .None
+                }
+                p.consts.push(.Str(text.clone()))
             }
             _ => return .None
         }
@@ -318,68 +350,65 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
         p.protos.push(cpid)
     }
 
-    // Source name (2 varints when stripped: 0, 0; otherwise non-zero length string)
-    if r.pos < r.data.len() {
-        let .Some(src_sz) = luac_read_varint(mut r) else { return .None }
-        if src_sz == 0 {
-            let _ = luac_read_varint(mut r) // trailing 0 marker for stripped source
-        } else {
-            let len = src_sz - 1
-            if r.pos + len <= r.data.len() {
-                let sb = std.bytes.Bytes.with_capacity(len)
-                for _ in 0..len {
-                    sb.push_byte(r.data[r.pos])
-                    r.pos += 1
-                }
-                let nm = sb.to_str() ?? ""
-                if !nm.is_empty() { p.name = move nm }
-                if r.pos < r.data.len() && r.data[r.pos] == 0 { r.pos += 1 }
-            }
-        }
-    }
+    let .Some(source) = luac_read_str(mut r) else { return .None }
+    if source.text is .Some(name) { p.name = name.clone() }
+    let .Some(lines) = luac_read_lines(mut r, ncode, first_line) else { return .None }
+    p.lines = move lines
 
-    // Line info (delta-encoded signed bytes; 0x80 = ABSLINEINFO)
-    if r.pos < r.data.len() {
-        let .Some(nli) = luac_read_varint(mut r) else { return .None }
-        let line_deltas: Vec<u8> = []
-        for _ in 0..nli {
-            let .Some(db) = r.read_u8() else { return .None }
-            line_deltas.push(db)
-        }
-        let abs_pcs: Vec<u64> = []
-        let abs_lines: Vec<u32> = []
-        if r.pos < r.data.len() {
-            if luac_read_varint(mut r) is .Some(nali) {
-                for _ in 0..nali {
-                    let .Some(apc) = luac_read_varint(mut r) else { return .None }
-                    let .Some(aln) = luac_read_varint(mut r) else { return .None }
-                    abs_pcs.push(apc)
-                    abs_lines.push(aln.to_u32())
-                }
-            }
-        }
-        if nli == p.code.len() {
-            let cur_line: i64 = 0
-            let ai: u64 = 0
-            for pc in 0..nli {
-                let b = line_deltas[pc]
-                if b == 0x80 {
-                    if ai < abs_lines.len() {
-                        cur_line = abs_lines[ai].to_i64()
-                        ai += 1
-                    }
-                } else {
-                    let d: i64 = if b >= 0x80 { b.to_i64() - 256 } else { b.to_i64() }
-                    cur_line += d
-                }
-                p.lines[pc] = if cur_line > 0 { cur_line.to_u32() } else { 0 }
-            }
-        }
+    let .Some(nlocals) = luac_read_varint(mut r) else { return .None }
+    for _ in 0..nlocals {
+        let .Some(_) = luac_read_str(mut r) else { return .None }
+        let .Some(_) = luac_read_varint(mut r) else { return .None } // first instruction
+        let .Some(_) = luac_read_varint(mut r) else { return .None } // last instruction
+    }
+    let .Some(nnames) = luac_read_varint(mut r) else { return .None }
+    if nnames != 0 && nnames != nuvs { return .None }
+    for i in 0..nnames {
+        let .Some(name) = luac_read_str(mut r) else { return .None }
+        p.upvals[i].name = name.text ?? ""
     }
 
     let pid = out_protos.len().to_u32()
     out_protos.push(move p)
     .Some(pid)
+}
+
+/// Reads the line of each instruction, 0 if the chunk doesn't have them. A signed byte holds the
+/// difference to the line before, or 0x80 if the line is in the table of (instruction, line) pairs.
+priv fn luac_read_lines(mut r: BinReader, ncode: u64, first_line: u64) -> Option<Vec<u32>> {
+    let .Some(ndeltas) = luac_read_varint(mut r) else { return .None }
+    let deltas: Vec<u8> = []
+    for _ in 0..ndeltas {
+        let .Some(d) = r.read_u8() else { return .None }
+        deltas.push(d)
+    }
+    let .Some(nabs) = luac_read_varint(mut r) else { return .None }
+    let abs_lines: Vec<u32> = []
+    if nabs > 0 { luac_read_align(mut r, 4) }
+    for _ in 0..nabs {
+        let .Some(_) = r.read_u32_le() else { return .None }
+        let .Some(line) = r.read_u32_le() else { return .None }
+        abs_lines.push(line)
+    }
+    let lines: Vec<u32> = []
+    let line = first_line.to_i64()
+    let next: u64 = 0
+    for pc in 0..ncode {
+        if pc >= ndeltas {
+            lines.push(0)
+            continue
+        }
+        let d = deltas[pc]
+        if d == 0x80 {
+            if next >= nabs { return .None }
+            line = abs_lines[next].to_i64()
+            next += 1
+        } else {
+            line += if d > 0x80 { d.to_i64() - 256 } else { d.to_i64() }
+        }
+        lines.push(if line > 0 { line.to_u32() } else { 0 })
+    }
+    .Some(lines)
 }
 
 /// Adds the functions of a chunk from `string.dump` or C Lua's `luac`. Returns the main one.
@@ -409,9 +438,10 @@ priv fn read_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Res
         let r = BinReader { data: move data, pos: 41 }
         return match load_luac55_proto(mut r, mut out_protos) {
             .Some(pid) => .Ok(pid)
-            .None => .Err("corrupt upstream luac 5.5 chunk")
+            .None => .Err(if r.not_text { "can't load a string constant that isn't UTF-8" } else { "corrupt upstream luac 5.5 chunk" })
         }
     }
+    if data[5] != DUMP_FORMAT { return .Err("format mismatch: the chunk is from another version of Blood Moon") }
     let r = BinReader { data: move data, pos: 6 }
     match load_proto_from(mut r, mut out_protos) {
         .Some(pid) => .Ok(pid)
