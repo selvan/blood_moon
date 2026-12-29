@@ -18,12 +18,19 @@ struct Checker {
     report: PlsEffectReport = PlsEffectReport {}
 }
 
+priv fn canon_prim_ty(t: str) -> str {
+    if t == "i64" { return "int" }
+    if t == "f64" { return "float" }
+    if t == "u64" { return "uint" }
+    t.clone()
+}
+
 priv fn is_int_ty(t: str) -> bool {
-    t == "i64" || t == "u64" || t == "i32" || t == "u32" || t == "u8"
+    t == "int" || t == "uint" || t == "i64" || t == "u64" || t == "i32" || t == "u32" || t == "u8"
 }
 
 priv fn is_num_ty(t: str) -> bool {
-    is_int_ty(t) || t == "f64" || t == "f32" || t == "number"
+    is_int_ty(t) || t == "float" || t == "f64" || t == "f32" || t == "number"
 }
 
 priv fn is_array_ty(t: str) -> bool {
@@ -38,8 +45,9 @@ priv fn array_elem_ty(t: str) -> str {
 }
 
 priv fn format_type_ref(tr: TypeRef) -> str {
-    if tr.args.len() == 0 { return tr.name.clone() }
-    let out = "${tr.name}<"
+    let base = canon_prim_ty(tr.name)
+    if tr.args.len() == 0 { return base }
+    let out = "$base<"
     for i in 0..tr.args.len() {
         if i > 0 { out.push(", ") }
         out.push(format_type_ref(tr.args[i]))
@@ -49,16 +57,18 @@ priv fn format_type_ref(tr: TypeRef) -> str {
 }
 
 priv fn types_compat(expected: str, actual: str) -> bool {
-    if expected == actual { return true }
-    if expected == "unknown" || actual == "unknown" { return true }
-    if expected == "any" || actual == "any" { return true }
-    if expected == "never" || actual == "never" { return true }
-    if expected == "f64" && is_int_ty(actual) { return true }
-    if expected == "number" && is_num_ty(actual) { return true }
-    if actual == "number" && is_num_ty(expected) { return true }
-    if expected == "Array" && is_array_ty(actual) { return true }
-    if is_array_ty(expected) && actual == "Array" { return true }
-    if expected == "object" && !is_num_ty(actual) && actual != "bool" && actual != "string" && actual != "void" && actual != "null" { return true }
+    let exp = canon_prim_ty(expected)
+    let act = canon_prim_ty(actual)
+    if exp == act { return true }
+    if exp == "unknown" || act == "unknown" { return true }
+    if exp == "any" || act == "any" { return true }
+    if exp == "never" || act == "never" { return true }
+    if exp == "float" && is_int_ty(act) { return true }
+    if exp == "number" && is_num_ty(act) { return true }
+    if act == "number" && is_num_ty(exp) { return true }
+    if exp == "Array" && is_array_ty(act) { return true }
+    if is_array_ty(exp) && act == "Array" { return true }
+    if exp == "object" && !is_num_ty(act) && act != "bool" && act != "string" && act != "void" && act != "null" { return true }
     false
 }
 
@@ -495,8 +505,8 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
     match e {
         .Null => "null"
         .Bool(_) => "bool"
-        .Int(_) => if expected == "u64" { "u64" } else { "i64" }
-        .Float(_) => "f64"
+        .Int(_) => if expected == "uint" || expected == "u64" { "uint" } else { "int" }
+        .Float(_) => "float"
         .Str(_) => "string"
         .Var(name) => {
             if c.lookup_var_idx(name) is .Some(idx) {
@@ -1530,6 +1540,24 @@ test "pls shorthand needs { io } / { stdio } / { env } works without import" {
     // Missing `needs { io }` rejected
     let bad = parse_program(tokenize("""
         function main(): void { io.println("nope"); }
+    """)?)?
+    assert (try check_program(bad)).ok() is .None
+}
+
+test "pls int/float/uint aliases match i64/f64/u64" {
+    let ok = parse_program(tokenize("""
+        struct Vec2 { x: float; y: float; }
+        function add(a: int, b: i64): int { return a + b; }
+        function main(): float {
+            const n: int = add(20, 22);
+            const v: Vec2 = { x: n, y: 1.5 };
+            return v.x + v.y;
+        }
+    """)?)?
+    let _ = check_program(ok)?
+
+    let bad = parse_program(tokenize("""
+        function f(): int { return "nope"; }
     """)?)?
     assert (try check_program(bad)).ok() is .None
 }

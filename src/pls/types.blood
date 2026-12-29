@@ -33,7 +33,8 @@ pub struct PlsEffectReport {
 }
 
 pub fn is_copy_type_name(name: str) -> bool {
-    name == "i64" || name == "u64" || name == "f64" || name == "bool"
+    name == "int" || name == "uint" || name == "float"
+        || name == "i64" || name == "u64" || name == "f64" || name == "bool"
         || name == "string" || name == "void" || name == "null" || name == "never"
         || name == "number"
 }
