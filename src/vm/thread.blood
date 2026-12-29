@@ -28,6 +28,8 @@ pub struct Thread {
     pub started: bool = false
     pub yield_a: u8 = 0
     pub yield_c: u8 = 0
+    /// Why it died, until `coroutine.close` has closed its `<close>` variables.
+    pub err: Option<bloodmoon.runtime.Value> = .None
 }
 
 pub fn Thread.new(entry_closure: bloodmoon.mem.Handle) -> Thread {

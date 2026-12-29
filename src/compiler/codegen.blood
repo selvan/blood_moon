@@ -2605,3 +2605,44 @@ test "coroutines switch from a deep stack and write each other's locals" {
     """
     assert run_ints(src)? == [20000, 2000, 2001000]
 }
+
+test "handlers run at the error, and a failed coroutine closes on demand" {
+    let src = """
+        local n, log = 0, 0
+        local function note(d) log = log * 10 + d end
+        local function tbc(f) return setmetatable({}, { __close = f }) end
+        local _, a = xpcall(function() local x <close> = tbc(function(_, m) note(m) error(5) end); error(1) end, function(m) note(m) return m + 1 end)
+        local first = log
+        local ok, b = xpcall(error, function(m) n = n + 1; if n < 4 then error(n) end return m end, 9)
+        log = 0
+        local co = coroutine.create(function() local x <close> = tbc(function(_, m) note(m) error(m + 1) end); error(3) end)
+        local r, c = coroutine.resume(co)
+        local before = log
+        local s, d = coroutine.close(co)
+        local again = coroutine.close(co)
+        log = 0
+        local function deep(k) local x <close> = tbc(function() if k > 190000 then log = log + 1 end end); return 1 + deep(k + 1) end
+        local over = pcall(deep, 1)
+        local _, none = xpcall(error, function() return nil end, 1)
+        return a, first, b, r, c, before, s, d, again, over, log > 9000, none == "<no error object>"
+    """
+    assert run_ints(src)? == [6, 125, 3, 0, 3, 0, 0, 4, 1, 0, 1, 1]
+}
+
+test "the collector keeps what a local table holds" {
+    let src = """
+        local function churn() for i = 1, 3000 do keep = { { i } } end end
+        local closed = 0
+        do local a <close> = setmetatable({}, { __close = function() closed = closed + 1 end }); churn() end
+        local t = { { 7 }, x = { 8 } }
+        local m = setmetatable({}, { __index = { q = 4 } })
+        local up = { 3 }
+        local f = function() return up[1] end
+        churn()
+        local co = coroutine.wrap(function() local t = { { 6 } }; coroutine.yield(0); return t[1][1] end)
+        co()
+        churn()
+        return closed, t[1][1], t.x[1], m.q, f(), co()
+    """
+    assert run_ints(src)? == [1, 7, 8, 4, 3, 6]
+}

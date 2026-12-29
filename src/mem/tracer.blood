@@ -68,6 +68,11 @@ pub fn Tracer.write_barrier(
     }
 }
 
+/// Has the next minor collection look at what `h` holds. For an object that leaves the young generation.
+pub fn Tracer.remember(mut t: Tracer, kind: SuspectKind, h: Handle) {
+    if t.enabled { t.remembered_set.push(SuspectRef { kind, handle: h }) }
+}
+
 pub fn Tracer.should_step_minor(t: Tracer) -> bool {
     t.enabled && t.young_suspects.len() >= t.minor_threshold
 }

@@ -3,6 +3,7 @@ namespace bloodmoon.vm
 /// Lua calls Lua without using the native stack, so only memory limits the depth.
 pub const MAX_CALL_DEPTH: u64 = 200000
 pub const MAX_STACK_SLOTS: u64 = 4000000
+pub const ERROR_ROOM: u64 = 200
 pub const HOST_FN_BASE: u32 = 10000
 pub const WRAP_FN_BASE: u32 = 20000
 
@@ -50,6 +51,8 @@ pub struct Vm {
     pub last_hook_line: u32 = 0
     pub tm_handles: Vec<bloodmoon.mem.Handle> = []
     pub native_depth: u64 = 0
+    /// Extra calls allowed while an error is handled, so that handlers can run after an overflow.
+    pub overflow_room: u64 = 0
     /// The limit for calls that do use the native stack: a metamethod, a callback of a library
     /// function, `pcall`, or a coroutine. The default is C Lua's. An optimised build needs up to 4 MB
     /// of stack for it. Set it lower for a smaller stack or an unoptimised build.
@@ -160,6 +163,31 @@ priv fn val_tier(vm: Vm, v: bloodmoon.runtime.Value) -> Option<bloodmoon.mem.Slo
         .Closure(h) => vm.closures.tier_of(h)
         _ => .None
     }
+}
+
+/// Ties `v` to the scope that frees it. Collections skip such objects, so the next one must be told
+/// what `v` holds by now. Later writes are the write barrier's.
+priv fn make_scoped(mut vm: Vm, v: bloodmoon.runtime.Value) {
+    match v {
+        .Table(th) => {
+            vm.tables.set_tier(th, .Scoped)
+            if table_holds_objects(vm, th) { vm.tracer.remember(.Table, th) }
+        }
+        .Closure(ch) => {
+            vm.closures.set_tier(ch, .Scoped)
+            vm.tracer.remember(.Closure, ch)
+        }
+        _ => {}
+    }
+}
+
+priv fn table_holds_objects(vm: Vm, th: bloodmoon.mem.Handle) -> bool {
+    let .Some(t) = (try vm.tables.get_view(th)).ok() else { return false }
+    if t.hash_len > 0 || t.metatable is .Some(_) { return true }
+    for i in 0..t.array.len() {
+        if t.array[i] is .Table(_) || t.array[i] is .Closure(_) { return true }
+    }
+    false
 }
 
 priv fn vm_write_barrier(mut vm: Vm, parent_kind: bloodmoon.mem.SuspectKind, parent_h: bloodmoon.mem.Handle, child: bloodmoon.runtime.Value) {
@@ -617,7 +645,44 @@ priv fn close_tbc_slots(mut vm: Vm, from: u64, err: bloodmoon.runtime.Value) fai
 /// Drops the frames above `target_depth` after `err`, closing what they hold. If a `__close`
 /// handler fails, its error replaces the one before. Returns the error that is left.
 pub fn Vm.unwind_to_depth(mut vm: Vm, target_depth: u64, target_top: u64, err: Option<VmError>) -> Option<VmError> {
+    vm.unwind_with(target_depth, target_top, err, .None)
+}
+
+/// Runs `xpcall`'s message handler on `err`. If the handler fails, it runs again on that error.
+pub fn Vm.handle_error(mut vm: Vm, err: VmError, handler: bloodmoon.runtime.Value) -> VmError {
     let held = vm.held.len()
+    let room = vm.overflow_room
+    vm.overflow_room = ERROR_ROOM
+    // Unlike a caught error, the handler's can be nil.
+    let val = err.value ?? vm.error_value(err)
+    let out = vm_err(.StackOverflow, "C stack overflow", 0, 0)
+    for _ in 0..vm.max_native_depth {
+        vm.held.push(val)
+        let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try vm.call_value(handler, [val])
+        match res {
+            .Ok(vals) => {
+                out = vm.raise(if vals.len() > 0 { vals[0] } else { .Nil })
+                break
+            }
+            .Err(e) => val = e.value ?? vm.error_value(e)
+        }
+    }
+    vm.overflow_room = room
+    vm.held.truncate(held)
+    out
+}
+
+/// `unwind_to_depth` for `xpcall`, whose handler also gets the errors of `__close` handlers.
+pub fn Vm.unwind_with(
+    mut vm: Vm,
+    target_depth: u64,
+    target_top: u64,
+    err: Option<VmError>,
+    handler: Option<bloodmoon.runtime.Value>
+) -> Option<VmError> {
+    let held = vm.held.len()
+    let room = vm.overflow_room
+    vm.overflow_room = ERROR_ROOM
     let last = err.clone()
     let val: bloodmoon.runtime.Value = .Nil
     if last is .Some(e) {
@@ -633,9 +698,10 @@ pub fn Vm.unwind_to_depth(mut vm: Vm, target_depth: u64, target_top: u64, err: O
             let res: Result<(), VmError> = try close_tbc_from(mut vm, base, val)
             match res {
                 .Ok(_) => break
-                .Err(failed) => {
+                .Err(raised) => {
+                    let failed = if handler is .Some(h) { vm.handle_error(raised, h) } else { raised.clone() }
                     vm.held.push(vm.error_value(failed))
-                    let e = vm.unwind_to_depth(depth, target_top, .Some(failed.clone())) ?? failed
+                    let e = vm.unwind_with(depth, target_top, .Some(failed.clone()), handler) ?? failed
                     val = vm.error_value(e)
                     vm.held.push(val)
                     last = .Some(move e)
@@ -645,6 +711,7 @@ pub fn Vm.unwind_to_depth(mut vm: Vm, target_depth: u64, target_top: u64, err: O
         vm.frames.truncate(depth - 1)
     }
     vm.top = target_top
+    vm.overflow_room = room
     vm.held.truncate(held)
     last
 }
@@ -828,6 +895,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     for i in 0..vm.threads.slots.len() {
         if vm.threads.slots[i].state is .Occupied(th) {
             let entry_cl = th.entry_closure
+            let th_err = th.err
             let th_stk: Vec<bloodmoon.runtime.Value> = []
             for j in 0..live_slots(th.stack, th.top, th.frames) { th_stk.push(th.stack[j]) }
             let th_uvs = th.open_upvals.clone()
@@ -837,6 +905,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
             for v in th_stk { mark_value(mut vm, v, minor_only) }
             for ch in th_fcls { mark_value(mut vm, .Closure(ch), minor_only) }
             for open in th_uvs { mark_upval(mut vm, open.upval, minor_only) }
+            if th_err is .Some(v) { mark_value(mut vm, v, minor_only) }
         }
     }
     // 5. Pinned _ENV table children (and live Scoped tables during major sweep)
@@ -1205,7 +1274,7 @@ priv fn push_frame(
     ret_c: u8
 ) fails { VmError } {
     let depth = vm.frames.len()
-    if depth >= MAX_CALL_DEPTH { fail stack_overflow("stack overflow") }
+    if depth >= MAX_CALL_DEPTH && depth >= MAX_CALL_DEPTH + vm.overflow_room { fail stack_overflow("stack overflow") }
     let cl = vm.closures.get_view(cl_h) catch { _ => fail stale_closure(cl_h) }
     let pid = cl.proto_id
     let nparams = vm.protos[pid.to_u64()].num_params.to_u64()
@@ -1216,7 +1285,7 @@ priv fn push_frame(
     let base = start + num_varargs
     let limit = base + max_stk + 8
     if vm.stack.len() < limit {
-        if limit > MAX_STACK_SLOTS { fail stack_overflow("stack overflow") }
+        if limit > MAX_STACK_SLOTS + vm.overflow_room * 256 { fail stack_overflow("stack overflow") }
         ensure_stack(mut vm, limit)
     }
     for i in 0..num_varargs { vm.stack[start + i] = vm.stack[src + nparams + i] }
@@ -1317,11 +1386,13 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, bloo
     if status == .Running || status == .Normal {
         return (false, .Str(vm.intern_str("cannot close a ${status.name()} coroutine")))
     }
-    if status == .Dead { return (true, .Nil) }
+    let died_of = th.err
+    if status == .Dead && died_of is .None { return (true, .Nil) }
     let caller = vm.active_thread
     park_thread(mut vm, .Normal)
     enter_thread(mut vm, th_h)
-    let close_err = vm.unwind_to_depth(0, 0, .None)
+    let first: Option<VmError> = if died_of is .Some(v) { .Some(vm.raise(v)) } else { .None }
+    let close_err = vm.unwind_to_depth(0, 0, first)
     finish_thread(mut vm, caller)
     if close_err is .Some(e) { return (false, vm.error_value(e)) }
     (true, .Nil)
@@ -1375,11 +1446,40 @@ pub fn Vm.coroutine_resume(
             (true, move vals)
         }
         .Err(first) => {
-            let err = vm.unwind_to_depth(0, 0, .Some(first.clone())) ?? first
-            finish_thread(mut vm, caller)
-            (false, [vm.error_value(err)])
+            // As in C Lua, `<close>` variables wait for `coroutine.close`.
+            let err = vm.error_value(first)
+            close_upvals_from(mut vm, 0)
+            park_thread(mut vm, .Dead)
+            set_thread_error(mut vm, th_h, err)
+            enter_thread(mut vm, caller)
+            (false, [err])
         }
     }
+}
+
+priv fn set_thread_error(mut vm: Vm, th_h: bloodmoon.mem.Handle, err: bloodmoon.runtime.Value) {
+    let idx = th_h.index.to_u64()
+    match std.mem.replace(mut vm.threads.slots[idx].state, .Free(.None)) {
+        .Occupied(th) => {
+            th.err = .Some(err)
+            vm.threads.slots[idx].state = .Occupied(move th)
+        }
+        .Free(_) => {}
+    }
+}
+
+/// Resumes a coroutine that is closed at once if it fails, as `coroutine.wrap` does.
+pub fn Vm.coroutine_run(
+    mut vm: Vm,
+    th_h: bloodmoon.mem.Handle,
+    args: Vec<bloodmoon.runtime.Value>
+) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
+    let (ok, vals) = vm.coroutine_resume(th_h, args)?
+    if !ok && vm.coroutine_status(th_h)? == "dead" {
+        let (closed, err) = vm.coroutine_close(th_h)?
+        if !closed { return (false, [err]) }
+    }
+    (ok, move vals)
 }
 
 pub fn Vm.call_value(mut vm: Vm, callee: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
@@ -1955,11 +2055,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let abs_a = base + a
                     let v = vm.stack[abs_a]
                     // Promote Table/Closure to Tier 0 Scoped so OP_CLOSE frees it deterministically!
-                    match v {
-                        .Table(th) => vm.tables.set_tier(th, .Scoped)
-                        .Closure(ch) => vm.closures.set_tier(ch, .Scoped)
-                        _ => {}
-                    }
+                    make_scoped(mut vm, v)
                     vm.tbc_slots.push(abs_a)
                 }
 

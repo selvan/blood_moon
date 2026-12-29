@@ -51,15 +51,15 @@ pub fn Vm.raise(mut vm: Vm, v: bloodmoon.runtime.Value) -> VmError {
             if (try vm.get_str(h)).ok() is .Some(text) { msg = text.to_owned() }
             vm_err(.RuntimeError, msg, 0, 0)
         }
-        // As in Lua 5.5, so that a caught error is never nil.
-        .Nil => vm_err(.RuntimeError, "<no error object>", 0, 0)
+        .Nil => VmError { kind: .RuntimeError, msg: "<no error object>", value: .Some(.Nil) }
         _ => VmError { kind: .RuntimeError, msg: "(error object is a ${v.type_name()} value)", value: .Some(v) }
     }
 }
 
 /// The value a program sees when it catches `e`.
 pub fn Vm.error_value(mut vm: Vm, e: VmError) -> bloodmoon.runtime.Value {
-    if e.value is .Some(v) { return v }
+    // As in Lua 5.5, a caught error is never nil.
+    if e.value is .Some(v) && !(v is .Nil) { return v }
     .Str(vm.intern_str(e.msg))
 }
 
