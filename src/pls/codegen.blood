@@ -525,20 +525,73 @@ priv fn emit_pls_expr(
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, 0), oline)
             let tmp = stack[cur].alloc_reg()
             for f in fields {
-                emit_pls_expr(mut vm, prog, dp, mut stack, f.value, tmp, oline)?
-                let k = stack[cur].add_str_const(f.name)
-                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k.to_u8(), tmp, false), oline)
+                if f.is_spread {
+                    let sr = emit_expr_to_reg(mut vm, prog, dp, mut stack, f.value, oline)?
+                    let s_ty = if prog.exprs[f.value.to_u64()] is .Var(vn) { stack[cur].resolve_local_ty(vn) } else { "" }
+                    for sd in prog.structs {
+                        if sd.name == s_ty {
+                            for sf in sd.fields {
+                                let fk = stack[cur].add_str_const(sf.name)
+                                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, tmp, sr, fk.to_u8(), false), oline)
+                                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, fk.to_u8(), tmp, false), oline)
+                            }
+                            break
+                        }
+                    }
+                } else {
+                    emit_pls_expr(mut vm, prog, dp, mut stack, f.value, tmp, oline)?
+                    let k = stack[cur].add_str_const(f.name)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k.to_u8(), tmp, false), oline)
+                }
             }
             stack[cur].free_reg = saved_free
         }
-        .ArrayLit { elems, line: aline } => {
+        .ArrayLit { elems, elem_spread, line: aline } => {
             let saved_free = stack[cur].free_reg
+            let has_spread = false
+            for sp in elem_spread { if sp { has_spread = true; break } }
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, 0, elems.len().to_u16(), true), aline)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, 0), aline)
-            let tmp = stack[cur].alloc_reg()
-            for i in 0..elems.len() {
-                emit_pls_expr(mut vm, prog, dp, mut stack, elems[i], tmp, aline)?
-                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetI, dst, i.to_u8(), tmp, false), aline)
+            if !has_spread {
+                let tmp = stack[cur].alloc_reg()
+                for i in 0..elems.len() {
+                    emit_pls_expr(mut vm, prog, dp, mut stack, elems[i], tmp, aline)?
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetI, dst, i.to_u8(), tmp, false), aline)
+                }
+            } else {
+                let idx_r = stack[cur].alloc_reg()
+                let k0 = stack[cur].proto.add_const(.Int(0))
+                let k1 = stack[cur].proto.add_const(.Int(1))
+                emit_load_k(mut stack[cur], idx_r, k0, aline)
+                let tmp = stack[cur].alloc_reg()
+                let one_r = stack[cur].alloc_reg()
+                emit_load_k(mut stack[cur], one_r, k1, aline)
+                for i in 0..elems.len() {
+                    let is_sp = i < elem_spread.len() && elem_spread[i]
+                    if is_sp {
+                        let sr = emit_expr_to_reg(mut vm, prog, dp, mut stack, elems[i], aline)?
+                        let base_r = stack[cur].alloc_reg()
+                        let lim_r = stack[cur].alloc_reg()
+                        let step_r = stack[cur].alloc_reg()
+                        emit_load_k(mut stack[cur], base_r, k0, aline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Len, lim_r, sr, 0, false), aline)
+                        emit_load_k(mut stack[cur], step_r, k1, aline)
+                        let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForPrep, base_r, 0), aline)
+                        let body_pc = stack[cur].proto.code.len()
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, tmp, sr, step_r, false), aline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, dst, idx_r, tmp, false), aline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, idx_r, idx_r, one_r, false), aline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, idx_r, one_r, 6, false), aline)
+                        let loop_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForLoop, base_r, 0), aline)
+                        stack[cur].proto.code[prep_pc] = bloodmoon.isa.encode_abx(.ForPrep, base_r, (loop_pc - prep_pc - 1).to_u32())
+                        stack[cur].proto.code[loop_pc] = bloodmoon.isa.encode_abx(.ForLoop, base_r, (loop_pc - body_pc + 1).to_u32())
+                    } else {
+                        emit_pls_expr(mut vm, prog, dp, mut stack, elems[i], tmp, aline)?
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, dst, idx_r, tmp, false), aline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, idx_r, idx_r, one_r, false), aline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, idx_r, one_r, 6, false), aline)
+                    }
+                }
             }
             stack[cur].free_reg = saved_free
         }
@@ -799,6 +852,162 @@ priv fn emit_pls_expr(
                 if base != dst {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, base, 0, false), cline)
                 }
+                stack[cur].free_reg = saved_free
+                return
+            } else if prog.exprs[callee.to_u64()] is .Var(sym_nm) && sym_nm == "Symbol" {
+                // `Symbol()` -> unique empty Lua table `{}` (reference identity)
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, 0, 0, true), cline)
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, 0), cline)
+                stack[cur].free_reg = saved_free
+                return
+            } else if prog.exprs[callee.to_u64()] is .Member { obj: ns_obj, field: ns_fn, .. }
+                && ns_fn == "new"
+                && prog.exprs[ns_obj.to_u64()] is .Var(ns_name)
+                && (ns_name == "Map" || ns_name == "Set")
+            {
+                // `Map.new()` / `Set.new()` -> plain Lua table `{}`
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, 4, 0, true), cline)
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, 0), cline)
+                stack[cur].free_reg = saved_free
+                return
+            } else if prog.exprs[callee.to_u64()] is .Member { obj: ms_obj, field: ms_fn, .. }
+                && (ms_fn == "set" || ms_fn == "get" || ms_fn == "has" || ms_fn == "delete" || ms_fn == "add")
+                && prog.exprs[ms_obj.to_u64()] is .Var(ms_v)
+                && (stack[cur].resolve_local_ty(ms_v) == "Map" || stack[cur].resolve_local_ty(ms_v).starts_with("Map<")
+                    || stack[cur].resolve_local_ty(ms_v) == "Set" || stack[cur].resolve_local_ty(ms_v).starts_with("Set<"))
+            {
+                let mr = emit_expr_to_reg(mut vm, prog, dp, mut stack, ms_obj, cline)?
+                if ms_fn == "set" && args.len() == 2 {
+                    let kr = emit_expr_to_reg(mut vm, prog, dp, mut stack, args[0].expr, cline)?
+                    let vr = emit_expr_to_reg(mut vm, prog, dp, mut stack, args[1].expr, cline)?
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, mr, kr, vr, false), cline)
+                } else if ms_fn == "add" && args.len() == 1 {
+                    let kr = emit_expr_to_reg(mut vm, prog, dp, mut stack, args[0].expr, cline)?
+                    let tr = stack[cur].alloc_reg()
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, tr, 0, 0, false), cline)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, mr, kr, tr, false), cline)
+                } else if ms_fn == "get" && args.len() == 1 {
+                    let kr = emit_expr_to_reg(mut vm, prog, dp, mut stack, args[0].expr, cline)?
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, dst, mr, kr, false), cline)
+                } else if ms_fn == "delete" && args.len() == 1 {
+                    let kr = emit_expr_to_reg(mut vm, prog, dp, mut stack, args[0].expr, cline)?
+                    let nr = stack[cur].alloc_reg()
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, nr, 0, 0, false), cline)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, mr, kr, nr, false), cline)
+                } else if ms_fn == "has" && args.len() == 1 {
+                    let kr = emit_expr_to_reg(mut vm, prog, dp, mut stack, args[0].expr, cline)?
+                    let vr = stack[cur].alloc_reg()
+                    let nr = stack[cur].alloc_reg()
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, vr, mr, kr, false), cline)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, nr, 0, 0, false), cline)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Eq, vr, nr, 0, true), cline)
+                    let jf = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, dst, 0, 0, false), cline)
+                    let je = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline)
+                    stack[cur].proto.patch_jmp(jf, stack[cur].proto.code.len())
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadFalse, dst, 0, 0, false), cline)
+                    stack[cur].proto.patch_jmp(je, stack[cur].proto.code.len())
+                }
+                stack[cur].free_reg = saved_free
+                return
+            } else if prog.exprs[callee.to_u64()] is .Member { obj: ah_obj, field: ah_fn, .. }
+                && (ah_fn == "map" || ah_fn == "filter" || ah_fn == "reduce" || ah_fn == "find" || ah_fn == "some" || ah_fn == "every")
+                && ((ah_fn == "reduce" && args.len() == 2 && prog.exprs[args[1].expr.to_u64()] is .Arrow { .. })
+                    || (ah_fn != "reduce" && args.len() == 1 && prog.exprs[args[0].expr.to_u64()] is .Arrow { .. }))
+            {
+                // Zero-closure inline Array helpers compiled directly to 0..#arr FORPREP/FORLOOP
+                let arr_r = emit_expr_to_reg(mut vm, prog, dp, mut stack, ah_obj, cline)?
+                let k0 = stack[cur].proto.add_const(.Int(0))
+                let k1 = stack[cur].proto.add_const(.Int(1))
+                let out_idx_r = stack[cur].alloc_reg()
+                let one_r = stack[cur].alloc_reg()
+                if ah_fn == "map" || ah_fn == "filter" {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, 0, 4, true), cline)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, 0), cline)
+                    emit_load_k(mut stack[cur], out_idx_r, k0, cline)
+                    emit_load_k(mut stack[cur], one_r, k1, cline)
+                } else if ah_fn == "reduce" {
+                    emit_pls_expr(mut vm, prog, dp, mut stack, args[0].expr, dst, cline)?
+                } else if ah_fn == "find" {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, dst, 0, 0, false), cline)
+                } else if ah_fn == "some" {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadFalse, dst, 0, 0, false), cline)
+                } else {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, dst, 0, 0, false), cline)
+                }
+                let base_r = stack[cur].alloc_reg()
+                let lim_r = stack[cur].alloc_reg()
+                let step_r = stack[cur].alloc_reg()
+                emit_load_k(mut stack[cur], base_r, k0, cline)
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Len, lim_r, arr_r, 0, false), cline)
+                emit_load_k(mut stack[cur], step_r, k1, cline)
+                let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForPrep, base_r, 0), cline)
+                let body_pc = stack[cur].proto.code.len()
+                let item_r = stack[cur].alloc_reg()
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, item_r, arr_r, step_r, false), cline)
+                let cb_expr_id = if ah_fn == "reduce" { args[1].expr } else { args[0].expr }
+                let saved_locals = stack[cur].locals.len()
+                stack[cur].depth += 1
+                let exit_jmps: Vec<u64> = []
+                if prog.exprs[cb_expr_id.to_u64()] is .Arrow { params, expr_body, .. } {
+                    if ah_fn == "reduce" {
+                        if params.len() >= 1 {
+                            stack[cur].locals.push(PlsLocal { name: params[0].name.clone(), reg: dst, depth: stack[cur].depth, ty_name: "" })
+                        }
+                        if params.len() >= 2 {
+                            stack[cur].locals.push(PlsLocal { name: params[1].name.clone(), reg: item_r, depth: stack[cur].depth, ty_name: "" })
+                        }
+                        if expr_body is .Some(eb) {
+                            emit_pls_expr(mut vm, prog, dp, mut stack, eb, dst, cline)?
+                        }
+                    } else {
+                        if params.len() >= 1 {
+                            stack[cur].locals.push(PlsLocal { name: params[0].name.clone(), reg: item_r, depth: stack[cur].depth, ty_name: "" })
+                        }
+                        let tmp_r = stack[cur].alloc_reg()
+                        if expr_body is .Some(eb) {
+                            emit_pls_expr(mut vm, prog, dp, mut stack, eb, tmp_r, cline)?
+                        }
+                        if ah_fn == "map" {
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, dst, out_idx_r, tmp_r, false), cline)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, out_idx_r, out_idx_r, one_r, false), cline)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, out_idx_r, one_r, 6, false), cline)
+                        } else if ah_fn == "filter" {
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, tmp_r, 0, 0, false), cline)
+                            let jskip = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, dst, out_idx_r, item_r, false), cline)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, out_idx_r, out_idx_r, one_r, false), cline)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, out_idx_r, one_r, 6, false), cline)
+                            stack[cur].proto.patch_jmp(jskip, stack[cur].proto.code.len())
+                        } else if ah_fn == "find" {
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, tmp_r, 0, 0, false), cline)
+                            let jskip = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, item_r, 0, false), cline)
+                            exit_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline))
+                            stack[cur].proto.patch_jmp(jskip, stack[cur].proto.code.len())
+                        } else if ah_fn == "some" {
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, tmp_r, 0, 0, false), cline)
+                            let jskip = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, dst, 0, 0, false), cline)
+                            exit_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline))
+                            stack[cur].proto.patch_jmp(jskip, stack[cur].proto.code.len())
+                        } else {
+                            // `every`
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, tmp_r, 0, 0, true), cline)
+                            let jskip = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadFalse, dst, 0, 0, false), cline)
+                            exit_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cline))
+                            stack[cur].proto.patch_jmp(jskip, stack[cur].proto.code.len())
+                        }
+                    }
+                }
+                while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+                stack[cur].depth -= 1
+                let loop_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForLoop, base_r, 0), cline)
+                stack[cur].proto.code[prep_pc] = bloodmoon.isa.encode_abx(.ForPrep, base_r, (loop_pc - prep_pc - 1).to_u32())
+                stack[cur].proto.code[loop_pc] = bloodmoon.isa.encode_abx(.ForLoop, base_r, (loop_pc - body_pc + 1).to_u32())
+                let after = stack[cur].proto.code.len()
+                for ej in exit_jmps { stack[cur].proto.patch_jmp(ej, after) }
                 stack[cur].free_reg = saved_free
                 return
             } else if prog.exprs[callee.to_u64()] is .Member { obj: m_obj, field: m_field, .. } && m_field == "toString" && args.len() == 0 {
@@ -1378,7 +1587,7 @@ priv fn emit_pls_stmt(
             } else if prog.exprs[init.to_u64()] is .Call { callee: lc, .. } {
                 // Infer struct type from `Type.staticMethod(...)` call
                 if prog.exprs[lc.to_u64()] is .Member { obj: lo, field: lf, .. } {
-                    if prog.exprs[lo.to_u64()] is .Var(vn) && has_pls_fn(prog, "${vn}__${lf}") { vn.clone() } else { "" }
+                    if prog.exprs[lo.to_u64()] is .Var(vn) && (has_pls_fn(prog, "${vn}__${lf}") || (lf == "new" && (vn == "Map" || vn == "Set"))) { vn.clone() } else { "" }
                 } else if prog.exprs[init.to_u64()] is .Member { obj: mi_o, field: mi_f, .. } {
                 if prog.exprs[mi_o.to_u64()] is .Var(svn) && has_pls_fn(prog, "${svn}__${mi_f}") {
                     "Method<$svn,${svn}__${mi_f}>"

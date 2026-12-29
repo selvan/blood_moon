@@ -209,10 +209,10 @@ priv fn splice_expr_from_subprog(mut dst: PlsProgram, src: PlsProgram, eid: u32)
             }
             dst.add_expr(.ObjLit { fields: nfs, line })
         }
-        .ArrayLit { elems, line } => {
+        .ArrayLit { elems, elem_spread, line } => {
             let nes: Vec<u32> = []
             for el in elems { nes.push(splice_expr_from_subprog(mut dst, src, el)) }
-            dst.add_expr(.ArrayLit { elems: nes, line })
+            dst.add_expr(.ArrayLit { elems: nes, elem_spread: elem_spread.clone(), line })
         }
         .Cast { expr, ty, line } => {
             let ne = splice_expr_from_subprog(mut dst, src, expr)
@@ -432,10 +432,10 @@ priv fn expand_expr(mut cvm: bloodmoon.vm.Vm, known_macros: Set<str>, mut prog: 
             prog.exprs[eid.to_u64()] = .ObjLit { fields: nfs, line }
             eid
         }
-        .ArrayLit { elems, line } => {
+        .ArrayLit { elems, elem_spread, line } => {
             let nes: Vec<u32> = []
             for el in elems { nes.push(expand_expr(mut cvm, known_macros, mut prog, el, depth)?) }
-            prog.exprs[eid.to_u64()] = .ArrayLit { elems: nes, line }
+            prog.exprs[eid.to_u64()] = .ArrayLit { elems: nes, elem_spread: elem_spread.clone(), line }
             eid
         }
         .Cast { expr, ty, line } => {

@@ -237,6 +237,13 @@ priv fn parse_obj_lit(mut p: PlsParser) -> u32 fails { PlsError } {
     let _ = p.advance() // '{'
     let fields: Vec<ObjField> = []
     while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
+        if p.cur_kind() is .DotDotDot {
+            let _ = p.advance()
+            let sv = parse_expr(mut p, 0)?
+            fields.push(ObjField { name: "...", value: sv, is_spread: true })
+            if p.cur_kind() is .Comma { let _ = p.advance() }
+            continue
+        }
         let fname = p.expect_ident()?
         let val = if p.cur_kind() is .Colon {
             let _ = p.advance()
@@ -259,15 +266,22 @@ priv fn parse_array_lit(mut p: PlsParser) -> u32 fails { PlsError } {
     let line = p.cur_line()
     let _ = p.advance() // '['
     let elems: Vec<u32> = []
+    let elem_spread: Vec<bool> = []
     while !(p.cur_kind() is .RBracket) && !(p.cur_kind() is .Eof) {
+        let is_sp = false
+        if p.cur_kind() is .DotDotDot {
+            is_sp = true
+            let _ = p.advance()
+        }
         elems.push(parse_expr(mut p, 0)?)
+        elem_spread.push(is_sp)
         if p.cur_kind() is .Comma { let _ = p.advance() }
     }
     if !(p.cur_kind() is .RBracket) {
         fail pls_err("expected ']'", p.cur_line(), p.cur_col())
     }
     let _ = p.advance()
-    p.prog.add_expr(.ArrayLit { elems: move elems, line })
+    p.prog.add_expr(.ArrayLit { elems: move elems, elem_spread: move elem_spread, line })
 }
 
 priv fn parse_primary(mut p: PlsParser) -> u32 fails { PlsError } {

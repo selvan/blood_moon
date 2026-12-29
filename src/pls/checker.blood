@@ -580,7 +580,16 @@ priv fn check_obj_lit_against_struct(
     }
 
     // Check every provided field exists on the struct and matches its declared type
+    let has_spread = false
     for f in fields {
+        if f.is_spread {
+            let sty = check_expr_exp(mut c, prog, f.value, false, struct_name)?
+            if !types_compat(struct_name, sty) {
+                fail pls_err("spread expression of type $sty is incompatible with struct '$struct_name'", line, 1)
+            }
+            has_spread = true
+            continue
+        }
         let found: Option<str> = .None
         for sf in sfields {
             if sf.name == f.name {
@@ -597,17 +606,19 @@ priv fn check_obj_lit_against_struct(
         }
     }
 
-    // Check no required struct field is missing
-    for sf in sfields {
-        let present = false
-        for f in fields {
-            if f.name == sf.name {
-                present = true
-                break
+    // Check no required struct field is missing (skip when a matching spread supplies defaults)
+    if !has_spread {
+        for sf in sfields {
+            let present = false
+            for f in fields {
+                if !f.is_spread && f.name == sf.name {
+                    present = true
+                    break
+                }
             }
-        }
-        if !present {
-            fail pls_err("missing field '${sf.name}' in literal for struct '$struct_name'", line, 1)
+            if !present {
+                fail pls_err("missing field '${sf.name}' in literal for struct '$struct_name'", line, 1)
+            }
         }
     }
     struct_name.clone()
@@ -855,20 +866,38 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 }
                 return expected.clone()
             }
+            let spread_ty = "object"
             for f in fields {
-                let _ = check_expr_exp(mut c, prog, f.value, false, "unknown")?
+                if f.is_spread {
+                    let st = check_expr_exp(mut c, prog, f.value, false, "unknown")?
+                    if is_known_struct_or_variant(c, st) { spread_ty = st }
+                } else {
+                    let _ = check_expr_exp(mut c, prog, f.value, false, "unknown")?
+                }
             }
-            "object"
+            spread_ty
         }
-        .ArrayLit { elems, line } => {
+        .ArrayLit { elems, elem_spread, line } => {
             let elem_exp = if is_array_ty(expected) { array_elem_ty(expected) } else { "unknown" }
             let inferred_elem = elem_exp.clone()
             for i in 0..elems.len() {
-                let et = check_expr_exp(mut c, prog, elems[i], false, inferred_elem)?
-                if inferred_elem == "unknown" {
-                    inferred_elem = et
-                } else if !types_compat(inferred_elem, et) && !types_compat(et, inferred_elem) {
-                    fail pls_err("array literal element type mismatch: expected $inferred_elem, got $et", line, 1)
+                let is_sp = i < elem_spread.len() && elem_spread[i]
+                if is_sp {
+                    let st = check_expr_exp(mut c, prog, elems[i], false, "unknown")?
+                    if !is_array_ty(st) && !is_dyn_ty(st) {
+                        fail pls_err("array spread requires an Array, got $st", line, 1)
+                    }
+                    let se = if is_array_ty(st) { array_elem_ty(st) } else { "unknown" }
+                    if inferred_elem == "unknown" && se != "unknown" {
+                        inferred_elem = se
+                    }
+                } else {
+                    let et = check_expr_exp(mut c, prog, elems[i], false, inferred_elem)?
+                    if inferred_elem == "unknown" {
+                        inferred_elem = et
+                    } else if !types_compat(inferred_elem, et) && !types_compat(et, inferred_elem) {
+                        fail pls_err("array literal element type mismatch: expected $inferred_elem, got $et", line, 1)
+                    }
                 }
             }
             if inferred_elem == "unknown" { "Array" } else { "Array<$inferred_elem>" }
@@ -1177,6 +1206,131 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                         }
                     }
                     return enm.clone()
+                }
+            }
+
+            // Built-in `Symbol()`, `Map.new()`, `Set.new()` constructors
+            if prog.exprs[callee.to_u64()] is .Var(bn) && bn == "Symbol" {
+                for a in args { let _ = check_expr_exp(mut c, prog, a.expr, false, "unknown")? }
+                return "Symbol"
+            }
+            if prog.exprs[callee.to_u64()] is .Member { obj: ns_obj, field: ns_fn, .. } && ns_fn == "new" {
+                if prog.exprs[ns_obj.to_u64()] is .Var(ns_name) && (ns_name == "Map" || ns_name == "Set") {
+                    if type_args.len() == 2 && ns_name == "Map" {
+                        return "Map<${canon_prim_ty(type_args[0])},${canon_prim_ty(type_args[1])}>"
+                    }
+                    if type_args.len() == 1 && ns_name == "Set" {
+                        return "Set<${canon_prim_ty(type_args[0])}>"
+                    }
+                    return ns_name.clone()
+                }
+            }
+
+            // Inline Array helpers: `.map`, `.filter`, `.reduce`, `.find`, `.some`, `.every`
+            if prog.exprs[callee.to_u64()] is .Member { obj: ah_obj, field: ah_fn, .. }
+                && (ah_fn == "map" || ah_fn == "filter" || ah_fn == "reduce" || ah_fn == "find" || ah_fn == "some" || ah_fn == "every")
+            {
+                let recv_ty = check_expr_exp(mut c, prog, ah_obj, false, "unknown")?
+                if is_array_ty(recv_ty) || is_dyn_ty(recv_ty) {
+                    let elem_ty = if is_array_ty(recv_ty) { array_elem_ty(recv_ty) } else { "unknown" }
+                    if ah_fn == "reduce" {
+                        if args.len() != 2 {
+                            fail pls_err("'.reduce' expects (init, callback)", line, 1)
+                        }
+                        let acc_ty = check_expr_exp(mut c, prog, args[0].expr, false, "unknown")?
+                        if prog.exprs[args[1].expr.to_u64()] is .Arrow { params, ret_ty, body, expr_body, .. } {
+                            let prev_ret = c.cur_ret_ty.clone()
+                            c.cur_ret_ty = if ret_ty is .Some(rt) { format_type_ref(rt) } else { "unknown" }
+                            c.depth += 1
+                            let saved = c.depth - 1
+                            if params.len() >= 1 { c.push_var(params[0].name, acc_ty.clone(), false, true) }
+                            if params.len() >= 2 { c.push_var(params[1].name, elem_ty.clone(), false, true) }
+                            let res_ty = if expr_body is .Some(eb) {
+                                check_expr_exp(mut c, prog, eb, false, acc_ty)?
+                            } else {
+                                for s in body { check_stmt(mut c, prog, s)? }
+                                acc_ty.clone()
+                            }
+                            c.pop_scope(saved)
+                            c.depth = saved
+                            c.cur_ret_ty = prev_ret
+                            return res_ty
+                        }
+                        return acc_ty
+                    }
+                    if args.len() != 1 {
+                        fail pls_err("'.$ah_fn' expects exactly 1 callback argument", line, 1)
+                    }
+                    if prog.exprs[args[0].expr.to_u64()] is .Arrow { params, ret_ty, body, expr_body, .. } {
+                        let prev_ret = c.cur_ret_ty.clone()
+                        c.cur_ret_ty = if ret_ty is .Some(rt) { format_type_ref(rt) } else { "unknown" }
+                        c.depth += 1
+                        let saved = c.depth - 1
+                        if params.len() >= 1 { c.push_var(params[0].name, elem_ty.clone(), false, true) }
+                        let cb_ret = if expr_body is .Some(eb) {
+                            check_expr_exp(mut c, prog, eb, false, "unknown")?
+                        } else {
+                            for s in body { check_stmt(mut c, prog, s)? }
+                            if c.cur_ret_ty != "unknown" { c.cur_ret_ty.clone() } else { "void" }
+                        }
+                        c.pop_scope(saved)
+                        c.depth = saved
+                        c.cur_ret_ty = prev_ret
+                        if ah_fn == "map" {
+                            return if cb_ret == "unknown" { "Array" } else { "Array<$cb_ret>" }
+                        }
+                        if ah_fn == "filter" { return recv_ty }
+                        if ah_fn == "find" { return elem_ty }
+                        return "bool"
+                    }
+                    if ah_fn == "some" || ah_fn == "every" { return "bool" }
+                    return recv_ty
+                }
+            }
+
+            // Built-in `Map` / `Set` method checking
+            if prog.exprs[callee.to_u64()] is .Member { obj: ms_obj, field: ms_fn, .. }
+                && (ms_fn == "set" || ms_fn == "get" || ms_fn == "has" || ms_fn == "delete" || ms_fn == "add")
+            {
+                let recv_ty = check_expr_exp(mut c, prog, ms_obj, false, "unknown")?
+                let (mbase, margs) = split_generic_name(recv_ty)
+                if mbase == "Map" {
+                    let kty = if margs.len() >= 1 { margs[0].clone() } else { "unknown" }
+                    let vty = if margs.len() >= 2 { margs[1].clone() } else { "unknown" }
+                    if ms_fn == "set" && args.len() == 2 {
+                        let ak = check_expr_exp(mut c, prog, args[0].expr, false, kty)?
+                        let av = check_expr_exp(mut c, prog, args[1].expr, false, vty)?
+                        if !types_compat(kty, ak) { fail pls_err("Map key expects $kty, got $ak", line, 1) }
+                        if !types_compat(vty, av) { fail pls_err("Map value expects $vty, got $av", line, 1) }
+                        return "void"
+                    }
+                    if ms_fn == "get" && args.len() == 1 {
+                        let _ = check_expr_exp(mut c, prog, args[0].expr, false, kty)?
+                        return vty
+                    }
+                    if ms_fn == "has" && args.len() == 1 {
+                        let _ = check_expr_exp(mut c, prog, args[0].expr, false, kty)?
+                        return "bool"
+                    }
+                    if ms_fn == "delete" && args.len() == 1 {
+                        let _ = check_expr_exp(mut c, prog, args[0].expr, false, kty)?
+                        return "void"
+                    }
+                } else if mbase == "Set" {
+                    let ety = if margs.len() >= 1 { margs[0].clone() } else { "unknown" }
+                    if ms_fn == "add" && args.len() == 1 {
+                        let av = check_expr_exp(mut c, prog, args[0].expr, false, ety)?
+                        if !types_compat(ety, av) { fail pls_err("Set element expects $ety, got $av", line, 1) }
+                        return "void"
+                    }
+                    if ms_fn == "has" && args.len() == 1 {
+                        let _ = check_expr_exp(mut c, prog, args[0].expr, false, ety)?
+                        return "bool"
+                    }
+                    if ms_fn == "delete" && args.len() == 1 {
+                        let _ = check_expr_exp(mut c, prog, args[0].expr, false, ety)?
+                        return "void"
+                    }
                 }
             }
 
