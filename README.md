@@ -349,7 +349,7 @@ Read the full benchmark methodology, optimization breakdown, and C Lua 5.5.0 / L
 
 ## PulseScript (`.pls`)
 
-**PulseScript** is a memory-safe, TypeScript-inspired scripting language bundled with Blood Moon that compiles strictly to **standard Lua 5.5 opcodes (`0..84`)** — running on both the **Blood Moon VM** (native + zero-import Wasm) and unmodified **PUC-Rio C Lua 5.5** (`./bloodmoon compile app.pls app.luac`).
+**PulseScript** is a memory-safe, TypeScript-inspired scripting language bundled with Blood Moon that compiles to **standard Lua 5.5 opcodes (`0..84`)** for the **Blood Moon VM** (native + zero-import Wasm). To run it in unmodified **PUC-Rio C Lua 5.5**, export it as readable Lua source: `./bloodmoon export-lua app.pls app.lua`.
 
 ### Highlights
 - **Strict Static Types & Generics:** `int`, `float`, `uint`, `bool`, `string`, `Array<T>`, `struct`, `impl<T>`, generic `enum<T>`, explicit call-site `<T>`, and opaque `T` checks.
@@ -360,13 +360,30 @@ Read the full benchmark methodology, optimization breakdown, and C Lua 5.5.0 / L
 
 ### Quick Commands
 ```bash
-# Run, inspect, disassemble, or compile PulseScript to C Lua 5.5 .luac
+# Run, inspect, disassemble, or export PulseScript as Lua source for C Lua 5.5
 ./bloodmoon run examples/hello.pls
 ./bloodmoon caps examples/hello.pls
 ./bloodmoon disasm examples/hello.pls
-./bloodmoon compile examples/hello.pls hello.luac
+./bloodmoon export-lua examples/hello.pls hello.lua
 ./bloodmoon -e --lang pls 'fn add(a: int, b: int): int { return a + b } return add(20, 22)'
 ```
+
+### Running PulseScript in C Lua 5.5
+`export-lua` writes Lua that behaves as the program does in Blood Moon:
+
+```bash
+./bloodmoon export-lua app.pls app.lua
+lua5.5 app.lua
+```
+
+- Imported `.pls` modules are written beside the output file. Lua modules are not copied: put them there yourself.
+- It only replaces `.lua` files that an earlier export wrote.
+- Arrays still start at 0, and typed errors become `true, value` or `false, error` results.
+- `no_alloc` is checked, but C Lua may still allocate in those functions. Temporary tables are left to its collector.
+- `fs.readText` and `env.get` don't exist in C Lua. The export prints a note when a program calls something like that.
+- A function with too many variables for C Lua's limit of 200 is an error.
+
+`tests/lua_export/run.py --bloodmoon ./bloodmoon --lua lua5.5` runs the test programs both ways and compares them. Add `--speed` to time exported against hand-written Lua.
 
 ### PulseScript vs. Lua 5.5 on Blood Moon (`--opt 3`, median of 7 runs)
 | Benchmark | Lua 5.5 (`.lua`) | PulseScript (`.pls`) | Ratio (`pls / lua`) |

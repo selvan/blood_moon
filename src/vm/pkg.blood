@@ -249,3 +249,55 @@ pub fn call_package_native(
         _ => fail vm_err(.RuntimeError, "unknown package native id $id", 0, 0)
     }
 }
+
+/// Runs a chunk given as hex digits through `load`.
+priv fn run_hex_chunk(hex: str, args: Vec<bloodmoon.runtime.Value>) -> str fails { VmError } {
+    let vm = Vm.new(StdlibConfig.full())?
+    let bytes: Vec<u8> = []
+    let high: Option<u8> = .None
+    for c in std.bytes.of_str(hex) {
+        if c <= 32 { continue }
+        let v = if c >= 97 { c - 87 } else { c - 48 }
+        if high is .Some(h) {
+            bytes.push(h * 16 + v)
+            high = .None
+        } else { high = .Some(v) }
+    }
+    let load = vm.get_global("load")?
+    let f = vm.call_value(load, [.Str(vm.intern_bytes(move bytes))])?
+    if f.len() > 1 { return vm.value_to_str(f[1])? }
+    let out = ""
+    for v in vm.call_value(f[0], args)? {
+        out.push(vm.value_to_str(v)?)
+        out.push(" ")
+    }
+    out
+}
+
+test "load runs bytecode that C Lua 5.5.0 wrote" {
+    // string.dump in C Lua, with and without debug information, of:
+    //     local a, b = ...
+    //     local function add(x) return x + b end
+    //     local t = { name = "n", 1.5 }
+    //     t.name = t.name .. "!"
+    //     return add(a) * 2, t.name, t[1], a // 2, 300 - 70000, "name"
+    let full = """
+        1b4c7561550019930d0a1a0a0488a9ffff04785634120888a9ffffffffffff0800000000002877c001000000010a1900
+        53000000500000034f01000093014100540000009281000103020100ce0101000e020300838201003502020092010004
+        00020200800200004402020218020404300204088e0203000d0303019c0300043000040c038402008304000046820701
+        468201010604056e616d650004026e0013000000000000f83f0402210003040388c10701010000010202010002050000
+        89000000a20000012e000106c8000200c70001000001010100000c4073616d706c652e6c756100050000000000000102
+        780000050102620000041901000101000000000100000001000000000000000000000000000402610002190006021904
+        616464000319027400081901055f454e5600
+    """
+    let stripped = """
+        1b4c7561550019930d0a1a0a0488a9ffff04785634120888a9ffffffffffff0800000000002877c001000000010a1900
+        53000000500000034f01000093014100540000009281000103020100ce0101000e020300838201003502020092010004
+        00020200800200004402020218020404300204088e0203000d0303019c0300043000040c038402008304000046820701
+        468201010604056e616d650004026e0013000000000000f83f0402210003040388c10701010000010202010002050000
+        89000000a20000012e000106c8000200c7000100000101010000000000000000000000000000
+    """
+    for hex in [full, stripped] {
+        std.testing.assert_eq_str("C Lua chunk", run_hex_chunk(hex, [.Int(20), .Int(1)])?, "42 n! 1.5 10 -69700 name ")
+    }
+}

@@ -221,56 +221,6 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
     0
 }
 
-pub fn compile_to_luac_file(in_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    compile_to_luac_file_opts(in_path, out_path, false)?
-}
-
-pub fn compile_to_luac_file_opts(in_path: str, out_path: str, strip: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let src = std.sys.Fs.read_text(in_path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("Failed to read file: $in_path")
-            return 1
-        }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("File is not valid UTF-8: $in_path")
-            return 1
-        }
-    }
-    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full()) catch {
-        bloodmoon.vm.VmError { msg, .. } => {
-            std.sys.Stdio.eprintln("VM init error: $msg")
-            return 1
-        }
-    }
-    let root_pid = if in_path.ends_with(".pls") {
-        let decls = load_sibling_pls_decls(in_path)
-        let full_src = if decls.is_empty() { src.clone() } else { "$decls\n$src" }
-        let mod_sources = load_sibling_pls_modules(in_path)
-        let (p, _) = bloodmoon.pls.compile_pls_chunk_with_modules(mut vm, full_src, in_path, mod_sources) catch {
-            e => {
-                std.sys.Stdio.eprintln("PulseScript compile error ($in_path): ${e.display()}")
-                return 1
-            }
-        }
-        p
-    } else {
-        bloodmoon.compiler.compile_chunk(mut vm, src, in_path) catch {
-            bloodmoon.compiler.CompileError { msg, line } => {
-                std.sys.Stdio.eprintln("Compile error ($in_path:$line): $msg")
-                return 1
-            }
-        }
-    }
-    let bytes = bloodmoon.isa.dump_luac55_chunk_opts(vm.protos.clone(), root_pid, strip)
-    std.sys.Fs.write(out_path, bytes) catch {
-        _ => {
-            std.sys.Stdio.eprintln("Failed to write output: $out_path")
-            return 1
-        }
-    }
-    0
-}
-
 /// Writes a PulseScript program as Lua source, with each `.pls` module it imports beside it.
 /// Only replaces files that an earlier export wrote.
 pub fn export_lua_file(in_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {

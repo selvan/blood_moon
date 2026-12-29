@@ -7,7 +7,6 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("Usage:\n")?
     std.sys.Stdio.write_out("  bloodmoon run [options] <file.lua|file.pls>  Compile and execute Lua 5.5 or PulseScript\n")?
     std.sys.Stdio.write_out("  bloodmoon disasm <file.lua|file.pls>         Disassemble bytecode\n")?
-    std.sys.Stdio.write_out("  bloodmoon compile <in.lua|in.pls> <out.luac> Emit upstream C Lua 5.5 bytecode\n")?
     std.sys.Stdio.write_out("  bloodmoon export-lua <in.pls> <out.lua>  Write PulseScript as Lua source for C Lua 5.5\n")?
     std.sys.Stdio.write_out("  bloodmoon caps <file.lua|file.pls>           Inspect static capabilities before running\n")?
     std.sys.Stdio.write_out("  bloodmoon -e [options] [--lang pls] <code>   Evaluate inline code\n")?
@@ -122,19 +121,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 return 1
             }
             return bloodmoon.cli.disasm_script_file(args[1].clone())?
-        }
-        if cmd == "compile" {
-            let strip = false
-            let ai: u64 = 1
-            if args.len() > 1 && args[1] == "--strip" {
-                strip = true
-                ai = 2
-            }
-            if args.len() < ai + 2 {
-                print_usage()?
-                return 1
-            }
-            return bloodmoon.cli.compile_to_luac_file_opts(args[ai].clone(), args[ai + 1].clone(), strip)?
         }
         if cmd == "export-lua" {
             if args.len() < 3 {

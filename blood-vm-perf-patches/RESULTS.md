@@ -100,7 +100,6 @@ Calls that go through native code, such as a metamethod or a coroutine inside a 
 
 - Messages don't name variables: C Lua adds `(local 't')` or `(field 'x')`. Those for a wrong argument to a native function are worded differently, such as `string.rep expects string`.
 - Functions from `load` are freed, but not their bytecode and constants. A program that keeps loading new source keeps growing: 100,000 one-line chunks take 66 MB (stock: 77).
-- `bloodmoon compile` writes `.luac` files that C Lua accepts but mostly runs wrongly, because C Lua skips an instruction after each `+` or `*` that Blood Moon's Lua compiler doesn't emit. Stock has the same problem: 26 of 58 small programs gave the right output, and 28 do now. Files made from PulseScript are byte for byte what stock writes.
 - `%#g` writes `1.00000e+06` for 999999.5, as the C standard says. glibc writes `1.e+06`.
 
 A program that embeds Blood Moon must keep any string or coroutine it holds across a call into Lua in `vm.held` or in a table. Tables already had this rule.
