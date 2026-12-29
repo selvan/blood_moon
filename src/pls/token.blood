@@ -1,0 +1,111 @@
+namespace bloodmoon.pls
+
+pub struct PlsError {
+    pub msg: str
+    pub line: u32 = 1
+    pub col: u32 = 1
+}
+
+pub fn pls_err(msg: str, line: u32, col: u32) -> PlsError {
+    PlsError { msg: msg.clone(), line, col }
+}
+
+pub fn PlsError.display(e: PlsError) -> str {
+    "[${e.line}:${e.col}] ${e.msg}"
+}
+
+pub enum PlsTokenKind {
+    // Keywords
+    Const
+    Let
+    Mut
+    Move
+    Function
+    Return
+    If
+    Else
+    Switch
+    Case
+    Default
+    Break
+    Continue
+    For
+    While
+    In
+    Struct
+    Type
+    Effect
+    Perform
+    Handle
+    With
+    Needs
+    Fails
+    Try
+    Catch
+    Throw
+    Scope
+    As
+    True
+    False
+    Null
+    Void
+    Never
+
+    // Literals & Identifiers
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Ident(str)
+
+    // Multi-char & single-char operators
+    Plus
+    PlusEq
+    PlusPlus
+    Minus
+    MinusEq
+    MinusMinus
+    Star
+    StarEq
+    Slash
+    SlashEq
+    Percent
+    PercentEq
+    Amp
+    AmpAmp
+    Pipe
+    PipePipe
+    Caret
+    Tilde
+    Bang
+    BangEq
+    BangEqEq
+    Eq
+    EqEq
+    EqEqEq
+    FatArrow
+    Lt
+    Le
+    Shl
+    Gt
+    Ge
+    Shr
+    Question
+    QuestionQuestion
+    Dot
+    Colon
+    Comma
+    Semi
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Eof
+}
+
+pub struct PlsToken {
+    pub kind: PlsTokenKind
+    pub line: u32
+    pub col: u32
+}

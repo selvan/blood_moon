@@ -21,6 +21,47 @@ pub fn eval_source(src: str, name: str, sandbox: bool) -> u8 needs { std.sys.Std
     eval_source_cfg(src, name, cfg)?
 }
 
+pub fn eval_pls_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let vm = bloodmoon.vm.Vm.new(cfg) catch {
+        bloodmoon.vm.VmError { msg, .. } => {
+            std.sys.Stdio.eprintln("VM init error: $msg")
+            return 1
+        }
+    }
+    if cfg.os { seed_host_env(mut vm) }
+    let (pid, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, src, name) catch {
+        e => {
+            std.sys.Stdio.eprintln("PulseScript compile error ($name): ${e.display()}")
+            return 1
+        }
+    }
+    let violations = bloodmoon.pls.check_pls_policy(eff_rep, cfg)
+    if violations.len() > 0 {
+        for v in violations {
+            std.sys.Stdio.eprintln("Capability denied (${v.symbol}): ${v.reason}")
+        }
+        return 1
+    }
+    let res = vm.run_proto(pid) catch {
+        e => {
+            flush_output(mut vm)?
+            std.sys.Stdio.eprintln("Runtime error: ${e.display()}")
+            return 1
+        }
+    }
+    flush_output(mut vm)?
+    if res.len() > 0 && name == "<eval>" {
+        let out: str = ""
+        for i in 0..res.len() {
+            if i > 0 { out.push("\t") }
+            let s = (try vm.value_to_str(res[i])).ok() ?? "?"
+            out.push(s)
+        }
+        std.sys.Stdio.write_out("$out\n")?
+    }
+    0
+}
+
 pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let vm = bloodmoon.vm.Vm.new(cfg) catch {
         bloodmoon.vm.VmError { msg, .. } => {
@@ -93,10 +134,27 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
             }
         }
     }
-    let pid = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
-        bloodmoon.compiler.CompileError { msg, line } => {
-            std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
+    let pid = if path.ends_with(".pls") {
+        let (p, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, src, path) catch {
+            e => {
+                std.sys.Stdio.eprintln("PulseScript compile error ($path): ${e.display()}")
+                return 1
+            }
+        }
+        let violations = bloodmoon.pls.check_pls_policy(eff_rep, cfg)
+        if violations.len() > 0 {
+            for v in violations {
+                std.sys.Stdio.eprintln("Capability denied (${v.symbol}): ${v.reason}")
+            }
             return 1
+        }
+        p
+    } else {
+        bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
+            bloodmoon.compiler.CompileError { msg, line } => {
+                std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
+                return 1
+            }
         }
     }
     let _ = vm.run_proto(pid) catch {
@@ -127,10 +185,19 @@ pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
             return 1
         }
     }
-    let _ = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
-        bloodmoon.compiler.CompileError { msg, line } => {
-            std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
-            return 1
+    if path.ends_with(".pls") {
+        let _ = bloodmoon.pls.compile_pls_chunk(mut vm, src, path) catch {
+            e => {
+                std.sys.Stdio.eprintln("PulseScript compile error ($path): ${e.display()}")
+                return 1
+            }
+        }
+    } else {
+        let _ = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
+            bloodmoon.compiler.CompileError { msg, line } => {
+                std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
+                return 1
+            }
         }
     }
     for i in 0..vm.protos.len() {
@@ -156,6 +223,22 @@ pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
+    }
+    if path.ends_with(".pls") {
+        let (_, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, src, path) catch {
+            e => {
+                std.sys.Stdio.eprintln("PulseScript compile error ($path): ${e.display()}")
+                return 1
+            }
+        }
+        let rep = bloodmoon.isa.inspect_capabilities(vm.protos.clone())
+        std.sys.Stdio.write_out("Capabilities for $path (PulseScript):\n")?
+        std.sys.Stdio.write_out("  needs:       ${std.text.join(eff_rep.needs, ", ")}\n")?
+        std.sys.Stdio.write_out("  fails:       ${std.text.join(eff_rep.fails, ", ")}\n")?
+        std.sys.Stdio.write_out("  globals:     ${std.text.join(rep.globals, ", ")}\n")?
+        std.sys.Stdio.write_out("  methods:     ${std.text.join(rep.methods, ", ")}\n")?
+        std.sys.Stdio.write_out("  dynamic_env: ${rep.uses_dynamic_env}\n")?
+        return 0
     }
     let _ = bloodmoon.compiler.compile_chunk(mut vm, src, path) catch {
         bloodmoon.compiler.CompileError { msg, line } => {

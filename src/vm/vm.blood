@@ -222,6 +222,7 @@ pub fn Vm.table_raw_set(mut vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.run
     match move taken {
         .Occupied(t) => {
             let tbl = move t
+            tbl.flags = 0
             let ok = tbl.set(key, val)
             vm.tables.slots[idx].state = .Occupied(move tbl)
             if !ok {
@@ -317,9 +318,34 @@ pub fn Vm.get_metamethod(mut vm: Vm, v: bloodmoon.runtime.Value, tag: u8) -> Opt
         _ => return .None
     }
     let .Some(mth) = mt_opt else { return .None }
+    let bit: u32 = 1u32 << tag.to_u32()
+    // C Lua 5.5 TM_FAST negative cache: skip hash lookup when metamethod is known absent.
+    let mt_idx = mth.index.to_u64()
+    if vm.tables.is_alive(mth) && vm.tables.slots[mt_idx].state is .Occupied(mt_tbl) {
+        if (mt_tbl.flags & bit) != 0 {
+            return .None
+        }
+    }
     let kh = vm.tm_handles[tag.to_u64()]
     let mm = vm.table_raw_get(mth, .Str(kh))?
-    if mm is .Nil { .None } else { .Some(mm) }
+    if mm is .Nil {
+        if vm.tables.is_alive(mth) {
+            let taken = std.mem.replace(mut vm.tables.slots[mt_idx].state, .Free(.None))
+            match move taken {
+                .Occupied(t) => {
+                    let mt_mut = move t
+                    mt_mut.flags = mt_mut.flags | bit
+                    vm.tables.slots[mt_idx].state = .Occupied(move mt_mut)
+                }
+                .Free(nf) => {
+                    vm.tables.slots[mt_idx].state = .Free(nf)
+                }
+            }
+        }
+        .None
+    } else {
+        .Some(mm)
+    }
 }
 
 pub fn Vm.table_get_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
@@ -639,15 +665,15 @@ priv fn clear_weak_tables(mut vm: Vm) {
                 }
             }
         }
-        let ks = copy_t.hash.keys_view().to_vec()
-        for k in ks {
-            if copy_t.hash.lookup(k) is .Some(e) {
-                let dead_k = weak_k && !val_is_alive_ref(vm, e.key)
-                let dead_v = weak_v && !val_is_alive_ref(vm, e.val)
-                if dead_k || dead_v {
-                    let _ = copy_t.hash.remove(k)
-                    changed = true
-                }
+        for ni in 0..copy_t.nodes.len() {
+            let nd = copy_t.nodes[ni]
+            if (nd.key is .Nil) || (nd.val is .Nil) { continue }
+            let dead_k = weak_k && !val_is_alive_ref(vm, nd.key)
+            let dead_v = weak_v && !val_is_alive_ref(vm, nd.val)
+            if dead_k || dead_v {
+                copy_t.nodes[ni].val = .Nil
+                if copy_t.hash_len > 0 { copy_t.hash_len -= 1 }
+                changed = true
             }
         }
         if changed {
@@ -664,13 +690,11 @@ priv fn trace_table_children(mut vm: Vm, th: bloodmoon.mem.Handle, minor_only: b
     let arr_copy: Vec<bloodmoon.runtime.Value> = if t.array.len() > 0 && !weak_v { t.array.clone() } else { [] }
     let hash_vals: Vec<bloodmoon.runtime.Value> = []
     let hash_keys: Vec<bloodmoon.runtime.Value> = []
-    if t.hash.len() > 0 {
-        let ks = t.hash.keys_view()
-        for k in ks {
-            if t.hash.lookup(k) is .Some(e) {
-                if !weak_v { hash_vals.push(e.val) }
-                if !weak_k { hash_keys.push(e.key) }
-            }
+    if t.hash_len > 0 {
+        for nd in t.nodes {
+            if (nd.key is .Nil) || (nd.val is .Nil) { continue }
+            if !weak_v { hash_vals.push(nd.val) }
+            if !weak_k { hash_keys.push(nd.key) }
         }
     }
     if !weak_v {
@@ -1122,13 +1146,12 @@ priv fn push_closure_frame_from_stack(
     let num_varargs: u64 = if nargs > nparams { nargs - nparams } else { 0 }
     let va_slot_base = reg_base + max_stk + 8
     ensure_stack(mut vm, va_slot_base + num_varargs + 8)
-    for i in 0..max_stk {
-        vm.stack[reg_base + i] = .Nil
-    }
     let copy_n = if nargs < nparams { nargs } else { nparams }
     for i in 0..copy_n {
-        let sidx = src_start + i
-        vm.stack[reg_base + i] = if sidx < vm.stack.len() { vm.stack[sidx] } else { .Nil }
+        vm.stack[reg_base + i] = vm.stack[src_start + i]
+    }
+    for i in copy_n..max_stk {
+        vm.stack[reg_base + i] = .Nil
     }
     for i in 0..num_varargs {
         let sidx = src_start + nparams + i

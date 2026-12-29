@@ -1,0 +1,71 @@
+namespace bloodmoon.pls
+
+@derive(Copy, Eq)
+pub enum MoveState {
+    Alive
+    Moved
+    MaybeMoved
+}
+
+pub struct VarBinding {
+    pub name: str
+    pub ty_name: str
+    pub is_mut: bool
+    pub is_const: bool
+    pub is_copy: bool
+    pub state: MoveState = .Alive
+    pub moved_line: u32 = 0
+    pub depth: u32 = 0
+}
+
+pub struct FnSig {
+    pub name: str
+    pub params: Vec<Param>
+    pub ret_ty_name: str
+    pub needs: Vec<str>
+    pub fails: Vec<str>
+}
+
+pub struct PlsEffectReport {
+    pub needs: Vec<str> = []
+    pub fails: Vec<str> = []
+}
+
+pub fn is_copy_type_name(name: str) -> bool {
+    name == "i64" || name == "u64" || name == "f64" || name == "bool"
+        || name == "string" || name == "void" || name == "null" || name == "never"
+        || name == "number"
+}
+
+pub fn push_unique_str(mut xs: Vec<str>, s: str) {
+    for x in xs {
+        if x == s { return }
+    }
+    xs.push(s.clone())
+}
+
+pub fn has_str(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+/// Validates declared PulseScript `needs { ... }` against Blood Moon's runtime `StdlibConfig`.
+pub fn check_pls_policy(report: PlsEffectReport, cfg: bloodmoon.vm.StdlibConfig) -> Vec<bloodmoon.isa.CapViolation> {
+    let out: Vec<bloodmoon.isa.CapViolation> = []
+    for cap in report.needs {
+        if (cap == "std.sys.Stdio" || cap == "Stdio") && !cfg.console {
+            out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "console capability disabled", line: 0 })
+        } else if (cap == "std.sys.Fs" || cap == "Fs") && !cfg.io {
+            out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "io/fs capability disabled", line: 0 })
+        } else if (cap == "std.sys.Env" || cap == "Env") && !cfg.os {
+            out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "os/env capability disabled", line: 0 })
+        } else if (cap == "task.Compute" || cap == "Compute") && !cfg.task_compute {
+            out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "task_compute capability disabled", line: 0 })
+        } else if (cap == "mem.Arena" || cap == "Arena") && !cfg.mem {
+            out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "mem capability disabled", line: 0 })
+        }
+    }
+    out
+}

@@ -1,0 +1,886 @@
+namespace bloodmoon.pls
+
+struct PlsLocal {
+    name: str
+    reg: u8
+    depth: u32
+}
+
+struct PlsLoopCtx {
+    break_jmps: Vec<u64> = []
+    cont_jmps: Vec<u64> = []
+}
+
+struct PlsFuncGen {
+    proto: bloodmoon.isa.Proto
+    locals: Vec<PlsLocal> = []
+    upvals: Vec<bloodmoon.isa.UpvalDesc> = []
+    depth: u32 = 0
+    free_reg: u8 = 0
+    loops: Vec<PlsLoopCtx> = []
+    has_fails: bool = false
+    in_try_capture: bool = false
+    try_err_reg: u8 = 0
+}
+
+priv fn PlsFuncGen.new(name: str, is_chunk: bool, has_fails: bool) -> PlsFuncGen {
+    let fg = PlsFuncGen { proto: bloodmoon.isa.Proto.new(name), has_fails }
+    if is_chunk {
+        fg.upvals.push(bloodmoon.isa.UpvalDesc { in_stack: true, idx: 0, kind: 0, name: "_ENV" })
+    }
+    fg
+}
+
+priv fn PlsFuncGen.alloc_reg(mut fg: PlsFuncGen) -> u8 {
+    let r = fg.free_reg
+    fg.free_reg += 1
+    if fg.free_reg > fg.proto.max_stack {
+        fg.proto.max_stack = fg.free_reg
+    }
+    r
+}
+
+priv fn PlsFuncGen.add_str_const(mut fg: PlsFuncGen, s: str) -> u32 {
+    for i in 0..fg.proto.consts.len() {
+        if fg.proto.consts[i] is .Str(existing) && existing == s {
+            return i.to_u32()
+        }
+    }
+    fg.proto.add_const(.Str(s.clone()))
+}
+
+priv fn PlsFuncGen.resolve_local(fg: PlsFuncGen, name: str) -> Option<u8> {
+    let i = fg.locals.len()
+    while i > 0 {
+        i -= 1
+        if fg.locals[i].name == name { return .Some(fg.locals[i].reg) }
+    }
+    .None
+}
+
+priv fn PlsFuncGen.add_upval(mut fg: PlsFuncGen, in_stack: bool, idx: u8, name: str) -> u8 {
+    for i in 0..fg.upvals.len() {
+        if fg.upvals[i].in_stack == in_stack && fg.upvals[i].idx == idx {
+            return i.to_u8()
+        }
+    }
+    let pos = fg.upvals.len().to_u8()
+    fg.upvals.push(bloodmoon.isa.UpvalDesc { in_stack, idx, kind: 0, name: name.clone() })
+    pos
+}
+
+priv fn resolve_pls_upval(mut stack: Vec<PlsFuncGen>, level: u64, name: str) -> Option<u8> {
+    if level == 0 {
+        if name == "_ENV" { return .Some(0) }
+        return .None
+    }
+    let parent = level - 1
+    if stack[parent].resolve_local(name) is .Some(reg) {
+        return .Some(stack[level].add_upval(true, reg, name))
+    }
+    if resolve_pls_upval(mut stack, parent, name) is .Some(puv) {
+        return .Some(stack[level].add_upval(false, puv, name))
+    }
+    .None
+}
+
+priv fn emit_load_k(mut fg: PlsFuncGen, reg: u8, kidx: u32, line: u32) {
+    if kidx <= 131071 {
+        let _ = fg.proto.emit(bloodmoon.isa.encode_abx(.LoadK, reg, kidx), line)
+    } else {
+        let _ = fg.proto.emit(bloodmoon.isa.encode_abx(.LoadKX, reg, 0), line)
+        let _ = fg.proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, kidx), line)
+    }
+}
+
+priv fn emit_get_global(mut stack: Vec<PlsFuncGen>, gname: str, dst: u8, line: u32) {
+    let cur = stack.len() - 1
+    let env_uv = resolve_pls_upval(mut stack, cur, "_ENV") ?? 0
+    let k = stack[cur].add_str_const(gname)
+    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTabUp, dst, env_uv, k.to_u8(), false), line)
+}
+
+priv fn emit_set_global(mut stack: Vec<PlsFuncGen>, gname: str, src_reg: u8, line: u32) {
+    let cur = stack.len() - 1
+    let env_uv = resolve_pls_upval(mut stack, cur, "_ENV") ?? 0
+    let k = stack[cur].add_str_const(gname)
+    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTabUp, env_uv, k.to_u8(), src_reg, false), line)
+}
+
+priv fn emit_bool_cmp(mut fg: PlsFuncGen, op: bloodmoon.isa.OpCode, a: u8, b: u8, invert: bool, dst: u8, line: u32) {
+    let k_flag = !invert
+    let _ = fg.proto.emit(bloodmoon.isa.encode_abc(op, a, b, 0, k_flag), line)
+    let jskip = fg.proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+    let _ = fg.proto.emit(bloodmoon.isa.encode_abc(.LFalseSkip, dst, 0, 0, false), line)
+    let t_pc = fg.proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, dst, 0, 0, false), line)
+    fg.proto.patch_jmp(jskip, t_pc)
+}
+
+priv fn emit_pls_dotted(prog: PlsProgram, eid: u32) -> Option<str> {
+    match prog.exprs[eid.to_u64()] {
+        .Var(s) => .Some(s.clone())
+        .Member { obj, field, .. } => {
+            if emit_pls_dotted(prog, obj) is .Some(pre) {
+                .Some("$pre.$field")
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_failing_fn(prog: PlsProgram, name: str) -> bool {
+    for fd in prog.funcs {
+        if fd.name == name { return fd.fails.len() > 0 }
+    }
+    false
+}
+
+priv fn emit_pls_expr(
+    mut vm: bloodmoon.vm.Vm,
+    prog: PlsProgram,
+    mut stack: Vec<PlsFuncGen>,
+    eid: u32,
+    dst: u8,
+    line: u32
+) fails { PlsError } {
+    let cur = stack.len() - 1
+    match prog.exprs[eid.to_u64()] {
+        .Null => {
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, dst, 0, 0, false), line)
+        }
+        .Bool(b) => {
+            if b {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, dst, 0, 0, false), line)
+            } else {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadFalse, dst, 0, 0, false), line)
+            }
+        }
+        .Int(n) => {
+            if n >= -65535 && n <= 65535 {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_asbx(.LoadI, dst, n.to_i32()), line)
+            } else {
+                let k = stack[cur].proto.add_const(.Int(n))
+                emit_load_k(mut stack[cur], dst, k, line)
+            }
+        }
+        .Float(f) => {
+            let k = stack[cur].proto.add_const(.Float(f))
+            emit_load_k(mut stack[cur], dst, k, line)
+        }
+        .Str(s) => {
+            let k = stack[cur].add_str_const(s)
+            emit_load_k(mut stack[cur], dst, k, line)
+        }
+        .Var(name) => {
+            if stack[cur].resolve_local(name) is .Some(lreg) {
+                if lreg != dst {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, lreg, 0, false), line)
+                }
+            } else if resolve_pls_upval(mut stack, cur, name) is .Some(uv) {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetUpval, dst, uv, 0, false), line)
+            } else {
+                emit_get_global(mut stack, name, dst, line)
+            }
+        }
+        .Unary { op, expr, line: uline } => {
+            emit_pls_expr(mut vm, prog, mut stack, expr, dst, uline)?
+            let opc: bloodmoon.isa.OpCode = match op {
+                .Neg => .Unm
+                .Not => .Not
+                .BitNot => .BNot
+            }
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(opc, dst, dst, 0, false), uline)
+        }
+        .Binary { op, lhs, rhs, line: bline } => {
+            if op == .And {
+                emit_pls_expr(mut vm, prog, mut stack, lhs, dst, bline)?
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, dst, 0, 0, false), bline)
+                let jend = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), bline)
+                emit_pls_expr(mut vm, prog, mut stack, rhs, dst, bline)?
+                stack[cur].proto.patch_jmp(jend, stack[cur].proto.code.len())
+                return
+            }
+            if op == .Or || op == .NullCoal {
+                emit_pls_expr(mut vm, prog, mut stack, lhs, dst, bline)?
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, dst, 0, 0, true), bline)
+                let jend = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), bline)
+                emit_pls_expr(mut vm, prog, mut stack, rhs, dst, bline)?
+                stack[cur].proto.patch_jmp(jend, stack[cur].proto.code.len())
+                return
+            }
+            let saved_free = stack[cur].free_reg
+            let r1 = emit_expr_to_reg(mut vm, prog, mut stack, lhs, bline)?
+            let r2 = emit_expr_to_reg(mut vm, prog, mut stack, rhs, bline)?
+            match op {
+                .Add => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, dst, r1, r2, false), bline) }
+                .Sub => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Sub, dst, r1, r2, false), bline) }
+                .Mul => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Mul, dst, r1, r2, false), bline) }
+                .Div => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Div, dst, r1, r2, false), bline) }
+                .Mod => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Mod, dst, r1, r2, false), bline) }
+                .BitAnd => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.BAnd, dst, r1, r2, false), bline) }
+                .BitOr => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.BOr, dst, r1, r2, false), bline) }
+                .BitXor => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.BXor, dst, r1, r2, false), bline) }
+                .Shl => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Shl, dst, r1, r2, false), bline) }
+                .Shr => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Shr, dst, r1, r2, false), bline) }
+                .Eq => emit_bool_cmp(mut stack[cur], .Eq, r1, r2, false, dst, bline)
+                .Ne => emit_bool_cmp(mut stack[cur], .Eq, r1, r2, true, dst, bline)
+                .Lt => emit_bool_cmp(mut stack[cur], .Lt, r1, r2, false, dst, bline)
+                .Le => emit_bool_cmp(mut stack[cur], .Le, r1, r2, false, dst, bline)
+                .Gt => emit_bool_cmp(mut stack[cur], .Lt, r2, r1, false, dst, bline)
+                .Ge => emit_bool_cmp(mut stack[cur], .Le, r2, r1, false, dst, bline)
+                _ => {}
+            }
+            stack[cur].free_reg = saved_free
+        }
+        .Member { obj, field, line: mline } => {
+            let saved_free = stack[cur].free_reg
+            let ro = emit_expr_to_reg(mut vm, prog, mut stack, obj, mline)?
+            let k = stack[cur].add_str_const(field)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, dst, ro, k.to_u8(), false), mline)
+            stack[cur].free_reg = saved_free
+        }
+        .Index { obj, key, line: iline } => {
+            let saved_free = stack[cur].free_reg
+            let ro = stack[cur].alloc_reg()
+            let rk = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, mut stack, obj, ro, iline)?
+            emit_pls_expr(mut vm, prog, mut stack, key, rk, iline)?
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, dst, ro, rk, false), iline)
+            stack[cur].free_reg = saved_free
+        }
+        .ObjLit { fields, line: oline } => {
+            let saved_free = stack[cur].free_reg
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, fields.len().to_u8(), 0, false), oline)
+            let tmp = stack[cur].alloc_reg()
+            for f in fields {
+                emit_pls_expr(mut vm, prog, mut stack, f.value, tmp, oline)?
+                let k = stack[cur].add_str_const(f.name)
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k.to_u8(), tmp, false), oline)
+            }
+            stack[cur].free_reg = saved_free
+        }
+        .ArrayLit { elems, line: aline } => {
+            let saved_free = stack[cur].free_reg
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, 0, elems.len().to_u16(), false), aline)
+            let tmp = stack[cur].alloc_reg()
+            for i in 0..elems.len() {
+                emit_pls_expr(mut vm, prog, mut stack, elems[i], tmp, aline)?
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetI, dst, i.to_u8(), tmp, false), aline)
+            }
+            stack[cur].free_reg = saved_free
+        }
+        .Cast { expr, line: cline, .. } => {
+            // Types are checked/erased in v1
+            emit_pls_expr(mut vm, prog, mut stack, expr, dst, cline)?
+        }
+        .TryProp { expr, line: tline } => {
+            let saved_free = stack[cur].free_reg
+            let ok_r = stack[cur].alloc_reg()
+            let val_r = stack[cur].alloc_reg()
+            emit_pls_call_multi(mut vm, prog, mut stack, expr, ok_r, 2, tline)?
+            // if !ok_r { return (false, val_r) }
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, ok_r, 0, 0, true), tline)
+            let jok = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), tline)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return, ok_r, 3, 0, false), tline)
+            stack[cur].proto.patch_jmp(jok, stack[cur].proto.code.len())
+            if val_r != dst {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, val_r, 0, false), tline)
+            }
+            stack[cur].free_reg = saved_free
+        }
+        .TryCatch { expr, err_var, catch_body, line: tline } => {
+            let saved_free = stack[cur].free_reg
+            let ok_r = stack[cur].alloc_reg()
+            let val_r = stack[cur].alloc_reg()
+            emit_pls_call_multi(mut vm, prog, mut stack, expr, ok_r, 2, tline)?
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, ok_r, 0, 0, false), tline)
+            let jfail = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), tline)
+            // Happy path: move value into dst
+            if val_r != dst {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, val_r, 0, false), tline)
+            }
+            let jend = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), tline)
+            stack[cur].proto.patch_jmp(jfail, stack[cur].proto.code.len())
+            // Catch path: bind err_var to val_r
+            let saved_locals = stack[cur].locals.len()
+            stack[cur].depth += 1
+            stack[cur].locals.push(PlsLocal { name: err_var.clone(), reg: val_r, depth: stack[cur].depth })
+            for sid in catch_body {
+                emit_pls_stmt(mut vm, prog, mut stack, sid)?
+            }
+            while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+            stack[cur].depth -= 1
+            stack[cur].proto.patch_jmp(jend, stack[cur].proto.code.len())
+            stack[cur].free_reg = saved_free
+        }
+        .Perform { effect_name, op_name, args, line: pline } => {
+            // Evidence-passing: call global handler table `__pls_h_<effect_name>[op_name](args...)`
+            let saved_free = stack[cur].free_reg
+            let base = stack[cur].alloc_reg()
+            let htbl = stack[cur].alloc_reg()
+            let hkey = "__pls_h_${effect_name}"
+            emit_get_global(mut stack, hkey, htbl, pline)
+            let ok = stack[cur].add_str_const(op_name)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, base, htbl, ok.to_u8(), false), pline)
+            for i in 0..args.len() {
+                let ar = (base + 1 + i.to_u8())
+                if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
+                if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, pline)?
+            }
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 1, 2, false), pline)
+            if base != dst {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, base, 0, false), pline)
+            }
+            stack[cur].free_reg = saved_free
+        }
+        .HandleWith { body, arms, line: hline } => {
+            let saved_free = stack[cur].free_reg
+            // Install handler tables for each distinct effect in arms
+            let eff_seen: Vec<str> = []
+            let saved_regs: Vec<u8> = []
+            for arm in arms {
+                if !has_str(eff_seen, arm.effect_name) {
+                    let hkey = "__pls_h_${arm.effect_name}"
+                    let prev_r = stack[cur].alloc_reg()
+                    emit_get_global(mut stack, hkey, prev_r, hline)
+                    let tbl_r = stack[cur].alloc_reg()
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, tbl_r, 4, 0, false), hline)
+                    for a2 in arms {
+                        if a2.effect_name == arm.effect_name {
+                            let hfn_pid = compile_handler_arm(mut vm, prog, a2)?
+                            let cidx = stack[cur].proto.protos.len().to_u32()
+                            stack[cur].proto.protos.push(hfn_pid)
+                            let fr = stack[cur].alloc_reg()
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.Closure, fr, cidx), a2.line)
+                            let ok = stack[cur].add_str_const(a2.op_name)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, tbl_r, ok.to_u8(), fr, false), a2.line)
+                        }
+                    }
+                    emit_set_global(mut stack, hkey, tbl_r, hline)
+                    eff_seen.push(arm.effect_name.clone())
+                    saved_regs.push(prev_r)
+                }
+            }
+            let saved_locals = stack[cur].locals.len()
+            stack[cur].depth += 1
+            for sid in body {
+                emit_pls_stmt(mut vm, prog, mut stack, sid)?
+            }
+            while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+            stack[cur].depth -= 1
+            // Restore previous handlers
+            for i in 0..eff_seen.len() {
+                let hkey = "__pls_h_${eff_seen[i]}"
+                emit_set_global(mut stack, hkey, saved_regs[i], hline)
+            }
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, dst, 0, 0, false), hline)
+            stack[cur].free_reg = saved_free
+        }
+        .Arrow { params, body, expr_body, line: aline, .. } => {
+            let child_fg = PlsFuncGen.new("<arrow>", false, false)
+            child_fg.proto.num_params = params.len().to_u8()
+            child_fg.upvals.push(bloodmoon.isa.UpvalDesc { in_stack: false, idx: 0, kind: 0, name: "_ENV" })
+            for p in params {
+                let r = child_fg.alloc_reg()
+                child_fg.locals.push(PlsLocal { name: p.name.clone(), reg: r, depth: 0 })
+            }
+            stack.push(move child_fg)
+            if expr_body is .Some(eb) {
+                let cidx_top = stack.len() - 1
+                let rr = stack[cidx_top].alloc_reg()
+                emit_pls_expr(mut vm, prog, mut stack, eb, rr, aline)?
+                let _ = stack[cidx_top].proto.emit(bloodmoon.isa.encode_abc(.Return1, rr, 0, 0, false), aline)
+            } else {
+                for sid in body { emit_pls_stmt(mut vm, prog, mut stack, sid)? }
+                let cidx_top = stack.len() - 1
+                let _ = stack[cidx_top].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), aline)
+            }
+            let finished = (try stack.pop()).ok()
+            if finished is .Some(fg) {
+                fg.proto.upvals = fg.upvals
+                let pid = vm.add_proto(move fg.proto)
+                let cur2 = stack.len() - 1
+                let slot = stack[cur2].proto.protos.len().to_u32()
+                stack[cur2].proto.protos.push(pid)
+                let _ = stack[cur2].proto.emit(bloodmoon.isa.encode_abx(.Closure, dst, slot), aline)
+            }
+        }
+        .Call { callee, args, line: cline } => {
+            let saved_free = stack[cur].free_reg
+            let base = stack[cur].alloc_reg()
+            let dotted = emit_pls_dotted(prog, callee)
+            if dotted is .Some(dn) && dn == "std.sys.Stdio.println" {
+                emit_get_global(mut stack, "print", base, cline)
+            } else {
+                emit_pls_expr(mut vm, prog, mut stack, callee, base, cline)?
+            }
+            for i in 0..args.len() {
+                let ar = base + 1 + i.to_u8()
+                if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
+                if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, cline)?
+            }
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 1, 2, false), cline)
+            if base != dst {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, base, 0, false), cline)
+            }
+            stack[cur].free_reg = saved_free
+        }
+    }
+}
+
+priv fn emit_pls_call_multi(
+    mut vm: bloodmoon.vm.Vm,
+    prog: PlsProgram,
+    mut stack: Vec<PlsFuncGen>,
+    expr_id: u32,
+    base: u8,
+    nrets: u8,
+    line: u32
+) fails { PlsError } {
+    let cur = stack.len() - 1
+    match prog.exprs[expr_id.to_u64()] {
+        .Call { callee, args, line: cline } => {
+            let saved_free = stack[cur].free_reg
+            if stack[cur].free_reg <= base { stack[cur].free_reg = base + 1 }
+            if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+            emit_pls_expr(mut vm, prog, mut stack, callee, base, cline)?
+            for i in 0..args.len() {
+                let ar = base + 1 + i.to_u8()
+                if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
+                if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, cline)?
+            }
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 1, nrets + 1, false), cline)
+            stack[cur].free_reg = saved_free
+        }
+        _ => {
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, base, 0, 0, false), line)
+            emit_pls_expr(mut vm, prog, mut stack, expr_id, base + 1, line)?
+        }
+    }
+}
+
+priv fn compile_handler_arm(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, arm: HandlerArm) -> u32 fails { PlsError } {
+    let fg = PlsFuncGen.new("${arm.effect_name}.${arm.op_name}", false, false)
+    fg.proto.num_params = arm.params.len().to_u8()
+    fg.upvals.push(bloodmoon.isa.UpvalDesc { in_stack: false, idx: 0, kind: 0, name: "_ENV" })
+    for p in arm.params {
+        let r = fg.alloc_reg()
+        fg.locals.push(PlsLocal { name: p.clone(), reg: r, depth: 0 })
+    }
+    let stack: Vec<PlsFuncGen> = [move fg]
+    for sid in arm.body { emit_pls_stmt(mut vm, prog, mut stack, sid)? }
+    let cur = stack.len() - 1
+    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), arm.line)
+    let finished = (try stack.pop()).ok()
+    if finished is .Some(f) {
+        f.proto.upvals = f.upvals
+        return vm.add_proto(move f.proto)
+    }
+    0
+}
+
+priv fn emit_expr_to_reg(
+    mut vm: bloodmoon.vm.Vm,
+    prog: PlsProgram,
+    mut stack: Vec<PlsFuncGen>,
+    eid: u32,
+    line: u32
+) -> u8 fails { PlsError } {
+    let cur = stack.len() - 1
+    if prog.exprs[eid.to_u64()] is .Var(name) {
+        if stack[cur].resolve_local(name) is .Some(lreg) {
+            return lreg
+        }
+    }
+    let tmp = stack[cur].alloc_reg()
+    emit_pls_expr(mut vm, prog, mut stack, eid, tmp, line)?
+    tmp
+}
+
+priv fn try_emit_numeric_for(
+    mut vm: bloodmoon.vm.Vm,
+    prog: PlsProgram,
+    mut stack: Vec<PlsFuncGen>,
+    init: Option<u32>,
+    cond: Option<u32>,
+    step: Option<u32>,
+    body: Vec<u32>,
+    line: u32
+) -> bool fails { PlsError } {
+    let .Some(init_id) = init else { return false }
+    let .Some(cond_id) = cond else { return false }
+    let .Some(step_id) = step else { return false }
+
+    let .Let { name: var_name, is_mut, init: init_expr, .. } = prog.stmts[init_id.to_u64()] else { return false }
+    if !is_mut { return false }
+
+    let .Binary { op: cmp_op, lhs: cmp_lhs, rhs: cmp_rhs, .. } = prog.exprs[cond_id.to_u64()] else { return false }
+    if cmp_op != .Le { return false }
+    let .Var(cmp_var) = prog.exprs[cmp_lhs.to_u64()] else { return false }
+    if cmp_var != var_name { return false }
+
+    let .Assign { target: st_target, op: st_op, value: st_val, .. } = prog.stmts[step_id.to_u64()] else { return false }
+    if st_op != .Add { return false }
+    let .Var(st_var) = prog.exprs[st_target.to_u64()] else { return false }
+    if st_var != var_name { return false }
+    let .Int(step_n) = prog.exprs[st_val.to_u64()] else { return false }
+    if step_n != 1 { return false }
+
+    let cur = stack.len() - 1
+    let saved_locals = stack[cur].locals.len()
+    let saved_free = stack[cur].free_reg
+    stack[cur].depth += 1
+
+    let base_r = stack[cur].alloc_reg()   // internal init/control
+    let lim_r = stack[cur].alloc_reg()    // limit
+    let step_r = stack[cur].alloc_reg()   // step
+    let var_r = stack[cur].alloc_reg()    // visible loop variable
+
+    emit_pls_expr(mut vm, prog, mut stack, init_expr, base_r, line)?
+    emit_pls_expr(mut vm, prog, mut stack, cmp_rhs, lim_r, line)?
+    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_asbx(.LoadI, step_r, 1), line)
+    let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForPrep, base_r, 0), line)
+
+    stack[cur].locals.push(PlsLocal { name: var_name.clone(), reg: var_r, depth: stack[cur].depth })
+    stack[cur].loops.push(PlsLoopCtx {})
+
+    let body_start = stack[cur].proto.code.len()
+    for s in body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+    let loop_pc = stack[cur].proto.code.len()
+    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForLoop, base_r, (loop_pc - body_start + 1).to_u32()), line)
+    stack[cur].proto.code[prep_pc] = bloodmoon.isa.encode_abx(.ForPrep, base_r, (loop_pc - prep_pc - 1).to_u32())
+
+    let lctx = (try stack[cur].loops.pop()).ok()
+    if lctx is .Some(lc) {
+        let after = stack[cur].proto.code.len()
+        for cj in lc.cont_jmps { stack[cur].proto.patch_jmp(cj, loop_pc) }
+        for bj in lc.break_jmps { stack[cur].proto.patch_jmp(bj, after) }
+    }
+
+    while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+    stack[cur].depth -= 1
+    stack[cur].free_reg = saved_free
+    true
+}
+
+priv fn emit_pls_assign(
+    mut vm: bloodmoon.vm.Vm,
+    prog: PlsProgram,
+    mut stack: Vec<PlsFuncGen>,
+    target: u32,
+    op: PlsAssignOp,
+    val_expr: u32,
+    line: u32
+) fails { PlsError } {
+    let cur = stack.len() - 1
+    let saved_free = stack[cur].free_reg
+    // Fast path: in-place local compound assign (`sum += expr`) directly into local register
+    if op != .Assign && prog.exprs[target.to_u64()] is .Var(vname) {
+        if stack[cur].resolve_local(vname) is .Some(lreg) {
+            let rhs_r = emit_expr_to_reg(mut vm, prog, mut stack, val_expr, line)?
+            let opc: bloodmoon.isa.OpCode = match op {
+                .Add => .Add
+                .Sub => .Sub
+                .Mul => .Mul
+                .Div => .Div
+                .Mod => .Mod
+                .Assign => .Add
+            }
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(opc, lreg, lreg, rhs_r, false), line)
+            stack[cur].free_reg = saved_free
+            return
+        }
+    }
+    let vr = stack[cur].alloc_reg()
+    if op == .Assign {
+        emit_pls_expr(mut vm, prog, mut stack, val_expr, vr, line)?
+    } else {
+        let cur_r = emit_expr_to_reg(mut vm, prog, mut stack, target, line)?
+        let rhs_r = emit_expr_to_reg(mut vm, prog, mut stack, val_expr, line)?
+        let opc: bloodmoon.isa.OpCode = match op {
+            .Add => .Add
+            .Sub => .Sub
+            .Mul => .Mul
+            .Div => .Div
+            .Mod => .Mod
+            .Assign => .Add
+        }
+        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(opc, vr, cur_r, rhs_r, false), line)
+    }
+
+    match prog.exprs[target.to_u64()] {
+        .Var(name) => {
+            if stack[cur].resolve_local(name) is .Some(lreg) {
+                if lreg != vr {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, lreg, vr, 0, false), line)
+                }
+            } else if resolve_pls_upval(mut stack, cur, name) is .Some(uv) {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetUpval, vr, uv, 0, false), line)
+            } else {
+                emit_set_global(mut stack, name, vr, line)
+            }
+        }
+        .Member { obj, field, .. } => {
+            let ro = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, mut stack, obj, ro, line)?
+            let k = stack[cur].add_str_const(field)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, ro, k.to_u8(), vr, false), line)
+        }
+        .Index { obj, key, .. } => {
+            let ro = stack[cur].alloc_reg()
+            let rk = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, mut stack, obj, ro, line)?
+            emit_pls_expr(mut vm, prog, mut stack, key, rk, line)?
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, ro, rk, vr, false), line)
+        }
+        _ => fail pls_err("invalid assignment target", line, 1)
+    }
+    stack[cur].free_reg = saved_free
+}
+
+priv fn emit_pls_stmt(
+    mut vm: bloodmoon.vm.Vm,
+    prog: PlsProgram,
+    mut stack: Vec<PlsFuncGen>,
+    sid: u32
+) fails { PlsError } {
+    let cur = stack.len() - 1
+    match prog.stmts[sid.to_u64()] {
+        .Let { name, init, line, .. } => {
+            let r = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, mut stack, init, r, line)?
+            stack[cur].locals.push(PlsLocal { name: name.clone(), reg: r, depth: stack[cur].depth })
+        }
+        .Assign { target, op, value, line } => {
+            emit_pls_assign(mut vm, prog, mut stack, target, op, value, line)?
+        }
+        .ExprStmt { expr, line } => {
+            let saved_free = stack[cur].free_reg
+            let tmp = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, mut stack, expr, tmp, line)?
+            stack[cur].free_reg = saved_free
+        }
+        .Return { value, line } => {
+            if stack[cur].has_fails {
+                let ok_r = stack[cur].alloc_reg()
+                let vr = stack[cur].alloc_reg()
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, ok_r, 0, 0, false), line)
+                if value is .Some(ve) {
+                    emit_pls_expr(mut vm, prog, mut stack, ve, vr, line)?
+                } else {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, vr, 0, 0, false), line)
+                }
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return, ok_r, 3, 0, false), line)
+            } else {
+                if value is .Some(ve) {
+                    let vr = stack[cur].alloc_reg()
+                    emit_pls_expr(mut vm, prog, mut stack, ve, vr, line)?
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return1, vr, 0, 0, false), line)
+                } else {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), line)
+                }
+            }
+        }
+        .Throw { value, line } => {
+            let ok_r = stack[cur].alloc_reg()
+            let er = stack[cur].alloc_reg()
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadFalse, ok_r, 0, 0, false), line)
+            emit_pls_expr(mut vm, prog, mut stack, value, er, line)?
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return, ok_r, 3, 0, false), line)
+        }
+        .Break { line } => {
+            if stack[cur].loops.len() == 0 {
+                fail pls_err("`break` outside loop", line, 1)
+            }
+            let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+            let li = stack[cur].loops.len() - 1
+            stack[cur].loops[li].break_jmps.push(jp)
+        }
+        .Continue { line } => {
+            if stack[cur].loops.len() == 0 {
+                fail pls_err("`continue` outside loop", line, 1)
+            }
+            let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+            let li = stack[cur].loops.len() - 1
+            stack[cur].loops[li].cont_jmps.push(jp)
+        }
+        .Scope { body, .. } => {
+            let saved_locals = stack[cur].locals.len()
+            let saved_free = stack[cur].free_reg
+            stack[cur].depth += 1
+            for s in body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+            while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+            stack[cur].depth -= 1
+            stack[cur].free_reg = saved_free
+        }
+        .If { cond, then_body, else_body, line } => {
+            let saved_free = stack[cur].free_reg
+            let cr = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, mut stack, cond, cr, line)?
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cr, 0, 0, false), line)
+            let jelse = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+            stack[cur].free_reg = saved_free
+            let saved_locals = stack[cur].locals.len()
+            stack[cur].depth += 1
+            for s in then_body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+            while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+            stack[cur].depth -= 1
+            if else_body.len() > 0 {
+                let jend = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+                stack[cur].proto.patch_jmp(jelse, stack[cur].proto.code.len())
+                let saved_locals2 = stack[cur].locals.len()
+                stack[cur].depth += 1
+                for s in else_body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+                while stack[cur].locals.len() > saved_locals2 { let _ = (try stack[cur].locals.pop()).ok() }
+                stack[cur].depth -= 1
+                stack[cur].proto.patch_jmp(jend, stack[cur].proto.code.len())
+            } else {
+                stack[cur].proto.patch_jmp(jelse, stack[cur].proto.code.len())
+            }
+        }
+        .While { cond, body, line } => {
+            let loop_start = stack[cur].proto.code.len()
+            let saved_free = stack[cur].free_reg
+            let cr = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, mut stack, cond, cr, line)?
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cr, 0, 0, false), line)
+            let jexit = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+            stack[cur].free_reg = saved_free
+            stack[cur].loops.push(PlsLoopCtx {})
+            let saved_locals = stack[cur].locals.len()
+            stack[cur].depth += 1
+            for s in body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+            while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+            stack[cur].depth -= 1
+            let lctx = (try stack[cur].loops.pop()).ok()
+            if lctx is .Some(lc) {
+                for cj in lc.cont_jmps { stack[cur].proto.patch_jmp(cj, loop_start) }
+                let jback = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+                stack[cur].proto.patch_jmp(jback, loop_start)
+                let after = stack[cur].proto.code.len()
+                stack[cur].proto.patch_jmp(jexit, after)
+                for bj in lc.break_jmps { stack[cur].proto.patch_jmp(bj, after) }
+            }
+        }
+        .For { init, cond, step, body, line } => {
+            if try_emit_numeric_for(mut vm, prog, mut stack, init, cond, step, body, line)? {
+                return
+            }
+            let saved_locals = stack[cur].locals.len()
+            let saved_free = stack[cur].free_reg
+            stack[cur].depth += 1
+            if init is .Some(is) { emit_pls_stmt(mut vm, prog, mut stack, is)? }
+            let loop_start = stack[cur].proto.code.len()
+            let jexit: Option<u64> = if cond is .Some(ce) {
+                let sf = stack[cur].free_reg
+                let cr = stack[cur].alloc_reg()
+                emit_pls_expr(mut vm, prog, mut stack, ce, cr, line)?
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cr, 0, 0, false), line)
+                let je = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+                stack[cur].free_reg = sf
+                .Some(je)
+            } else { .None }
+            stack[cur].loops.push(PlsLoopCtx {})
+            for s in body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+            let step_pc = stack[cur].proto.code.len()
+            if step is .Some(ss) { emit_pls_stmt(mut vm, prog, mut stack, ss)? }
+            let lctx = (try stack[cur].loops.pop()).ok()
+            if lctx is .Some(lc) {
+                for cj in lc.cont_jmps { stack[cur].proto.patch_jmp(cj, step_pc) }
+                let jback = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+                stack[cur].proto.patch_jmp(jback, loop_start)
+                let after = stack[cur].proto.code.len()
+                if jexit is .Some(je) { stack[cur].proto.patch_jmp(je, after) }
+                for bj in lc.break_jmps { stack[cur].proto.patch_jmp(bj, after) }
+            }
+            while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+            stack[cur].depth -= 1
+            stack[cur].free_reg = saved_free
+        }
+        .Switch { expr, cases, line } => {
+            let saved_free = stack[cur].free_reg
+            let sr = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, mut stack, expr, sr, line)?
+            let end_jmps: Vec<u64> = []
+            for cs in cases {
+                if cs.match_expr is .Some(te) {
+                    let tr = stack[cur].alloc_reg()
+                    emit_pls_expr(mut vm, prog, mut stack, te, tr, cs.line)?
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Eq, sr, tr, 0, false), cs.line)
+                    let jnext = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cs.line)
+                    let saved_locals = stack[cur].locals.len()
+                    stack[cur].depth += 1
+                    for s in cs.body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+                    while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+                    stack[cur].depth -= 1
+                    end_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cs.line))
+                    stack[cur].proto.patch_jmp(jnext, stack[cur].proto.code.len())
+                } else {
+                    let saved_locals = stack[cur].locals.len()
+                    stack[cur].depth += 1
+                    for s in cs.body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+                    while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+                    stack[cur].depth -= 1
+                }
+            }
+            let after = stack[cur].proto.code.len()
+            for ej in end_jmps { stack[cur].proto.patch_jmp(ej, after) }
+            stack[cur].free_reg = saved_free
+        }
+    }
+}
+
+pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, name: str) -> u32 fails { PlsError } {
+    let chunk_fg = PlsFuncGen.new(name, true, false)
+    let stack: Vec<PlsFuncGen> = [move chunk_fg]
+
+    // Compile each top-level function declaration and bind in _ENV
+    for fd in prog.funcs {
+        stack.push(PlsFuncGen.new(fd.name.clone(), false, fd.fails.len() > 0))
+        let fcur = stack.len() - 1
+        stack[fcur].proto.num_params = fd.params.len().to_u8()
+        stack[fcur].upvals.push(bloodmoon.isa.UpvalDesc { in_stack: false, idx: 0, kind: 0, name: "_ENV" })
+        for p in fd.params {
+            let r = stack[fcur].alloc_reg()
+            stack[fcur].locals.push(PlsLocal { name: p.name.clone(), reg: r, depth: 0 })
+        }
+        for sid in fd.body {
+            emit_pls_stmt(mut vm, prog, mut stack, sid)?
+        }
+        let fcur2 = stack.len() - 1
+        if stack[fcur2].has_fails {
+            let ok_r = stack[fcur2].alloc_reg()
+            let nr = stack[fcur2].alloc_reg()
+            let _ = stack[fcur2].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, ok_r, 0, 0, false), fd.line)
+            let _ = stack[fcur2].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, nr, 0, 0, false), fd.line)
+            let _ = stack[fcur2].proto.emit(bloodmoon.isa.encode_abc(.Return, ok_r, 3, 0, false), fd.line)
+        } else {
+            let _ = stack[fcur2].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), fd.line)
+        }
+        let popped = (try stack.pop()).ok()
+        if popped is .Some(done_fg) {
+            done_fg.proto.upvals = done_fg.upvals
+            let fpid = vm.add_proto(move done_fg.proto)
+            let slot = stack[0].proto.protos.len().to_u32()
+            stack[0].proto.protos.push(fpid)
+            let fr = stack[0].alloc_reg()
+            let _ = stack[0].proto.emit(bloodmoon.isa.encode_abx(.Closure, fr, slot), fd.line)
+            emit_set_global(mut stack, fd.name, fr, fd.line)
+        }
+    }
+
+    // Emit top-level statements
+    for sid in prog.top_stmts {
+        emit_pls_stmt(mut vm, prog, mut stack, sid)?
+    }
+    let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), 1)
+    let root_fg = (try stack.pop()).ok()
+    if root_fg is .Some(rf) {
+        rf.proto.upvals = rf.upvals
+        return vm.add_proto(move rf.proto)
+    }
+    0
+}

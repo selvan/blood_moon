@@ -1,0 +1,355 @@
+namespace bloodmoon.pls
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    is_alpha(c) || is_digit(c)
+}
+
+priv fn keyword_or_ident(s: str) -> PlsTokenKind {
+    match s {
+        "const" => .Const
+        "let" => .Let
+        "mut" => .Mut
+        "move" => .Move
+        "function" => .Function
+        "return" => .Return
+        "if" => .If
+        "else" => .Else
+        "switch" => .Switch
+        "case" => .Case
+        "default" => .Default
+        "break" => .Break
+        "continue" => .Continue
+        "for" => .For
+        "while" => .While
+        "in" => .In
+        "struct" => .Struct
+        "type" => .Type
+        "effect" => .Effect
+        "perform" => .Perform
+        "handle" => .Handle
+        "with" => .With
+        "needs" => .Needs
+        "fails" => .Fails
+        "try" => .Try
+        "catch" => .Catch
+        "throw" => .Throw
+        "scope" => .Scope
+        "as" => .As
+        "true" => .True
+        "false" => .False
+        "null" => .Null
+        "void" => .Void
+        "never" => .Never
+        _ => .Ident(s.clone())
+    }
+}
+
+priv fn parse_hex_i64(s: str) -> i64 {
+    let acc: u64 = 0
+    for i in 2..s.len() {
+        let c = s.byte(i)
+        if c == '_' { continue }
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10).to_u64()
+        } else {
+            (c - 'A' + 10).to_u64()
+        }
+        acc = (acc << 4) | d
+    }
+    acc.to_i64()
+}
+
+priv fn strip_underscores(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != '_' { buf.push_byte(c) }
+    }
+    (try std.bytes.Bytes.to_str(buf)).ok() ?? ""
+}
+
+priv fn read_string(src: str, start: u64, quote: u8, mut line: u32, mut col: u32) -> (str, u64) fails { PlsError } {
+    let n = src.len()
+    let start_line = line
+    let start_col = col
+    let i = start + 1
+    col += 1
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let c = src.byte(i)
+        if c == quote {
+            let s = std.bytes.Bytes.to_str(buf) catch {
+                _ => fail pls_err("invalid UTF-8 in string literal", start_line, start_col)
+            }
+            return (s, i + 1)
+        }
+        if c == '\n' {
+            fail pls_err("unterminated string literal", start_line, start_col)
+        }
+        if c == '\\' {
+            i += 1
+            col += 1
+            if i >= n {
+                fail pls_err("unterminated escape sequence", line, col)
+            }
+            let esc = src.byte(i)
+            match esc {
+                'n' => buf.push_byte('\n')
+                'r' => buf.push_byte('\r')
+                't' => buf.push_byte('\t')
+                '\\' => buf.push_byte('\\')
+                '\'' => buf.push_byte('\'')
+                '"' => buf.push_byte('"')
+                '`' => buf.push_byte('`')
+                '0' => buf.push_byte(0)
+                _ => buf.push_byte(esc)
+            }
+            i += 1
+            col += 1
+        } else {
+            buf.push_byte(c)
+            i += 1
+            col += 1
+        }
+    }
+    fail pls_err("unterminated string literal", start_line, start_col)
+}
+
+pub fn tokenize(src: str) -> Vec<PlsToken> fails { PlsError } {
+    let tokens: Vec<PlsToken> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u32 = 1
+    let col: u32 = 1
+
+    while i < n {
+        let c = src.byte(i)
+        // Whitespace
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            col += 1
+            continue
+        }
+        if c == '\n' {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        let next_c: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        let next2: u8 = if i + 2 < n { src.byte(i + 2) } else { 0 }
+
+        // Comments
+        if c == '/' && next_c == '/' {
+            i += 2
+            col += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+                col += 1
+            }
+            continue
+        }
+        if c == '/' && next_c == '*' {
+            let sline = line
+            let scol = col
+            i += 2
+            col += 2
+            let closed = false
+            while i + 1 < n {
+                if src.byte(i) == '*' && src.byte(i + 1) == '/' {
+                    i += 2
+                    col += 2
+                    closed = true
+                    break
+                }
+                if src.byte(i) == '\n' {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            if !closed {
+                fail pls_err("unterminated block comment", sline, scol)
+            }
+            continue
+        }
+
+        // Strings
+        if c == '"' || c == '\'' || c == '`' {
+            let tcol = col
+            let (s, next_i) = read_string(src, i, c, mut line, mut col)?
+            tokens.push(PlsToken { kind: .Str(move s), line, col: tcol })
+            col += 1
+            i = next_i
+            continue
+        }
+
+        // Numbers
+        if is_digit(c) {
+            let start = i
+            let tcol = col
+            if c == '0' && (next_c == 'x' || next_c == 'X') {
+                i += 2
+                col += 2
+                while i < n && (is_hex(src.byte(i)) || src.byte(i) == '_') {
+                    i += 1
+                    col += 1
+                }
+                let raw = src[start..i]
+                tokens.push(PlsToken { kind: .Int(parse_hex_i64(raw)), line, col: tcol })
+                continue
+            }
+            let is_float = false
+            while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') {
+                i += 1
+                col += 1
+            }
+            if i < n && src.byte(i) == '.' && i + 1 < n && is_digit(src.byte(i + 1)) {
+                is_float = true
+                i += 1
+                col += 1
+                while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') {
+                    i += 1
+                    col += 1
+                }
+            }
+            if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+                is_float = true
+                i += 1
+                col += 1
+                if i < n && (src.byte(i) == '+' || src.byte(i) == '-') {
+                    i += 1
+                    col += 1
+                }
+                while i < n && is_digit(src.byte(i)) {
+                    i += 1
+                    col += 1
+                }
+            }
+            let raw = strip_underscores(src[start..i])
+            if is_float {
+                let f = std.num.parse_f64(raw) catch { _ => fail pls_err("malformed float '$raw'", line, tcol) }
+                tokens.push(PlsToken { kind: .Float(f), line, col: tcol })
+            } else {
+                if (try std.num.parse_i64(raw)).ok() is .Some(nval) {
+                    tokens.push(PlsToken { kind: .Int(nval), line, col: tcol })
+                } else {
+                    let f = std.num.parse_f64(raw) catch { _ => fail pls_err("malformed number '$raw'", line, tcol) }
+                    tokens.push(PlsToken { kind: .Float(f), line, col: tcol })
+                }
+            }
+            continue
+        }
+
+        // Identifiers & Keywords
+        if is_alpha(c) {
+            let start = i
+            let tcol = col
+            while i < n && is_alnum(src.byte(i)) {
+                i += 1
+                col += 1
+            }
+            let word = src[start..i].clone()
+            tokens.push(PlsToken { kind: keyword_or_ident(word), line, col: tcol })
+            continue
+        }
+
+        let tcol = col
+        match c {
+            '(' => { tokens.push(PlsToken { kind: .LParen, line, col: tcol }); i += 1; col += 1 }
+            ')' => { tokens.push(PlsToken { kind: .RParen, line, col: tcol }); i += 1; col += 1 }
+            '{' => { tokens.push(PlsToken { kind: .LBrace, line, col: tcol }); i += 1; col += 1 }
+            '}' => { tokens.push(PlsToken { kind: .RBrace, line, col: tcol }); i += 1; col += 1 }
+            '[' => { tokens.push(PlsToken { kind: .LBracket, line, col: tcol }); i += 1; col += 1 }
+            ']' => { tokens.push(PlsToken { kind: .RBracket, line, col: tcol }); i += 1; col += 1 }
+            ',' => { tokens.push(PlsToken { kind: .Comma, line, col: tcol }); i += 1; col += 1 }
+            ';' => { tokens.push(PlsToken { kind: .Semi, line, col: tcol }); i += 1; col += 1 }
+            ':' => { tokens.push(PlsToken { kind: .Colon, line, col: tcol }); i += 1; col += 1 }
+            '.' => { tokens.push(PlsToken { kind: .Dot, line, col: tcol }); i += 1; col += 1 }
+            '~' => { tokens.push(PlsToken { kind: .Tilde, line, col: tcol }); i += 1; col += 1 }
+            '^' => { tokens.push(PlsToken { kind: .Caret, line, col: tcol }); i += 1; col += 1 }
+            '+' => {
+                if next_c == '+' { tokens.push(PlsToken { kind: .PlusPlus, line, col: tcol }); i += 2; col += 2 }
+                else if next_c == '=' { tokens.push(PlsToken { kind: .PlusEq, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Plus, line, col: tcol }); i += 1; col += 1 }
+            }
+            '-' => {
+                if next_c == '-' { tokens.push(PlsToken { kind: .MinusMinus, line, col: tcol }); i += 2; col += 2 }
+                else if next_c == '=' { tokens.push(PlsToken { kind: .MinusEq, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Minus, line, col: tcol }); i += 1; col += 1 }
+            }
+            '*' => {
+                if next_c == '=' { tokens.push(PlsToken { kind: .StarEq, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Star, line, col: tcol }); i += 1; col += 1 }
+            }
+            '/' => {
+                if next_c == '=' { tokens.push(PlsToken { kind: .SlashEq, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Slash, line, col: tcol }); i += 1; col += 1 }
+            }
+            '%' => {
+                if next_c == '=' { tokens.push(PlsToken { kind: .PercentEq, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Percent, line, col: tcol }); i += 1; col += 1 }
+            }
+            '&' => {
+                if next_c == '&' { tokens.push(PlsToken { kind: .AmpAmp, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Amp, line, col: tcol }); i += 1; col += 1 }
+            }
+            '|' => {
+                if next_c == '|' { tokens.push(PlsToken { kind: .PipePipe, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Pipe, line, col: tcol }); i += 1; col += 1 }
+            }
+            '?' => {
+                if next_c == '?' { tokens.push(PlsToken { kind: .QuestionQuestion, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Question, line, col: tcol }); i += 1; col += 1 }
+            }
+            '!' => {
+                if next_c == '=' && next2 == '=' { tokens.push(PlsToken { kind: .BangEqEq, line, col: tcol }); i += 3; col += 3 }
+                else if next_c == '=' { tokens.push(PlsToken { kind: .BangEq, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Bang, line, col: tcol }); i += 1; col += 1 }
+            }
+            '=' => {
+                if next_c == '=' && next2 == '=' { tokens.push(PlsToken { kind: .EqEqEq, line, col: tcol }); i += 3; col += 3 }
+                else if next_c == '=' { tokens.push(PlsToken { kind: .EqEq, line, col: tcol }); i += 2; col += 2 }
+                else if next_c == '>' { tokens.push(PlsToken { kind: .FatArrow, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Eq, line, col: tcol }); i += 1; col += 1 }
+            }
+            '<' => {
+                if next_c == '=' { tokens.push(PlsToken { kind: .Le, line, col: tcol }); i += 2; col += 2 }
+                else if next_c == '<' { tokens.push(PlsToken { kind: .Shl, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Lt, line, col: tcol }); i += 1; col += 1 }
+            }
+            '>' => {
+                if next_c == '=' { tokens.push(PlsToken { kind: .Ge, line, col: tcol }); i += 2; col += 2 }
+                else if next_c == '>' { tokens.push(PlsToken { kind: .Shr, line, col: tcol }); i += 2; col += 2 }
+                else { tokens.push(PlsToken { kind: .Gt, line, col: tcol }); i += 1; col += 1 }
+            }
+            _ => fail pls_err("unexpected character byte $c", line, tcol)
+        }
+    }
+
+    tokens.push(PlsToken { kind: .Eof, line, col })
+    tokens
+}
+
+test "pls lexer tokenizes PulseScript syntax" {
+    let toks = tokenize("function f(mut x: i64): i64 needs { std.sys.Stdio } fails { IoError } { return x; }")?
+    assert toks.len() > 15
+    assert toks[0].kind is .Function
+}

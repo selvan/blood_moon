@@ -1,28 +1,220 @@
 namespace bloodmoon.runtime
 
 @derive(Copy)
-pub struct HashEntry {
+pub struct HashNode {
     pub key: Value
+    pub key_tag: ValueKey
     pub val: Value
+    pub next: i32
 }
 
-/// Lua 5.5 hybrid Table: dense 1-based array part + single hash map + optional metatable.
+/// Lua 5.5 hybrid Table: dense 1-based array part + flat Brent-variation
+/// open-addressing hash table (`ltable.c` ported to safe `i32` indices)
+/// + optional metatable + `flags` negative metamethod cache.
 pub struct Table {
     pub array: Vec<Value> = []
-    pub hash: Map<ValueKey, HashEntry> = Map.new()
+    pub nodes: Vec<HashNode> = []
+    pub hash_mask: u64 = 0
+    pub hash_len: u64 = 0
+    pub last_free: i32 = 0
     pub metatable: Option<bloodmoon.mem.Handle> = .None
+    pub flags: u32 = 0
 }
 
-pub fn Table.new(arr_hint: u64, _hash_hint: u64) -> Table {
+priv fn next_pow2(n: u64) -> u64 {
+    if n <= 4 { return 4 }
+    let p: u64 = 4
+    while p < n {
+        p = p << 1
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn hash_u64(x: u64) -> u64 {
+    let h = x ^ (x >> 30)
+    h = h * 0xBF58_476D_1CE4_E5B9u64
+    h = h ^ (h >> 27)
+    h = h * 0x94D0_49BB_1331_11EBu64
+    h ^ (h >> 31)
+}
+
+@overflow(wrap)
+priv fn hash_value_key(vk: ValueKey) -> u64 {
+    match vk {
+        .Bool(b) => if b { 0x9E37_79B9_7F4A_7C15u64 } else { 0x517C_C1B7_2722_0A95u64 }
+        .Int(n) => hash_u64(n.to_u64())
+        .FloatBits(b) => hash_u64(b ^ 0xA24B_AED4_963E_E407u64)
+        .Str(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0x1656_67B1_9E37_79F9u64)
+        .Table(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0x85EB_CA77_C2B2_AE63u64)
+        .Closure(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0xC2B2_AE3D_27D4_EB4Fu64)
+        .NativeFn(id) => hash_u64(id.to_u64() ^ 0x27D4_EB2F_1656_67C5u64)
+        .Thread(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0x94D0_49BB_1331_11EBu64)
+        .UserData(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0xBF58_476D_1CE4_E5B9u64)
+    }
+}
+
+priv fn empty_node() -> HashNode {
+    HashNode {
+        key: .Nil
+        key_tag: .Bool(false)
+        val: .Nil
+        next: -1
+    }
+}
+
+priv fn alloc_nodes(cap: u64) -> Vec<HashNode> {
+    let nodes = Vec.with_capacity<HashNode>(cap)
+    let empty = empty_node()
+    for _ in 0..cap {
+        nodes.push(empty)
+    }
+    nodes
+}
+
+pub fn Table.new(arr_hint: u64, hash_hint: u64) -> Table {
     let arr: Vec<Value> = if arr_hint > 0 { Vec.with_capacity<Value>(arr_hint) } else { [] }
-    Table { array: move arr }
+    if hash_hint > 0 {
+        let cap = next_pow2(hash_hint)
+        Table {
+            array: move arr
+            nodes: alloc_nodes(cap)
+            hash_mask: cap - 1
+            hash_len: 0
+            last_free: cap.to_i32()
+        }
+    } else {
+        Table { array: move arr }
+    }
+}
+
+priv fn find_node_idx(t: Table, vk: ValueKey) -> i32 {
+    if t.nodes.len() == 0 { return -1 }
+    let idx = (hash_value_key(vk) & t.hash_mask).to_i32()
+    while idx >= 0 {
+        let n = t.nodes[idx.to_u64()]
+        if !(n.key is .Nil) && n.key_tag == vk {
+            return idx
+        }
+        idx = n.next
+    }
+    -1
+}
+
+priv fn find_free_slot(mut t: Table) -> i32 {
+    while t.last_free > 0 {
+        t.last_free -= 1
+        let idx = t.last_free.to_u64()
+        if t.nodes[idx].key is .Nil {
+            return t.last_free
+        }
+    }
+    -1
+}
+
+priv fn rehash(mut t: Table, new_cap: u64) {
+    let cap = next_pow2(new_cap)
+    let old_nodes = std.mem.replace(mut t.nodes, alloc_nodes(cap))
+    t.hash_mask = cap - 1
+    t.last_free = cap.to_i32()
+    t.hash_len = 0
+    for old in old_nodes {
+        if !(old.key is .Nil) && !(old.val is .Nil) {
+            hash_insert_no_rehash(mut t, old.key_tag, old.key, old.val)
+        }
+    }
+}
+
+priv fn hash_insert_no_rehash(mut t: Table, vk: ValueKey, key: Value, val: Value) {
+    let mp = hash_value_key(vk) & t.hash_mask
+    if t.nodes[mp].key is .Nil {
+        t.nodes[mp] = HashNode { key, key_tag: vk, val, next: -1 }
+        t.hash_len += 1
+        return
+    }
+    let f = find_free_slot(mut t)
+    if f < 0 { return }
+    let fu = f.to_u64()
+    let other_mp = (hash_value_key(t.nodes[mp].key_tag) & t.hash_mask)
+    if other_mp != mp {
+        // Brent's variation: colliding node is not in its main position; relocate it.
+        let prev = other_mp.to_i32()
+        while prev >= 0 && t.nodes[prev.to_u64()].next != mp.to_i32() {
+            prev = t.nodes[prev.to_u64()].next
+        }
+        t.nodes[fu] = t.nodes[mp]
+        if prev >= 0 {
+            t.nodes[prev.to_u64()].next = f
+        }
+        t.nodes[mp] = HashNode { key, key_tag: vk, val, next: -1 }
+    } else {
+        // Colliding node is in its main position; link new entry right after mp.
+        let old_next = t.nodes[mp].next
+        t.nodes[fu] = HashNode { key, key_tag: vk, val, next: old_next }
+        t.nodes[mp].next = f
+    }
+    t.hash_len += 1
+}
+
+priv fn hash_set(mut t: Table, vk: ValueKey, key: Value, val: Value) {
+    if t.nodes.len() == 0 {
+        if val is .Nil { return }
+        rehash(mut t, 4)
+    }
+    let existing = find_node_idx(t, vk)
+    if existing >= 0 {
+        let ei = existing.to_u64()
+        let was_nil = t.nodes[ei].val is .Nil
+        t.nodes[ei].val = val
+        if val is .Nil {
+            if !was_nil && t.hash_len > 0 { t.hash_len -= 1 }
+        } else {
+            t.nodes[ei].key = key
+            if was_nil { t.hash_len += 1 }
+        }
+        return
+    }
+    if val is .Nil { return }
+
+    let mp = hash_value_key(vk) & t.hash_mask
+    if t.nodes[mp].key is .Nil {
+        t.nodes[mp] = HashNode { key, key_tag: vk, val, next: -1 }
+        t.hash_len += 1
+        return
+    }
+    let f = find_free_slot(mut t)
+    if f < 0 {
+        let target = if t.hash_len * 2 >= t.nodes.len() { t.nodes.len() * 2 } else { t.nodes.len() }
+        rehash(mut t, target)
+        hash_insert_no_rehash(mut t, vk, key, val)
+        return
+    }
+    let fu = f.to_u64()
+    let other_mp = (hash_value_key(t.nodes[mp].key_tag) & t.hash_mask)
+    if other_mp != mp {
+        let prev = other_mp.to_i32()
+        while prev >= 0 && t.nodes[prev.to_u64()].next != mp.to_i32() {
+            prev = t.nodes[prev.to_u64()].next
+        }
+        t.nodes[fu] = t.nodes[mp]
+        if prev >= 0 {
+            t.nodes[prev.to_u64()].next = f
+        }
+        t.nodes[mp] = HashNode { key, key_tag: vk, val, next: -1 }
+    } else {
+        let old_next = t.nodes[mp].next
+        t.nodes[fu] = HashNode { key, key_tag: vk, val, next: old_next }
+        t.nodes[mp].next = f
+    }
+    t.hash_len += 1
 }
 
 pub fn Table.geti(t: Table, idx: i64) -> Value {
     if idx >= 1 && idx.to_u64() <= t.array.len() {
         return t.array[idx.to_u64() - 1]
     }
-    if t.hash.lookup(.Int(idx)) is .Some(e) { e.val } else { .Nil }
+    let ni = find_node_idx(t, .Int(idx))
+    if ni >= 0 { t.nodes[ni.to_u64()].val } else { .Nil }
 }
 
 pub fn Table.seti(mut t: Table, idx: i64, val: Value) {
@@ -36,20 +228,20 @@ pub fn Table.seti(mut t: Table, idx: i64, val: Value) {
             t.array.push(val)
             // Absorb contiguous hash integer keys into array part
             let next_i = t.array.len().to_i64() + 1
-            while t.hash.lookup(.Int(next_i)) is .Some(he) {
-                let _ = t.hash.remove(.Int(next_i))
-                if he.val is .Nil { break }
-                t.array.push(he.val)
+            while true {
+                let ni = find_node_idx(t, .Int(next_i))
+                if ni < 0 { break }
+                let hv = t.nodes[ni.to_u64()].val
+                if hv is .Nil { break }
+                t.nodes[ni.to_u64()].val = .Nil
+                if t.hash_len > 0 { t.hash_len -= 1 }
+                t.array.push(hv)
                 next_i += 1
             }
             return
         }
     }
-    if val is .Nil {
-        let _ = t.hash.remove(.Int(idx))
-    } else {
-        t.hash.insert(.Int(idx), HashEntry { key: .Int(idx), val })
-    }
+    hash_set(mut t, .Int(idx), .Int(idx), val)
 }
 
 pub fn Table.get(t: Table, key: Value) -> Value {
@@ -57,7 +249,8 @@ pub fn Table.get(t: Table, key: Value) -> Value {
         return t.geti(i)
     }
     let .Some(vk) = Value.to_key(key) else { return .Nil }
-    if t.hash.lookup(vk) is .Some(e) { e.val } else { .Nil }
+    let ni = find_node_idx(t, vk)
+    if ni >= 0 { t.nodes[ni.to_u64()].val } else { .Nil }
 }
 
 pub fn Table.set(mut t: Table, key: Value, val: Value) -> bool {
@@ -66,11 +259,7 @@ pub fn Table.set(mut t: Table, key: Value, val: Value) -> bool {
         return true
     }
     let .Some(vk) = Value.to_key(key) else { return false }
-    if val is .Nil {
-        let _ = t.hash.remove(vk)
-    } else {
-        t.hash.insert(vk, HashEntry { key, val })
-    }
+    hash_set(mut t, vk, key, val)
     true
 }
 
@@ -87,11 +276,11 @@ pub fn Table.raw_len(t: Table) -> i64 {
     res
 }
 
-/// Lua `next(t, key)` traversal over array part followed by hash part.
+/// Lua `next(t, key)` traversal over array part followed by hash part — O(1) amortized!
 pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
     let start_arr: u64 = 0
+    let start_hash: u64 = 0
     let in_hash: bool = false
-    let target_key: Option<ValueKey> = .None
 
     if key is .Nil {
         start_arr = 0
@@ -99,7 +288,10 @@ pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
         start_arr = i.to_u64()
     } else {
         in_hash = true
-        target_key = Value.to_key(key)
+        let .Some(tk) = Value.to_key(key) else { return (.Nil, .Nil) }
+        let ni = find_node_idx(t, tk)
+        if ni < 0 { return (.Nil, .Nil) }
+        start_hash = ni.to_u64() + 1
     }
 
     if !in_hash {
@@ -108,26 +300,12 @@ pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
                 return (.Int((idx + 1).to_i64()), t.array[idx])
             }
         }
-        // Move to first hash key
-        let ks = t.hash.keys_view()
-        if ks.len() > 0 {
-            if t.hash.lookup(ks[0]) is .Some(e) {
-                return (e.key, e.val)
-            }
-        }
-        return (.Nil, .Nil)
     }
 
-    let .Some(tk) = target_key else { return (.Nil, .Nil) }
-    let ks = t.hash.keys_view()
-    for idx in 0..ks.len() {
-        if ks[idx] == tk {
-            if idx + 1 < ks.len() {
-                if t.hash.lookup(ks[idx + 1]) is .Some(e) {
-                    return (e.key, e.val)
-                }
-            }
-            return (.Nil, .Nil)
+    for idx in start_hash..t.nodes.len() {
+        let n = t.nodes[idx]
+        if !(n.key is .Nil) && !(n.val is .Nil) {
+            return (n.key, n.val)
         }
     }
     (.Nil, .Nil)

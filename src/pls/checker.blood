@@ -1,0 +1,526 @@
+namespace bloodmoon.pls
+
+struct Checker {
+    fn_sigs: Map<str, FnSig> = Map.new()
+    struct_names: Set<str> = Set.new()
+    effect_names: Set<str> = Set.new()
+    vars: Vec<VarBinding> = []
+    depth: u32 = 0
+    loop_depth: u32 = 0
+    cur_needs: Vec<str> = []
+    cur_fails: Vec<str> = []
+    handled_effects: Vec<str> = []
+    in_try_catch: bool = false
+    report: PlsEffectReport = PlsEffectReport {}
+}
+
+priv fn Checker.lookup_var_idx(c: Checker, name: str) -> Option<u64> {
+    let i = c.vars.len()
+    while i > 0 {
+        i -= 1
+        if c.vars[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Checker.push_var(mut c: Checker, name: str, ty_name: str, is_mut: bool, is_const: bool) {
+    let is_copy = is_copy_type_name(ty_name)
+    c.vars.push(VarBinding {
+        name: name.clone()
+        ty_name: ty_name.clone()
+        is_mut
+        is_const
+        is_copy
+        state: .Alive
+        moved_line: 0
+        depth: c.depth
+    })
+}
+
+priv fn Checker.pop_scope(mut c: Checker, target_depth: u32) {
+    while c.vars.len() > 0 && c.vars[c.vars.len() - 1].depth > target_depth {
+        let _ = (try c.vars.pop()).ok()
+    }
+}
+
+priv fn Checker.snapshot_states(c: Checker) -> Vec<(MoveState, u32)> {
+    let out: Vec<(MoveState, u32)> = []
+    for v in c.vars { out.push((v.state, v.moved_line)) }
+    out
+}
+
+priv fn Checker.restore_states(mut c: Checker, snap: Vec<(MoveState, u32)>) {
+    let limit = if snap.len() < c.vars.len() { snap.len() } else { c.vars.len() }
+    for i in 0..limit {
+        c.vars[i].state = snap[i].0
+        c.vars[i].moved_line = snap[i].1
+    }
+}
+
+priv fn Checker.merge_states(mut c: Checker, a: Vec<(MoveState, u32)>, b: Vec<(MoveState, u32)>) {
+    let limit = c.vars.len()
+    if a.len() < limit { limit = a.len() }
+    if b.len() < limit { limit = b.len() }
+    for i in 0..limit {
+        let sa = a[i].0
+        let sb = b[i].0
+        if sa == .Alive && sb == .Alive {
+            c.vars[i].state = .Alive
+        } else if sa == .Moved && sb == .Moved {
+            c.vars[i].state = .Moved
+            c.vars[i].moved_line = a[i].1
+        } else {
+            c.vars[i].state = .MaybeMoved
+            c.vars[i].moved_line = if a[i].1 > 0 { a[i].1 } else { b[i].1 }
+        }
+    }
+}
+
+priv fn root_var_name(prog: PlsProgram, expr_id: u32) -> Option<str> {
+    match prog.exprs[expr_id.to_u64()] {
+        .Var(s) => .Some(s.clone())
+        .Member { obj, .. } => root_var_name(prog, obj)
+        .Index { obj, .. } => root_var_name(prog, obj)
+        _ => .None
+    }
+}
+
+priv fn Checker.require_effect(mut c: Checker, eff: str, line: u32) fails { PlsError } {
+    if has_str(c.handled_effects, eff) { return }
+    if has_str(c.cur_needs, eff) { return }
+    fail pls_err("effect/capability '$eff' not declared in `needs { ... }`", line, 1)
+}
+
+priv fn Checker.require_fail(mut c: Checker, err_ty: str, line: u32) fails { PlsError } {
+    if c.in_try_catch { return }
+    if has_str(c.cur_fails, err_ty) { return }
+    fail pls_err("error '$err_ty' must be declared in `fails { ... }` or caught with `try ... catch`", line, 1)
+}
+
+priv fn Checker.seed_builtins(mut c: Checker) {
+    // Built-in stdlib signatures with typed capabilities & errors
+    c.fn_sigs.insert("print", FnSig {
+        name: "print"
+        params: []
+        ret_ty_name: "void"
+        needs: ["std.sys.Stdio"]
+        fails: []
+    })
+    c.fn_sigs.insert("std.sys.Stdio.println", FnSig {
+        name: "std.sys.Stdio.println"
+        params: []
+        ret_ty_name: "void"
+        needs: ["std.sys.Stdio"]
+        fails: []
+    })
+    c.fn_sigs.insert("std.sys.Fs.readText", FnSig {
+        name: "std.sys.Fs.readText"
+        params: []
+        ret_ty_name: "string"
+        needs: ["std.sys.Fs"]
+        fails: ["std.sys.IoError"]
+    })
+    c.fn_sigs.insert("std.sys.Env.get", FnSig {
+        name: "std.sys.Env.get"
+        params: []
+        ret_ty_name: "string"
+        needs: ["std.sys.Env"]
+        fails: []
+    })
+}
+
+priv fn callee_dotted_name(prog: PlsProgram, expr_id: u32) -> Option<str> {
+    match prog.exprs[expr_id.to_u64()] {
+        .Var(s) => .Some(s.clone())
+        .Member { obj, field, .. } => {
+            if callee_dotted_name(prog, obj) is .Some(prefix) {
+                .Some("$prefix.$field")
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn check_expr(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_prop: bool) -> str fails { PlsError } {
+    let e = prog.exprs[expr_id.to_u64()]
+    match e {
+        .Null => "null"
+        .Bool(_) => "bool"
+        .Int(_) => "i64"
+        .Float(_) => "f64"
+        .Str(_) => "string"
+        .Var(name) => {
+            if c.lookup_var_idx(name) is .Some(idx) {
+                let st = c.vars[idx].state
+                if st == .Moved {
+                    fail pls_err("use of moved value '$name' (moved at line ${c.vars[idx].moved_line})", 0, 1)
+                }
+                if st == .MaybeMoved {
+                    fail pls_err("use of possibly moved value '$name' (moved on a branch at line ${c.vars[idx].moved_line})", 0, 1)
+                }
+                return c.vars[idx].ty_name.clone()
+            }
+            "unknown"
+        }
+        .Unary { op, expr, line } => {
+            let t = check_expr(mut c, prog, expr, false)?
+            match op {
+                .Not => if t != "bool" && t != "unknown" {
+                    fail pls_err("operator '!' requires bool, got $t", line, 1)
+                }
+                _ => {}
+            }
+            if op == .Not { "bool" } else { t }
+        }
+        .Binary { op, lhs, rhs, line } => {
+            let lt = check_expr(mut c, prog, lhs, false)?
+            let rt = check_expr(mut c, prog, rhs, false)?
+            match op {
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge => "bool"
+                .And | .Or => {
+                    if (lt != "bool" && lt != "unknown") || (rt != "bool" && rt != "unknown") {
+                        fail pls_err("logical operator requires bool operands, got $lt and $rt", line, 1)
+                    }
+                    "bool"
+                }
+                _ => if lt == "f64" || rt == "f64" { "f64" } else if lt == "string" || rt == "string" { "string" } else { lt }
+            }
+        }
+        .Member { obj, .. } => {
+            let _ = check_expr(mut c, prog, obj, false)?
+            "unknown"
+        }
+        .Index { obj, key, .. } => {
+            let _ = check_expr(mut c, prog, obj, false)?
+            let _ = check_expr(mut c, prog, key, false)?
+            "unknown"
+        }
+        .ObjLit { fields, .. } => {
+            for f in fields {
+                let _ = check_expr(mut c, prog, f.value, false)?
+            }
+            "object"
+        }
+        .ArrayLit { elems, .. } => {
+            for el in elems {
+                let _ = check_expr(mut c, prog, el, false)?
+            }
+            "Array"
+        }
+        .Cast { expr, ty, .. } => {
+            let _ = check_expr(mut c, prog, expr, false)?
+            ty.name.clone()
+        }
+        .TryProp { expr, line } => {
+            check_expr(mut c, prog, expr, true)?
+        }
+        .TryCatch { expr, err_var, catch_body, .. } => {
+            let prev = c.in_try_catch
+            c.in_try_catch = true
+            let ty = check_expr(mut c, prog, expr, false)?
+            c.in_try_catch = prev
+            c.depth += 1
+            let saved = c.depth - 1
+            c.push_var(err_var, "Error", false, true)
+            for s in catch_body { check_stmt(mut c, prog, s)? }
+            c.pop_scope(saved)
+            c.depth = saved
+            ty
+        }
+        .Perform { effect_name, op_name, args, line } => {
+            if !effect_name.is_empty() {
+                c.require_effect(effect_name, line)?
+            }
+            for a in args {
+                let _ = check_expr(mut c, prog, a.expr, false)?
+            }
+            "unknown"
+        }
+        .HandleWith { body, arms, .. } => {
+            let prev_len = c.handled_effects.len()
+            for arm in arms {
+                c.handled_effects.push(arm.effect_name.clone())
+            }
+            c.depth += 1
+            let saved = c.depth - 1
+            for s in body { check_stmt(mut c, prog, s)? }
+            c.pop_scope(saved)
+            c.depth = saved
+            while c.handled_effects.len() > prev_len {
+                let _ = (try c.handled_effects.pop()).ok()
+            }
+            for arm in arms {
+                c.depth += 1
+                let asaved = c.depth - 1
+                for pname in arm.params {
+                    c.push_var(pname, "unknown", false, true)
+                }
+                for s in arm.body { check_stmt(mut c, prog, s)? }
+                c.pop_scope(asaved)
+                c.depth = asaved
+            }
+            "unknown"
+        }
+        .Arrow { params, ret_ty, body, expr_body, .. } => {
+            c.depth += 1
+            let saved = c.depth - 1
+            for p in params {
+                c.push_var(p.name, p.ty.name, p.is_mut, !p.is_mut)
+            }
+            if expr_body is .Some(eb) {
+                let _ = check_expr(mut c, prog, eb, false)?
+            } else {
+                for s in body { check_stmt(mut c, prog, s)? }
+            }
+            c.pop_scope(saved)
+            c.depth = saved
+            if ret_ty is .Some(rt) { rt.name.clone() } else { "fn" }
+        }
+        .Call { callee, args, line } => {
+            let mut_roots: Vec<str> = []
+            let read_roots: Vec<str> = []
+
+            let callee_name = callee_dotted_name(prog, callee)
+            let sig_opt: Option<FnSig> = if callee_name is .Some(nm) {
+                (try c.fn_sigs.get(nm)).ok()
+            } else { .None }
+
+            // Check effects and errors for known callee
+            if sig_opt is .Some(sig) {
+                for eff in sig.needs {
+                    c.require_effect(eff, line)?
+                }
+                if sig.fails.len() > 0 && !expect_prop && !c.in_try_catch {
+                    fail pls_err(
+                        "call to '${sig.name}' may fail with '${sig.fails[0]}'; use `?` or `try ... catch`",
+                        line,
+                        1
+                    )
+                }
+                for err_ty in sig.fails {
+                    c.require_fail(err_ty, line)?
+                }
+            }
+
+            // Check each argument for mut/move/aliasing
+            for i in 0..args.len() {
+                let arg = args[i]
+                let param_opt: Option<Param> = if sig_opt is .Some(sig) && i < sig.params.len() {
+                    .Some(sig.params[i].clone())
+                } else { .None }
+
+                let root_opt = root_var_name(prog, arg.expr)
+                if param_opt is .Some(pm) {
+                    if pm.is_mut && !arg.is_mut {
+                        fail pls_err("parameter '${pm.name}' is `mut`; pass argument with `mut`", line, 1)
+                    }
+                    if pm.is_move && !arg.is_move {
+                        fail pls_err("parameter '${pm.name}' takes ownership; pass argument with `move`", line, 1)
+                    }
+                }
+
+                // Check argument expression before marking it moved
+                let _ = check_expr(mut c, prog, arg.expr, false)?
+
+                if root_opt is .Some(rname) {
+                    if arg.is_mut {
+                        if has_str(mut_roots, rname) || has_str(read_roots, rname) {
+                            fail pls_err("overlapping `mut` borrow of '$rname' in call", line, 1)
+                        }
+                        if c.lookup_var_idx(rname) is .Some(idx) {
+                            if !c.vars[idx].is_mut {
+                                fail pls_err("cannot pass immutable variable '$rname' as `mut`", line, 1)
+                            }
+                        }
+                        mut_roots.push(rname.clone())
+                    } else {
+                        if has_str(mut_roots, rname) {
+                            fail pls_err("cannot borrow '$rname' while it is mutably borrowed in the same call", line, 1)
+                        }
+                        read_roots.push(rname.clone())
+                    }
+
+                    if arg.is_move {
+                        if c.lookup_var_idx(rname) is .Some(idx) {
+                            if c.loop_depth > 0 && c.vars[idx].depth < c.depth {
+                                fail pls_err("cannot `move` outer variable '$rname' inside a loop", line, 1)
+                            }
+                            if !c.vars[idx].is_copy {
+                                c.vars[idx].state = .Moved
+                                c.vars[idx].moved_line = line
+                            }
+                        }
+                    }
+                }
+            }
+
+            if sig_opt is .Some(sig) { sig.ret_ty_name.clone() } else { "unknown" }
+        }
+    }
+}
+
+priv fn check_stmt(mut c: Checker, prog: PlsProgram, stmt_id: u32) fails { PlsError } {
+    let s = prog.stmts[stmt_id.to_u64()]
+    match s {
+        .Let { name, is_const, is_mut, ty, init, .. } => {
+            let inferred = check_expr(mut c, prog, init, false)?
+            let ty_name = if ty is .Some(tr) { tr.name.clone() } else { inferred }
+            c.push_var(name, ty_name, is_mut, is_const)
+        }
+        .Assign { target, value, line } => {
+            let _ = check_expr(mut c, prog, value, false)?
+            if root_var_name(prog, target) is .Some(rname) {
+                if c.lookup_var_idx(rname) is .Some(idx) {
+                    if !c.vars[idx].is_mut {
+                        fail pls_err("cannot mutate immutable variable '$rname'", line, 1)
+                    }
+                    // Direct reassignment restores a moved `let mut` variable
+                    if prog.exprs[target.to_u64()] is .Var(_) {
+                        c.vars[idx].state = .Alive
+                        c.vars[idx].moved_line = 0
+                    }
+                }
+            }
+        }
+        .Return { value, .. } => {
+            if value is .Some(v) {
+                let _ = check_expr(mut c, prog, v, false)?
+            }
+        }
+        .Throw { value, line } => {
+            let _ = check_expr(mut c, prog, value, false)?
+            if c.cur_fails.len() == 0 && !c.in_try_catch {
+                fail pls_err("`throw` used in a function without `fails { ... }`", line, 1)
+            }
+        }
+        .Break { .. } | .Continue { .. } => {}
+        .ExprStmt { expr, .. } => {
+            let _ = check_expr(mut c, prog, expr, false)?
+        }
+        .Scope { body, .. } => {
+            c.depth += 1
+            let saved = c.depth - 1
+            for sid in body { check_stmt(mut c, prog, sid)? }
+            c.pop_scope(saved)
+            c.depth = saved
+        }
+        .If { cond, then_body, else_body, .. } => {
+            let _ = check_expr(mut c, prog, cond, false)?
+            let before = c.snapshot_states()
+            c.depth += 1
+            let saved = c.depth - 1
+            for sid in then_body { check_stmt(mut c, prog, sid)? }
+            c.pop_scope(saved)
+            let then_snap = c.snapshot_states()
+            c.restore_states(before.clone())
+            for sid in else_body { check_stmt(mut c, prog, sid)? }
+            c.pop_scope(saved)
+            let else_snap = c.snapshot_states()
+            c.depth = saved
+            c.merge_states(then_snap, else_snap)
+        }
+        .While { cond, body, .. } => {
+            let _ = check_expr(mut c, prog, cond, false)?
+            c.loop_depth += 1
+            c.depth += 1
+            let saved = c.depth - 1
+            for sid in body { check_stmt(mut c, prog, sid)? }
+            c.pop_scope(saved)
+            c.depth = saved
+            c.loop_depth -= 1
+        }
+        .For { init, cond, step, body, .. } => {
+            c.depth += 1
+            let saved = c.depth - 1
+            if init is .Some(is) { check_stmt(mut c, prog, is)? }
+            if cond is .Some(ce) { let _ = check_expr(mut c, prog, ce, false)? }
+            if step is .Some(ss) { check_stmt(mut c, prog, ss)? }
+            c.loop_depth += 1
+            for sid in body { check_stmt(mut c, prog, sid)? }
+            c.loop_depth -= 1
+            c.pop_scope(saved)
+            c.depth = saved
+        }
+        .Switch { expr, cases, .. } => {
+            let _ = check_expr(mut c, prog, expr, false)?
+            for cs in cases {
+                if cs.match_expr is .Some(te) { let _ = check_expr(mut c, prog, te, false)? }
+                c.depth += 1
+                let saved = c.depth - 1
+                for sid in cs.body { check_stmt(mut c, prog, sid)? }
+                c.pop_scope(saved)
+                c.depth = saved
+            }
+        }
+    }
+}
+
+pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
+    let c = Checker {}
+    c.seed_builtins()
+
+    for sd in prog.structs { c.struct_names.insert(sd.name.clone()) }
+    for ed in prog.effects { c.effect_names.insert(ed.name.clone()) }
+
+    // Pre-register all function signatures so mutual recursion works
+    for fd in prog.funcs {
+        c.fn_sigs.insert(fd.name.clone(), FnSig {
+            name: fd.name.clone()
+            params: fd.params.clone()
+            ret_ty_name: fd.ret_ty.name.clone()
+            needs: fd.needs.clone()
+            fails: fd.fails.clone()
+        })
+        for n in fd.needs { push_unique_str(mut c.report.needs, n) }
+        for f in fd.fails { push_unique_str(mut c.report.fails, f) }
+    }
+
+    // Check function bodies
+    for fd in prog.funcs {
+        c.vars.clear()
+        c.depth = 1
+        c.loop_depth = 0
+        c.cur_needs = fd.needs.clone()
+        c.cur_fails = fd.fails.clone()
+        c.handled_effects.clear()
+        c.in_try_catch = false
+        for p in fd.params {
+            c.push_var(p.name, p.ty.name, p.is_mut, !p.is_mut)
+        }
+        for sid in fd.body { check_stmt(mut c, prog, sid)? }
+    }
+
+    // Check top-level statements (allowed to call top-level functions)
+    c.vars.clear()
+    c.depth = 0
+    c.loop_depth = 0
+    c.cur_needs = c.report.needs.clone()
+    c.cur_fails = c.report.fails.clone()
+    for sid in prog.top_stmts { check_stmt(mut c, prog, sid)? }
+
+    c.report
+}
+
+test "pls checker catches immutable mutation, use-after-move, overlapping mut, and missing needs/fails" {
+    // 1. Immutable mutation rejected
+    let p1 = parse_program(tokenize("function f(): void { const x = 1; x = 2; }")?)?
+    assert (try check_program(p1)).ok() is .None
+
+    // 2. Use after move rejected on non-Copy struct
+    let p2 = parse_program(tokenize("struct Buf { n: i64; } function take(move b: Buf): i64 { return b.n; } function f(): i64 { const b: Buf = { n: 1 }; const a = take(move b); return b.n; }")?)?
+    assert (try check_program(p2)).ok() is .None
+
+    // 3. Overlapping mut borrow rejected
+    let p3 = parse_program(tokenize("struct C { v: i64; } function swap(mut a: C, mut b: C): void {} function f(): void { let mut x: C = { v: 1 }; swap(mut x, mut x); }")?)?
+    assert (try check_program(p3)).ok() is .None
+
+    // 4. Calling needs { std.sys.Fs } from pure function rejected
+    let p4 = parse_program(tokenize("function bad(): string { return std.sys.Fs.readText('a')?; }")?)?
+    assert (try check_program(p4)).ok() is .None
+
+    // 5. Valid program passes
+    let p5 = parse_program(tokenize("function ok(path: string): string needs { std.sys.Fs } fails { std.sys.IoError } { return std.sys.Fs.readText(path)?; }")?)?
+    let rep = check_program(p5)?
+    assert rep.needs.len() == 1
+    assert rep.fails.len() == 1
+}

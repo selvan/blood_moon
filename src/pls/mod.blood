@@ -1,0 +1,37 @@
+namespace bloodmoon.pls
+
+pub fn compile_pls_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32, PlsEffectReport) fails { PlsError } {
+    let tokens = tokenize(src)?
+    let prog = parse_program(tokens)?
+    let report = check_program(prog)?
+    let pid = emit_program(mut vm, prog, name)?
+    (pid, report)
+}
+
+test "pls e2e compiles and runs arithmetic, structs, and typed errors" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        struct Vec2 { x: i64; y: i64; }
+        function dot(a: Vec2, b: Vec2): i64 {
+            return a.x * b.x + a.y * b.y;
+        }
+        function safeDiv(a: i64, b: i64): i64 fails { DivZero } {
+            if (b === 0) { throw "DivZero"; }
+            return a / b;
+        }
+        function run(): i64 needs { std.sys.Stdio } {
+            const v1: Vec2 = { x: 3, y: 4 };
+            const v2: Vec2 = { x: 5, y: 6 };
+            const d = dot(v1, v2);
+            const _q = try safeDiv(10, 0) catch (e) { print(e); };
+            print(d);
+            return d;
+        }
+        return run();
+    """
+    let (pid, rep) = compile_pls_chunk(mut vm, src, "pls_test")?
+    assert rep.fails.len() == 1
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(39))
+}

@@ -5,10 +5,10 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
         "bloodmoon — Lua 5.5 85-opcode VM in Blood (Zero-GC Arenas + Incremental Suspect Tracer)\n"
     )?
     std.sys.Stdio.write_out("Usage:\n")?
-    std.sys.Stdio.write_out("  bloodmoon run [options] <file.lua>       Compile and execute a Lua 5.5 script\n")?
-    std.sys.Stdio.write_out("  bloodmoon disasm <file.lua>              Disassemble Lua 5.5 bytecode\n")?
-    std.sys.Stdio.write_out("  bloodmoon caps <file.lua>                Inspect static capabilities before running\n")?
-    std.sys.Stdio.write_out("  bloodmoon -e [options] <code>            Evaluate inline Lua 5.5 code\n")?
+    std.sys.Stdio.write_out("  bloodmoon run [options] <file.lua|file.pls>  Compile and execute Lua 5.5 or PulseScript\n")?
+    std.sys.Stdio.write_out("  bloodmoon disasm <file.lua|file.pls>         Disassemble bytecode\n")?
+    std.sys.Stdio.write_out("  bloodmoon caps <file.lua|file.pls>           Inspect static capabilities before running\n")?
+    std.sys.Stdio.write_out("  bloodmoon -e [options] [--lang pls] <code>   Evaluate inline code\n")?
     std.sys.Stdio.write_out("  bloodmoon repl [options]                 Start interactive REPL\n")?
     std.sys.Stdio.write_out("Options:\n")?
     std.sys.Stdio.write_out("  --sandbox                                 Shorthand for --preset sandbox\n")?
@@ -138,6 +138,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     if pos.len() < 1 {
                         print_usage()?
                         return 1
+                    }
+                    if pos.len() >= 3 && pos[0] == "--lang" && pos[1] == "pls" {
+                        return bloodmoon.cli.eval_pls_source_cfg(pos[2].clone(), "<eval>", cfg)?
                     }
                     return bloodmoon.cli.eval_source_cfg(pos[0].clone(), "<eval>", cfg)?
                 }
