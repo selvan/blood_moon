@@ -491,6 +491,22 @@ priv fn emit_pls_expr(
             if dotted is .Some(dn) && (dn == "std.sys.Stdio.println" || dn == "stdio.println" || dn == "io.println") {
                 emit_get_global(mut stack, "print", base, cline)
             } else if prog.exprs[callee.to_u64()] is .Member { obj: m_obj, field: m_field, .. } {
+                // Kotlin-style built-in `x.let(fn)` and `x.also(fn)`
+                if (m_field == "let" || m_field == "also") && args.len() == 1 {
+                    let rv = stack[cur].alloc_reg()
+                    emit_pls_expr(mut vm, prog, dp, mut stack, m_obj, rv, cline)?
+                    let cb_base = stack[cur].alloc_reg()
+                    let arg_r = stack[cur].alloc_reg()
+                    emit_pls_expr(mut vm, prog, dp, mut stack, args[0].expr, cb_base, cline)?
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, arg_r, rv, 0, false), cline)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, cb_base, 2, 2, false), cline)
+                    let res_r = if m_field == "also" { rv } else { cb_base }
+                    if res_r != dst {
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, res_r, 0, false), cline)
+                    }
+                    stack[cur].free_reg = saved_free
+                    return
+                }
                 // Static `Type.method(args...)`
                 if prog.exprs[m_obj.to_u64()] is .Var(vname) && has_pls_fn(prog, "${vname}__${m_field}") {
                     emit_get_global(mut stack, "${vname}__${m_field}", base, cline)

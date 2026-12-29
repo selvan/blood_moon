@@ -40,6 +40,15 @@ priv fn PlsParser.expect_ident(mut p: PlsParser) -> str fails { PlsError } {
     }
 }
 
+priv fn PlsParser.expect_member_name(mut p: PlsParser) -> str fails { PlsError } {
+    let tok = p.advance()
+    match tok.kind {
+        .Ident(s) => s
+        .Let => "let"
+        _ => fail pls_err("expected member name", tok.line, tok.col)
+    }
+}
+
 priv fn parse_dotted_path(mut p: PlsParser) -> str fails { PlsError } {
     let path = p.expect_ident()?
     while p.cur_kind() is .Dot {
@@ -370,12 +379,12 @@ priv fn parse_postfix(mut p: PlsParser) -> u32 fails { PlsError } {
         match p.cur_kind() {
             .Dot => {
                 let _ = p.advance()
-                let field = p.expect_ident()?
+                let field = p.expect_member_name()?
                 expr = p.prog.add_expr(.Member { obj: expr, field: move field, line })
             }
             .QuestionDot => {
                 let _ = p.advance()
-                let field = p.expect_ident()?
+                let field = p.expect_member_name()?
                 expr = p.prog.add_expr(.OptMember { obj: expr, field: move field, line })
             }
             .LBracket => {

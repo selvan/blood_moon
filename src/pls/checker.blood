@@ -826,6 +826,44 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             let mut_roots: Vec<str> = []
             let read_roots: Vec<str> = []
 
+            // Kotlin-style built-in scope functions: `x.let((v) => ...)` and `x.also((v) => ...)`
+            if prog.exprs[callee.to_u64()] is .Member { obj: sc_obj, field: sc_field, .. } && (sc_field == "let" || sc_field == "also") {
+                if args.len() != 1 {
+                    fail pls_err("'.$sc_field' expects exactly 1 callback argument", line, 1)
+                }
+                let recv_ty = check_expr_exp(mut c, prog, sc_obj, false, "unknown")?
+                let cb_expr = prog.exprs[args[0].expr.to_u64()]
+                if cb_expr is .Arrow { params, ret_ty, body, expr_body, .. } {
+                    let prev_ret = c.cur_ret_ty.clone()
+                    c.cur_ret_ty = if ret_ty is .Some(rt) { format_type_ref(rt) } else { "unknown" }
+                    c.depth += 1
+                    let saved = c.depth - 1
+                    for pi in 0..params.len() {
+                        let pty = if pi == 0 { recv_ty.clone() } else { format_type_ref(params[pi].ty) }
+                        c.push_var(params[pi].name, pty, params[pi].is_mut, !params[pi].is_mut)
+                    }
+                    let inferred_ret = if expr_body is .Some(eb) {
+                        let exp_cb_ret = c.cur_ret_ty.clone()
+                        let et = check_expr_exp(mut c, prog, eb, false, exp_cb_ret)?
+                        if c.cur_ret_ty != "unknown" && !types_compat(c.cur_ret_ty, et) {
+                            fail pls_err("'.$sc_field' callback return expects ${c.cur_ret_ty}, got $et", line, 1)
+                        }
+                        et
+                    } else {
+                        for s in body { check_stmt(mut c, prog, s)? }
+                        if c.cur_ret_ty != "unknown" { c.cur_ret_ty.clone() } else { "void" }
+                    }
+                    c.pop_scope(saved)
+                    c.depth = saved
+                    c.cur_ret_ty = prev_ret
+                    if sc_field == "also" { return recv_ty }
+                    return inferred_ret
+                }
+                let _ = check_expr_exp(mut c, prog, args[0].expr, false, "unknown")?
+                if sc_field == "also" { return recv_ty }
+                return "unknown"
+            }
+
             let callee_name = callee_dotted_name(prog, callee)
             let sig_opt: Option<FnSig> = if callee_name is .Some(nm) {
                 (try c.fn_sigs.get(nm)).ok()

@@ -84,3 +84,24 @@ test "pls optional chaining ?. with null-coalescing ??" {
     assert res.len() == 1
     assert vm.value_to_str(res[0])? == "anon"
 }
+
+test "pls Kotlin-style .let and .also scope functions" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        function run(): int needs { std.sys.Stdio } {
+            const x: int = 10;
+            const doubled = x.let((v) => v * 2);
+            const same = doubled.also((v) => {
+                std.sys.Stdio.println(v);
+            });
+            return same + 1;
+        }
+        return run();
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_let_also")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(21))
+    assert vm.output.len() == 1
+    assert vm.output[0] == "20"
+}
