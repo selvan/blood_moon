@@ -341,6 +341,6 @@ bloodmoon/
 
 ## Performance
 
-Blood Moon achieves **~4.3x–5.5x of official PUC-Rio C Lua 5.5.0 (`-O2`)** across loops, recursion, and heavy table allocation while maintaining 100% memory safety and zero-GC scoped arenas.
+Blood Moon achieves **~1.6x–4.5x of official PUC-Rio C Lua 5.5.0 (`-O2`)** across table allocation, loops, and recursion while maintaining 100% memory safety and zero-GC scoped arenas.
 
 Read the full benchmark methodology, optimization breakdown, and C Lua 5.5.0 / LuaJIT comparisons in **[PERFORMANCE.md](PERFORMANCE.md)**.

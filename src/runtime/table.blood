@@ -1,10 +1,15 @@
 namespace bloodmoon.runtime
 
-/// Lua 5.5 hybrid Table: dense 1-based array part + hash part + optional metatable.
+@derive(Copy)
+pub struct HashEntry {
+    pub key: Value
+    pub val: Value
+}
+
+/// Lua 5.5 hybrid Table: dense 1-based array part + single hash map + optional metatable.
 pub struct Table {
     pub array: Vec<Value> = []
-    pub hash: Map<ValueKey, Value> = Map.new()
-    pub hash_keys: Map<ValueKey, Value> = Map.new()
+    pub hash: Map<ValueKey, HashEntry> = Map.new()
     pub metatable: Option<bloodmoon.mem.Handle> = .None
 }
 
@@ -17,7 +22,7 @@ pub fn Table.geti(t: Table, idx: i64) -> Value {
     if idx >= 1 && idx.to_u64() <= t.array.len() {
         return t.array[idx.to_u64() - 1]
     }
-    if t.hash.lookup(.Int(idx)) is .Some(v) { v } else { .Nil }
+    if t.hash.lookup(.Int(idx)) is .Some(e) { e.val } else { .Nil }
 }
 
 pub fn Table.seti(mut t: Table, idx: i64, val: Value) {
@@ -31,11 +36,10 @@ pub fn Table.seti(mut t: Table, idx: i64, val: Value) {
             t.array.push(val)
             // Absorb contiguous hash integer keys into array part
             let next_i = t.array.len().to_i64() + 1
-            while t.hash.lookup(.Int(next_i)) is .Some(hv) {
+            while t.hash.lookup(.Int(next_i)) is .Some(he) {
                 let _ = t.hash.remove(.Int(next_i))
-                let _ = t.hash_keys.remove(.Int(next_i))
-                if hv is .Nil { break }
-                t.array.push(hv)
+                if he.val is .Nil { break }
+                t.array.push(he.val)
                 next_i += 1
             }
             return
@@ -43,10 +47,8 @@ pub fn Table.seti(mut t: Table, idx: i64, val: Value) {
     }
     if val is .Nil {
         let _ = t.hash.remove(.Int(idx))
-        let _ = t.hash_keys.remove(.Int(idx))
     } else {
-        t.hash.insert(.Int(idx), val)
-        t.hash_keys.insert(.Int(idx), .Int(idx))
+        t.hash.insert(.Int(idx), HashEntry { key: .Int(idx), val })
     }
 }
 
@@ -55,7 +57,7 @@ pub fn Table.get(t: Table, key: Value) -> Value {
         return t.geti(i)
     }
     let .Some(vk) = Value.to_key(key) else { return .Nil }
-    if t.hash.lookup(vk) is .Some(v) { v } else { .Nil }
+    if t.hash.lookup(vk) is .Some(e) { e.val } else { .Nil }
 }
 
 pub fn Table.set(mut t: Table, key: Value, val: Value) -> bool {
@@ -66,10 +68,8 @@ pub fn Table.set(mut t: Table, key: Value, val: Value) -> bool {
     let .Some(vk) = Value.to_key(key) else { return false }
     if val is .Nil {
         let _ = t.hash.remove(vk)
-        let _ = t.hash_keys.remove(vk)
     } else {
-        t.hash.insert(vk, val)
-        t.hash_keys.insert(vk, key)
+        t.hash.insert(vk, HashEntry { key, val })
     }
     true
 }
@@ -111,10 +111,9 @@ pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
         // Move to first hash key
         let ks = t.hash.keys_view()
         if ks.len() > 0 {
-            let k0 = ks[0]
-            let kv = t.hash_keys.lookup(k0) ?? .Nil
-            let vv = t.hash.lookup(k0) ?? .Nil
-            return (kv, vv)
+            if t.hash.lookup(ks[0]) is .Some(e) {
+                return (e.key, e.val)
+            }
         }
         return (.Nil, .Nil)
     }
@@ -124,10 +123,9 @@ pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
     for idx in 0..ks.len() {
         if ks[idx] == tk {
             if idx + 1 < ks.len() {
-                let nk = ks[idx + 1]
-                let kv = t.hash_keys.lookup(nk) ?? .Nil
-                let vv = t.hash.lookup(nk) ?? .Nil
-                return (kv, vv)
+                if t.hash.lookup(ks[idx + 1]) is .Some(e) {
+                    return (e.key, e.val)
+                }
             }
             return (.Nil, .Nil)
         }

@@ -41,10 +41,14 @@ pub struct Vm {
     pub hook_counter: u64 = 0
     pub in_hook: bool = false
     pub last_hook_line: u32 = 0
+    pub tm_handles: Vec<bloodmoon.mem.Handle> = []
 }
 
 pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
     let vm = Vm {}
+    for ti in 0..26u8 {
+        vm.tm_handles.push(vm.intern_str(tm_name(ti)))
+    }
     let dummy_cl = bloodmoon.mem.Handle { index: 0, gen: 0 }
     let main_th = Thread { entry_closure: dummy_cl, status: .Running, started: true }
     let mth = vm.threads.alloc_with_tier(move main_th, .Pinned)
@@ -313,7 +317,7 @@ pub fn Vm.get_metamethod(mut vm: Vm, v: bloodmoon.runtime.Value, tag: u8) -> Opt
         _ => return .None
     }
     let .Some(mth) = mt_opt else { return .None }
-    let kh = vm.intern_str(tm_name(tag))
+    let kh = vm.tm_handles[tag.to_u64()]
     let mm = vm.table_raw_get(mth, .Str(kh))?
     if mm is .Nil { .None } else { .Some(mm) }
 }
@@ -637,14 +641,13 @@ priv fn clear_weak_tables(mut vm: Vm) {
         }
         let ks = copy_t.hash.keys_view().to_vec()
         for k in ks {
-            let kv = copy_t.hash_keys.lookup(k) ?? .Nil
-            let vv = copy_t.hash.lookup(k) ?? .Nil
-            let dead_k = weak_k && !val_is_alive_ref(vm, kv)
-            let dead_v = weak_v && !val_is_alive_ref(vm, vv)
-            if dead_k || dead_v {
-                let _ = copy_t.hash.remove(k)
-                let _ = copy_t.hash_keys.remove(k)
-                changed = true
+            if copy_t.hash.lookup(k) is .Some(e) {
+                let dead_k = weak_k && !val_is_alive_ref(vm, e.key)
+                let dead_v = weak_v && !val_is_alive_ref(vm, e.val)
+                if dead_k || dead_v {
+                    let _ = copy_t.hash.remove(k)
+                    changed = true
+                }
             }
         }
         if changed {
@@ -664,11 +667,9 @@ priv fn trace_table_children(mut vm: Vm, th: bloodmoon.mem.Handle, minor_only: b
     if t.hash.len() > 0 {
         let ks = t.hash.keys_view()
         for k in ks {
-            if !weak_v {
-                if t.hash.lookup(k) is .Some(v) { hash_vals.push(v) }
-            }
-            if !weak_k {
-                if t.hash_keys.lookup(k) is .Some(kv) { hash_keys.push(kv) }
+            if t.hash.lookup(k) is .Some(e) {
+                if !weak_v { hash_vals.push(e.val) }
+                if !weak_k { hash_keys.push(e.key) }
             }
         }
     }
@@ -935,6 +936,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
 
 // --- Arithmetic & Comparison Helpers ---
 
+@overflow(wrap)
 priv fn try_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> Option<bloodmoon.runtime.Value> fails { VmError } {
     // Integer fast path for +, -, *, %, //
     if a is .Int(x) && b is .Int(y) {
@@ -1507,904 +1509,976 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
 }
 
 /// Main Lua 5.5 85-opcode Fetch-Decode-Execute Dispatch Loop.
+/// Mirrors PUC-Rio C Lua's `luaV_execute`: hoists `pid`, `base`, `pc`, `code_len`
+/// into locals (`savepc` on frame-changing ops), dispatches on raw `u32` opcode,
+/// and uses `@overflow(wrap)` to match Lua 5.5 two's-complement integer math.
+@overflow(wrap)
 priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     while vm.frames.len() > stop_depth {
         let fidx = vm.frames.len() - 1
         let pid = vm.frames[fidx].proto_id
+        let pid_u = pid.to_u64()
         let base = vm.frames[fidx].base
         let pc = vm.frames[fidx].pc
-        let code_len = vm.protos[pid.to_u64()].code.len()
-        if pc >= code_len {
-            close_upvals_from(mut vm, base)
-            close_tbc_from(mut vm, fidx, base)?
-            if finish_frame(mut vm, stop_depth, []) is .Some(ret) {
-                return ret
-            }
-            continue
-        }
+        let code_len = vm.protos[pid_u].code.len()
+        let has_hook = (vm.hook_fn is .Some(_)) && !vm.in_hook
 
-        let inst = vm.protos[pid.to_u64()].code[pc]
-        vm.frames[fidx].pc = pc + 1
-
-        // debug.sethook: count and line hooks (zero cost when hook_fn is None)
-        if vm.hook_fn is .Some(hfn) && !vm.in_hook {
-            if vm.hook_count > 0 {
-                vm.hook_counter += 1
-                if vm.hook_counter >= vm.hook_count {
-                    vm.hook_counter = 0
-                    vm.in_hook = true
-                    let _ = try vm.call_value(hfn, [.Str(vm.intern_str("count"))])
-                    vm.in_hook = false
+        while true {
+            if pc >= code_len {
+                vm.frames[fidx].pc = pc
+                close_upvals_from(mut vm, base)
+                close_tbc_from(mut vm, fidx, base)?
+                if finish_frame(mut vm, stop_depth, []) is .Some(ret) {
+                    return ret
                 }
+                break
             }
-            if vm.hook_mask.contains("l") {
-                let hline = pc_line(vm, pid, pc)
-                if hline > 0 && hline != vm.last_hook_line {
-                    vm.last_hook_line = hline
-                    vm.in_hook = true
-                    let _ = try vm.call_value(hfn, [.Str(vm.intern_str("line")), .Int(hline.to_i64())])
-                    vm.in_hook = false
-                }
-            }
-        }
 
-        let .Some(op) = bloodmoon.isa.decode_op(inst) else {
-            fail vm_err(.InvalidOpcode, "unknown opcode ${bloodmoon.isa.decode_op_raw(inst)}", pc, pc_line(vm, pid, pc))
-        }
+            let inst = vm.protos[pid_u].code[pc]
+            pc += 1
 
-        match op {
-            // --- Loads & Moves (9) ---
-            .Move => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                set_reg(mut vm, base, a, get_reg(vm, base, b))
-            }
-            .LoadI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let sbx = bloodmoon.isa.decode_sbx(inst)
-                set_reg(mut vm, base, a, .Int(sbx.to_i64()))
-            }
-            .LoadF => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let sbx = bloodmoon.isa.decode_sbx(inst)
-                set_reg(mut vm, base, a, .Float(sbx.to_f64()))
-            }
-            .LoadK => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let bx = bloodmoon.isa.decode_bx(inst)
-                let v = const_to_value(mut vm, pid, bx)
-                set_reg(mut vm, base, a, v)
-            }
-            .LoadKX => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let next_inst = vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]
-                vm.frames[fidx].pc += 1
-                let ax = bloodmoon.isa.decode_ax(next_inst)
-                let v = const_to_value(mut vm, pid, ax)
-                set_reg(mut vm, base, a, v)
-            }
-            .LoadFalse => {
-                set_reg(mut vm, base, bloodmoon.isa.decode_a(inst), .Bool(false))
-            }
-            .LFalseSkip => {
-                set_reg(mut vm, base, bloodmoon.isa.decode_a(inst), .Bool(false))
-                vm.frames[fidx].pc += 1
-            }
-            .LoadTrue => {
-                set_reg(mut vm, base, bloodmoon.isa.decode_a(inst), .Bool(true))
-            }
-            .LoadNil => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                for i in 0..=b.to_u64() {
-                    set_reg(mut vm, base, (a.to_u64() + i).to_u8(), .Nil)
+            // debug.sethook: count and line hooks (single bool test when disabled)
+            if has_hook {
+                if vm.hook_fn is .Some(hfn) && !vm.in_hook {
+                    vm.frames[fidx].pc = pc
+                    if vm.hook_count > 0 {
+                        vm.hook_counter += 1
+                        if vm.hook_counter >= vm.hook_count {
+                            vm.hook_counter = 0
+                            vm.in_hook = true
+                            let _ = try vm.call_value(hfn, [.Str(vm.intern_str("count"))])
+                            vm.in_hook = false
+                        }
+                    }
+                    if vm.hook_mask.contains("l") {
+                        let hline = pc_line(vm, pid, pc - 1)
+                        if hline > 0 && hline != vm.last_hook_line {
+                            vm.last_hook_line = hline
+                            vm.in_hook = true
+                            let _ = try vm.call_value(hfn, [.Str(vm.intern_str("line")), .Int(hline.to_i64())])
+                            vm.in_hook = false
+                        }
+                    }
+                    has_hook = (vm.hook_fn is .Some(_)) && !vm.in_hook
                 }
             }
 
-            // --- Upvalues & Tables (12) ---
-            .GetUpval => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let cl_h = vm.frames[fidx].closure
-                let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
-                let uh = cl.upvals[b.to_u64()]
-                let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc, pc_line(vm, pid, pc)) }
-                let val: bloodmoon.runtime.Value = match uv.state {
-                    .Open { owner, pos } => read_open_upval(vm, owner, pos)
-                    .Closed(v) => v
+            let op_raw: u32 = inst & 0x7F
+            match op_raw {
+                // --- Loads & Moves (0..8) ---
+                0 => { // Move
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    vm.stack[base + a] = vm.stack[base + b]
                 }
-                set_reg(mut vm, base, a, val)
-            }
-            .SetUpval => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let val = get_reg(vm, base, a)
-                let cl_h = vm.frames[fidx].closure
-                let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
-                let uh = cl.upvals[b.to_u64()]
-                let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc, pc_line(vm, pid, pc)) }
-                match uv.state {
-                    .Open { owner, pos } => write_open_upval(mut vm, owner, pos, val)
-                    .Closed(_) => {
-                        let _ = try vm.upvalues.replace(uh, bloodmoon.runtime.Upvalue { state: .Closed(val) })
-                        vm_write_barrier(mut vm, .Upvalue, uh, val)
+                1 => { // LoadI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let sbx = bloodmoon.isa.decode_sbx(inst)
+                    vm.stack[base + a] = .Int(sbx.to_i64())
+                }
+                2 => { // LoadF
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let sbx = bloodmoon.isa.decode_sbx(inst)
+                    vm.stack[base + a] = .Float(sbx.to_f64())
+                }
+                3 => { // LoadK
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let bx = (inst >> 15).to_u64()
+                    vm.stack[base + a] = vm.proto_consts[pid_u][bx]
+                }
+                4 => { // LoadKX
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let next_inst = vm.protos[pid_u].code[pc]
+                    pc += 1
+                    let ax = bloodmoon.isa.decode_ax(next_inst).to_u64()
+                    vm.stack[base + a] = vm.proto_consts[pid_u][ax]
+                }
+                5 => { // LoadFalse
+                    vm.stack[base + ((inst >> 7) & 0xFF).to_u64()] = .Bool(false)
+                }
+                6 => { // LFalseSkip
+                    vm.stack[base + ((inst >> 7) & 0xFF).to_u64()] = .Bool(false)
+                    pc += 1
+                }
+                7 => { // LoadTrue
+                    vm.stack[base + ((inst >> 7) & 0xFF).to_u64()] = .Bool(true)
+                }
+                8 => { // LoadNil
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    for i in 0..=b {
+                        set_reg(mut vm, base, (a + i).to_u8(), .Nil)
                     }
                 }
-            }
-            .GetTabUp => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let cl_h = vm.frames[fidx].closure
-                let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
-                let uh = cl.upvals[b.to_u64()]
-                let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc, pc_line(vm, pid, pc)) }
-                let tab: bloodmoon.runtime.Value = match uv.state {
-                    .Open { owner, pos } => read_open_upval(vm, owner, pos)
-                    .Closed(v) => v
-                }
-                let key = const_to_value(mut vm, pid, c.to_u32())
-                let res = vm.table_get_val(tab, key)?
-                set_reg(mut vm, base, a, res)
-            }
-            .GetTable => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let res = vm.table_get_val(get_reg(vm, base, b), get_reg(vm, base, c))?
-                set_reg(mut vm, base, a, res)
-            }
-            .GetI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let res = vm.table_get_val(get_reg(vm, base, b), .Int(c.to_i64()))?
-                set_reg(mut vm, base, a, res)
-            }
-            .GetField => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let key = const_to_value(mut vm, pid, c.to_u32())
-                let res = vm.table_get_val(get_reg(vm, base, b), key)?
-                set_reg(mut vm, base, a, res)
-            }
-            .SetTabUp => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let cl_h = vm.frames[fidx].closure
-                let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
-                let uh = cl.upvals[a.to_u64()]
-                let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc, pc_line(vm, pid, pc)) }
-                let tab: bloodmoon.runtime.Value = match uv.state {
-                    .Open { owner, pos } => read_open_upval(vm, owner, pos)
-                    .Closed(v) => v
-                }
-                let key = const_to_value(mut vm, pid, b.to_u32())
-                let val = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
-                vm.table_set_val(tab, key, val)?
-            }
-            .SetTable => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let val = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
-                vm.table_set_val(get_reg(vm, base, a), get_reg(vm, base, b), val)?
-            }
-            .SetI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let val = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
-                vm.table_set_val(get_reg(vm, base, a), .Int(b.to_i64()), val)?
-            }
-            .SetField => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let key = const_to_value(mut vm, pid, b.to_u32())
-                let val = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
-                vm.table_set_val(get_reg(vm, base, a), key, val)?
-            }
-            .NewTable => {
-                // Lua 5.5 ivABC format: vB (6 bits hash hint), vC (10 bits array hint), k (extraarg)
-                let a = bloodmoon.isa.decode_a(inst)
-                let vb = bloodmoon.isa.decode_vb(inst)
-                let vc = bloodmoon.isa.decode_vc(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let arr_hint: u64 = vc.to_u64()
-                if k {
-                    let extra = vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]
-                    vm.frames[fidx].pc += 1
-                    arr_hint += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
-                }
-                let hash_hint: u64 = if vb > 0 { 1 << (vb - 1).to_u64() } else { 0 }
-                let th = vm.alloc_table_raw(arr_hint, hash_hint, .YoungSuspect)
-                set_reg(mut vm, base, a, .Table(th))
-            }
-            .OpSelf => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let obj = get_reg(vm, base, b)
-                set_reg(mut vm, base, a + 1, obj)
-                let key = if k { const_to_value(mut vm, pid, c.to_u32()) } else { get_reg(vm, base, c) }
-                let meth = vm.table_get_val(obj, key)?
-                set_reg(mut vm, base, a, meth)
-            }
 
-            // --- Immediate & Constant ALU (13) ---
-            .AddI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let sc = bloodmoon.isa.decode_sc(inst)
-                let lhs = vm.stack[base + b.to_u64()]
-                if lhs is .Int(n) {
-                    vm.stack[base + a.to_u64()] = .Int(n + sc.to_i64())
-                } else if try_arith(TM_ADD, lhs, .Int(sc.to_i64()))? is .Some(res) {
-                    set_reg(mut vm, base, a, res)
-                } else {
-                    let res = call_bin_mm(mut vm, TM_ADD, lhs, .Int(sc.to_i64()))?
-                    set_reg(mut vm, base, a, res)
+                // --- Upvalues & Tables (9..20) ---
+                9 => { // GetUpval
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let cl_h = vm.frames[fidx].closure
+                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let uh = cl.upvals[b]
+                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let val: bloodmoon.runtime.Value = match uv.state {
+                        .Open { owner, pos } => read_open_upval(vm, owner, pos)
+                        .Closed(v) => v
+                    }
+                    vm.stack[base + a] = val
                 }
-                let npc = vm.frames[fidx].pc
-                if npc < code_len && (vm.protos[pid.to_u64()].code[npc] & 0x7F) == 47 {
-                    vm.frames[fidx].pc = npc + 1
+                10 => { // SetUpval
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let val = vm.stack[base + a]
+                    let cl_h = vm.frames[fidx].closure
+                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let uh = cl.upvals[b]
+                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    match uv.state {
+                        .Open { owner, pos } => write_open_upval(mut vm, owner, pos, val)
+                        .Closed(_) => {
+                            let _ = try vm.upvalues.replace(uh, bloodmoon.runtime.Upvalue { state: .Closed(val) })
+                            vm_write_barrier(mut vm, .Upvalue, uh, val)
+                        }
+                    }
                 }
-            }
-            .AddK | .SubK | .MulK | .ModK | .PowK | .DivK | .IDivK | .BAndK | .BOrK | .BXorK => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let lhs = vm.stack[base + b.to_u64()]
-                let rhs = vm.proto_consts[pid.to_u64()][c.to_u64()]
-                let done = false
-                if lhs is .Int(x) && rhs is .Int(y) {
-                    match op {
-                        .AddK => { vm.stack[base + a.to_u64()] = .Int(x + y); done = true }
-                        .SubK => { vm.stack[base + a.to_u64()] = .Int(x - y); done = true }
-                        .MulK => { vm.stack[base + a.to_u64()] = .Int(x * y); done = true }
-                        .ModK => {
-                            if y != 0 {
-                                let rem = x % y
-                                let fres = if rem != 0 && ((rem < 0) != (y < 0)) { rem + y } else { rem }
-                                vm.stack[base + a.to_u64()] = .Int(fres)
-                                done = true
+                11 => { // GetTabUp
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let cl_h = vm.frames[fidx].closure
+                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let uh = cl.upvals[b]
+                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let tab: bloodmoon.runtime.Value = match uv.state {
+                        .Open { owner, pos } => read_open_upval(vm, owner, pos)
+                        .Closed(v) => v
+                    }
+                    let key = vm.proto_consts[pid_u][c]
+                    vm.frames[fidx].pc = pc
+                    let res = vm.table_get_val(tab, key)?
+                    vm.stack[base + a] = res
+                }
+                12 => { // GetTable
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    vm.frames[fidx].pc = pc
+                    let res = vm.table_get_val(vm.stack[base + b], vm.stack[base + c])?
+                    vm.stack[base + a] = res
+                }
+                13 => { // GetI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_i64()
+                    vm.frames[fidx].pc = pc
+                    let res = vm.table_get_val(vm.stack[base + b], .Int(c))?
+                    vm.stack[base + a] = res
+                }
+                14 => { // GetField
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let key = vm.proto_consts[pid_u][c]
+                    vm.frames[fidx].pc = pc
+                    let res = vm.table_get_val(vm.stack[base + b], key)?
+                    vm.stack[base + a] = res
+                }
+                15 => { // SetTabUp
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let cl_h = vm.frames[fidx].closure
+                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let uh = cl.upvals[a]
+                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", pc - 1, pc_line(vm, pid, pc - 1)) }
+                    let tab: bloodmoon.runtime.Value = match uv.state {
+                        .Open { owner, pos } => read_open_upval(vm, owner, pos)
+                        .Closed(v) => v
+                    }
+                    let key = vm.proto_consts[pid_u][b]
+                    let val = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
+                    vm.frames[fidx].pc = pc
+                    vm.table_set_val(tab, key, val)?
+                }
+                16 => { // SetTable
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let val = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
+                    vm.frames[fidx].pc = pc
+                    vm.table_set_val(vm.stack[base + a], vm.stack[base + b], val)?
+                }
+                17 => { // SetI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_i64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let val = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
+                    vm.frames[fidx].pc = pc
+                    vm.table_set_val(vm.stack[base + a], .Int(b), val)?
+                }
+                18 => { // SetField
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let key = vm.proto_consts[pid_u][b]
+                    let val = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
+                    vm.frames[fidx].pc = pc
+                    vm.table_set_val(vm.stack[base + a], key, val)?
+                }
+                19 => { // NewTable
+                    // Lua 5.5 ivABC format: vB (6 bits hash hint), vC (10 bits array hint), k (extraarg)
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let vb = bloodmoon.isa.decode_vb(inst)
+                    let vc = bloodmoon.isa.decode_vc(inst)
+                    let k = ((inst >> 15) & 1) != 0
+                    let arr_hint: u64 = vc.to_u64()
+                    if k {
+                        let extra = vm.protos[pid_u].code[pc]
+                        pc += 1
+                        arr_hint += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
+                    }
+                    let hash_hint: u64 = if vb > 0 { 1 << (vb - 1).to_u64() } else { 0 }
+                    let th = vm.alloc_table_raw(arr_hint, hash_hint, .YoungSuspect)
+                    vm.stack[base + a] = .Table(th)
+                }
+                20 => { // OpSelf
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let obj = vm.stack[base + b]
+                    vm.stack[base + a + 1] = obj
+                    let key = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
+                    vm.frames[fidx].pc = pc
+                    let meth = vm.table_get_val(obj, key)?
+                    vm.stack[base + a] = meth
+                }
+
+                // --- Immediate & Constant ALU (21..33) ---
+                21 => { // AddI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let sc = bloodmoon.isa.decode_sc(inst)
+                    let lhs = vm.stack[base + b]
+                    if lhs is .Int(n) {
+                        vm.stack[base + a] = .Int(n + sc.to_i64())
+                    } else if try_arith(TM_ADD, lhs, .Int(sc.to_i64()))? is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        vm.frames[fidx].pc = pc
+                        let res = call_bin_mm(mut vm, TM_ADD, lhs, .Int(sc.to_i64()))?
+                        vm.stack[base + a] = res
+                    }
+                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
+                        pc += 1
+                    }
+                }
+                22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 => { // AddK..BXorK
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.proto_consts[pid_u][c]
+                    let done = false
+                    if lhs is .Int(x) && rhs is .Int(y) {
+                        match op_raw {
+                            22 => { vm.stack[base + a] = .Int(x + y); done = true }
+                            23 => { vm.stack[base + a] = .Int(x - y); done = true }
+                            24 => { vm.stack[base + a] = .Int(x * y); done = true }
+                            25 => {
+                                if y != 0 {
+                                    let rem = x % y
+                                    let fres = if rem != 0 && ((rem < 0) != (y < 0)) { rem + y } else { rem }
+                                    vm.stack[base + a] = .Int(fres)
+                                    done = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !done {
+                        let tag: u8 = match op_raw {
+                            22 => TM_ADD
+                            23 => TM_SUB
+                            24 => TM_MUL
+                            25 => TM_MOD
+                            26 => TM_POW
+                            27 => TM_DIV
+                            28 => TM_IDIV
+                            29 => TM_BAND
+                            30 => TM_BOR
+                            _ => TM_BXOR
+                        }
+                        let res = match try_arith(tag, lhs, rhs)? {
+                            .Some(r) => r
+                            .None => {
+                                vm.frames[fidx].pc = pc
+                                call_bin_mm(mut vm, tag, lhs, rhs)?
                             }
                         }
-                        _ => {}
+                        vm.stack[base + a] = res
+                    }
+                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 48 {
+                        pc += 1
                     }
                 }
-                if !done {
-                    let tag: u8 = match op {
-                        .AddK => TM_ADD
-                        .SubK => TM_SUB
-                        .MulK => TM_MUL
-                        .ModK => TM_MOD
-                        .PowK => TM_POW
-                        .DivK => TM_DIV
-                        .IDivK => TM_IDIV
-                        .BAndK => TM_BAND
-                        .BOrK => TM_BOR
-                        _ => TM_BXOR
-                    }
-                    let res = match try_arith(tag, lhs, rhs)? {
+                32 => { // ShlI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let sc = bloodmoon.isa.decode_sc(inst)
+                    let rhs = vm.stack[base + b]
+                    let res = match try_arith(TM_SHL, .Int(sc.to_i64()), rhs)? {
                         .Some(r) => r
-                        .None => call_bin_mm(mut vm, tag, lhs, rhs)?
-                    }
-                    set_reg(mut vm, base, a, res)
-                }
-                let npc = vm.frames[fidx].pc
-                if npc < code_len && (vm.protos[pid.to_u64()].code[npc] & 0x7F) == 48 {
-                    vm.frames[fidx].pc = npc + 1
-                }
-            }
-            .ShlI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let sc = bloodmoon.isa.decode_sc(inst)
-                let rhs = get_reg(vm, base, b)
-                let res = match try_arith(TM_SHL, .Int(sc.to_i64()), rhs)? {
-                    .Some(r) => r
-                    .None => call_bin_mm(mut vm, TM_SHL, .Int(sc.to_i64()), rhs)?
-                }
-                set_reg(mut vm, base, a, res)
-                if vm.frames[fidx].pc < code_len && bloodmoon.isa.decode_op(vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]) == .Some(.MmBinI) {
-                    vm.frames[fidx].pc += 1
-                }
-            }
-            .ShrI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let sc = bloodmoon.isa.decode_sc(inst)
-                let lhs = get_reg(vm, base, b)
-                let res = match try_arith(TM_SHR, lhs, .Int(sc.to_i64()))? {
-                    .Some(r) => r
-                    .None => call_bin_mm(mut vm, TM_SHR, lhs, .Int(sc.to_i64()))?
-                }
-                set_reg(mut vm, base, a, res)
-                if vm.frames[fidx].pc < code_len && bloodmoon.isa.decode_op(vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]) == .Some(.MmBinI) {
-                    vm.frames[fidx].pc += 1
-                }
-            }
-
-            // --- Register ALU (12) ---
-            .Add | .Sub | .Mul | .Mod | .Pow | .Div | .IDiv | .BAnd | .BOr | .BXor | .Shl | .Shr => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let lhs = vm.stack[base + b.to_u64()]
-                let rhs = vm.stack[base + c.to_u64()]
-                let done = false
-                if lhs is .Int(x) && rhs is .Int(y) {
-                    match op {
-                        .Add => { vm.stack[base + a.to_u64()] = .Int(x + y); done = true }
-                        .Sub => { vm.stack[base + a.to_u64()] = .Int(x - y); done = true }
-                        .Mul => { vm.stack[base + a.to_u64()] = .Int(x * y); done = true }
-                        _ => {}
-                    }
-                }
-                if !done {
-                    let tag: u8 = match op {
-                        .Add => TM_ADD
-                        .Sub => TM_SUB
-                        .Mul => TM_MUL
-                        .Mod => TM_MOD
-                        .Pow => TM_POW
-                        .Div => TM_DIV
-                        .IDiv => TM_IDIV
-                        .BAnd => TM_BAND
-                        .BOr => TM_BOR
-                        .BXor => TM_BXOR
-                        .Shl => TM_SHL
-                        _ => TM_SHR
-                    }
-                    let res = match try_arith(tag, lhs, rhs)? {
-                        .Some(r) => r
-                        .None => call_bin_mm(mut vm, tag, lhs, rhs)?
-                    }
-                    set_reg(mut vm, base, a, res)
-                }
-                let npc = vm.frames[fidx].pc
-                if npc < code_len && (vm.protos[pid.to_u64()].code[npc] & 0x7F) == 46 {
-                    vm.frames[fidx].pc = npc + 1
-                }
-            }
-
-            // --- Standalone Metamethod Fallbacks (3) ---
-            .MmBin => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let res = call_bin_mm(mut vm, c, get_reg(vm, base, a), get_reg(vm, base, b))?
-                set_reg(mut vm, base, a, res)
-            }
-            .MmBinI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let sb = bloodmoon.isa.decode_sb(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let flip = bloodmoon.isa.decode_k(inst)
-                let ra = get_reg(vm, base, a)
-                let imm = bloodmoon.runtime.Value.Int(sb.to_i64())
-                let res = if flip { call_bin_mm(mut vm, c, imm, ra)? } else { call_bin_mm(mut vm, c, ra, imm)? }
-                set_reg(mut vm, base, a, res)
-            }
-            .MmBinK => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let flip = bloodmoon.isa.decode_k(inst)
-                let ra = get_reg(vm, base, a)
-                let kb = const_to_value(mut vm, pid, b.to_u32())
-                let res = if flip { call_bin_mm(mut vm, c, kb, ra)? } else { call_bin_mm(mut vm, c, ra, kb)? }
-                set_reg(mut vm, base, a, res)
-            }
-
-            // --- Unary, Length, Concat (5) ---
-            .Unm => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let v = get_reg(vm, base, b)
-                let res: bloodmoon.runtime.Value = match v {
-                    .Int(n) => .Int(-n)
-                    .Float(f) => .Float(-f)
-                    _ => call_bin_mm(mut vm, TM_UNM, v, v)?
-                }
-                set_reg(mut vm, base, a, res)
-            }
-            .BNot => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let v = get_reg(vm, base, b)
-                let res = match v.to_int() {
-                    .Some(n) => bloodmoon.runtime.Value.Int(n ^ -1)
-                    .None => call_bin_mm(mut vm, TM_BNOT, v, v)?
-                }
-                set_reg(mut vm, base, a, res)
-            }
-            .Not => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                set_reg(mut vm, base, a, .Bool(get_reg(vm, base, b).is_falsy()))
-            }
-            .Len => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let v = get_reg(vm, base, b)
-                let res: bloodmoon.runtime.Value = match v {
-                    .Str(sh) => .Int(vm.get_str(sh)?.len().to_i64())
-                    .Table(th) => {
-                        if vm.get_metamethod(v, TM_LEN)? is .Some(mm) {
-                            let r = vm.call_value(mm, [v, v])?
-                            if r.len() > 0 { r[0] } else { .Nil }
-                        } else {
-                            .Int(vm.table_raw_len(th)?)
+                        .None => {
+                            vm.frames[fidx].pc = pc
+                            call_bin_mm(mut vm, TM_SHL, .Int(sc.to_i64()), rhs)?
                         }
                     }
-                    _ => call_bin_mm(mut vm, TM_LEN, v, v)?
-                }
-                set_reg(mut vm, base, a, res)
-            }
-            .Concat => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let acc = get_reg(vm, base, (a.to_u64() + b.to_u64() - 1).to_u8())
-                let idx = b.to_u64() - 1
-                while idx > 0 {
-                    idx -= 1
-                    let lhs = get_reg(vm, base, (a.to_u64() + idx).to_u8())
-                    let lhs_ok = (lhs is .Str(_)) || (lhs is .Int(_)) || (lhs is .Float(_))
-                    let rhs_ok = (acc is .Str(_)) || (acc is .Int(_)) || (acc is .Float(_))
-                    if lhs_ok && rhs_ok {
-                        let s = vm.value_to_str(lhs)?
-                        s.push(vm.value_to_str(acc)?)
-                        acc = .Str(vm.intern_str(s))
-                    } else {
-                        acc = call_bin_mm(mut vm, TM_CONCAT, lhs, acc)?
+                    vm.stack[base + a] = res
+                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
+                        pc += 1
                     }
                 }
-                set_reg(mut vm, base, a, acc)
-            }
+                33 => { // ShrI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let sc = bloodmoon.isa.decode_sc(inst)
+                    let lhs = vm.stack[base + b]
+                    let res = match try_arith(TM_SHR, lhs, .Int(sc.to_i64()))? {
+                        .Some(r) => r
+                        .None => {
+                            vm.frames[fidx].pc = pc
+                            call_bin_mm(mut vm, TM_SHR, lhs, .Int(sc.to_i64()))?
+                        }
+                    }
+                    vm.stack[base + a] = res
+                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
+                        pc += 1
+                    }
+                }
 
-            // --- TBC & Upvalue Close (2) ---
-            .Close => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let abs_a = base + a.to_u64()
-                close_upvals_from(mut vm, abs_a)
-                close_tbc_from(mut vm, fidx, abs_a)?
-            }
-            .Tbc => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let abs_a = base + a.to_u64()
-                let v = get_reg(vm, base, a)
-                // Promote Table/Closure to Tier 0 Scoped so OP_CLOSE frees it deterministically!
-                match v {
-                    .Table(th) => vm.tables.set_tier(th, .Scoped)
-                    .Closure(ch) => vm.closures.set_tier(ch, .Scoped)
-                    _ => {}
+                // --- Register ALU (34..45) ---
+                34 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 => {
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.stack[base + c]
+                    let done = false
+                    if lhs is .Int(x) && rhs is .Int(y) {
+                        match op_raw {
+                            34 => { vm.stack[base + a] = .Int(x + y); done = true }
+                            35 => { vm.stack[base + a] = .Int(x - y); done = true }
+                            36 => { vm.stack[base + a] = .Int(x * y); done = true }
+                            _ => {}
+                        }
+                    }
+                    if !done {
+                        let tag: u8 = match op_raw {
+                            34 => TM_ADD
+                            35 => TM_SUB
+                            36 => TM_MUL
+                            37 => TM_MOD
+                            38 => TM_POW
+                            39 => TM_DIV
+                            40 => TM_IDIV
+                            41 => TM_BAND
+                            42 => TM_BOR
+                            43 => TM_BXOR
+                            44 => TM_SHL
+                            _ => TM_SHR
+                        }
+                        let res = match try_arith(tag, lhs, rhs)? {
+                            .Some(r) => r
+                            .None => {
+                                vm.frames[fidx].pc = pc
+                                call_bin_mm(mut vm, tag, lhs, rhs)?
+                            }
+                        }
+                        vm.stack[base + a] = res
+                    }
+                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 46 {
+                        pc += 1
+                    }
                 }
-                vm.frames[fidx].tbc_slots.push(abs_a)
-            }
 
-            // --- Jumps & Comparisons (12) ---
-            .Jmp => {
-                let sj = bloodmoon.isa.decode_sj(inst)
-                let next_pc = vm.frames[fidx].pc.to_i64() + sj.to_i64()
-                vm.frames[fidx].pc = next_pc.to_u64()
-            }
-            .Eq => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let eq = vm.val_eq(get_reg(vm, base, a), get_reg(vm, base, b))?
-                if eq != k { vm.frames[fidx].pc += 1 }
-            }
-            .Lt => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let lt = vm.val_lt(get_reg(vm, base, a), get_reg(vm, base, b))?
-                if lt != k { vm.frames[fidx].pc += 1 }
-            }
-            .Le => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let le = vm.val_le(get_reg(vm, base, a), get_reg(vm, base, b))?
-                if le != k { vm.frames[fidx].pc += 1 }
-            }
-            .EqK => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let kb = const_to_value(mut vm, pid, b.to_u32())
-                let eq = vm.val_eq(get_reg(vm, base, a), kb)?
-                if eq != k { vm.frames[fidx].pc += 1 }
-            }
-            .EqI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let sb = bloodmoon.isa.decode_sb(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let eq = vm.val_eq(get_reg(vm, base, a), .Int(sb.to_i64()))?
-                if eq != k { vm.frames[fidx].pc += 1 }
-            }
-            .LtI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let sb = bloodmoon.isa.decode_sb(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let res = vm.val_lt(get_reg(vm, base, a), .Int(sb.to_i64()))?
-                if res != k { vm.frames[fidx].pc += 1 }
-            }
-            .LeI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let sb = bloodmoon.isa.decode_sb(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let res = vm.val_le(get_reg(vm, base, a), .Int(sb.to_i64()))?
-                if res != k { vm.frames[fidx].pc += 1 }
-            }
-            .GtI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let sb = bloodmoon.isa.decode_sb(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let res = vm.val_lt(.Int(sb.to_i64()), get_reg(vm, base, a))?
-                if res != k { vm.frames[fidx].pc += 1 }
-            }
-            .GeI => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let sb = bloodmoon.isa.decode_sb(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let res = vm.val_le(.Int(sb.to_i64()), get_reg(vm, base, a))?
-                if res != k { vm.frames[fidx].pc += 1 }
-            }
-            .Test => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let truthy = !get_reg(vm, base, a).is_falsy()
-                if truthy != k { vm.frames[fidx].pc += 1 }
-            }
-            .TestSet => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let vb = get_reg(vm, base, b)
-                let truthy = !vb.is_falsy()
-                if truthy != k {
-                    vm.frames[fidx].pc += 1
-                } else {
-                    set_reg(mut vm, base, a, vb)
+                // --- Standalone Metamethod Fallbacks (46..48) ---
+                46 => { // MmBin
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = bloodmoon.isa.decode_c(inst)
+                    vm.frames[fidx].pc = pc
+                    let res = call_bin_mm(mut vm, c, vm.stack[base + a], vm.stack[base + b])?
+                    vm.stack[base + a] = res
                 }
-            }
+                47 => { // MmBinI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let sb = bloodmoon.isa.decode_sb(inst)
+                    let c = bloodmoon.isa.decode_c(inst)
+                    let flip = ((inst >> 15) & 1) != 0
+                    let ra = vm.stack[base + a]
+                    let imm = bloodmoon.runtime.Value.Int(sb.to_i64())
+                    vm.frames[fidx].pc = pc
+                    let res = if flip { call_bin_mm(mut vm, c, imm, ra)? } else { call_bin_mm(mut vm, c, ra, imm)? }
+                    vm.stack[base + a] = res
+                }
+                48 => { // MmBinK
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = bloodmoon.isa.decode_c(inst)
+                    let flip = ((inst >> 15) & 1) != 0
+                    let ra = vm.stack[base + a]
+                    let kb = vm.proto_consts[pid_u][b]
+                    vm.frames[fidx].pc = pc
+                    let res = if flip { call_bin_mm(mut vm, c, kb, ra)? } else { call_bin_mm(mut vm, c, ra, kb)? }
+                    vm.stack[base + a] = res
+                }
 
-            // --- Calls & Returns (5) ---
-            .Call => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                if vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("c") {
-                    vm.in_hook = true
-                    let _ = try vm.call_value(hfn, [.Str(vm.intern_str("call"))])
-                    vm.in_hook = false
-                }
-                if exec_call_in_frame(mut vm, base, a, b, c)? {
-                    return []
-                }
-            }
-            .TailCall => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let callee = get_reg(vm, base, a)
-                let nargs: u64 = if b == 0 {
-                    let func_abs = base + a.to_u64()
-                    if vm.top > func_abs + 1 { vm.top - (func_abs + 1) } else { 0 }
-                } else {
-                    (b - 1).to_u64()
-                }
-                let args: Vec<bloodmoon.runtime.Value> = []
-                for i in 0..nargs {
-                    args.push(get_reg(vm, base, (a.to_u64() + 1 + i).to_u8()))
-                }
-                if vm.open_upvals.len() > 0 {
-                    close_upvals_from(mut vm, base)
-                }
-                if k || vm.frames[fidx].tbc_slots.len() > 0 {
-                    close_tbc_from(mut vm, fidx, base)?
-                }
-                let popped = vm.frames.pop() catch { _ => return [] }
-                vm.top = popped.saved_top
-                if callee is .NativeFn(id) && id == NAT_CO_YIELD {
-                    if vm.active_thread == vm.main_thread {
-                        fail vm_err(.RuntimeError, "attempt to yield from outside a coroutine", 0, 0)
+                // --- Unary, Length, Concat (49..53) ---
+                49 => { // Unm
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let v = vm.stack[base + b]
+                    let res: bloodmoon.runtime.Value = match v {
+                        .Int(n) => .Int(-n)
+                        .Float(f) => .Float(-f)
+                        _ => {
+                            vm.frames[fidx].pc = pc
+                            call_bin_mm(mut vm, TM_UNM, v, v)?
+                        }
                     }
-                    vm.yield_a = popped.ret_a
-                    vm.yield_c = popped.ret_c
-                    vm.yield_signal = .Some(move args)
-                    return []
+                    vm.stack[base + a] = res
                 }
-                if callee is .Closure(cl_h) {
-                    push_closure_frame(mut vm, cl_h, args, popped.ret_a, popped.ret_c)?
-                    continue
-                }
-                let tres = vm.call_value(callee, args)?
-                if vm.frames.len() <= stop_depth {
-                    return tres
-                }
-                let parent_base = vm.frames[vm.frames.len() - 1].base
-                if popped.ret_c == 0 {
-                    for i in 0..tres.len() {
-                        set_reg(mut vm, parent_base, (popped.ret_a.to_u64() + i).to_u8(), tres[i])
+                50 => { // BNot
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let v = vm.stack[base + b]
+                    let res = match v.to_int() {
+                        .Some(n) => bloodmoon.runtime.Value.Int(n ^ -1)
+                        .None => {
+                            vm.frames[fidx].pc = pc
+                            call_bin_mm(mut vm, TM_BNOT, v, v)?
+                        }
                     }
-                    vm.top = parent_base + popped.ret_a.to_u64() + tres.len()
-                } else {
-                    let want = (popped.ret_c - 1).to_u64()
-                    for i in 0..want {
-                        let v: bloodmoon.runtime.Value = if i < tres.len() { tres[i] } else { .Nil }
-                        set_reg(mut vm, parent_base, (popped.ret_a.to_u64() + i).to_u8(), v)
+                    vm.stack[base + a] = res
+                }
+                51 => { // Not
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    vm.stack[base + a] = .Bool(vm.stack[base + b].is_falsy())
+                }
+                52 => { // Len
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let v = vm.stack[base + b]
+                    vm.frames[fidx].pc = pc
+                    let res: bloodmoon.runtime.Value = match v {
+                        .Str(sh) => .Int(vm.get_str(sh)?.len().to_i64())
+                        .Table(th) => {
+                            if vm.get_metamethod(v, TM_LEN)? is .Some(mm) {
+                                let r = vm.call_value(mm, [v, v])?
+                                if r.len() > 0 { r[0] } else { .Nil }
+                            } else {
+                                .Int(vm.table_raw_len(th)?)
+                            }
+                        }
+                        _ => call_bin_mm(mut vm, TM_LEN, v, v)?
                     }
+                    vm.stack[base + a] = res
                 }
-            }
-            .Return => {
-                if vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
-                    vm.in_hook = true
-                    let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
-                    vm.in_hook = false
+                53 => { // Concat
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    vm.frames[fidx].pc = pc
+                    let acc = vm.stack[base + a + b - 1]
+                    let idx = b - 1
+                    while idx > 0 {
+                        idx -= 1
+                        let lhs = vm.stack[base + a + idx]
+                        let lhs_ok = (lhs is .Str(_)) || (lhs is .Int(_)) || (lhs is .Float(_))
+                        let rhs_ok = (acc is .Str(_)) || (acc is .Int(_)) || (acc is .Float(_))
+                        if lhs_ok && rhs_ok {
+                            let s = vm.value_to_str(lhs)?
+                            s.push(vm.value_to_str(acc)?)
+                            acc = .Str(vm.intern_str(s))
+                        } else {
+                            acc = call_bin_mm(mut vm, TM_CONCAT, lhs, acc)?
+                        }
+                    }
+                    vm.stack[base + a] = acc
                 }
-                let a = bloodmoon.isa.decode_a(inst)
-                let b = bloodmoon.isa.decode_b(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let nres: u64 = if b == 0 {
-                    let start = base + a.to_u64()
-                    if vm.top > start { vm.top - start } else { 0 }
-                } else {
-                    (b - 1).to_u64()
-                }
-                let out: Vec<bloodmoon.runtime.Value> = []
-                for i in 0..nres {
-                    out.push(get_reg(vm, base, (a.to_u64() + i).to_u8()))
-                }
-                if vm.open_upvals.len() > 0 {
-                    close_upvals_from(mut vm, base)
-                }
-                if k || vm.frames[fidx].tbc_slots.len() > 0 {
-                    close_tbc_from(mut vm, fidx, base)?
-                }
-                if finish_frame(mut vm, stop_depth, move out) is .Some(ret) {
-                    return ret
-                }
-            }
-            .Return0 => {
-                if vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
-                    vm.in_hook = true
-                    let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
-                    vm.in_hook = false
-                }
-                if vm.open_upvals.len() > 0 {
-                    close_upvals_from(mut vm, base)
-                }
-                if vm.frames[fidx].tbc_slots.len() > 0 {
-                    close_tbc_from(mut vm, fidx, base)?
-                }
-                if finish_frame_zero(mut vm, stop_depth) is .Some(ret) {
-                    return ret
-                }
-            }
-            .Return1 => {
-                if vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
-                    vm.in_hook = true
-                    let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
-                    vm.in_hook = false
-                }
-                let a = bloodmoon.isa.decode_a(inst)
-                let v = get_reg(vm, base, a)
-                if vm.open_upvals.len() > 0 {
-                    close_upvals_from(mut vm, base)
-                }
-                if vm.frames[fidx].tbc_slots.len() > 0 {
-                    close_tbc_from(mut vm, fidx, base)?
-                }
-                if finish_frame_one(mut vm, stop_depth, v) is .Some(ret) {
-                    return ret
-                }
-            }
 
-            // --- Loops (5) ---
-            .ForPrep => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let bx = bloodmoon.isa.decode_bx(inst)
-                let init = get_reg(vm, base, a)
-                let limit = get_reg(vm, base, a + 1)
-                let step = get_reg(vm, base, a + 2)
-                if init is .Int(i0) && step is .Int(st) {
-                    if st == 0 { fail vm_err(.RuntimeError, "'for' step is zero", pc, pc_line(vm, pid, pc)) }
-                    let .Some(lim) = limit.to_int() else {
-                        fail vm_err(.TypeError, "'for' limit must be a number", pc, pc_line(vm, pid, pc))
-                    }
-                    let skip = if st > 0 { i0 > lim } else { i0 < lim }
-                    if skip {
-                        vm.frames[fidx].pc += bx.to_u64() + 1
-                    } else {
-                        set_reg(mut vm, base, a + 1, .Int(lim))
-                        set_reg(mut vm, base, a + 3, .Int(i0))
-                    }
-                } else {
-                    let .Some(fi) = init.to_float() else { fail vm_err(.TypeError, "'for' initial value must be a number", pc, pc_line(vm, pid, pc)) }
-                    let .Some(fl) = limit.to_float() else { fail vm_err(.TypeError, "'for' limit must be a number", pc, pc_line(vm, pid, pc)) }
-                    let .Some(fs) = step.to_float() else { fail vm_err(.TypeError, "'for' step must be a number", pc, pc_line(vm, pid, pc)) }
-                    if fs == 0.0 { fail vm_err(.RuntimeError, "'for' step is zero", pc, pc_line(vm, pid, pc)) }
-                    let skip = if fs > 0.0 { fi > fl } else { fi < fl }
-                    if skip {
-                        vm.frames[fidx].pc += bx.to_u64() + 1
-                    } else {
-                        set_reg(mut vm, base, a, .Float(fi))
-                        set_reg(mut vm, base, a + 1, .Float(fl))
-                        set_reg(mut vm, base, a + 2, .Float(fs))
-                        set_reg(mut vm, base, a + 3, .Float(fi))
-                    }
+                // --- TBC & Upvalue Close (54..55) ---
+                54 => { // Close
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let abs_a = base + a
+                    vm.frames[fidx].pc = pc
+                    close_upvals_from(mut vm, abs_a)
+                    close_tbc_from(mut vm, fidx, abs_a)?
                 }
-            }
-            .ForLoop => {
-                let a = bloodmoon.isa.decode_a(inst).to_u64()
-                let bx = bloodmoon.isa.decode_bx(inst)
-                let ba = base + a
-                let cur = vm.stack[ba]
-                let limit = vm.stack[ba + 1]
-                let step = vm.stack[ba + 2]
-                if cur is .Int(ci) && limit is .Int(li) && step is .Int(si) {
-                    let nxt = ci + si
-                    let cont = if si > 0 { nxt <= li } else { nxt >= li }
-                    if cont {
-                        vm.stack[ba] = .Int(nxt)
-                        vm.stack[ba + 3] = .Int(nxt)
-                        vm.frames[fidx].pc -= bx.to_u64()
+                55 => { // Tbc
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let abs_a = base + a
+                    let v = vm.stack[abs_a]
+                    // Promote Table/Closure to Tier 0 Scoped so OP_CLOSE frees it deterministically!
+                    match v {
+                        .Table(th) => vm.tables.set_tier(th, .Scoped)
+                        .Closure(ch) => vm.closures.set_tier(ch, .Scoped)
+                        _ => {}
                     }
-                } else if cur is .Float(cf) && limit is .Float(lf) && step is .Float(sf) {
-                    let nxt = cf + sf
-                    let cont = if sf > 0.0 { nxt <= lf } else { nxt >= lf }
-                    if cont {
-                        vm.stack[ba] = .Float(nxt)
-                        vm.stack[ba + 3] = .Float(nxt)
-                        vm.frames[fidx].pc -= bx.to_u64()
-                    }
+                    vm.frames[fidx].tbc_slots.push(abs_a)
                 }
-            }
-            .TForPrep => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let bx = bloodmoon.isa.decode_bx(inst)
-                // Mark R[A+3] as TBC if non-nil
-                let close_var = get_reg(vm, base, a + 3)
-                if !(close_var is .Nil) {
-                    vm.frames[fidx].tbc_slots.push(base + a.to_u64() + 3)
-                }
-                vm.frames[fidx].pc += bx.to_u64()
-            }
-            .TForCall => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let iter_fn = get_reg(vm, base, a)
-                let state = get_reg(vm, base, a + 1)
-                let ctrl = get_reg(vm, base, a + 2)
-                let res = vm.call_value(iter_fn, [state, ctrl])?
-                for i in 0..c.to_u64() {
-                    let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
-                    set_reg(mut vm, base, (a.to_u64() + 4 + i).to_u8(), v)
-                }
-            }
-            .TForLoop => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let bx = bloodmoon.isa.decode_bx(inst)
-                let ctrl = get_reg(vm, base, a + 4)
-                if !(ctrl is .Nil) {
-                    set_reg(mut vm, base, a + 2, ctrl)
-                    vm.frames[fidx].pc -= bx.to_u64()
-                }
-            }
 
-            // --- Lists, Closures, Varargs, Lua 5.5 Globals (7) ---
-            .SetList => {
-                // Lua 5.5 ivABC format: vB (count, 0 = up to top), vC (last index offset), k (extraarg)
-                let a = bloodmoon.isa.decode_a(inst)
-                let vb = bloodmoon.isa.decode_vb(inst)
-                let vc = bloodmoon.isa.decode_vc(inst)
-                let k = bloodmoon.isa.decode_k(inst)
-                let last: u64 = vc.to_u64()
-                if k {
-                    let extra = vm.protos[pid.to_u64()].code[vm.frames[fidx].pc]
-                    vm.frames[fidx].pc += 1
-                    last += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
+                // --- Jumps & Comparisons (56..67) ---
+                56 => { // Jmp
+                    let sj = bloodmoon.isa.decode_sj(inst)
+                    pc = (pc.to_i64() + sj.to_i64()).to_u64()
                 }
-                let n: u64 = if vb == 0 {
-                    let start = base + a.to_u64() + 1
-                    if vm.top > start { vm.top - start } else { 0 }
-                } else {
-                    vb.to_u64()
+                57 => { // Eq
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let eq = vm.val_eq(vm.stack[base + a], vm.stack[base + b])?
+                    if eq != k { pc += 1 }
                 }
-                let .Table(th) = get_reg(vm, base, a) else {
-                    fail vm_err(.TypeError, "SETLIST expects table", pc, pc_line(vm, pid, pc))
+                58 => { // Lt
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let va = vm.stack[base + a]
+                    let vb = vm.stack[base + b]
+                    let lt = if va is .Int(x) && vb is .Int(y) { x < y } else {
+                        vm.frames[fidx].pc = pc
+                        vm.val_lt(va, vb)?
+                    }
+                    if lt != k { pc += 1 }
                 }
-                for i in 1..=n {
-                    let v = get_reg(vm, base, (a.to_u64() + i).to_u8())
-                    vm.table_raw_set(th, .Int((last + i).to_i64()), v)?
+                59 => { // Le
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let va = vm.stack[base + a]
+                    let vb = vm.stack[base + b]
+                    let le = if va is .Int(x) && vb is .Int(y) { x <= y } else {
+                        vm.frames[fidx].pc = pc
+                        vm.val_le(va, vb)?
+                    }
+                    if le != k { pc += 1 }
                 }
-            }
-            .Closure => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let bx = bloodmoon.isa.decode_bx(inst)
-                let child_pid = vm.protos[pid.to_u64()].protos[bx.to_u64()]
-                let descs = vm.protos[child_pid.to_u64()].upvals.clone()
-                let parent_cl_h = vm.frames[fidx].closure
-                let parent_upvals = {
-                    let pcl = vm.closures.get_view(parent_cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc, pc_line(vm, pid, pc)) }
-                    pcl.upvals.clone()
+                60 => { // EqK
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let eq = vm.val_eq(vm.stack[base + a], vm.proto_consts[pid_u][b])?
+                    if eq != k { pc += 1 }
                 }
-                let child_uvs: Vec<bloodmoon.mem.Handle> = []
-                for d in descs {
-                    if d.in_stack {
-                        child_uvs.push(capture_upval(mut vm, base + d.idx.to_u64()))
+                61 => { // EqI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let sb = bloodmoon.isa.decode_sb(inst).to_i64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let va = vm.stack[base + a]
+                    let eq = if va is .Int(x) { x == sb } else { vm.val_eq(va, .Int(sb))? }
+                    if eq != k { pc += 1 }
+                }
+                62 => { // LtI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let sb = bloodmoon.isa.decode_sb(inst).to_i64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let va = vm.stack[base + a]
+                    let res = if va is .Int(x) { x < sb } else {
+                        vm.frames[fidx].pc = pc
+                        vm.val_lt(va, .Int(sb))?
+                    }
+                    if res != k { pc += 1 }
+                }
+                63 => { // LeI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let sb = bloodmoon.isa.decode_sb(inst).to_i64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let va = vm.stack[base + a]
+                    let res = if va is .Int(x) { x <= sb } else {
+                        vm.frames[fidx].pc = pc
+                        vm.val_le(va, .Int(sb))?
+                    }
+                    if res != k { pc += 1 }
+                }
+                64 => { // GtI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let sb = bloodmoon.isa.decode_sb(inst).to_i64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let va = vm.stack[base + a]
+                    let res = if va is .Int(x) { sb < x } else {
+                        vm.frames[fidx].pc = pc
+                        vm.val_lt(.Int(sb), va)?
+                    }
+                    if res != k { pc += 1 }
+                }
+                65 => { // GeI
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let sb = bloodmoon.isa.decode_sb(inst).to_i64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let va = vm.stack[base + a]
+                    let res = if va is .Int(x) { sb <= x } else {
+                        vm.frames[fidx].pc = pc
+                        vm.val_le(.Int(sb), va)?
+                    }
+                    if res != k { pc += 1 }
+                }
+                66 => { // Test
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let truthy = !vm.stack[base + a].is_falsy()
+                    if truthy != k { pc += 1 }
+                }
+                67 => { // TestSet
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let k = ((inst >> 15) & 1) != 0
+                    let vb = vm.stack[base + b]
+                    let truthy = !vb.is_falsy()
+                    if truthy != k {
+                        pc += 1
                     } else {
-                        child_uvs.push(parent_upvals[d.idx.to_u64()])
+                        vm.stack[base + a] = vb
                     }
                 }
-                let ch = vm.alloc_closure_raw(child_pid, move child_uvs, .YoungSuspect)
-                set_reg(mut vm, base, a, .Closure(ch))
-            }
-            .VarArg => {
-                let a = bloodmoon.isa.decode_a(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let va_base = vm.frames[fidx].vararg_base
-                let nva = vm.frames[fidx].num_varargs
-                if c == 0 {
-                    for i in 0..nva {
-                        set_reg(mut vm, base, (a.to_u64() + i).to_u8(), vm.stack[va_base + i])
+
+                // --- Calls & Returns (68..72) ---
+                68 => { // Call
+                    let a = bloodmoon.isa.decode_a(inst)
+                    let b = bloodmoon.isa.decode_b(inst)
+                    let c = bloodmoon.isa.decode_c(inst)
+                    vm.frames[fidx].pc = pc
+                    if has_hook && vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("c") {
+                        vm.in_hook = true
+                        let _ = try vm.call_value(hfn, [.Str(vm.intern_str("call"))])
+                        vm.in_hook = false
                     }
-                    vm.top = base + a.to_u64() + nva
-                } else {
-                    let want = (c - 1).to_u64()
-                    for i in 0..want {
-                        let v: bloodmoon.runtime.Value = if i < nva { vm.stack[va_base + i] } else { .Nil }
-                        set_reg(mut vm, base, (a.to_u64() + i).to_u8(), v)
+                    if exec_call_in_frame(mut vm, base, a, b, c)? {
+                        return []
                     }
+                    break
                 }
-            }
-            .GetVArg => {
-                // Lua 5.5 OP_GETVARG: R[A] := vararg[R[C]] (1-based integer index or "n")
-                let a = bloodmoon.isa.decode_a(inst)
-                let c = bloodmoon.isa.decode_c(inst)
-                let key = get_reg(vm, base, c)
-                let va_base = vm.frames[fidx].vararg_base
-                let nva = vm.frames[fidx].num_varargs
-                if key is .Str(sh) && vm.get_str(sh)? == "n" {
-                    set_reg(mut vm, base, a, .Int(nva.to_i64()))
-                } else if key.to_int() is .Some(idx) && idx >= 1 && idx.to_u64() <= nva {
-                    set_reg(mut vm, base, a, vm.stack[va_base + idx.to_u64() - 1])
-                } else {
-                    set_reg(mut vm, base, a, .Nil)
-                }
-            }
-            .ErrNNil => {
-                // Lua 5.5 OP_ERRNNIL: raise error if R[A] ~= nil (K[Bx - 1] is global name)
-                let a = bloodmoon.isa.decode_a(inst)
-                let bx = bloodmoon.isa.decode_bx(inst)
-                let val = get_reg(vm, base, a)
-                if !(val is .Nil) {
-                    let gname = if bx > 0 {
-                        vm.value_to_str(const_to_value(mut vm, pid, bx - 1))?
+                69 => { // TailCall
+                    let a = bloodmoon.isa.decode_a(inst)
+                    let b = bloodmoon.isa.decode_b(inst)
+                    let k = ((inst >> 15) & 1) != 0
+                    vm.frames[fidx].pc = pc
+                    let callee = vm.stack[base + a.to_u64()]
+                    let nargs: u64 = if b == 0 {
+                        let func_abs = base + a.to_u64()
+                        if vm.top > func_abs + 1 { vm.top - (func_abs + 1) } else { 0 }
                     } else {
-                        "?"
+                        (b - 1).to_u64()
                     }
-                    fail vm_err(.GlobalAlreadyDefined, "global '$gname' already defined", pc, pc_line(vm, pid, pc))
+                    let args: Vec<bloodmoon.runtime.Value> = []
+                    for i in 0..nargs {
+                        args.push(get_reg(vm, base, (a.to_u64() + 1 + i).to_u8()))
+                    }
+                    if vm.open_upvals.len() > 0 {
+                        close_upvals_from(mut vm, base)
+                    }
+                    if k || vm.frames[fidx].tbc_slots.len() > 0 {
+                        close_tbc_from(mut vm, fidx, base)?
+                    }
+                    let popped = vm.frames.pop() catch { _ => return [] }
+                    vm.top = popped.saved_top
+                    if callee is .NativeFn(id) && id == NAT_CO_YIELD {
+                        if vm.active_thread == vm.main_thread {
+                            fail vm_err(.RuntimeError, "attempt to yield from outside a coroutine", 0, 0)
+                        }
+                        vm.yield_a = popped.ret_a
+                        vm.yield_c = popped.ret_c
+                        vm.yield_signal = .Some(move args)
+                        return []
+                    }
+                    if callee is .Closure(cl_h) {
+                        push_closure_frame(mut vm, cl_h, args, popped.ret_a, popped.ret_c)?
+                        break
+                    }
+                    let tres = vm.call_value(callee, args)?
+                    if vm.frames.len() <= stop_depth {
+                        return tres
+                    }
+                    let parent_base = vm.frames[vm.frames.len() - 1].base
+                    if popped.ret_c == 0 {
+                        for i in 0..tres.len() {
+                            set_reg(mut vm, parent_base, (popped.ret_a.to_u64() + i).to_u8(), tres[i])
+                        }
+                        vm.top = parent_base + popped.ret_a.to_u64() + tres.len()
+                    } else {
+                        let want = (popped.ret_c - 1).to_u64()
+                        for i in 0..want {
+                            let v: bloodmoon.runtime.Value = if i < tres.len() { tres[i] } else { .Nil }
+                            set_reg(mut vm, parent_base, (popped.ret_a.to_u64() + i).to_u8(), v)
+                        }
+                    }
+                    break
                 }
-            }
-            .VarArgPrep => {
-                // Varargs already staged in CallFrame.vararg_base / num_varargs
-            }
-            .ExtraArg => {
-                // Consumed by preceding LOADKX / NEWTABLE / SETLIST
+                70 => { // Return
+                    vm.frames[fidx].pc = pc
+                    if has_hook && vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
+                        vm.in_hook = true
+                        let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
+                        vm.in_hook = false
+                    }
+                    let a = bloodmoon.isa.decode_a(inst)
+                    let b = bloodmoon.isa.decode_b(inst)
+                    let k = ((inst >> 15) & 1) != 0
+                    let nres: u64 = if b == 0 {
+                        let start = base + a.to_u64()
+                        if vm.top > start { vm.top - start } else { 0 }
+                    } else {
+                        (b - 1).to_u64()
+                    }
+                    let out: Vec<bloodmoon.runtime.Value> = []
+                    for i in 0..nres {
+                        out.push(get_reg(vm, base, (a.to_u64() + i).to_u8()))
+                    }
+                    if vm.open_upvals.len() > 0 {
+                        close_upvals_from(mut vm, base)
+                    }
+                    if k || vm.frames[fidx].tbc_slots.len() > 0 {
+                        close_tbc_from(mut vm, fidx, base)?
+                    }
+                    if finish_frame(mut vm, stop_depth, move out) is .Some(ret) {
+                        return ret
+                    }
+                    break
+                }
+                71 => { // Return0
+                    vm.frames[fidx].pc = pc
+                    if has_hook && vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
+                        vm.in_hook = true
+                        let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
+                        vm.in_hook = false
+                    }
+                    if vm.open_upvals.len() > 0 {
+                        close_upvals_from(mut vm, base)
+                    }
+                    if vm.frames[fidx].tbc_slots.len() > 0 {
+                        close_tbc_from(mut vm, fidx, base)?
+                    }
+                    if finish_frame_zero(mut vm, stop_depth) is .Some(ret) {
+                        return ret
+                    }
+                    break
+                }
+                72 => { // Return1
+                    vm.frames[fidx].pc = pc
+                    if has_hook && vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
+                        vm.in_hook = true
+                        let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
+                        vm.in_hook = false
+                    }
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let v = vm.stack[base + a]
+                    if vm.open_upvals.len() > 0 {
+                        close_upvals_from(mut vm, base)
+                    }
+                    if vm.frames[fidx].tbc_slots.len() > 0 {
+                        close_tbc_from(mut vm, fidx, base)?
+                    }
+                    if finish_frame_one(mut vm, stop_depth, v) is .Some(ret) {
+                        return ret
+                    }
+                    break
+                }
+
+                // --- Loops (73..77) ---
+                73 => { // ForLoop
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let bx = (inst >> 15).to_u64()
+                    let ba = base + a
+                    let cur = vm.stack[ba]
+                    let limit = vm.stack[ba + 1]
+                    let step = vm.stack[ba + 2]
+                    if cur is .Int(ci) && limit is .Int(li) && step is .Int(si) {
+                        let nxt = ci + si
+                        let cont = if si > 0 { nxt <= li } else { nxt >= li }
+                        if cont {
+                            vm.stack[ba] = .Int(nxt)
+                            vm.stack[ba + 3] = .Int(nxt)
+                            pc -= bx
+                        }
+                    } else if cur is .Float(cf) && limit is .Float(lf) && step is .Float(sf) {
+                        let nxt = cf + sf
+                        let cont = if sf > 0.0 { nxt <= lf } else { nxt >= lf }
+                        if cont {
+                            vm.stack[ba] = .Float(nxt)
+                            vm.stack[ba + 3] = .Float(nxt)
+                            pc -= bx
+                        }
+                    }
+                }
+                74 => { // ForPrep
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let bx = (inst >> 15).to_u64()
+                    let ba = base + a
+                    let init = vm.stack[ba]
+                    let limit = vm.stack[ba + 1]
+                    let step = vm.stack[ba + 2]
+                    if init is .Int(i0) && step is .Int(st) {
+                        if st == 0 { fail vm_err(.RuntimeError, "'for' step is zero", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        let .Some(lim) = limit.to_int() else {
+                            fail vm_err(.TypeError, "'for' limit must be a number", pc - 1, pc_line(vm, pid, pc - 1))
+                        }
+                        let skip = if st > 0 { i0 > lim } else { i0 < lim }
+                        if skip {
+                            pc += bx + 1
+                        } else {
+                            vm.stack[ba + 1] = .Int(lim)
+                            vm.stack[ba + 3] = .Int(i0)
+                        }
+                    } else {
+                        let .Some(fi) = init.to_float() else { fail vm_err(.TypeError, "'for' initial value must be a number", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        let .Some(fl) = limit.to_float() else { fail vm_err(.TypeError, "'for' limit must be a number", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        let .Some(fs) = step.to_float() else { fail vm_err(.TypeError, "'for' step must be a number", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        if fs == 0.0 { fail vm_err(.RuntimeError, "'for' step is zero", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        let skip = if fs > 0.0 { fi > fl } else { fi < fl }
+                        if skip {
+                            pc += bx + 1
+                        } else {
+                            vm.stack[ba] = .Float(fi)
+                            vm.stack[ba + 1] = .Float(fl)
+                            vm.stack[ba + 2] = .Float(fs)
+                            vm.stack[ba + 3] = .Float(fi)
+                        }
+                    }
+                }
+                75 => { // TForPrep
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let bx = (inst >> 15).to_u64()
+                    let close_var = vm.stack[base + a + 3]
+                    if !(close_var is .Nil) {
+                        vm.frames[fidx].tbc_slots.push(base + a + 3)
+                    }
+                    pc += bx
+                }
+                76 => { // TForCall
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    vm.frames[fidx].pc = pc
+                    let iter_fn = vm.stack[base + a]
+                    let state = vm.stack[base + a + 1]
+                    let ctrl = vm.stack[base + a + 2]
+                    let res = vm.call_value(iter_fn, [state, ctrl])?
+                    for i in 0..c {
+                        let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
+                        set_reg(mut vm, base, (a + 4 + i).to_u8(), v)
+                    }
+                }
+                77 => { // TForLoop
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let bx = (inst >> 15).to_u64()
+                    let ctrl = vm.stack[base + a + 4]
+                    if !(ctrl is .Nil) {
+                        vm.stack[base + a + 2] = ctrl
+                        pc -= bx
+                    }
+                }
+
+                // --- Lists, Closures, Varargs, Lua 5.5 Globals (78..84) ---
+                78 => { // SetList
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let vb = bloodmoon.isa.decode_vb(inst)
+                    let vc = bloodmoon.isa.decode_vc(inst)
+                    let k = ((inst >> 15) & 1) != 0
+                    let last: u64 = vc.to_u64()
+                    if k {
+                        let extra = vm.protos[pid_u].code[pc]
+                        pc += 1
+                        last += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
+                    }
+                    let n: u64 = if vb == 0 {
+                        let start = base + a + 1
+                        if vm.top > start { vm.top - start } else { 0 }
+                    } else {
+                        vb.to_u64()
+                    }
+                    let .Table(th) = vm.stack[base + a] else {
+                        fail vm_err(.TypeError, "SETLIST expects table", pc - 1, pc_line(vm, pid, pc - 1))
+                    }
+                    for i in 1..=n {
+                        let v = get_reg(vm, base, (a + i).to_u8())
+                        vm.table_raw_set(th, .Int((last + i).to_i64()), v)?
+                    }
+                }
+                79 => { // Closure
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let bx = (inst >> 15).to_u64()
+                    let child_pid = vm.protos[pid_u].protos[bx]
+                    let descs = vm.protos[child_pid.to_u64()].upvals.clone()
+                    let parent_cl_h = vm.frames[fidx].closure
+                    let parent_upvals = {
+                        let pcl = vm.closures.get_view(parent_cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
+                        pcl.upvals.clone()
+                    }
+                    let child_uvs: Vec<bloodmoon.mem.Handle> = []
+                    for d in descs {
+                        if d.in_stack {
+                            child_uvs.push(capture_upval(mut vm, base + d.idx.to_u64()))
+                        } else {
+                            child_uvs.push(parent_upvals[d.idx.to_u64()])
+                        }
+                    }
+                    let ch = vm.alloc_closure_raw(child_pid, move child_uvs, .YoungSuspect)
+                    vm.stack[base + a] = .Closure(ch)
+                }
+                80 => { // VarArg
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let va_base = vm.frames[fidx].vararg_base
+                    let nva = vm.frames[fidx].num_varargs
+                    if c == 0 {
+                        for i in 0..nva {
+                            set_reg(mut vm, base, (a + i).to_u8(), vm.stack[va_base + i])
+                        }
+                        vm.top = base + a + nva
+                    } else {
+                        let want = c - 1
+                        for i in 0..want {
+                            let v: bloodmoon.runtime.Value = if i < nva { vm.stack[va_base + i] } else { .Nil }
+                            set_reg(mut vm, base, (a + i).to_u8(), v)
+                        }
+                    }
+                }
+                81 => { // GetVArg
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let key = vm.stack[base + c]
+                    let va_base = vm.frames[fidx].vararg_base
+                    let nva = vm.frames[fidx].num_varargs
+                    if key is .Str(sh) && vm.get_str(sh)? == "n" {
+                        vm.stack[base + a] = .Int(nva.to_i64())
+                    } else if key.to_int() is .Some(idx) && idx >= 1 && idx.to_u64() <= nva {
+                        vm.stack[base + a] = vm.stack[va_base + idx.to_u64() - 1]
+                    } else {
+                        vm.stack[base + a] = .Nil
+                    }
+                }
+                82 => { // ErrNNil
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let bx: u32 = inst >> 15
+                    let val = vm.stack[base + a]
+                    if !(val is .Nil) {
+                        let gname = if bx > 0 {
+                            vm.value_to_str(const_to_value(mut vm, pid, bx - 1))?
+                        } else {
+                            "?"
+                        }
+                        fail vm_err(.GlobalAlreadyDefined, "global '$gname' already defined", pc - 1, pc_line(vm, pid, pc - 1))
+                    }
+                }
+                83 | 84 => { // VarArgPrep | ExtraArg
+                }
+                _ => {
+                    fail vm_err(.InvalidOpcode, "unknown opcode $op_raw", pc - 1, pc_line(vm, pid, pc - 1))
+                }
             }
         }
     }

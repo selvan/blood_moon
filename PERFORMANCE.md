@@ -1,6 +1,6 @@
 # Blood Moon Performance
 
-Head-to-head benchmarks comparing **Blood Moon** (`--opt 3`, native arm64) against **official PUC-Rio C Lua 5.5.0** (`gcc -O2`), **LuaJIT `-joff`** (hand-written ARM64 assembly interpreter), and **LuaJIT** (tracing JIT).
+Head-to-head benchmarks comparing **Blood Moon** (`--opt 3 --lto thin`, native arm64) against **official PUC-Rio C Lua 5.5.0** (`gcc -O2`).
 
 All timings are **median wall-clock milliseconds across 7 runs** (including cold process startup) on Apple Silicon (macOS arm64).
 
@@ -8,55 +8,44 @@ All timings are **median wall-clock milliseconds across 7 runs** (including cold
 
 ## Summary vs. Official C Lua 5.5.0 (`-O2`)
 
-| Benchmark | C Lua 5.5.0 (`-O2`) | Blood Moon (`--opt 3`) | Ratio (Blood / C) | LuaJIT `-joff` | LuaJIT (JIT) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Micro: `fib(25)` recursion** | 4.69 ms | **19.98 ms** | **4.26x** | 3.78 ms | 2.88 ms |
-| **Micro: 500k integer loop** | 4.60 ms | **20.34 ms** | **4.42x** | 4.63 ms | 3.61 ms |
-| **Micro: 20k tables alloc + rw** | 4.32 ms | **21.57 ms** | **4.99x** | 3.43 ms | 3.49 ms |
-| **Shared compute bench** (200k loop + `fib(25)` + 5k tables) | 5.83 ms | **31.78 ms** | **5.45x** | 5.31 ms | 3.87 ms |
-| **Conformance suite (77 checks)** | — | **3.63 ms** | — | — | — |
-
----
-
-## Optimization Journey
-
-Starting from the first complete 85-opcode build (`--opt 3`), targeted VM and tracer optimizations delivered up to **18x speedups** while keeping 100% memory safety:
-
-| Benchmark | Initial (`--opt 3`) | After Optimizations | Speedup |
+| Benchmark | C Lua 5.5.0 (`-O2`) | Blood Moon (`--opt 3 --lto thin`) | Ratio (Blood / C) |
 | :--- | ---: | ---: | ---: |
-| **Micro: 20k tables alloc + rw** | 389.09 ms | **21.57 ms** | **18.0x** |
-| **Conformance suite (77 checks)** | 9.50 ms | **3.63 ms** | **2.6x** |
-| **Shared compute bench** | 73.50 ms | **31.78 ms** | **2.31x** |
-| **Micro: 500k integer loop** | 24.58 ms | **20.34 ms** | **1.21x** |
-| **Micro: `fib(25)` recursion** | 23.27 ms | **19.98 ms** | **1.16x** |
-
-### Key Optimizations Applied
-
-1. **O(1) In-Place Table Mutation (`vm.blood`)**:
-   Replaced `Table.clone()` + `replace` in `table_raw_set` and `table_set_metatable` with `std.mem.replace` + `move`, eliminating O(N²) copying on table writes.
-2. **Zero-Allocation Call & Return Fast Paths (`vm.blood`)**:
-   Added `push_closure_frame_from_stack`, `finish_frame_zero`, and `finish_frame_one` so `OP_CALL`, `OP_RETURN0`, and `OP_RETURN1` pass arguments and returns directly on `vm.stack` without temporary `Vec<Value>` allocations.
-3. **Deduplicated Remembered Set & Adaptive Minor GC (`tracer.blood`, `vm.blood`)**:
-   - Deduplicated `remembered_set` in `write_barrier` so an old parent table mutated N times per cycle is traced once instead of N times.
-   - Changed `__gc` finalizer scanning in `tracer_collect_minor` from O(total heap) to O(young suspects).
-   - Added adaptive `minor_threshold` scaling (`512` → up to `65,536` when ≥50% survive), cutting the 20k-table benchmark from **389 ms → 21.5 ms**.
-4. **Pre-Interned Constant Pool (`vm.proto_consts`)**:
-   Converted `Proto.consts` into `Vec<Value>` once at `add_proto` / binary load time, removing per-instruction string cloning and hash interning on `OP_LOADK`, `OP_GETFIELD`, `OP_SETFIELD`, and `OP_MODK`.
-5. **Dispatch Loop Fast Paths (`vm.blood`)**:
-   - No-metatable fast path in `table_set_val` (skips redundant `table_raw_get` + `get_metamethod` on plain tables).
-   - Lazy `lines[pc]` lookup (computed only when hooks or errors fire).
-   - Inline integer fast paths for `AddI`, `Add`/`Sub`/`Mul`, `AddK`/`SubK`/`MulK`/`ModK`, and `ForLoop`, plus raw `(inst & 0x7F)` companion `MmBin*` checks.
+| **Micro: 20k tables alloc + rw** | 3.28 ms | **5.32 ms** | **1.62x** |
+| **Micro: 500k integer loop** | 3.35 ms | **12.02 ms** | **3.59x** |
+| **Micro: `fib(25)` recursion** | 4.29 ms | **17.13 ms** | **3.99x** |
+| **Shared compute bench** (200k loop + `fib(25)` + 5k tables) | 4.75 ms | **21.36 ms** | **4.50x** |
+| **Micro: `pairs` over 5k string keys** | 3.14 ms | **10.95 ms** | **3.48x** |
 
 ---
 
-## Why C Lua 5.5 Is Still ~4.3x–5.5x Faster
+## Key Optimizations Applied
+
+1. **Hoisted Dispatch State & Raw Opcode Matching (`vm.blood`)**:
+   - Inner `execute_loop` hoists `pid`, `pid_u`, `base`, `pc`, `code_len`, and `has_hook` into locals (mirroring C Lua's `savepc` pattern), flushing `pc` back only around calls, returns, hooks, and metamethods.
+   - Dispatches directly on raw `u32` opcodes (`inst & 0x7F`) instead of `Option<OpCode>`.
+   - Uses direct `vm.stack[base + r]` register access inside validated frames.
+2. **Wrapping Integer Math (`@overflow(wrap)`) (`vm.blood`)**:
+   - Removes release-mode integer overflow trap branches in `execute_loop` and `try_arith`, matching Lua 5.5 two's-complement wrapping semantics.
+3. **Pre-Interned Metamethod Names (`vm.tm_handles`)**:
+   - Interns all 26 `__*` tag method names once at `Vm.new`, eliminating string-pool hash lookups on every metamethod check.
+4. **Single-Map Table Hash Part (`table.blood`)**:
+   - Merged `hash` and `hash_keys` into a single `Map<ValueKey, HashEntry>`, halving hash operations and removing a second `Map` allocation per table.
+5. **Earlier Foundation Wins**:
+   - O(1) in-place table mutation (`std.mem.replace` + `move` instead of `Table.clone()`).
+   - Zero-allocation `OP_CALL`, `OP_RETURN0`, and `OP_RETURN1` stack fast paths.
+   - Deduplicated remembered set, O(young) `__gc` scan, and adaptive `minor_threshold` scaling.
+   - Pre-interned constant pool (`vm.proto_consts`) and lazy `lines[pc]` lookup.
+
+---
+
+## Why C Lua 5.5 Is Still Faster on Dispatch-Bound Workloads
 
 PUC-Rio C Lua 5.5 (`lvm.c`, `lobject.h`, `ltable.c`) trades memory safety for bare-metal C tricks:
 
 1. **Computed-goto dispatch (`goto *disptab[op]`)**: gives the CPU a distinct indirect branch predictor slot per opcode, whereas Blood uses a structured `match` loop.
 2. **Raw register-pinned C pointers (`pc`, `base`, `k`)**: `*pc++` and `base[a]` compile to single loads with zero bounds checks.
 3. **Direct heap pointers (`Table *`, `LClosure *`)**: Blood Moon routes container access through ABA-safe generational arena handles (`Handle { index, gen }`) to guarantee memory safety and O(1) Tier 0 arena rollback.
-4. **Custom single-allocation open-addressing hash table**: C Lua's `Table` uses a bespoke Brent-variation hash array instead of generic hash maps.
+4. **Custom single-allocation open-addressing hash table**: C Lua's `Table` uses a flat Brent-variation node array instead of a generic hash map; `Table.next_entry` still scans `keys_view()` linearly on `pairs`.
 
 ---
 
@@ -64,7 +53,7 @@ PUC-Rio C Lua 5.5 (`lvm.c`, `lobject.h`, `ltable.c`) trades memory safety for ba
 
 ```bash
 # Build Blood Moon native binary
-blood build --opt 3 -o bloodmoon
+blood build --opt 3 --lto thin -o bloodmoon
 
 # Run the 77-check conformance suite
 ./bloodmoon run tests/lua55_conformance.lua
