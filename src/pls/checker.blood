@@ -29,10 +29,10 @@ struct Checker {
 
 /// What the checker learned about a program: the type of each expression, which calls can fail, and all signatures.
 pub struct PlsTyped {
-    pub report: PlsEffectReport
-    pub expr_types: Map<u32, str>
-    pub fallible_calls: Set<u32>
-    pub fn_sigs: Map<str, FnSig>
+    pub report: PlsEffectReport = PlsEffectReport {}
+    pub expr_types: Map<u32, str> = Map.new()
+    pub fallible_calls: Set<u32> = Set.new()
+    pub fn_sigs: Map<str, FnSig> = Map.new()
 }
 
 priv fn canon_prim_ty(t: str) -> str {

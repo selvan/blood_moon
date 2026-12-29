@@ -9,7 +9,41 @@ fn LuaExporter.arg_text(x: LuaExporter, es: Vec<LuaEx>, from: u64) -> str {
     join_text(parts, ", ")
 }
 
-/// The arguments in parameter order, with defaults filled in.
+/// The arguments in parameter order, with defaults filled in, and which of them are defaults.
+priv fn call_args(
+    prog: PlsProgram,
+    sig: FnSig,
+    args: Vec<CallArg>,
+    offset: u64,
+    line: u32
+) -> (Vec<u32>, Vec<u32>) fails { PlsError } {
+    if is_variadic_builtin(sig.name) { return (args_to_ids(args), []) }
+    let ids: Vec<u32> = []
+    let defaults: Vec<u32> = []
+    for a in resolve_named_call_args(sig.params, args, offset, sig.name, line)? {
+        let given = false
+        for b in args { if b.expr == a.expr { given = true } }
+        ids.push(a.expr)
+        if given { continue }
+        // A default value belongs to the function's own file and scope.
+        if !has_pls_fn(prog, sig.name) {
+            fail pls_err("call to imported '${sig.name}' leaves out a parameter; pass it", line, 1)
+        }
+        let used = use_of_expr(prog, a.expr)
+        for p in sig.params {
+            if used.vars.contains(p.name) {
+                fail pls_err("a default value of '${sig.name}' reads parameter '${p.name}'; pass it", line, 1)
+            }
+        }
+        defaults.push(a.expr)
+    }
+    (ids, defaults)
+}
+
+priv fn hidden_default(fn_name: str, name: str, line: u32) -> PlsError {
+    pls_err("a default value of '$fn_name' reads '$name', which a local variable hides here; pass it", line, 1)
+}
+
 fn LuaExporter.ordered_args(
     x: LuaExporter,
     prog: PlsProgram,
@@ -18,29 +52,30 @@ fn LuaExporter.ordered_args(
     offset: u64,
     line: u32
 ) -> Vec<u32> fails { PlsError } {
-    let ids: Vec<u32> = []
-    if is_variadic_builtin(sig.name) {
-        for a in args { ids.push(a.expr) }
-        return ids
-    }
-    for a in resolve_named_call_args(sig.params, args, offset, sig.name, line)? {
-        let given = false
-        for b in args { if b.expr == a.expr { given = true } }
-        if !given {
-            // A default value. It belongs to the function's own file and scope.
-            if !has_pls_fn(prog, sig.name) {
-                fail pls_err("cannot export to Lua: call to imported '${sig.name}' leaves out a parameter; pass it", line, 1)
-            }
-            let used = use_of_expr(prog, a.expr)
-            for p in sig.params {
-                if used.vars.contains(p.name) {
-                    fail pls_err("cannot export to Lua: a default value of '${sig.name}' reads parameter '${p.name}'", line, 1)
-                }
-            }
+    let (ids, defaults) = call_args(prog, sig, args, offset, line)?
+    for d in defaults {
+        for n in use_of_expr(prog, d).vars.items_view() {
+            if x.is_hidden(n) { fail hidden_default(sig.name, n, line) }
         }
-        ids.push(a.expr)
     }
     ids
+}
+
+/// Whether a name that belongs to the whole file is hidden here by a local variable.
+fn LuaExporter.is_hidden(x: LuaExporter, name: str) -> bool {
+    let i = x.vars.len()
+    while i > 0 {
+        i -= 1
+        if x.vars[i].pls == name { return i >= x.file_vars }
+    }
+    false
+}
+
+/// Every name a function's body and default values mention.
+priv fn fn_names(prog: PlsProgram, fd: FnDecl) -> Set<str> {
+    let u = use_of_stmts(prog, fd.body)
+    for p in fd.params { if p.default_expr is .Some(de) { scan_expr(prog, de, mut u, false) } }
+    u.vars
 }
 
 /// Whether calling `sig` always gives exactly one value.
@@ -816,7 +851,7 @@ fn LuaExporter.assign(
         .Member { obj, field, .. } => {
             let ty = x.type_of(obj)
             if op == .Assign {
-                let es = x.exprs(prog, [obj, value])?
+                let es = x.operands(prog, [obj, value])?
                 x.line("${field_path(prog, as_prefix(es[0]), ty, field)} = ${es[1].text}")
                 return
             }
@@ -825,11 +860,11 @@ fn LuaExporter.assign(
         }
         .Index { obj, key, .. } => {
             if op == .Assign {
-                let es = x.exprs(prog, [obj, key, value])?
+                let es = x.operands(prog, [obj, key, value])?
                 x.line("${as_prefix(es[0])}[${es[1].text}] = ${es[2].text}")
                 return
             }
-            let es = x.exprs(prog, [obj, key])?
+            let es = x.operands(prog, [obj, key])?
             let o = x.named(es[0], "list")
             let k = if es[1].stable { es[1].text.clone() } else { x.named(es[1], "key") }
             place = "$o[$k]"
@@ -850,6 +885,19 @@ fn LuaExporter.assign(
     }
     if bin is .Some(b) {
         let concat = b == .Add && x.type_of(target) == "string"
+        // The old value is read before the new one is worked out.
+        let u = use_of_expr(prog, value)
+        let changes = if prog.exprs[target.to_u64()] is .Var(nm) {
+            u.assigned.contains(nm) || (u.has_call && x.changed.contains(nm))
+        } else { u.has_call && x.out.len() > mark }
+        if changes {
+            let lines = x.take_from(mark)
+            let old = x.new_name("value", false)
+            x.line("local $old = $place")
+            x.put_back(lines, 0)
+            x.line("$place = ${arith_ex(b, concat, LuaEx { text: old }, v).text}")
+            return
+        }
         x.line("$place = ${arith_ex(b, concat, LuaEx { text: place }, v).text}")
         return
     }
@@ -971,10 +1019,7 @@ priv fn export_lua(
     let first_use: Set<str> = Set.new()
     let early_fns: Set<str> = Set.new()
     for fd in prog.funcs {
-        let u = use_of_stmts(prog, fd.body)
-        for p in fd.params { if p.default_expr is .Some(de) { scan_expr(prog, de, mut u, false) } }
-        for n in u.vars.items_view() { let _ = first_use.insert(n.clone()) }
-        for n in u.assigned.items_view() { let _ = first_use.insert(n.clone()) }
+        for n in fn_names(prog, fd).items_view() { let _ = first_use.insert(n.clone()) }
         if split_method(prog, fd.name) is .None { plain += 1 }
     }
     let seen: Set<str> = Set.new()
@@ -1015,6 +1060,7 @@ priv fn export_lua(
         }
     }
     x.check_local_limit(1)?
+    x.file_vars = x.vars.len()
 
     for fd in prog.funcs {
         let params: Vec<(str, bool)> = []
@@ -1105,20 +1151,12 @@ pub fn export_pls_to_lua(src: str, mod_sources: Map<str, str>) -> Vec<(str, LuaE
             if mod_sources.contains_str(exp.path) { push_unique_str(mut queue, exp.path) }
         }
         let infos = import_infos(prog, mod_sources)?
-        let typed = if name.is_empty() { check_program_typed(prog, infos)? } else {
-            // Blood Moon checks a module without knowing what it imports. Knowing more must not reject it.
-            match (try check_program_typed(prog, infos)) {
-                .Ok(t) => t
-                .Err(_) => {
-                    infos = Map.new()
-                    check_program_typed(prog, infos)?
-                }
-            }
-        }
+        let typed = check_file(prog, mut infos, !name.is_empty())?
         // `no_alloc` is checked on the program as Blood Moon runs it, with small functions inlined.
         let inlined = prog.clone()
-        inline_small_fns(mut inlined)
-        check_no_alloc_drops(inlined, analyze_drops(inlined))?
+        let types = typed.expr_types.clone()
+        inline_small_fns(mut inlined, mut types)
+        check_no_alloc_drops(inlined, analyze_drops(inlined, types))?
         let is_script = name.is_empty()
         out.push((name, export_lua(mut prog, move typed, infos, is_script, true)?))
     }

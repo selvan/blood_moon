@@ -87,6 +87,8 @@ struct LuaExporter {
     /// Top-level variables declared before the functions that read them.
     declared_early: Set<str> = Set.new()
     uses_last_index: bool = false
+    /// How many of `vars` belong to the whole file.
+    file_vars: u64 = 0
 }
 
 /// An exported file, plus what its author should know.
@@ -390,6 +392,26 @@ fn LuaExporter.exprs(mut x: LuaExporter, prog: PlsProgram, ids: Vec<u32>) -> Vec
     out
 }
 
+/// Expressions that Lua reads straight from their variables. `n + f()` would see what `f` does to `n`,
+/// so a variable that a later call may change is copied first.
+fn LuaExporter.operands(mut x: LuaExporter, prog: PlsProgram, ids: Vec<u32>) -> Vec<LuaEx> fails { PlsError } {
+    let es = x.exprs(prog, ids)?
+    let last: i64 = -1
+    for i in 0..ids.len() {
+        if es[i].stable || !(prog.exprs[ids[i].to_u64()] is .Var(_)) { continue }
+        for j in i + 1..ids.len() {
+            if use_of_expr(prog, ids[j]).has_call { last = i.to_i64() }
+        }
+    }
+    for i in 0..ids.len() {
+        if i.to_i64() > last || es[i].stable { continue }
+        let tmp = x.new_name("value", false)
+        x.line("local $tmp = ${es[i].text}")
+        es[i] = LuaEx { text: tmp, stable: true }
+    }
+    es
+}
+
 /// An expression whose result is read more than once: kept in a local unless it already is a fixed name.
 fn LuaExporter.named(mut x: LuaExporter, e: LuaEx, wanted: str) -> str {
     if e.stable && is_lua_name(e.text) { return e.text.clone() }
@@ -469,7 +491,7 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
             if op == .And || op == .Or || op == .NullCoal {
                 return x.short_circuit(prog, op, lhs, rhs, want, line)?
             }
-            let es = x.exprs(prog, [lhs, rhs])?
+            let es = x.operands(prog, [lhs, rhs])?
             arith_ex(op, x.is_concat(prog, lhs, rhs), es[0], es[1])
         }
         .Member { obj, field, .. } => {
@@ -499,7 +521,7 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
             LuaEx { text: res, stable: true }
         }
         .Index { obj, key, .. } => {
-            let es = x.exprs(prog, [obj, key])?
+            let es = x.operands(prog, [obj, key])?
             LuaEx { text: "${as_prefix(es[0])}[${es[1].text}]" }
         }
         .ObjLit { fields, line } => x.object(prog, fields, want, line)?

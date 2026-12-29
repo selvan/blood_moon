@@ -164,8 +164,8 @@ priv fn compile_macros_into_vm(mut cvm: bloodmoon.vm.Vm, prog: PlsProgram) fails
             line: md.line
         })
     }
-    let dp = analyze_drops(mp)
-    let init_pid = emit_program(mut cvm, mp, dp, "<comptime-macros>")?
+    let dp = analyze_drops(mp, Map.new())
+    let init_pid = emit_program(mut cvm, mp, PlsTyped {}, move dp, Map.new(), "<comptime-macros>", false)?
     let _ = cvm.run_proto(init_pid) catch {
         e => fail pls_err("comptime macro init error: ${e.msg}", 1, 1)
     }

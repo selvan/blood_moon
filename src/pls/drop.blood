@@ -16,149 +16,184 @@ pub fn DropPlan.should_sroa(dp: DropPlan, stmt_id: u32) -> bool {
     dp.sroa_stmts.contains(stmt_id)
 }
 
-priv fn mark_root_escaped(prog: PlsProgram, eid: u32, mut escaped: Set<str>) {
+/// Marks the variables whose table the value of `eid` may be or contain.
+priv fn mark_root_escaped(prog: PlsProgram, types: Map<u32, str>, eid: u32, mut escaped: Set<str>) {
+    if (try types.get(eid)).ok() is .Some(t) && (is_num_ty(t) || t == "string" || t == "bool" || t == "null") { return }
     match prog.exprs[eid.to_u64()] {
         .Var(nm) => { let _ = escaped.insert(nm.clone()) }
-        .Member { obj, .. } => mark_root_escaped(prog, obj, mut escaped)
-        .OptMember { obj, .. } => mark_root_escaped(prog, obj, mut escaped)
-        .Index { obj, .. } => mark_root_escaped(prog, obj, mut escaped)
-        .Cast { expr, .. } => mark_root_escaped(prog, expr, mut escaped)
-        .TryProp { expr, .. } => mark_root_escaped(prog, expr, mut escaped)
+        .Member { obj, .. } | .OptMember { obj, .. } | .Index { obj, .. } => mark_root(prog, obj, mut escaped)
+        .Cast { expr, .. } | .TryProp { expr, .. } | .NonNullAssert { expr, .. } | .TryCatch { expr, .. } => {
+            mark_root_escaped(prog, types, expr, mut escaped)
+        }
+        .Binary { op, lhs, rhs, .. } => {
+            if op == .And || op == .Or || op == .NullCoal {
+                mark_root_escaped(prog, types, lhs, mut escaped)
+                mark_root_escaped(prog, types, rhs, mut escaped)
+            }
+        }
+        .Match { arms, .. } => {
+            for arm in arms { mark_root_escaped(prog, types, arm.value, mut escaped) }
+        }
         .ObjLit { fields, .. } => {
-            for f in fields { mark_root_escaped(prog, f.value, mut escaped) }
+            for f in fields { mark_root_escaped(prog, types, f.value, mut escaped) }
         }
         .ArrayLit { elems, .. } => {
-            for el in elems { mark_root_escaped(prog, el, mut escaped) }
+            for el in elems { mark_root_escaped(prog, types, el, mut escaped) }
         }
         _ => {}
     }
 }
 
-priv fn scan_expr_escapes(prog: PlsProgram, eid: u32, mut escaped: Set<str>, in_capture: bool) {
+/// The variable at the start of `a.b[c].d`.
+priv fn mark_root(prog: PlsProgram, eid: u32, mut out: Set<str>) {
+    if root_var_name(prog, eid) is .Some(nm) { let _ = out.insert(nm) }
+}
+
+/// Whether calling `obj.field(…)` may keep or give back `obj` itself.
+priv fn keeps_receiver(prog: PlsProgram, types: Map<u32, str>, keepers: Set<str>, obj: u32, field: str) -> bool {
+    let ty = (try types.get(obj)).ok() ?? ""
+    let base = type_base(ty)
+    let name = "${base}__$field"
+    if has_pls_fn(prog, name) { return keepers.contains(name) }
+    if find_embedded_for_method(prog, base, field) is .Some((_, _)) { return false }
+    if is_array_ty(ty) { return field == "let" || field == "also" }
+    if base == "Map" || base == "Set" { return field == "let" || field == "also" }
+    true
+}
+
+priv fn scan_expr_escapes(prog: PlsProgram, types: Map<u32, str>, keepers: Set<str>, eid: u32, mut escaped: Set<str>, in_capture: bool) {
     match prog.exprs[eid.to_u64()] {
         .Var(nm) => {
             if in_capture { let _ = escaped.insert(nm.clone()) }
         }
-        .Unary { expr, .. } => scan_expr_escapes(prog, expr, mut escaped, in_capture)
+        .Unary { expr, .. } => scan_expr_escapes(prog, types, keepers, expr, mut escaped, in_capture)
         .Binary { lhs, rhs, .. } => {
-            scan_expr_escapes(prog, lhs, mut escaped, in_capture)
-            scan_expr_escapes(prog, rhs, mut escaped, in_capture)
+            scan_expr_escapes(prog, types, keepers, lhs, mut escaped, in_capture)
+            scan_expr_escapes(prog, types, keepers, rhs, mut escaped, in_capture)
         }
-        .Member { obj, .. } => scan_expr_escapes(prog, obj, mut escaped, in_capture)
-        .OptMember { obj, .. } => scan_expr_escapes(prog, obj, mut escaped, in_capture)
+        .Member { obj, .. } => scan_expr_escapes(prog, types, keepers, obj, mut escaped, in_capture)
+        .OptMember { obj, .. } => scan_expr_escapes(prog, types, keepers, obj, mut escaped, in_capture)
         .Index { obj, key, .. } => {
-            scan_expr_escapes(prog, obj, mut escaped, in_capture)
-            scan_expr_escapes(prog, key, mut escaped, in_capture)
+            scan_expr_escapes(prog, types, keepers, obj, mut escaped, in_capture)
+            scan_expr_escapes(prog, types, keepers, key, mut escaped, in_capture)
         }
         .ObjLit { fields, .. } => {
             // Storing a local inside another object literal may let it escape
             for f in fields {
-                mark_root_escaped(prog, f.value, mut escaped)
-                scan_expr_escapes(prog, f.value, mut escaped, in_capture)
+                mark_root_escaped(prog, types, f.value, mut escaped)
+                scan_expr_escapes(prog, types, keepers, f.value, mut escaped, in_capture)
             }
         }
         .ArrayLit { elems, .. } => {
             for el in elems {
-                mark_root_escaped(prog, el, mut escaped)
-                scan_expr_escapes(prog, el, mut escaped, in_capture)
+                mark_root_escaped(prog, types, el, mut escaped)
+                scan_expr_escapes(prog, types, keepers, el, mut escaped, in_capture)
             }
         }
-        .Cast { expr, .. } => scan_expr_escapes(prog, expr, mut escaped, in_capture)
-        .TryProp { expr, .. } => scan_expr_escapes(prog, expr, mut escaped, in_capture)
-        .NonNullAssert { expr, .. } => scan_expr_escapes(prog, expr, mut escaped, in_capture)
+        .Cast { expr, .. } => scan_expr_escapes(prog, types, keepers, expr, mut escaped, in_capture)
+        .TryProp { expr, .. } => scan_expr_escapes(prog, types, keepers, expr, mut escaped, in_capture)
+        .NonNullAssert { expr, .. } => scan_expr_escapes(prog, types, keepers, expr, mut escaped, in_capture)
         .TryCatch { expr, catch_body, .. } => {
-            scan_expr_escapes(prog, expr, mut escaped, in_capture)
-            for s in catch_body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+            scan_expr_escapes(prog, types, keepers, expr, mut escaped, in_capture)
+            for s in catch_body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
         }
         .Perform { args, .. } => {
             for a in args {
-                mark_root_escaped(prog, a.expr, mut escaped)
-                scan_expr_escapes(prog, a.expr, mut escaped, in_capture)
+                mark_root_escaped(prog, types, a.expr, mut escaped)
+                scan_expr_escapes(prog, types, keepers, a.expr, mut escaped, in_capture)
             }
         }
         .HandleWith { body, arms, .. } => {
-            for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+            for s in body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
             for arm in arms {
-                for s in arm.body { scan_stmt_escapes(prog, s, mut escaped, true) }
+                for s in arm.body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, true) }
             }
         }
         .Arrow { body, expr_body, .. } => {
             if expr_body is .Some(eb) {
-                scan_expr_escapes(prog, eb, mut escaped, true)
+                scan_expr_escapes(prog, types, keepers, eb, mut escaped, true)
             } else {
-                for s in body { scan_stmt_escapes(prog, s, mut escaped, true) }
+                for s in body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, true) }
             }
         }
         .Call { callee, args, .. } => {
-            scan_expr_escapes(prog, callee, mut escaped, in_capture)
+            if prog.exprs[callee.to_u64()] is .Member { obj, field, .. } && keeps_receiver(prog, types, keepers, obj, field) {
+                mark_root_escaped(prog, types, obj, mut escaped)
+            }
+            scan_expr_escapes(prog, types, keepers, callee, mut escaped, in_capture)
             for a in args {
                 // Conservative: any local passed to a callee might escape or be moved
-                mark_root_escaped(prog, a.expr, mut escaped)
-                scan_expr_escapes(prog, a.expr, mut escaped, in_capture)
+                mark_root_escaped(prog, types, a.expr, mut escaped)
+                scan_expr_escapes(prog, types, keepers, a.expr, mut escaped, in_capture)
             }
         }
         .Match { expr, arms, .. } => {
-            scan_expr_escapes(prog, expr, mut escaped, in_capture)
+            scan_expr_escapes(prog, types, keepers, expr, mut escaped, in_capture)
             for arm in arms {
-                if arm.guard is .Some(g) { scan_expr_escapes(prog, g, mut escaped, in_capture) }
-                scan_expr_escapes(prog, arm.value, mut escaped, in_capture)
+                if arm.guard is .Some(g) { scan_expr_escapes(prog, types, keepers, g, mut escaped, in_capture) }
+                scan_expr_escapes(prog, types, keepers, arm.value, mut escaped, in_capture)
             }
         }
         _ => {}
     }
 }
 
-priv fn scan_stmt_escapes(prog: PlsProgram, sid: u32, mut escaped: Set<str>, in_capture: bool) {
+priv fn scan_stmt_escapes(prog: PlsProgram, types: Map<u32, str>, keepers: Set<str>, sid: u32, mut escaped: Set<str>, in_capture: bool) {
     match prog.stmts[sid.to_u64()] {
-        .Let { init, .. } => scan_expr_escapes(prog, init, mut escaped, in_capture)
+        .Let { init, .. } => {
+            // The new name may outlive the old one.
+            mark_root_escaped(prog, types, init, mut escaped)
+            scan_expr_escapes(prog, types, keepers, init, mut escaped, in_capture)
+        }
         .Assign { target, value, .. } => {
-            mark_root_escaped(prog, value, mut escaped)
-            scan_expr_escapes(prog, target, mut escaped, in_capture)
-            scan_expr_escapes(prog, value, mut escaped, in_capture)
+            mark_root_escaped(prog, types, value, mut escaped)
+            scan_expr_escapes(prog, types, keepers, target, mut escaped, in_capture)
+            scan_expr_escapes(prog, types, keepers, value, mut escaped, in_capture)
         }
         .Return { value, .. } => {
             if value is .Some(v) {
-                mark_root_escaped(prog, v, mut escaped)
-                scan_expr_escapes(prog, v, mut escaped, in_capture)
+                mark_root_escaped(prog, types, v, mut escaped)
+                scan_expr_escapes(prog, types, keepers, v, mut escaped, in_capture)
             }
         }
         .Fail { value, .. } => {
-            mark_root_escaped(prog, value, mut escaped)
-            scan_expr_escapes(prog, value, mut escaped, in_capture)
+            mark_root_escaped(prog, types, value, mut escaped)
+            scan_expr_escapes(prog, types, keepers, value, mut escaped, in_capture)
         }
         .If { cond, then_body, else_body, .. } => {
-            scan_expr_escapes(prog, cond, mut escaped, in_capture)
-            for s in then_body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
-            for s in else_body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+            scan_expr_escapes(prog, types, keepers, cond, mut escaped, in_capture)
+            for s in then_body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
+            for s in else_body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
         }
         .While { cond, body, .. } => {
-            scan_expr_escapes(prog, cond, mut escaped, in_capture)
-            for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+            scan_expr_escapes(prog, types, keepers, cond, mut escaped, in_capture)
+            for s in body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
         }
         .DoWhile { body, cond, .. } => {
-            for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
-            scan_expr_escapes(prog, cond, mut escaped, in_capture)
+            for s in body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
+            scan_expr_escapes(prog, types, keepers, cond, mut escaped, in_capture)
         }
         .ForOf { iter, body, .. } => {
-            scan_expr_escapes(prog, iter, mut escaped, in_capture)
-            for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+            scan_expr_escapes(prog, types, keepers, iter, mut escaped, in_capture)
+            for s in body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
         }
         .For { init, cond, step, body, .. } => {
-            if init is .Some(is) { scan_stmt_escapes(prog, is, mut escaped, in_capture) }
-            if cond is .Some(ce) { scan_expr_escapes(prog, ce, mut escaped, in_capture) }
-            if step is .Some(ss) { scan_stmt_escapes(prog, ss, mut escaped, in_capture) }
-            for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+            if init is .Some(is) { scan_stmt_escapes(prog, types, keepers, is, mut escaped, in_capture) }
+            if cond is .Some(ce) { scan_expr_escapes(prog, types, keepers, ce, mut escaped, in_capture) }
+            if step is .Some(ss) { scan_stmt_escapes(prog, types, keepers, ss, mut escaped, in_capture) }
+            for s in body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
         }
         .Switch { expr, cases, .. } => {
-            scan_expr_escapes(prog, expr, mut escaped, in_capture)
+            scan_expr_escapes(prog, types, keepers, expr, mut escaped, in_capture)
             for cs in cases {
-                for s in cs.body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+                if cs.match_expr is .Some(me) { scan_expr_escapes(prog, types, keepers, me, mut escaped, in_capture) }
+                for s in cs.body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
             }
         }
         .Scope { body, .. } => {
-            for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+            for s in body { scan_stmt_escapes(prog, types, keepers, s, mut escaped, in_capture) }
         }
-        .ExprStmt { expr, .. } => scan_expr_escapes(prog, expr, mut escaped, in_capture)
+        .ExprStmt { expr, .. } => scan_expr_escapes(prog, types, keepers, expr, mut escaped, in_capture)
         .Break { .. } | .Continue { .. } => {}
     }
 }
@@ -172,7 +207,7 @@ priv fn scan_expr_non_member_use(prog: PlsProgram, eid: u32, mut bad: Set<str>) 
                 scan_expr_non_member_use(prog, obj, mut bad)
             }
         }
-        .OptMember { obj, .. } => { let _ = mark_root_escaped(prog, obj, mut bad) }
+        .OptMember { obj, .. } => { let _ = mark_root(prog, obj, mut bad) }
         .Unary { expr, .. } => scan_expr_non_member_use(prog, expr, mut bad)
         .Binary { lhs, rhs, .. } => {
             scan_expr_non_member_use(prog, lhs, mut bad)
@@ -211,7 +246,7 @@ priv fn scan_expr_non_member_use(prog: PlsProgram, eid: u32, mut bad: Set<str>) 
         .Call { callee, args, .. } => {
             // A receiver of `obj.method(...)` needs the real table (don't SROA it away!)
             if prog.exprs[callee.to_u64()] is .Member { obj: recv, .. } {
-                mark_root_escaped(prog, recv, mut bad)
+                if prog.exprs[recv.to_u64()] is .Var(_) { mark_root(prog, recv, mut bad) }
             }
             scan_expr_non_member_use(prog, callee, mut bad)
             for a in args { scan_expr_non_member_use(prog, a.expr, mut bad) }
@@ -264,6 +299,7 @@ priv fn scan_stmt_non_member_use(prog: PlsProgram, sid: u32, mut bad: Set<str>) 
         .Switch { expr, cases, .. } => {
             scan_expr_non_member_use(prog, expr, mut bad)
             for cs in cases {
+                if cs.match_expr is .Some(me) { scan_expr_non_member_use(prog, me, mut bad) }
                 for s in cs.body { scan_stmt_non_member_use(prog, s, mut bad) }
             }
         }
@@ -275,6 +311,11 @@ priv fn scan_stmt_non_member_use(prog: PlsProgram, sid: u32, mut bad: Set<str>) 
     }
 }
 
+priv fn no_spread(fields: Vec<ObjField>) -> bool {
+    for f in fields { if f.is_spread { return false } }
+    true
+}
+
 priv fn collect_auto_close_in_stmts(prog: PlsProgram, stmts: Vec<u32>, escaped: Set<str>, bad_sroa: Set<str>, mut dp: DropPlan) {
     for sid in stmts {
         match prog.stmts[sid.to_u64()] {
@@ -284,7 +325,9 @@ priv fn collect_auto_close_in_stmts(prog: PlsProgram, stmts: Vec<u32>, escaped: 
                 let is_fresh_arr = prog.exprs[init.to_u64()] is .ArrayLit { .. }
                 if (is_fresh_obj || is_fresh_arr) && !is_mut && !escaped.contains_str(name) {
                     if is_fresh_obj && !bad_sroa.contains_str(name) {
-                        if prog.exprs[init.to_u64()] is .ObjLit { fields, .. } && fields.len() > 0 && fields.len() <= 8 {
+                        if prog.exprs[init.to_u64()] is .ObjLit { fields, .. } && fields.len() > 0 && fields.len() <= 8
+                            && no_spread(fields)
+                        {
                             let _ = dp.sroa_stmts.insert(sid)
                             continue
                         }
@@ -311,21 +354,38 @@ priv fn collect_auto_close_in_stmts(prog: PlsProgram, stmts: Vec<u32>, escaped: 
     }
 }
 
-pub fn analyze_drops(prog: PlsProgram) -> DropPlan {
+/// `types` holds the checker's type of each expression, where it is known.
+pub fn analyze_drops(prog: PlsProgram, types: Map<u32, str>) -> DropPlan {
     let dp = DropPlan {}
+    // Methods that may keep their receiver: all of them, until a look at the body shows otherwise.
+    let keepers: Set<str> = Set.new()
+    for fd in prog.funcs { if fd.name.contains("__") { let _ = keepers.insert(fd.name.clone()) } }
+    for _ in 0..3u64 {
+        let next: Set<str> = Set.new()
+        for fd in prog.funcs {
+            if !keepers.contains(fd.name) { continue }
+            let escaped: Set<str> = Set.new()
+            for sid in fd.body { scan_stmt_escapes(prog, types, keepers, sid, mut escaped, false) }
+            if fd.params.len() == 0 || escaped.contains(fd.params[0].name) { let _ = next.insert(fd.name.clone()) }
+        }
+        if next.len() == keepers.len() { break }
+        keepers = next
+    }
+    let top_esc: Set<str> = Set.new()
+    let top_bad: Set<str> = Set.new()
     for fd in prog.funcs {
         let escaped: Set<str> = Set.new()
         let bad_sroa: Set<str> = Set.new()
         for sid in fd.body {
-            scan_stmt_escapes(prog, sid, mut escaped, false)
+            scan_stmt_escapes(prog, types, keepers, sid, mut escaped, false)
             scan_stmt_non_member_use(prog, sid, mut bad_sroa)
         }
         collect_auto_close_in_stmts(prog, fd.body, escaped, bad_sroa, mut dp)
+        // A function may read a top-level variable at any time.
+        for n in fn_names(prog, fd).items_view() { let _ = top_esc.insert(n.clone()) }
     }
-    let top_esc: Set<str> = Set.new()
-    let top_bad: Set<str> = Set.new()
     for sid in prog.top_stmts {
-        scan_stmt_escapes(prog, sid, mut top_esc, false)
+        scan_stmt_escapes(prog, types, keepers, sid, mut top_esc, false)
         scan_stmt_non_member_use(prog, sid, mut top_bad)
     }
     collect_auto_close_in_stmts(prog, prog.top_stmts, top_esc, top_bad, mut dp)
@@ -340,7 +400,15 @@ priv fn is_pure_cheap_arg(prog: PlsProgram, eid: u32) -> bool {
     }
 }
 
-priv fn clone_expr_subst(mut prog: PlsProgram, eid: u32, subst: Map<str, u32>) -> u32 {
+priv fn clone_expr_subst(mut prog: PlsProgram, mut types: Map<u32, str>, eid: u32, subst: Map<str, u32>) -> u32 {
+    let id = clone_expr_parts(mut prog, mut types, eid, subst)
+    if id != eid && !types.contains(id) {
+        if (try types.get(eid)).ok() is .Some(t) { types.insert(id, t.clone()) }
+    }
+    id
+}
+
+priv fn clone_expr_parts(mut prog: PlsProgram, mut types: Map<u32, str>, eid: u32, subst: Map<str, u32>) -> u32 {
     let e = prog.exprs[eid.to_u64()].clone()
     match e {
         .Var(nm) => {
@@ -350,36 +418,36 @@ priv fn clone_expr_subst(mut prog: PlsProgram, eid: u32, subst: Map<str, u32>) -
             eid
         }
         .Unary { op, expr, line } => {
-            let ne = clone_expr_subst(mut prog, expr, subst)
+            let ne = clone_expr_subst(mut prog, mut types, expr, subst)
             prog.add_expr(.Unary { op, expr: ne, line })
         }
         .Binary { op, lhs, rhs, line } => {
-            let nl = clone_expr_subst(mut prog, lhs, subst)
-            let nr = clone_expr_subst(mut prog, rhs, subst)
+            let nl = clone_expr_subst(mut prog, mut types, lhs, subst)
+            let nr = clone_expr_subst(mut prog, mut types, rhs, subst)
             prog.add_expr(.Binary { op, lhs: nl, rhs: nr, line })
         }
         .Member { obj, field, line } => {
-            let no = clone_expr_subst(mut prog, obj, subst)
+            let no = clone_expr_subst(mut prog, mut types, obj, subst)
             prog.add_expr(.Member { obj: no, field, line })
         }
         .OptMember { obj, field, line } => {
-            let no = clone_expr_subst(mut prog, obj, subst)
+            let no = clone_expr_subst(mut prog, mut types, obj, subst)
             prog.add_expr(.OptMember { obj: no, field, line })
         }
         .ObjLit { fields, line } => {
             let nfs: Vec<ObjField> = []
             for f in fields {
-                let nv = clone_expr_subst(mut prog, f.value, subst)
+                let nv = clone_expr_subst(mut prog, mut types, f.value, subst)
                 nfs.push(ObjField { name: f.name.clone(), value: nv, is_spread: f.is_spread })
             }
             prog.add_expr(.ObjLit { fields: move nfs, line })
         }
         .Cast { expr, ty, line } => {
-            let ne = clone_expr_subst(mut prog, expr, subst)
+            let ne = clone_expr_subst(mut prog, mut types, expr, subst)
             prog.add_expr(.Cast { expr: ne, ty, line })
         }
         .NonNullAssert { expr, line } => {
-            let ne = clone_expr_subst(mut prog, expr, subst)
+            let ne = clone_expr_subst(mut prog, mut types, expr, subst)
             prog.add_expr(.NonNullAssert { expr: ne, line })
         }
         _ => eid
@@ -425,7 +493,7 @@ priv fn is_inlinable_expr(prog: PlsProgram, eid: u32) -> bool {
     }
 }
 
-priv fn try_inline_call_expr(mut prog: PlsProgram, eid: u32) -> u32 {
+priv fn try_inline_call_expr(mut prog: PlsProgram, mut types: Map<u32, str>, eid: u32) -> u32 {
     let e = prog.exprs[eid.to_u64()].clone()
     let .Call { callee, args, .. } = e else { return eid }
     let .Var(fn_name) = prog.exprs[callee.to_u64()].clone() else { return eid }
@@ -444,30 +512,34 @@ priv fn try_inline_call_expr(mut prog: PlsProgram, eid: u32) -> u32 {
             }
             subst.insert(pm.name.clone(), ag.expr)
         }
-        return clone_expr_subst(mut prog, ret_eid, subst)
+        // A name that is not a parameter could mean something else at the call.
+        for n in use_of_expr(prog, ret_eid).vars.items_view() {
+            if !subst.contains_str(n) { return eid }
+        }
+        return clone_expr_subst(mut prog, mut types, ret_eid, subst)
     }
     eid
 }
 
-priv fn inline_in_stmts(mut prog: PlsProgram, stmts: Vec<u32>) {
+priv fn inline_in_stmts(mut prog: PlsProgram, mut types: Map<u32, str>, stmts: Vec<u32>) {
     for sid in stmts {
         let s = prog.stmts[sid.to_u64()].clone()
         match s {
             .Let { name, is_const, is_mut, ty, init, line } => {
-                let ni = try_inline_call_expr(mut prog, init)
+                let ni = try_inline_call_expr(mut prog, mut types, init)
                 if ni != init {
                     prog.stmts[sid.to_u64()] = .Let { name, is_const, is_mut, ty, init: ni, line }
                 }
             }
             .If { then_body, else_body, .. } => {
-                inline_in_stmts(mut prog, then_body)
-                inline_in_stmts(mut prog, else_body)
+                inline_in_stmts(mut prog, mut types, then_body)
+                inline_in_stmts(mut prog, mut types, else_body)
             }
             .While { body, .. } | .DoWhile { body, .. } | .ForOf { body, .. } | .For { body, .. } | .Scope { body, .. } => {
-                inline_in_stmts(mut prog, body)
+                inline_in_stmts(mut prog, mut types, body)
             }
             .Switch { cases, .. } => {
-                for cs in cases { inline_in_stmts(mut prog, cs.body) }
+                for cs in cases { inline_in_stmts(mut prog, mut types, cs.body) }
             }
             _ => {}
         }
@@ -475,13 +547,13 @@ priv fn inline_in_stmts(mut prog: PlsProgram, stmts: Vec<u32>) {
 }
 
 /// Inlines small single-`return` pure helper functions at `.Let` bindings so SROA can eliminate allocations.
-pub fn inline_small_fns(mut prog: PlsProgram) {
+pub fn inline_small_fns(mut prog: PlsProgram, mut types: Map<u32, str>) {
     for i in 0..prog.funcs.len() {
         let body = prog.funcs[i].body.clone()
-        inline_in_stmts(mut prog, body)
+        inline_in_stmts(mut prog, mut types, body)
     }
     let top = prog.top_stmts.clone()
-    inline_in_stmts(mut prog, top)
+    inline_in_stmts(mut prog, mut types, top)
 }
 
 priv fn check_no_alloc_stmts(prog: PlsProgram, dp: DropPlan, fn_name: str, stmts: Vec<u32>) fails { PlsError } {
