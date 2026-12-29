@@ -284,78 +284,261 @@ priv fn format_octal(n: u64) -> str {
     out.to_str() ?? "0"
 }
 
+/// One conversion of a format string: `%`, flags, width, precision.
+@derive(Copy)
+struct FmtSpec {
+    left: bool = false
+    plus: bool = false
+    space: bool = false
+    zero: bool = false
+    alt: bool = false
+    width: u64 = 0
+    /// -1 if the format gives none.
+    prec: i64 = -1
+}
+
+/// The exact decimal digits of a finite `x`, first one not 0, and the power of ten of the first.
+/// Zero gives no digits.
+priv fn exact_digits(x: f64) -> (Vec<u8>, i64) {
+    let bits = std.f64.to_bits(x)
+    let field = ((bits >> 52) & 0x7FF).to_i64()
+    let frac = bits & 0xF_FFFF_FFFF_FFFF
+    if field == 0 && frac == 0 { return ([], 0) }
+    let mant: u64 = if field == 0 { frac } else { frac | 0x10_0000_0000_0000 }
+    let e: i64 = if field == 0 { -1074 } else { field - 1075 }
+    // x = mant * 2^e, and mant * 2^-n = mant * 5^n / 10^n: either way one big integer, kept in
+    // groups of nine digits with the lowest first.
+    let big: Vec<u64> = [mant % 1000000000, mant / 1000000000]
+    let left: u64 = std.i64.abs(e).to_u64()
+    let base: u64 = if e < 0 { 5 } else { 2 }
+    while left > 0 {
+        let step: u64 = if left < 12 { left } else { 12 }
+        let factor: u64 = 1
+        for _ in 0..step { factor *= base }
+        let carry: u64 = 0
+        for k in 0..big.len() {
+            let v = big[k] * factor + carry
+            big[k] = v % 1000000000
+            carry = v / 1000000000
+        }
+        if carry > 0 { big.push(carry) }
+        left -= step
+    }
+    let digits: Vec<u8> = []
+    for k in 0..big.len() {
+        let group = big[big.len() - 1 - k]
+        let div: u64 = 100000000
+        while div > 0 {
+            let d = (group / div % 10).to_u8()
+            if d != 0 || digits.len() > 0 { digits.push(d) }
+            div /= 10
+        }
+    }
+    let point: i64 = if e < 0 { e } else { 0 }
+    let first = digits.len().to_i64() - 1 + point
+    (digits, first)
+}
+
+/// Rounds to the first `keep` digits, ties to even. True if that carried into a new first digit,
+/// which then makes one digit more.
+priv fn round_digits(mut digits: Vec<u8>, keep: i64) -> bool {
+    if keep < 0 {
+        digits.clear()
+        return false
+    }
+    let n = keep.to_u64()
+    if n >= digits.len() { return false }
+    let up = digits[n] > 5
+    if digits[n] == 5 {
+        up = n > 0 && digits[n - 1] % 2 == 1
+        for k in (n + 1)..digits.len() {
+            if digits[k] != 0 { up = true }
+        }
+    }
+    digits.truncate(n)
+    if !up { return false }
+    let k = n
+    while k > 0 {
+        k -= 1
+        if digits[k] < 9 {
+            digits[k] = digits[k] + 1
+            return false
+        }
+        digits[k] = 0
+    }
+    digits.push(0)
+    digits[0] = 1
+    true
+}
+
+priv fn push_digit(mut out: str, digits: Vec<u8>, at: i64) {
+    let d: u8 = if at >= 0 && at.to_u64() < digits.len() { digits[at.to_u64()] } else { 0 }
+    out.push("$d")
+}
+
+/// Digits from `first` down in plain notation with `decimals` places.
+priv fn plain_digits(digits: Vec<u8>, first: i64, decimals: i64, point: bool) -> str {
+    let out: str = ""
+    let pos: i64 = if first > 0 { first } else { 0 }
+    while pos >= 0 {
+        push_digit(mut out, digits, first - pos)
+        pos -= 1
+    }
+    if decimals > 0 || point { out.push(".") }
+    for k in 1..=decimals { push_digit(mut out, digits, first + k) }
+    out
+}
+
+priv fn sci_digits(digits: Vec<u8>, first: i64, decimals: i64, point: bool) -> str {
+    let out: str = ""
+    push_digit(mut out, digits, 0)
+    if decimals > 0 || point { out.push(".") }
+    for k in 1..=decimals { push_digit(mut out, digits, k) }
+    let e = std.i64.abs(first)
+    let sign = if first < 0 { "-" } else { "+" }
+    let zero = if e < 10 { "0" } else { "" }
+    out.push("e$sign$zero$e")
+    out
+}
+
+/// `|x|` as C's `%f`, `%e` or `%g` writes it. `x` is finite.
+priv fn format_float(x: f64, conv: u8, prec: i64, alt: bool) -> str {
+    let (digits, first) = exact_digits(x)
+    let p: i64 = if prec < 0 { 6 } else { prec }
+    if conv == 'f' {
+        if round_digits(mut digits, first + 1 + p) { first += 1 }
+        return plain_digits(digits, first, p, alt)
+    }
+    if conv == 'e' {
+        if round_digits(mut digits, p + 1) { first += 1 }
+        return sci_digits(digits, first, p, alt)
+    }
+    if p == 0 { p = 1 }
+    if round_digits(mut digits, p) { first += 1 }
+    // The places after the first digit: all of them for `#`, else up to the last that isn't 0.
+    let places = p - 1
+    if !alt {
+        let used = if digits.len().to_i64() < p { digits.len().to_i64() } else { p }
+        while used > 1 && digits[used.to_u64() - 1] == 0 { used -= 1 }
+        places = if used > 0 { used - 1 } else { 0 }
+    }
+    if first < -4 || first >= p { return sci_digits(digits, first, places, alt) }
+    let decimals = places - first
+    plain_digits(digits, first, if decimals > 0 { decimals } else { 0 }, alt)
+}
+
+/// Pads `sign` and `body` to the width. Zeros go between them.
+priv fn push_padded(mut out: str, sign: str, body: str, spec: FmtSpec, zeros: bool) {
+    let len = sign.len() + body.len()
+    let pad: str = ""
+    if spec.width > len {
+        for _ in 0..(spec.width - len) { pad.push(if zeros && !spec.left { "0" } else { " " }) }
+    }
+    if !spec.left && !zeros { out.push(pad) }
+    out.push(sign)
+    if !spec.left && zeros { out.push(pad) }
+    out.push(body)
+    if spec.left { out.push(pad) }
+}
+
+priv fn sign_of(neg: bool, spec: FmtSpec) -> str {
+    if neg { "-" } else if spec.plus { "+" } else if spec.space { " " } else { "" }
+}
+
+/// `v` as the integer that conversion `conv` needs.
+priv fn format_int_arg(vm: Vm, v: bloodmoon.runtime.Value, conv: str) -> i64 fails { VmError } {
+    if vm.to_number(v)? is .Some(num) {
+        if num.to_int() is .Some(n) { return n }
+    }
+    fail vm_err(.TypeError, "string.format '%$conv' expects integer", 0, 0)
+}
+
 pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<bloodmoon.runtime.Value>) -> str fails { VmError } {
     let out: str = ""
     let i: u64 = 0
     let n = fmt.len()
     let arg_idx: u64 = 1
     while i < n {
-        let c = fmt.byte(i)
-        if c != '%' {
-            let b = std.bytes.Bytes.new()
-            b.push_byte(c)
-            out.push(b.to_str() ?? "")
-            i += 1
-            continue
-        }
-        i += 1
+        let start = i
+        while i < n && fmt.byte(i) != '%' { i += 1 }
+        if i > start { out.push(fmt[start..i]) }
         if i >= n { break }
+        i += 1
+        if i >= n { fail vm_err(.RuntimeError, "invalid conversion '%' to 'format'", 0, 0) }
         if fmt.byte(i) == '%' {
             out.push("%")
             i += 1
             continue
         }
-        // Parse optional flags (-, +, 0, space), width, .precision
-        let zero_pad = false
-        let left_align = false
-        while i < n && (fmt.byte(i) == '-' || fmt.byte(i) == '+' || fmt.byte(i) == '0' || fmt.byte(i) == ' ') {
-            if fmt.byte(i) == '0' { zero_pad = true }
-            if fmt.byte(i) == '-' { left_align = true }
+        let spec = FmtSpec {}
+        while i < n {
+            match fmt.byte(i) {
+                '-' => spec.left = true
+                '+' => spec.plus = true
+                ' ' => spec.space = true
+                '0' => spec.zero = true
+                '#' => spec.alt = true
+                _ => break
+            }
             i += 1
         }
-        let width: u64 = 0
-        while i < n && is_digit_u8(fmt.byte(i)) {
-            width = width * 10 + (fmt.byte(i) - '0').to_u64()
+        while i < n && is_digit_u8(fmt.byte(i)) && spec.width < 100 {
+            spec.width = spec.width * 10 + (fmt.byte(i) - '0').to_u64()
             i += 1
         }
-        let prec: i64 = -1
         if i < n && fmt.byte(i) == '.' {
             i += 1
-            prec = 0
-            while i < n && is_digit_u8(fmt.byte(i)) {
-                prec = prec * 10 + (fmt.byte(i) - '0').to_i64()
+            spec.prec = 0
+            while i < n && is_digit_u8(fmt.byte(i)) && spec.prec < 100 {
+                spec.prec = spec.prec * 10 + (fmt.byte(i) - '0').to_i64()
                 i += 1
             }
         }
-        if i >= n { break }
-        let spec = fmt.byte(i)
+        // C Lua also allows two digits at most.
+        if i >= n || spec.width > 99 || spec.prec > 99 {
+            fail vm_err(.RuntimeError, "invalid conversion to 'format'", 0, 0)
+        }
+        let conv = fmt.byte(i)
         i += 1
         let val: bloodmoon.runtime.Value = if arg_idx < args.len() { args[arg_idx] } else { .Nil }
         arg_idx += 1
 
-        let piece: str = match spec {
-            'd' | 'i' => {
-                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%d' expects integer", 0, 0) }
-                "$nv"
+        match conv {
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+                let nv = format_int_arg(vm, val, fmt[(i - 1)..i])?
+                let signed = conv == 'd' || conv == 'i'
+                let body: str = match conv {
+                    'x' => format_hex(nv.to_u64(), false)
+                    'X' => format_hex(nv.to_u64(), true)
+                    'o' => format_octal(nv.to_u64())
+                    _ => if signed && nv < 0 { "$nv"[1..].clone() } else { "${nv.to_u64()}" }
+                }
+                if spec.prec == 0 && nv == 0 { body = "" }
+                while body.len().to_i64() < spec.prec { body = "0$body" }
+                let sign: str = if signed { sign_of(nv < 0, spec) }
+                    else if spec.alt && nv != 0 && conv == 'x' { "0x" }
+                    else if spec.alt && nv != 0 && conv == 'X' { "0X" }
+                    else { "" }
+                push_padded(mut out, sign, body, spec, spec.zero && spec.prec < 0)
             }
-            'u' => {
-                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%u' expects integer", 0, 0) }
-                "${nv.to_u64()}"
-            }
-            'x' => {
-                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%x' expects integer", 0, 0) }
-                format_hex(nv.to_u64(), false)
-            }
-            'X' => {
-                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%X' expects integer", 0, 0) }
-                format_hex(nv.to_u64(), true)
-            }
-            'o' => {
-                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%o' expects integer", 0, 0) }
-                format_octal(nv.to_u64())
+            'f' | 'e' | 'E' | 'g' | 'G' => {
+                let fv: f64 = 0.0
+                if vm.to_number(val)? is .Some(num) {
+                    fv = num.to_float() ?? 0.0
+                } else {
+                    fail vm_err(.TypeError, "string.format '%${fmt[(i - 1)..i]}' expects number", 0, 0)
+                }
+                let sign = sign_of(std.f64.to_bits(fv) >> 63 == 1, spec)
+                let finite = std.f64.is_finite(fv)
+                let lower: u8 = if conv == 'E' { 'e' } else if conv == 'G' { 'g' } else { conv }
+                let body: str = if finite { format_float(fv, lower, spec.prec, spec.alt) }
+                    else if std.f64.is_nan(fv) { "nan" }
+                    else { "inf" }
+                if lower != conv { body = body.upper() }
+                push_padded(mut out, sign, body, spec, spec.zero && finite)
             }
             'p' => {
-                match val {
+                let body: str = match val {
                     .Table(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
                     .Closure(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
                     .UserData(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
@@ -363,55 +546,51 @@ pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<bloodmoon.runtime.Value
                     .Str(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
                     _ => "(null)"
                 }
+                push_padded(mut out, "", body, spec, false)
             }
-            'f' | 'g' | 'e' => {
-                let .Some(fv) = val.to_float() else { fail vm_err(.TypeError, "string.format '%f' expects number", 0, 0) }
-                if prec >= 0 && spec == 'f' {
-                    let scale = std.f64.pow(10.0, prec.to_f64())
-                    let rounded = std.f64.floor(fv * scale + 0.5)
-                    let neg = rounded < 0.0
-                    let abs_r = std.f64.abs(rounded).to_i64()
-                    let sc_i = scale.to_i64()
-                    let whole = abs_r / sc_i
-                    let frac = abs_r % sc_i
-                    let fs = "$frac"
-                    while fs.len() < prec.to_u64() { fs = "0$fs" }
-                    let sign = if neg { "-" } else { "" }
-                    if prec == 0 { "$sign$whole" } else { "$sign$whole.$fs" }
-                } else {
-                    "$fv"
+            's' => {
+                let body = vm.value_to_str(val)?
+                if spec.prec >= 0 && spec.prec.to_u64() < body.len() {
+                    // A `str` holds whole characters, so one that doesn't fit is left out.
+                    let cut = spec.prec.to_u64()
+                    while cut > 0 && (body.byte(cut) & 0xC0) == 0x80 { cut -= 1 }
+                    body = body[0..cut].clone()
                 }
+                push_padded(mut out, "", body, spec, false)
             }
-            's' => vm.value_to_str(val)?
             'q' => {
                 let raw = vm.value_to_str(val)?
-                "\"$raw\""
+                push_padded(mut out, "", "\"$raw\"", spec, false)
             }
             'c' => {
-                let .Some(nv) = val.to_int() else { fail vm_err(.TypeError, "string.format '%c' expects integer", 0, 0) }
+                let nv = format_int_arg(vm, val, "c")?
                 let b = std.bytes.Bytes.new()
                 b.push_byte((nv & 255).to_u8())
-                b.to_str() ?? ""
+                push_padded(mut out, "", b.to_str() ?? "", spec, false)
             }
-            _ => fail vm_err(.RuntimeError, "invalid format specifier '%$spec'", 0, 0)
-        }
-
-        if width > piece.len() {
-            let pad_ch = if zero_pad && !left_align { "0" } else { " " }
-            let pad: str = ""
-            for _ in 0..(width - piece.len()) { pad.push(pad_ch) }
-            if left_align {
-                out.push(piece)
-                out.push(pad)
-            } else {
-                out.push(pad)
-                out.push(piece)
-            }
-        } else {
-            out.push(piece)
+            _ => fail vm_err(.RuntimeError, "invalid format specifier '%${fmt[(i - 1)..i]}'", 0, 0)
         }
     }
     out
+}
+
+test "string.format writes floats exactly as C does" {
+    let vm = Vm.new(StdlibConfig.full())?
+    let cases: Vec<(str, f64, str)> = [
+        ("%.6g", 0.1234567, "0.123457"), ("%g", 1e20, "1e+20"), ("%g", 100000.0, "100000"), ("%g", 1e6, "1e+06"),
+        ("%g", 0.0001, "0.0001"), ("%g", 0.00001, "1e-05"), ("%g", 0.0, "0"), ("%#g", 1.0, "1.00000"), ("%.3g", 999.9, "1e+03"),
+        ("%.1f", 0.25, "0.2"), ("%.0f", 0.5, "0"), ("%.0f", 1.5, "2"), ("%.0f", 2.5, "2"), ("%.2f", 9.999, "10.00"), ("%.0f", 0.6, "1"),
+        ("%.3f", 1e22, "10000000000000000000000.000"), ("%f", -0.0, "-0.000000"), ("%.20f", 0.1, "0.10000000000000000555"),
+        ("%e", 12345.678, "1.234568e+04"), ("%.0e", 9.5, "1e+01"), ("%.3E", 5e-324, "4.941E-324"), ("%.17g", 0.1, "0.10000000000000001"),
+        ("%08.2f", -3.14159, "-0003.14"), ("%+.1f", 2.0, "+2.0"), ("% .1f", 2.0, " 2.0"), ("%-8.1f|", 2.0, "2.0     |"), ("%05.1f", 1.0 / 0.0, "  inf"),
+        ("%.14g", 1.7976931348623157e308, "1.7976931348623e+308"),
+    ]
+    for (fmt, x, want) in cases {
+        let got = lua_string_format(mut vm, fmt, [.Nil, .Float(x)])?
+        assert got == want
+    }
+    assert lua_string_format(mut vm, "%05d|%+d|%.3d|%5.3d|%-4d|%#x|é%d", [.Nil, .Int(-42), .Int(7), .Int(5), .Int(-5), .Int(3), .Int(255), .Int(1)])? == "-0042|+7|005| -005|3   |0xff|é1"
+    assert lua_string_format(mut vm, "%d", [.Nil, .Int(std.i64.MIN)])? == "-9223372036854775808"
 }
 
 // --- Lua 5.5 string.pack / string.unpack / string.packsize ---
