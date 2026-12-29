@@ -131,3 +131,65 @@ test "pls Go-style struct embedding promotes fields and methods" {
     assert res.len() == 1
     assert bloodmoon.runtime.value_raw_eq(res[0], .Int(75))
 }
+
+test "pls compiler-instrumented spawn/yield/await via coroutine.*" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        function main(): int {
+            const h1 = spawn((n: int): int => {
+                yield(1);
+                return n * 2;
+            }, 21);
+            const h2 = spawn((a: int, b: int): int => a + b, 10, 5);
+            return h1.await() + h2.await();
+        }
+        return main();
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_spawn")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(57))
+}
+
+test "pls Dart-style named and optional parameters" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        function calc(a: int, b: int = 10, c: int = 100): int {
+            return a * 1000 + b * 10 + c;
+        }
+        function main(): int {
+            const r1 = calc(1);                  // 1000 + 100 + 100 = 1200
+            const r2 = calc(2, c: 5);            // 2000 + 100 + 5   = 2105
+            const r3 = calc(c: 3, a: 4, b: 2);   // 4000 + 20 + 3    = 4023
+            return r1 + r2 + r3;
+        }
+        return main();
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_named_params")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(7328))
+}
+
+test "pls optional param ? marker enforces required params" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        function greet(name: string, title?: string): string {
+            return title ?? name;
+        }
+        return greet("ada");
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_opt_param")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert vm.value_to_str(res[0])? == "ada"
+
+    // Missing required param `name` must fail compile-time checking
+    let bad = parse_program(tokenize("""
+        function greet(name: string, title?: string): string {
+            return title ?? name;
+        }
+        function main(): string { return greet(title: "Dr."); }
+    """)?)?
+    assert (try check_program(bad)).ok() is .None
+}

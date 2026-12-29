@@ -4,7 +4,7 @@
 
 <h1 align="center">Blood Moon</h1>
 
-**Blood Moon** combines five traits that rarely exist together in a scripting engine: **Lua 5.5 semantics**, **deterministic zero-GC arenas (`mem.scope` / auto-`<close>`)**, **structured concurrency (`task.scope` with `io_spawn` & isolated `compute_spawn`)**, **pre-execution bytecode capability auditing (`caps`) + sandboxing**, and **native + zero-import browser Wasm** from one memory-safe [Blood](https://github.com/anomalyco/blood) codebase. That unlocks several strong real-world use cases:
+**Blood Moon** combines five traits that rarely exist together in a scripting engine: **Lua 5.5 semantics**, **deterministic zero-GC arenas (`mem.scope` / auto-`<close>`)**, **structured concurrency (`task.scope` with `s:spawn` & isolated `{ kind = "compute" }` workers)**, **pre-execution bytecode capability auditing (`caps`) + sandboxing**, and **native + zero-import browser Wasm** from one memory-safe [Blood](https://github.com/anomalyco/blood) codebase. That unlocks several strong real-world use cases:
 
 ---
 
@@ -13,7 +13,7 @@
 - **Game Engines & Real-Time Interactive Apps**: wrap per-frame updates in `mem.scope(...)` with `<close>` and compiler loop-local auto-`<close>` so per-tick temporary tables, sprite batches, draw descriptors, and transient texture/GPU handles are released deterministically in O(1) inside tight 60–120 FPS game loops—eliminating GC stutter and VRAM/handle lag.
 - **Safe Plugin & Extension Systems**: audit untrusted plugins before execution with `caps` / `verify_capabilities`, restrict APIs with `StdlibConfig.sandbox()` or `StdlibConfig.embedded()`, and expose typed host functions via `ToLua` / `FromLua`.
 - **Browser-Side Scripting & Edge Workers**: deploy `bloodmoon.wasm` (~571 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
-- **Multi-Tenant Rules, Webhooks & Automation**: run untrusted user compute inside isolated `s:compute_spawn` worker VMs (heap dropped wholesale on exit) and orchestrate cooperative I/O with `s:io_spawn` and `task.race`.
+- **Multi-Tenant Rules, Webhooks & Automation**: run untrusted user compute inside isolated `s:spawn({ kind = "compute" }, ...)` worker VMs (heap dropped wholesale on exit) and orchestrate cooperative I/O with `s:spawn` and `task.race`.
 - **Dynamic / REPL-Driven UI & Live Configuration**: iterate on UI layouts, shaders, or app configs at runtime using ~3 ms startup, interactive `repl`, and dynamic host bindings.
 - **Memory-Safe Scripting for Blood Applications**: native Blood-first Lua 5.5 scripting without C FFI impedance mismatch or raw-pointer UB.
 
@@ -23,7 +23,7 @@
 
 - **Full Lua 5.5 ISA & Compiler**: all 85 opcodes, `ivABC` table hints, `global` / `global *` / `global<const>` declarations (`OP_ERRNNIL`), named varargs `...args` (`OP_GETVARG`), `<close>` variables, `goto` / `::label::`, stackful coroutines, weak tables, `__gc` finalizers, `debug.sethook`, and binary chunks (`string.dump` / `load`, including upstream `luac 5.5` LEB128 format).
 - **Two-Tier Zero-GC Memory Model (`mem.*`)**: deterministic O(1) scoped arenas + compiler loop-local auto-`<close>`, backed by an incremental generational suspect tracer only for escaping cyclic graphs.
-- **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:io_spawn` (cooperative coroutines) and `s:compute_spawn` (isolated sandboxed worker VMs).
+- **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs).
 - **Pre-Execution Static Auditing (`caps`)**: statically inspect every reachable prototype and nested closure in compiled bytecode to see which globals, libraries, and methods a script touches *before* running a single instruction.
 - **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
 - **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~571 KB, zero JS host imports).
@@ -113,13 +113,13 @@ Blood Moon exposes structured concurrency via `task.scope`, separating **coopera
 ```lua
 local result = task.scope(function(s)
     -- Cooperative stackful coroutine on the same VM heap (lightweight, shared state)
-    local io_job = s:io_spawn(function()
+    local io_job = s:spawn(function()
         task.yield()
         return "fetched"
     end)
 
     -- Isolated sandboxed worker VM (zero shared mutable state; values marshaled across)
-    local cpu_job = s:compute_spawn(function(n)
+    local cpu_job = s:spawn({ kind = "compute" }, function(n)
         local sum = 0
         for i = 1, n do sum = sum + i end
         return sum
@@ -131,8 +131,8 @@ end)
 
 | Primitive | Execution Model | Memory & GC Behavior |
 | :--- | :--- | :--- |
-| `s:io_spawn(fn, ...)` | Cooperative stackful coroutine on the parent VM | Zero VM spawn overhead; shares parent heap and `mem` arenas |
-| `s:compute_spawn(fn, ...)` | Fresh sandboxed worker `Vm` (`StdlibConfig.sandbox()`) | Complete memory isolation; worker heap is dropped wholesale on completion (zero cross-thread GC coordination) |
+| `s:spawn(fn, ...)` / `s:spawn({ kind = "io" }, fn, ...)` | Cooperative stackful coroutine on the parent VM | Zero VM spawn overhead; shares parent heap and `mem` arenas |
+| `s:spawn({ kind = "compute" }, fn, ...)` | Fresh sandboxed worker `Vm` (`StdlibConfig.sandbox()`) | Complete memory isolation; worker heap is dropped wholesale on completion (zero cross-thread GC coordination) |
 | `h:await()` / `h:cancel()` | Await result or cancel a spawned task | Guaranteed cleanup when `task.scope` exits (LIFO cancellation on error or early return) |
 | `task.race(h1, h2, ...)` | Returns first completed handle | Remaining tasks can be cancelled deterministically |
 
@@ -234,12 +234,12 @@ Prints the full Lua 5.5 instruction listing, constants, and upvalue table for ev
 
 ### 3. Pre-Execution Policy Verification & Runtime / Sandbox Controls
 
-You have fine-grained control over **which libraries**, **whether `compute_spawn` worker VMs are allowed**, **how many workers a scope may spawn**, and **what libraries those workers receive** — both from the CLI and from Blood host code:
+You have fine-grained control over **which libraries**, **whether `s:spawn({ kind = "compute" }, ...)` worker VMs are allowed**, **how many workers a scope may spawn**, and **what libraries those workers receive** — both from the CLI and from Blood host code:
 
 #### CLI Runtime Controls
 
 ```bash
-# Preset-based sandboxing (no os, io, debug, load, mem, or compute_spawn workers)
+# Preset-based sandboxing (no os, io, debug, load, mem, or compute worker VMs)
 ./bloodmoon run --sandbox untrusted_plugin.lua
 ./bloodmoon repl --preset embedded --workers 2
 
@@ -251,7 +251,7 @@ You have fine-grained control over **which libraries**, **whether `compute_spawn
 ./bloodmoon run --libs base,math,string,table,task --workers 1 rule.lua
 
 # Control compute worker count and worker library policy (sandbox | embedded | inherit)
-./bloodmoon run --workers 0 script.lua                      # disable compute_spawn
+./bloodmoon run --workers 0 script.lua                      # disable compute workers
 ./bloodmoon run --workers 4 --worker-libs embedded job.lua  # allow up to 4 embedded workers
 ```
 
@@ -260,7 +260,7 @@ You have fine-grained control over **which libraries**, **whether `compute_spawn
 ```blood
 let cfg = bloodmoon.vm.StdlibConfig.sandbox()
 cfg.set_lib("mem", true)        // selectively enable Zero-GC arenas
-cfg.set_lib("compute", true)    // allow s:compute_spawn
+cfg.set_lib("compute", true)    // allow s:spawn({ kind = "compute" }, ...)
 cfg.max_workers = 2             // cap compute workers per task.scope (0 = disabled)
 cfg.worker_preset = 0           // 0 = sandbox, 1 = embedded, 2 = inherit parent
 
@@ -276,13 +276,13 @@ let vm = bloodmoon.vm.Vm.new(cfg)?
 | **Dynamic code loading** (`load`, `loadfile`, `dofile`) | Yes | Yes | **No** |
 | **Zero-GC Arena API** (`mem.scope`, `mem.collect`, `mem.stats`) | Yes | Yes | **No** |
 | **Console output** (`console`: `print`) | Yes | Yes | **No** |
-| **Compute workers** (`s:compute_spawn`) | Yes (`max_workers = 4`) | Yes (`max_workers = 2`) | **No** (`max_workers = 0`) |
+| **Compute workers** (`s:spawn({ kind = "compute" }, ...)`) | Yes (`max_workers = 4`) | Yes (`max_workers = 2`) | **No** (`max_workers = 0`) |
 | **Host OS / Filesystem / Debug** (`os`, `io`, `debug`) | Yes | **No** | **No** |
 | **Native C shared libs** (`package.loadlib`) | **No** *(opt-in)* | **No** | **No** |
 
 - **`full`**: Standalone CLI scripting, local developer tools, and conformance tests where scripts are trusted and need `io`, `os`, and `debug`.
 - **`embedded`**: Scripting inside a host app or game engine — keeps full Lua power (`meta`, `load`, `mem.scope`, `print`, up to 2 compute workers) while blocking direct host filesystem, OS, and debug access.
-- **`sandbox`**: Untrusted user plugins, multi-tenant rules, and spawned compute workers — strips `io`, `os`, `debug`, `load`, `meta`, `mem`, `print`, and `compute_spawn`, leaving pure deterministic computation and cooperative `io_spawn` tasks.
+- **`sandbox`**: Untrusted user plugins, multi-tenant rules, and spawned compute workers — strips `io`, `os`, `debug`, `load`, `meta`, `mem`, `print`, and compute workers, leaving pure deterministic computation and cooperative `s:spawn` tasks.
 
 #### Customizing Presets for Your Use Case
 
@@ -301,7 +301,7 @@ Every preset is just a starting point—you can start from `full`, `embedded`, `
   let cfg = bloodmoon.vm.StdlibConfig.sandbox()
   cfg.set_lib("mem", true)        // allow deterministic mem.scope(...)
   cfg.set_lib("console", true)    // capture print() into vm.output
-  cfg.max_workers = 0             // keep compute_spawn disabled
+  cfg.max_workers = 0             // keep compute workers disabled
   let vm = bloodmoon.vm.Vm.new(cfg)?
   ```
 - **Trusted internal ETL / batch jobs** (full stdlib, 8 workers that inherit parent libraries):
@@ -309,7 +309,7 @@ Every preset is just a starting point—you can start from `full`, `embedded`, `
   ./bloodmoon run --preset full --workers 8 --worker-libs inherit pipeline.lua
   ```
 
-Disabled libraries are never registered into `_ENV` at all, so even dynamic `_G["os"]` lookups resolve to `nil`, and spawned compute workers always have nested `compute_spawn` disabled to prevent fork bombs.
+Disabled libraries are never registered into `_ENV` at all, so even dynamic `_G["os"]` lookups resolve to `nil`, and spawned compute workers always have nested compute spawns disabled to prevent fork bombs.
 
 ---
 

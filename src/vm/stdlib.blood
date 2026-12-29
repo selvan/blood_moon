@@ -19,7 +19,7 @@ pub struct StdlibConfig {
     pub debug_lib: bool = true
     pub mem: bool = true
     pub console: bool = true
-    /// Maximum number of `s:compute_spawn` worker VMs allowed per `task.scope` (0 disables compute_spawn).
+    /// Maximum number of `s:spawn({ kind = "compute" }, ...)` worker VMs allowed per `task.scope` (0 disables compute).
     pub max_workers: u32 = 4
     /// Library preset given to spawned compute workers: 0 = sandbox, 1 = embedded, 2 = inherit parent.
     pub worker_preset: u8 = 0
@@ -853,7 +853,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             let is_main = vm.active_thread == vm.main_thread
             [.Thread(vm.active_thread), .Bool(is_main)]
         }
-        NAT_TASK_SCOPE | NAT_TASK_IO_SPAWN | NAT_TASK_COMPUTE_SPAWN | NAT_TASK_AWAIT | NAT_TASK_CANCEL | NAT_TASK_CANCEL_ALL | NAT_TASK_RACE => {
+        NAT_TASK_SCOPE | NAT_TASK_SPAWN | NAT_TASK_AWAIT | NAT_TASK_CANCEL | NAT_TASK_CANCEL_ALL | NAT_TASK_RACE => {
             call_task_native(mut vm, id, args)?
         }
         NAT_REQUIRE | NAT_LOAD | NAT_PKG_LOADLIB | NAT_PKG_SEARCHPATH => {

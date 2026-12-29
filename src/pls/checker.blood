@@ -283,6 +283,13 @@ priv fn Checker.seed_builtins(mut c: Checker) {
         needs: ["std.sys.Stdio"]
         fails: []
     })
+    c.fn_sigs.insert("yield", FnSig {
+        name: "yield"
+        params: []
+        ret_ty_name: "unknown"
+        needs: []
+        fails: []
+    })
     c.fn_sigs.insert("std.sys.Stdio.println", FnSig {
         name: "std.sys.Stdio.println"
         params: []
@@ -424,7 +431,7 @@ priv fn Checker.seed_lua_stdlib(mut c: Checker) {
 }
 
 priv fn is_variadic_builtin(name: str) -> bool {
-    name == "print" || name == "std.sys.Stdio.println" || name == "stdio.println" || name == "io.println"
+    name == "print" || name == "std.sys.Stdio.println" || name == "stdio.println" || name == "io.println" || name == "yield"
         || name == "math.min" || name == "math.max" || name == "math.random"
         || name == "string.char" || name == "string.format" || name == "string.pack"
         || name == "utf8.char" || name == "os.time"
@@ -458,6 +465,68 @@ priv fn Checker.seed_imports(mut c: Checker, imports: Vec<str>) {
             })
         }
     }
+}
+
+priv fn resolve_named_call_args(
+    params: Vec<Param>,
+    args: Vec<CallArg>,
+    param_offset: u64,
+    fn_name: str,
+    line: u32
+) -> Vec<CallArg> fails { PlsError } {
+    let target_len = if params.len() >= param_offset { params.len() - param_offset } else { 0 }
+    // Fast path: no named args and exact arity
+    let has_named = false
+    for a in args {
+        if a.name is .Some(_) { has_named = true; break }
+    }
+    if !has_named && args.len() == target_len {
+        return args.clone()
+    }
+    let slots: Vec<Option<CallArg>> = []
+    for _ in 0..target_len { slots.push(.None) }
+    let seen_named = false
+    let next_pos: u64 = 0
+    for a in args {
+        if a.name is .Some(aname) {
+            seen_named = true
+            let matched_idx: i64 = -1
+            for pi in param_offset..params.len() {
+                if params[pi].name == aname {
+                    matched_idx = (pi - param_offset).to_i64()
+                    break
+                }
+            }
+            if matched_idx < 0 {
+                fail pls_err("function '$fn_name' has no parameter named '$aname'", line, 1)
+            }
+            let mi = matched_idx.to_u64()
+            if slots[mi] is .Some(_) {
+                fail pls_err("parameter '$aname' supplied more than once in call to '$fn_name'", line, 1)
+            }
+            slots[mi] = .Some(a.clone())
+        } else {
+            if seen_named {
+                fail pls_err("positional argument cannot follow named argument in call to '$fn_name'", line, 1)
+            }
+            if next_pos >= target_len {
+                fail pls_err("function '$fn_name' expects at most $target_len arg(s), got ${args.len()}", line, 1)
+            }
+            slots[next_pos] = .Some(a.clone())
+            next_pos += 1
+        }
+    }
+    let resolved: Vec<CallArg> = []
+    for i in 0..target_len {
+        if slots[i] is .Some(ca) {
+            resolved.push(ca.clone())
+        } else if params[param_offset + i].default_expr is .Some(de) {
+            resolved.push(CallArg { expr: de, is_mut: false, is_move: false, name: .None })
+        } else {
+            fail pls_err("missing required parameter '${params[param_offset + i].name}' in call to '$fn_name'", line, 1)
+        }
+    }
+    resolved
 }
 
 priv fn callee_dotted_name(prog: PlsProgram, expr_id: u32) -> Option<str> {
@@ -849,6 +918,64 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             let mut_roots: Vec<str> = []
             let read_roots: Vec<str> = []
 
+            // Compiler-instrumented `spawn(fn, args...)` -> returns `Task<R>` (lowers to Lua 5.5 coroutine.*)
+            if prog.exprs[callee.to_u64()] is .Var(sp_name) && sp_name == "spawn" {
+                if args.len() < 1 {
+                    fail pls_err("`spawn` expects at least 1 function argument", line, 1)
+                }
+                let cb_expr = prog.exprs[args[0].expr.to_u64()]
+                let ret_elem = "unknown"
+                if cb_expr is .Arrow { params, ret_ty, body, expr_body, .. } {
+                    let arg_count = args.len() - 1
+                    if arg_count != params.len() {
+                        fail pls_err("`spawn` callback expects ${params.len()} arg(s), got $arg_count", line, 1)
+                    }
+                    let prev_ret = c.cur_ret_ty.clone()
+                    c.cur_ret_ty = if ret_ty is .Some(rt) { format_type_ref(rt) } else { "unknown" }
+                    c.depth += 1
+                    let saved = c.depth - 1
+                    for pi in 0..params.len() {
+                        let pty = format_type_ref(params[pi].ty)
+                        let aty = check_expr_exp(mut c, prog, args[pi + 1].expr, false, pty)?
+                        if !types_compat(pty, aty) {
+                            fail pls_err("`spawn` arg ${pi + 1} expects $pty, got $aty", line, 1)
+                        }
+                        c.push_var(params[pi].name, pty, params[pi].is_mut, !params[pi].is_mut)
+                    }
+                    ret_elem = if expr_body is .Some(eb) {
+                        let exp_cb_ret = c.cur_ret_ty.clone()
+                        let et = check_expr_exp(mut c, prog, eb, false, exp_cb_ret)?
+                        if c.cur_ret_ty != "unknown" && !types_compat(c.cur_ret_ty, et) {
+                            fail pls_err("`spawn` callback return expects ${c.cur_ret_ty}, got $et", line, 1)
+                        }
+                        et
+                    } else {
+                        for s in body { check_stmt(mut c, prog, s)? }
+                        if c.cur_ret_ty != "unknown" { c.cur_ret_ty.clone() } else { "void" }
+                    }
+                    c.pop_scope(saved)
+                    c.depth = saved
+                    c.cur_ret_ty = prev_ret
+                } else {
+                    for a in args {
+                        let _ = check_expr_exp(mut c, prog, a.expr, false, "unknown")?
+                    }
+                }
+                return "Task<$ret_elem>"
+            }
+
+            // `h.await()` on `Task<T>` -> returns `T`
+            if prog.exprs[callee.to_u64()] is .Member { obj: aw_obj, field: aw_field, .. } && aw_field == "await" {
+                if args.len() != 0 {
+                    fail pls_err("`.await()` takes no arguments", line, 1)
+                }
+                let recv_ty = check_expr_exp(mut c, prog, aw_obj, false, "unknown")?
+                if recv_ty.starts_with("Task<") && recv_ty.ends_with(">") && recv_ty.len() > 6 {
+                    return recv_ty[5..recv_ty.len() - 1].clone()
+                }
+                return "unknown"
+            }
+
             // Kotlin-style built-in scope functions: `x.let((v) => ...)` and `x.also((v) => ...)`
             if prog.exprs[callee.to_u64()] is .Member { obj: sc_obj, field: sc_field, .. } && (sc_field == "let" || sc_field == "also") {
                 if args.len() != 1 {
@@ -931,15 +1058,11 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 }
             }
 
-            // Check arity, effects, and errors for known callee
+            // Check arity, effects, and errors for known callee (with named & optional params)
+            let eff_args = args.clone()
             if sig_opt is .Some(sig) {
-                let expected_args = if sig.params.len() >= param_offset { sig.params.len() - param_offset } else { 0 }
-                if !is_variadic_builtin(sig.name) && args.len() != expected_args {
-                    fail pls_err(
-                        "function '${sig.name}' expects $expected_args arg(s), got ${args.len()}",
-                        line,
-                        1
-                    )
+                if !is_variadic_builtin(sig.name) {
+                    eff_args = resolve_named_call_args(sig.params, args, param_offset, sig.name, line)?
                 }
                 for eff in sig.needs {
                     c.require_effect(eff, line)?
@@ -959,8 +1082,8 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             // Check each argument for type (with generic type parameter inference), mut, move, and aliasing
             let gen_subst: Map<str, str> = Map.new()
             let tparams_list: Vec<str> = if sig_opt is .Some(sig) { sig.type_params.clone() } else { [] }
-            for i in 0..args.len() {
-                let arg = args[i]
+            for i in 0..eff_args.len() {
+                let arg = eff_args[i]
                 let pidx = i + param_offset
                 let param_opt: Option<Param> = if sig_opt is .Some(sig) && pidx < sig.params.len() {
                     .Some(sig.params[pidx].clone())
@@ -989,7 +1112,8 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                     inf
                 } else {
                     let a = check_expr_exp(mut c, prog, arg.expr, false, exp_aty)?
-                    if exp_aty != "unknown" && !types_compat(exp_aty, a) {
+                    let allow_opt_null = if param_opt is .Some(pm) { pm.is_optional && a == "null" } else { false }
+                    if exp_aty != "unknown" && !allow_opt_null && !types_compat(exp_aty, a) {
                         let pname = if param_opt is .Some(pm) { pm.name.clone() } else { "arg" }
                         fail pls_err("parameter '$pname' expects $exp_aty, got $a", line, 1)
                     }
@@ -1316,7 +1440,14 @@ pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
         c.handled_effects.clear()
         c.in_try_catch = false
         for p in fd.params {
-            c.push_var(p.name, format_type_ref(p.ty), p.is_mut, !p.is_mut)
+            let pty = format_type_ref(p.ty)
+            if p.default_expr is .Some(de) {
+                let dty = check_expr_exp(mut c, prog, de, false, pty)?
+                if !(p.is_optional && dty == "null") && !types_compat(pty, dty) {
+                    fail pls_err("default value for parameter '${p.name}' expects $pty, got $dty", p.line, 1)
+                }
+            }
+            c.push_var(p.name, pty, p.is_mut, !p.is_mut)
         }
         for sid in fd.body { check_stmt(mut c, prog, sid)? }
         if c.cur_ret_ty != "void" && c.cur_ret_ty != "unknown" && c.cur_ret_ty != "never" {

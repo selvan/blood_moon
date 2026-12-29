@@ -60,6 +60,8 @@ pub struct Param {
     pub ty: TypeRef
     pub is_mut: bool = false
     pub is_move: bool = false
+    pub is_optional: bool = false
+    pub default_expr: Option<u32> = .None
     pub line: u32 = 1
 }
 
@@ -73,6 +75,7 @@ pub struct CallArg {
     pub expr: u32
     pub is_mut: bool = false
     pub is_move: bool = false
+    pub name: Option<str> = .None
 }
 
 pub struct ObjField {

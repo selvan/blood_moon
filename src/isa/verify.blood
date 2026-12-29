@@ -77,6 +77,75 @@ pub fn inspect_capabilities(protos: Vec<Proto>) -> CapReport {
     rep
 }
 
+priv fn spawn_opts_requests_compute(p: Proto, self_pc: u64) -> bool {
+    let self_inst = p.code[self_pc]
+    let fbase = decode_a(self_inst)
+    let opts_reg = fbase + 2
+    let start = self_pc + 1
+    if start >= p.code.len() { return false }
+    if decode_op(p.code[start]) != .Some(.NewTable) || decode_a(p.code[start]) != opts_reg {
+        return false
+    }
+    let last_str_reg: Option<u8> = .None
+    let last_str_val: str = ""
+    let j = start + 1
+    while j < p.code.len() {
+        let cur = p.code[j]
+        let .Some(cop) = decode_op(cur) else {
+            j += 1
+            continue
+        }
+        match cop {
+            .Call => {
+                if decode_a(cur) == fbase { return false }
+            }
+            .LoadK => {
+                let bx = decode_bx(cur).to_u64()
+                if bx < p.consts.len() {
+                    if p.consts[bx] is .Str(s) {
+                        last_str_reg = .Some(decode_a(cur))
+                        last_str_val = s.clone()
+                    }
+                }
+            }
+            .LoadKX => {
+                if j + 1 < p.code.len() {
+                    let ax = decode_ax(p.code[j + 1]).to_u64()
+                    if ax < p.consts.len() {
+                        if p.consts[ax] is .Str(s) {
+                            last_str_reg = .Some(decode_a(cur))
+                            last_str_val = s.clone()
+                        }
+                    }
+                    j += 1
+                }
+            }
+            .SetField => {
+                if decode_a(cur) == opts_reg {
+                    let key_idx = decode_b(cur).to_u64()
+                    if key_idx < p.consts.len() {
+                        if p.consts[key_idx] is .Str(kname) && kname == "kind" {
+                            if decode_k(cur) {
+                                let v_idx = decode_c(cur).to_u64()
+                                if v_idx < p.consts.len() {
+                                    if p.consts[v_idx] is .Str(vname) && vname == "compute" {
+                                        return true
+                                    }
+                                }
+                            } else if last_str_reg == .Some(decode_c(cur)) && last_str_val == "compute" {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        j += 1
+    }
+    false
+}
+
 /// Checks compiled Protos against capability flags BEFORE executing a single instruction.
 pub fn verify_capabilities(
     protos: Vec<Proto>,
@@ -126,8 +195,8 @@ pub fn verify_capabilities(
                     let c = decode_c(inst).to_u64()
                     if k && c < p.consts.len() {
                         if p.consts[c] is .Str(mname) {
-                            if mname == "compute_spawn" && !allow_compute {
-                                out.push(CapViolation { symbol: "compute_spawn", reason: "task_compute capability disabled", line })
+                            if mname == "spawn" && !allow_compute && spawn_opts_requests_compute(p, pc) {
+                                out.push(CapViolation { symbol: "spawn({kind=\"compute\"})", reason: "task_compute capability disabled", line })
                             }
                         }
                     }

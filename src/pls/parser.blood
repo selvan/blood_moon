@@ -117,13 +117,25 @@ priv fn parse_params(mut p: PlsParser) -> Vec<Param> fails { PlsError } {
             else { break }
         }
         let pname = p.expect_ident()?
+        let is_optional = false
+        if p.cur_kind() is .Question {
+            is_optional = true
+            let _ = p.advance()
+        }
         let pty = if p.cur_kind() is .Colon {
             let _ = p.advance()
             parse_type_ref(mut p)?
         } else {
             TypeRef.simple("i64")
         }
-        params.push(Param { name: move pname, ty: move pty, is_mut, is_move, line: pline })
+        let default_expr: Option<u32> = if p.cur_kind() is .Eq {
+            is_optional = true
+            let _ = p.advance()
+            .Some(parse_expr(mut p, 0)?)
+        } else if is_optional {
+            .Some(p.prog.add_expr(.Null))
+        } else { .None }
+        params.push(Param { name: move pname, ty: move pty, is_mut, is_move, is_optional, default_expr, line: pline })
         if p.cur_kind() is .Comma { let _ = p.advance() }
     }
     if !(p.cur_kind() is .RParen) {
@@ -167,10 +179,16 @@ priv fn parse_call_args(mut p: PlsParser) -> Vec<CallArg> fails { PlsError } {
     while !(p.cur_kind() is .RParen) && !(p.cur_kind() is .Eof) {
         let is_mut = false
         let is_move = false
+        let arg_name: Option<str> = .None
+        if p.cur_kind() is .Ident(nm) && p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].kind is .Colon {
+            arg_name = .Some(nm.clone())
+            let _ = p.advance()
+            let _ = p.advance()
+        }
         if p.cur_kind() is .Mut { is_mut = true; let _ = p.advance() }
         else if p.cur_kind() is .Move { is_move = true; let _ = p.advance() }
         let e = parse_expr(mut p, 0)?
-        args.push(CallArg { expr: e, is_mut, is_move })
+        args.push(CallArg { expr: e, is_mut, is_move, name: move arg_name })
         if p.cur_kind() is .Comma { let _ = p.advance() }
     }
     if !(p.cur_kind() is .RParen) {

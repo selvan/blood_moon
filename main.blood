@@ -17,7 +17,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  --libs <a,b,c>                            Enable ONLY the listed libraries\n")?
     std.sys.Stdio.write_out("  --allow <a,b,c>                           Enable individual libraries on top of preset\n")?
     std.sys.Stdio.write_out("  --deny <a,b,c>                            Disable individual libraries from preset\n")?
-    std.sys.Stdio.write_out("  --workers <N>                             Max compute_spawn workers per scope (0 disables)\n")?
+    std.sys.Stdio.write_out("  --workers <N>                             Max s:spawn({ kind = \"compute\" }) workers per scope (0 disables)\n")?
     std.sys.Stdio.write_out("  --worker-libs <sandbox|embedded|inherit>  Library preset for spawned compute workers\n")?
 }
 
