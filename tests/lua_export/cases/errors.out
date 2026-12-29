@@ -1,0 +1,16 @@
+9	6	6
+caught	poor
+3	nil	3
+inner	bad -1
+deep	bad -5
+3	nil	nil
+bad -1	bad -2
+far below	below by 2	ok 50	max 100
+17
+pass	no
+nil
+pass	bad -3
+nil
+bad -1	bad -2
+nil
+void	no

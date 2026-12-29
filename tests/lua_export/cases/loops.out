@@ -1,0 +1,29 @@
+210	0	1	2
+4	7	9	7	8	nil
+0	0	5	true	false	nil
+i	1
+i	3
+i	5
+limit	3
+c	28
+do	1	0
+do	3	2
+do	4	3
+ab	0	0
+ab	0	2
+ab	2	0
+ab	2	2
+n	4
+n	2
+x	1
+x	3
+1	2	3
+1	5	9
+12	15
+10	20	11
+3	6
+one	two	other
+after	1
+after	3
+d	4
+after	4

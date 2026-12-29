@@ -1,0 +1,13 @@
+5	105	205	7	5	5	5	8
+6	6
+7	7	107	dd	7
+5	105	6	11
+1	10	2	1	2
+10	2	5	7
+3	5	10	8	2	true	false	2
+42	true	false
+false	nil
+true	false	false
+also	q
+10	q
+idle	r high 60	low 5	done 2
