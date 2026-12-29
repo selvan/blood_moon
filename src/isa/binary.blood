@@ -355,6 +355,136 @@ pub fn load_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Resu
     }
 }
 
+/// Writes an unsigned MSB-first varint (exact match to upstream C Lua 5.5 `ldump.c`).
+priv fn luac_write_varint(mut b: std.bytes.Bytes, x: u64) {
+    let v = x
+    let tmp: Vec<u8> = []
+    tmp.push((v & 0x7F).to_u8())
+    v = v >> 7
+    while v != 0 {
+        tmp.push(((v & 0x7F) | 0x80).to_u8())
+        v = v >> 7
+    }
+    let i = tmp.len()
+    while i > 0 {
+        i -= 1
+        b.push_byte(tmp[i])
+    }
+}
+
+priv fn luac_write_zigzag(mut b: std.bytes.Bytes, x: i64) {
+    let ux = x.to_u64()
+    let enc: u64 = if x >= 0 { ux << 1 } else { ((~ux) << 1) + 1 }
+    luac_write_varint(mut b, enc)
+}
+
+priv fn luac_write_str(mut b: std.bytes.Bytes, s: str) {
+    luac_write_varint(mut b, s.len() + 1)
+    for i in 0..s.len() { b.push_byte(s.byte(i)) }
+    b.push_byte(0)
+}
+
+priv fn luac_align(mut b: std.bytes.Bytes, align: u64) {
+    let rem = b.len() % align
+    if rem != 0 {
+        let pad = align - rem
+        for _ in 0..pad { b.push_byte(0) }
+    }
+}
+
+priv fn dump_luac55_proto(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32, is_root: bool) {
+    let p = protos[pid.to_u64()]
+    luac_write_varint(mut b, 0) // linedefined
+    luac_write_varint(mut b, 0) // lastlinedefined
+    b.push_byte(p.num_params)
+    // flag: PF_VAHID (1) for root chunk / vararg functions, 0 otherwise
+    b.push_byte(if is_root || p.is_vararg { 1 } else { 0 })
+    b.push_byte(p.max_stack)
+
+    // Code (4-byte aligned per Lua 5.5 dumpCode)
+    luac_write_varint(mut b, p.code.len())
+    luac_align(mut b, 4)
+    for inst in p.code { b.push_u32_le(inst) }
+
+    // Constants (Lua 5.5 variant tags)
+    luac_write_varint(mut b, p.consts.len())
+    for c in p.consts {
+        match c {
+            .Nil => b.push_byte(0x00)
+            .Bool(v) => b.push_byte(if v { 0x11 } else { 0x01 })
+            .Int(n) => {
+                b.push_byte(0x03)
+                luac_write_zigzag(mut b, n)
+            }
+            .Float(f) => {
+                b.push_byte(0x13)
+                b.push_u64_le(std.f64.to_bits(f))
+            }
+            .Str(s) => {
+                b.push_byte(if s.len() <= 40 { 0x04 } else { 0x14 })
+                luac_write_str(mut b, s)
+            }
+        }
+    }
+
+    // Upvalues
+    luac_write_varint(mut b, p.upvals.len())
+    for u in p.upvals {
+        b.push_byte(if u.in_stack { 1 } else { 0 })
+        b.push_byte(u.idx)
+        b.push_byte(u.kind)
+    }
+
+    // Nested protos
+    luac_write_varint(mut b, p.protos.len())
+    for child_pid in p.protos {
+        dump_luac55_proto(mut b, protos, child_pid, false)
+    }
+
+    // Stripped source name (NULL -> 0, 0) and empty debug tables
+    luac_write_varint(mut b, 0)
+    luac_write_varint(mut b, 0)
+    luac_write_varint(mut b, 0) // sizelineinfo
+    luac_write_varint(mut b, 0) // sizeabslineinfo
+    luac_write_varint(mut b, 0) // sizelocvars
+    luac_write_varint(mut b, 0) // sizeupvalues debug names
+}
+
+/// Serializes `protos[root_pid]` into an upstream PUC-Rio C Lua 5.5.0 binary chunk (`.luac`).
+pub fn dump_luac55_chunk(protos: Vec<Proto>, root_pid: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // Signature + version + format
+    b.push_byte(LUA_SIGNATURE_0)
+    b.push_byte(LUA_SIGNATURE_1)
+    b.push_byte(LUA_SIGNATURE_2)
+    b.push_byte(LUA_SIGNATURE_3)
+    b.push_byte(LUA_VERSION_55)
+    b.push_byte(0)
+    // LUAC_DATA: "\x19\x93\r\n\x1a\n"
+    b.push_byte(0x19)
+    b.push_byte(0x93)
+    b.push_byte('\r')
+    b.push_byte('\n')
+    b.push_byte(0x1A)
+    b.push_byte('\n')
+    // sizeof(int)=4, LUAC_INT=-0x5678
+    b.push_byte(4)
+    b.push_u32_le((-0x5678i32).to_u32())
+    // sizeof(Instruction)=4, LUAC_INST=0x12345678
+    b.push_byte(4)
+    b.push_u32_le(0x12345678u32)
+    // sizeof(lua_Integer)=8, LUAC_INT=-0x5678
+    b.push_byte(8)
+    b.push_u64_le((-0x5678i64).to_u64())
+    // sizeof(lua_Number)=8, LUAC_NUM=-370.5
+    b.push_byte(8)
+    b.push_u64_le(std.f64.to_bits(-370.5))
+    // Root sizeupvalues
+    b.push_byte(protos[root_pid.to_u64()].upvals.len().to_u8())
+    dump_luac55_proto(mut b, protos, root_pid, true)
+    std.bytes.Bytes.into_vec(move b)
+}
+
 test "Lua 5.5 binary chunk dump and load round-trip" {
     let p = Proto.new("bin_test")
     let k0 = p.add_const(.Str("hello"))

@@ -789,7 +789,7 @@ priv fn emit_stmt(
             let r_init = stack[cur].alloc_reg()
             let r_lim = stack[cur].alloc_reg()
             let r_step = stack[cur].alloc_reg()
-            let r_var = stack[cur].alloc_reg()
+            let r_var = r_step // Lua 5.5 3-register FORPREP/FORLOOP: visible loop var is R[A+2]
             emit_expr(mut vm, ast, mut stack, init, r_init, line)?
             emit_expr(mut vm, ast, mut stack, limit, r_lim, line)?
             if step is .Some(st) {
@@ -801,8 +801,8 @@ priv fn emit_stmt(
             let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForPrep, r_init, 0), line)
             let body_start = stack[cur].proto.code.len()
             stack[cur].loops.push(LoopCtx { base_reg: r_var })
-            stack[cur].depth += 1
-            // Lua 5.5: numeric for loop variable is read-only (is_const = true)
+            // Register loop var `i` at the outer depth so `close_scope` only clears body locals
+            // and never wipes R[A+2] (the live Lua 5.5 3-reg FORLOOP variable) before FORLOOP!
             stack[cur].locals.push(LocalSlot {
                 name: var_name.clone()
                 reg: r_var
@@ -810,8 +810,10 @@ priv fn emit_stmt(
                 is_const: true
                 is_close: false
             })
+            stack[cur].depth += 1
             for s in body { emit_stmt(mut vm, ast, mut stack, s)? }
             close_scope(mut stack[cur], line)
+            let _ = (try stack[cur].locals.pop()).ok()
 
             let loop_pc = stack[cur].proto.code.len()
             let back_delta = (loop_pc + 1 - body_start).to_u32()

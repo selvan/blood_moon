@@ -2313,32 +2313,29 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                 }
 
                 // --- Loops (73..77) ---
-                73 => { // ForLoop
+                73 => { // ForLoop (Lua 5.5 3-register layout: R[A]=count/limit, R[A+1]=step, R[A+2]=var)
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let bx = (inst >> 15).to_u64()
                     let ba = base + a
-                    let cur = vm.stack[ba]
-                    let limit = vm.stack[ba + 1]
-                    let step = vm.stack[ba + 2]
-                    if cur is .Int(ci) && limit is .Int(li) && step is .Int(si) {
-                        let nxt = ci + si
-                        let cont = if si > 0 { nxt <= li } else { nxt >= li }
-                        if cont {
-                            vm.stack[ba] = .Int(nxt)
-                            vm.stack[ba + 3] = .Int(nxt)
+                    let c0 = vm.stack[ba]
+                    let s1 = vm.stack[ba + 1]
+                    let v2 = vm.stack[ba + 2]
+                    if c0 is .Int(cnt) && s1 is .Int(si) && v2 is .Int(cur) {
+                        if cnt > 0 {
+                            vm.stack[ba] = .Int(cnt - 1)
+                            vm.stack[ba + 2] = .Int(cur + si)
                             pc -= bx
                         }
-                    } else if cur is .Float(cf) && limit is .Float(lf) && step is .Float(sf) {
+                    } else if c0 is .Float(lf) && s1 is .Float(sf) && v2 is .Float(cf) {
                         let nxt = cf + sf
                         let cont = if sf > 0.0 { nxt <= lf } else { nxt >= lf }
                         if cont {
-                            vm.stack[ba] = .Float(nxt)
-                            vm.stack[ba + 3] = .Float(nxt)
+                            vm.stack[ba + 2] = .Float(nxt)
                             pc -= bx
                         }
                     }
                 }
-                74 => { // ForPrep
+                74 => { // ForPrep (Lua 5.5 3-register layout: R[A]=count/limit, R[A+1]=step, R[A+2]=var)
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let bx = (inst >> 15).to_u64()
                     let ba = base + a
@@ -2354,8 +2351,17 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         if skip {
                             pc += bx + 1
                         } else {
-                            vm.stack[ba + 1] = .Int(lim)
-                            vm.stack[ba + 3] = .Int(i0)
+                            let count: u64 = if st > 0 {
+                                let d = lim.to_u64() - i0.to_u64()
+                                if st == 1 { d } else { d / st.to_u64() }
+                            } else {
+                                let d = i0.to_u64() - lim.to_u64()
+                                let neg_s = (0i64 - st).to_u64()
+                                if neg_s == 1 { d } else { d / neg_s }
+                            }
+                            vm.stack[ba] = .Int(count.to_i64())
+                            vm.stack[ba + 1] = .Int(st)
+                            vm.stack[ba + 2] = .Int(i0)
                         }
                     } else {
                         let .Some(fi) = init.to_float() else { fail vm_err(.TypeError, "'for' initial value must be a number", pc - 1, pc_line(vm, pid, pc - 1)) }
@@ -2366,10 +2372,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         if skip {
                             pc += bx + 1
                         } else {
-                            vm.stack[ba] = .Float(fi)
-                            vm.stack[ba + 1] = .Float(fl)
-                            vm.stack[ba + 2] = .Float(fs)
-                            vm.stack[ba + 3] = .Float(fi)
+                            vm.stack[ba] = .Float(fl)
+                            vm.stack[ba + 1] = .Float(fs)
+                            vm.stack[ba + 2] = .Float(fi)
                         }
                     }
                 }
@@ -2527,7 +2532,7 @@ test "vm arithmetic, loops, tables (ivABC), TBC zero-GC, and ErrNNil" {
     let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 2, 10), 2)  // pc 2: R2 = 10 (limit)
     let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 3, 1), 2)   // pc 3: R3 = 1 (step)
     let _ = p.emit(bloodmoon.isa.encode_abx(.ForPrep, 1, 1), 2)  // pc 4: FORPREP -> skip 1+1 to pc 7
-    let _ = p.emit(bloodmoon.isa.encode_abc(.Add, 0, 0, 4, false), 3) // pc 5: R0 = R0 + R4
+    let _ = p.emit(bloodmoon.isa.encode_abc(.Add, 0, 0, 3, false), 3) // pc 5: R0 = R0 + R3 (Lua 5.5 3-reg FORLOOP)
     let _ = p.emit(bloodmoon.isa.encode_abx(.ForLoop, 1, 2), 4)  // pc 6: FORLOOP -> back 2 to pc 5
     let _ = p.emit(bloodmoon.isa.encode_vabc(.NewTable, 5, 0, 4, false), 5) // pc 7
     let _ = p.emit(bloodmoon.isa.encode_asbx(.LoadI, 6, 42), 5)  // pc 8
