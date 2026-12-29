@@ -375,3 +375,7 @@ Read the full benchmark methodology, optimization breakdown, and C Lua 5.5.0 / L
 | **500k integer loop** | 8.39 ms | **5.44 ms** | **0.65x** (1.54x faster) |
 | **`fib(25)` recursion** | 17.83 ms | **16.63 ms** | **0.93x** (1.07x faster) |
 | **Shared compute** | 20.40 ms | **17.75 ms** | **0.87x** (1.15x faster) |
+
+## License
+
+MIT, see [LICENSE](LICENSE). The files in `blood-vm-perf-patches/` have [their own notice](blood-vm-perf-patches/LICENSE), because the compiler patches there modify Blood.

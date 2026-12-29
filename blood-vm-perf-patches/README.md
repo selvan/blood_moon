@@ -135,4 +135,4 @@ Patch `blood/0001` changes the compiler's intermediate and cache formats, so a p
 
 ## Licence
 
-The compiler patches modify Blood, which is MIT, copyright (c) 2026 Anomaly. [LICENSE](LICENSE) covers this folder, not the rest of Blood Moon.
+The compiler patches modify Blood, which is MIT, copyright (c) 2026 Anomaly. [LICENSE](LICENSE) covers this folder. The rest of Blood Moon is MIT too, under [its own licence](../LICENSE).
