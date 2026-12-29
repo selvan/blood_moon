@@ -184,7 +184,10 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
             let inner = parse_expr(mut p, 0)?
             if !(p.cur_kind() is .RParen) { fail compile_err("expected ')'", p.cur_line()) }
             let _ = p.advance()
-            inner
+            match p.ast.exprs[inner.to_u64()] {
+                .Call { .. } | .MethodCall { .. } | .VarArg => p.ast.add_expr(.Paren(inner))
+                _ => inner
+            }
         }
         _ => fail compile_err("unexpected token in expression", line)
     }

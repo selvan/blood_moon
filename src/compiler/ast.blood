@@ -53,6 +53,8 @@ pub enum Expr {
     Float(f64)
     Str(str)
     VarArg
+    /// A call or `...` in parentheses, which cuts it to one value.
+    Paren(u32)
     Var(str)
     Unary { op: UnOp, expr: u32 }
     Binary { op: BinOp, lhs: u32, rhs: u32 }
@@ -144,6 +146,7 @@ priv fn is_non_retaining_builtin(ast: Ast, callee_id: u32) -> bool {
 priv fn expr_mentions_escaping(ast: Ast, eid: u32, target: str, in_safe_read: bool) -> bool {
     match ast.exprs[eid.to_u64()] {
         .Var(nm) => nm == target && !in_safe_read
+        .Paren(inner) => expr_mentions_escaping(ast, inner, target, in_safe_read)
         .Unary { op, expr } => {
             let safe = op == .Len || op == .Not || op == .Neg || op == .BNot
             expr_mentions_escaping(ast, expr, target, safe)
