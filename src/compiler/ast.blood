@@ -136,55 +136,67 @@ pub fn Ast.add_stmt(mut a: Ast, move s: Stmt) -> u32 {
 
 // --- Lightweight Escape Analysis (Loop-Local Auto-<close> Optimization) ---
 
-priv fn is_non_retaining_builtin(ast: Ast, callee_id: u32) -> bool {
-    match ast.exprs[callee_id.to_u64()] {
-        .Var(nm) => nm == "print" || nm == "type" || nm == "tostring" || nm == "tonumber" || nm == "rawlen" || nm == "assert"
-        _ => false
-    }
+/// What happens to the value of an expression that may be the local under analysis.
+@derive(Copy, Eq)
+enum Use {
+    /// It is stored, passed or returned, so it can outlive the local.
+    Kept
+    /// It is only looked at.
+    Read
+    /// It is inside a nested function, which keeps any local it mentions.
+    Captured
 }
 
-priv fn expr_mentions_escaping(ast: Ast, eid: u32, target: str, in_safe_read: bool) -> bool {
+/// The use of an operand that is only looked at.
+priv fn Use.read(u: Use) -> Use {
+    if u == .Captured { .Captured } else { .Read }
+}
+
+/// The use of an operand whose value goes somewhere else.
+priv fn Use.kept(u: Use) -> Use {
+    if u == .Captured { .Captured } else { .Kept }
+}
+
+priv fn expr_mentions_escaping(ast: Ast, eid: u32, target: str, how: Use) -> bool {
     match ast.exprs[eid.to_u64()] {
-        .Var(nm) => nm == target && !in_safe_read
-        .Paren(inner) => expr_mentions_escaping(ast, inner, target, in_safe_read)
-        .Unary { op, expr } => {
-            let safe = op == .Len || op == .Not || op == .Neg || op == .BNot
-            expr_mentions_escaping(ast, expr, target, safe)
-        }
-        .Binary { lhs, rhs, .. } => {
-            expr_mentions_escaping(ast, lhs, target, true) || expr_mentions_escaping(ast, rhs, target, true)
+        .Var(nm) => nm == target && how != .Read
+        .Paren(inner) => expr_mentions_escaping(ast, inner, target, how)
+        .Unary { expr, .. } => expr_mentions_escaping(ast, expr, target, how.read())
+        .Binary { op, lhs, rhs } => {
+            // `and` and `or` give one of their operands.
+            let operand = if op == .And || op == .Or { how } else { how.read() }
+            expr_mentions_escaping(ast, lhs, target, operand) || expr_mentions_escaping(ast, rhs, target, operand)
         }
         .Field { obj, .. } => {
             // Reading `target.x` does NOT cause `target` to escape!
-            expr_mentions_escaping(ast, obj, target, true)
+            expr_mentions_escaping(ast, obj, target, how.read())
         }
         .Index { obj, key } => {
-            expr_mentions_escaping(ast, obj, target, true) || expr_mentions_escaping(ast, key, target, true)
+            expr_mentions_escaping(ast, obj, target, how.read()) || expr_mentions_escaping(ast, key, target, how.read())
         }
         .Table { entries } => {
             for ent in entries {
                 match ent {
-                    .List(v) => if expr_mentions_escaping(ast, v, target, false) { return true }
-                    .Field { val, .. } => if expr_mentions_escaping(ast, val, target, false) { return true }
+                    .List(v) => if expr_mentions_escaping(ast, v, target, how.kept()) { return true }
+                    .Field { val, .. } => if expr_mentions_escaping(ast, val, target, how.kept()) { return true }
                     .Indexed { key, val } => {
-                        if expr_mentions_escaping(ast, key, target, false) || expr_mentions_escaping(ast, val, target, false) { return true }
+                        if expr_mentions_escaping(ast, key, target, how.kept()) || expr_mentions_escaping(ast, val, target, how.kept()) { return true }
                     }
                 }
             }
             false
         }
         .Call { callee, args } => {
-            if expr_mentions_escaping(ast, callee, target, true) { return true }
-            let safe = is_non_retaining_builtin(ast, callee)
+            if expr_mentions_escaping(ast, callee, target, how.read()) { return true }
             for a in args {
-                if expr_mentions_escaping(ast, a, target, safe) { return true }
+                if expr_mentions_escaping(ast, a, target, how.kept()) { return true }
             }
             false
         }
         .MethodCall { obj, args, .. } => {
-            if expr_mentions_escaping(ast, obj, target, false) { return true }
+            if expr_mentions_escaping(ast, obj, target, how.kept()) { return true }
             for a in args {
-                if expr_mentions_escaping(ast, a, target, false) { return true }
+                if expr_mentions_escaping(ast, a, target, how.kept()) { return true }
             }
             false
         }
@@ -196,17 +208,19 @@ priv fn expr_mentions_escaping(ast: Ast, eid: u32, target: str, in_safe_read: bo
     }
 }
 
-priv fn stmts_escape_var(ast: Ast, stmts: Vec<u32>, target: str, any_mention_escapes: bool) -> bool {
+priv fn stmts_escape_var(ast: Ast, stmts: Vec<u32>, target: str, captured: bool) -> bool {
+    let kept: Use = if captured { .Captured } else { .Kept }
+    let read: Use = kept.read()
     for sid in stmts {
         match ast.stmts[sid.to_u64()] {
             .Local { values, .. } => {
                 for v in values {
-                    if expr_mentions_escaping(ast, v, target, false) { return true }
+                    if expr_mentions_escaping(ast, v, target, kept) { return true }
                 }
             }
             .Global { values, .. } => {
                 for v in values {
-                    if expr_mentions_escaping(ast, v, target, false) { return true }
+                    if expr_mentions_escaping(ast, v, target, kept) { return true }
                 }
             }
             .Assign { targets, values, .. } => {
@@ -214,59 +228,59 @@ priv fn stmts_escape_var(ast: Ast, stmts: Vec<u32>, target: str, any_mention_esc
                     // Assigning to target.x = ... is safe (mutating local table),
                     // but assigning `target = ...` could alias/overwrite
                     match ast.exprs[t.to_u64()] {
-                        .Field { obj, .. } => if expr_mentions_escaping(ast, obj, target, !any_mention_escapes) { return true }
+                        .Field { obj, .. } => if expr_mentions_escaping(ast, obj, target, read) { return true }
                         .Index { obj, key } => {
-                            if expr_mentions_escaping(ast, obj, target, !any_mention_escapes)
-                                || expr_mentions_escaping(ast, key, target, false) { return true }
+                            if expr_mentions_escaping(ast, obj, target, read)
+                                || expr_mentions_escaping(ast, key, target, kept) { return true }
                         }
                         .Var(nm) => if nm == target { return true }
-                        _ => if expr_mentions_escaping(ast, t, target, false) { return true }
+                        _ => if expr_mentions_escaping(ast, t, target, kept) { return true }
                     }
                 }
                 for v in values {
-                    if expr_mentions_escaping(ast, v, target, false) { return true }
+                    if expr_mentions_escaping(ast, v, target, kept) { return true }
                 }
             }
             .ExprStmt { expr, .. } => {
-                if expr_mentions_escaping(ast, expr, target, !any_mention_escapes) { return true }
+                if expr_mentions_escaping(ast, expr, target, read) { return true }
             }
             .Do { body, .. } => {
-                if stmts_escape_var(ast, body, target, any_mention_escapes) { return true }
+                if stmts_escape_var(ast, body, target, captured) { return true }
             }
             .If { cond, then_body, elseifs, else_body, .. } => {
-                if expr_mentions_escaping(ast, cond, target, !any_mention_escapes) { return true }
-                if stmts_escape_var(ast, then_body, target, any_mention_escapes) { return true }
+                if expr_mentions_escaping(ast, cond, target, read) { return true }
+                if stmts_escape_var(ast, then_body, target, captured) { return true }
                 for br in elseifs {
-                    if expr_mentions_escaping(ast, br.cond, target, !any_mention_escapes) { return true }
-                    if stmts_escape_var(ast, br.body, target, any_mention_escapes) { return true }
+                    if expr_mentions_escaping(ast, br.cond, target, read) { return true }
+                    if stmts_escape_var(ast, br.body, target, captured) { return true }
                 }
-                if stmts_escape_var(ast, else_body, target, any_mention_escapes) { return true }
+                if stmts_escape_var(ast, else_body, target, captured) { return true }
             }
             .While { cond, body, .. } => {
-                if expr_mentions_escaping(ast, cond, target, !any_mention_escapes) { return true }
-                if stmts_escape_var(ast, body, target, any_mention_escapes) { return true }
+                if expr_mentions_escaping(ast, cond, target, read) { return true }
+                if stmts_escape_var(ast, body, target, captured) { return true }
             }
             .Repeat { body, cond, .. } => {
-                if stmts_escape_var(ast, body, target, any_mention_escapes) { return true }
-                if expr_mentions_escaping(ast, cond, target, !any_mention_escapes) { return true }
+                if stmts_escape_var(ast, body, target, captured) { return true }
+                if expr_mentions_escaping(ast, cond, target, read) { return true }
             }
             .ForNum { init, limit, step, body, .. } => {
-                if expr_mentions_escaping(ast, init, target, !any_mention_escapes) { return true }
-                if expr_mentions_escaping(ast, limit, target, !any_mention_escapes) { return true }
+                if expr_mentions_escaping(ast, init, target, read) { return true }
+                if expr_mentions_escaping(ast, limit, target, read) { return true }
                 if step is .Some(st) {
-                    if expr_mentions_escaping(ast, st, target, !any_mention_escapes) { return true }
+                    if expr_mentions_escaping(ast, st, target, read) { return true }
                 }
-                if stmts_escape_var(ast, body, target, any_mention_escapes) { return true }
+                if stmts_escape_var(ast, body, target, captured) { return true }
             }
             .ForIn { iters, body, .. } => {
                 for it in iters {
-                    if expr_mentions_escaping(ast, it, target, false) { return true }
+                    if expr_mentions_escaping(ast, it, target, kept) { return true }
                 }
-                if stmts_escape_var(ast, body, target, any_mention_escapes) { return true }
+                if stmts_escape_var(ast, body, target, captured) { return true }
             }
             .Return { values, .. } => {
                 for v in values {
-                    if expr_mentions_escaping(ast, v, target, false) { return true }
+                    if expr_mentions_escaping(ast, v, target, kept) { return true }
                 }
             }
             .Break { .. } | .GlobalAll { .. } | .Label { .. } | .Goto { .. } => {}
@@ -293,7 +307,9 @@ pub fn analyze_escapes(mut ast: Ast, stmts: Vec<u32>) {
                             .Table { .. } | .Func { .. } => true
                             _ => false
                         }
-                        if is_alloc && !stmts_escape_var(ast, rest, names[k], false) {
+                        // A recursive function can also hand itself out.
+                        let own_body: Vec<u32> = if ast.exprs[values[k].to_u64()] is .Func { body, .. } { body.clone() } else { [] }
+                        if is_alloc && !stmts_escape_var(ast, rest, names[k], false) && !stmts_escape_var(ast, own_body, names[k], false) {
                             new_ac[k] = true
                         }
                     }

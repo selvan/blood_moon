@@ -2325,3 +2325,20 @@ test "a multiple assignment reads its targets first and stores right to left" {
     """
     assert run_ints(src)? == [4, 20, 1, 9, 1, 1, 123456]
 }
+
+test "a local table or function outlives its scope whenever something keeps it" {
+    let src = """
+        local function a() local t = { 1 }; return t or 5 end
+        local function b() local t = { 2 }; return assert(t) end
+        local function c() local t = { 1, 2, 3 }; return function() return #t end end
+        local function d() local t = { 4 }; return true and t end
+        local kept
+        local function e() local type = function(x) kept = x end; local t = { 5 }; type(t) end
+        local function f() local function g() return g end; return g() end
+        local ra, rb, rc, rd, rf = a(), b(), c(), d(), f()
+        e()
+        local fill = { {}, {}, {}, {} }
+        return ra[1], rb[1], rc(), rd[1], kept[1], rf() == rf, #fill
+    """
+    assert run_ints(src)? == [1, 2, 3, 4, 5, 1, 4]
+}
