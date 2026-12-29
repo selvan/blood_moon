@@ -471,24 +471,38 @@ priv fn emit_method_call(
     stack[cur].free_reg = saved_free
 }
 
-priv fn close_scope(mut fc: FuncCompiler, line: u32) {
+/// Emits the clean-up for the locals of the current scope and leaves them declared.
+priv fn emit_scope_exit(mut fc: FuncCompiler, line: u32) {
     let had_close = false
     let min_reg: u8 = fc.free_reg
-    let popped: u8 = 0
-    while fc.locals.len() > 0 && fc.locals[fc.locals.len() - 1].depth == fc.depth {
-        let loc = fc.locals.pop() catch { _ => break }
-        if loc.is_close { had_close = true }
-        if loc.reg < min_reg { min_reg = loc.reg }
-        fc.free_reg = loc.reg
-        popped += 1
+    let count: u8 = 0
+    let i = fc.locals.len()
+    while i > 0 && fc.locals[i - 1].depth == fc.depth {
+        i -= 1
+        if fc.locals[i].is_close { had_close = true }
+        if fc.locals[i].reg < min_reg { min_reg = fc.locals[i].reg }
+        count += 1
     }
     if had_close {
         let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.Close, min_reg, 0, 0, false), line)
     }
-    if popped > 0 {
-        let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.LoadNil, min_reg, popped - 1, 0, false), line)
+    if count > 0 {
+        let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.LoadNil, min_reg, count - 1, 0, false), line)
+    }
+}
+
+/// Forgets the locals of the current scope and frees their registers.
+priv fn pop_scope(mut fc: FuncCompiler) {
+    while fc.locals.len() > 0 && fc.locals[fc.locals.len() - 1].depth == fc.depth {
+        let loc = fc.locals.pop() catch { _ => break }
+        fc.free_reg = loc.reg
     }
     fc.depth -= 1
+}
+
+priv fn close_scope(mut fc: FuncCompiler, line: u32) {
+    emit_scope_exit(mut fc, line)
+    pop_scope(mut fc)
 }
 
 priv fn emit_block(
@@ -775,10 +789,21 @@ priv fn emit_stmt(
             let cr = stack[cur].alloc_reg()
             emit_expr(mut vm, ast, mut stack, cond, cr, line)?
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cr, 0, 0, false), line)
+            let again_jmp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
             stack[cur].free_reg -= 1
-            close_scope(mut stack[cur], line)
-            let back_pc = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
-            stack[cur].proto.patch_jmp(back_pc, loop_start)
+            // Both ways out of the test leave the scope, so each needs its own clean-up.
+            if stack[cur].locals.len() > 0 && stack[cur].locals[stack[cur].locals.len() - 1].depth == stack[cur].depth {
+                emit_scope_exit(mut stack[cur], line)
+                let exit_jmp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+                stack[cur].proto.patch_jmp(again_jmp, stack[cur].proto.code.len())
+                emit_scope_exit(mut stack[cur], line)
+                let back_pc = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+                stack[cur].proto.patch_jmp(back_pc, loop_start)
+                stack[cur].proto.patch_jmp(exit_jmp, stack[cur].proto.code.len())
+            } else {
+                stack[cur].proto.patch_jmp(again_jmp, loop_start)
+            }
+            pop_scope(mut stack[cur])
 
             let end_pc = stack[cur].proto.code.len()
             let lctx = stack[cur].loops.pop() catch { _ => LoopCtx {} }
@@ -1825,4 +1850,30 @@ test "e2e debug call/return hooks and exact Gregorian os.date" {
     assert bloodmoon.runtime.value_raw_eq(res[5], .Int(2024))
     assert bloodmoon.runtime.value_raw_eq(res[6], .Int(1))
     assert bloodmoon.runtime.value_raw_eq(res[7], .Int(1))
+}
+
+priv fn run_ints(src: str) -> Vec<i64> fails { CompileError, bloodmoon.vm.VmError } {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let pid = compile_chunk(mut vm, src, "ints")?
+    let out: Vec<i64> = []
+    for v in vm.run_proto(pid)? {
+        out.push(match v {
+            .Int(n) => n
+            .Bool(b) => if b { 1 } else { 0 }
+            _ => -999
+        })
+    }
+    out
+}
+
+test "repeat ends when its body declares locals, and its condition sees them" {
+    let src = """
+        local n, breaks = 0, 0
+        repeat local x = n; n = n + 1 until x >= 2
+        repeat local y = n; breaks = breaks + 1; if breaks == 3 then break end until y < 0
+        local m = 0
+        repeat m = m + 1 until m == 4
+        return n, breaks, m
+    """
+    assert run_ints(src)? == [3, 3, 4]
 }
