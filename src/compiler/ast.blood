@@ -116,6 +116,10 @@ pub enum Stmt {
 pub struct Ast {
     pub exprs: Vec<Expr> = []
     pub stmts: Vec<Stmt> = []
+    /// The line of each expression, for messages: its operator, its call's `(`, or its last token.
+    pub lines: Vec<u32> = []
+    /// Line of the last token read.
+    pub at: u32 = 1
 }
 
 pub fn Ast.new() -> Ast {
@@ -125,6 +129,13 @@ pub fn Ast.new() -> Ast {
 pub fn Ast.add_expr(mut a: Ast, move e: Expr) -> u32 {
     let id = a.exprs.len().to_u32()
     a.exprs.push(move e)
+    a.lines.push(a.at)
+    id
+}
+
+pub fn Ast.add_expr_at(mut a: Ast, move e: Expr, line: u32) -> u32 {
+    let id = a.add_expr(move e)
+    a.lines[id.to_u64()] = line
     id
 }
 

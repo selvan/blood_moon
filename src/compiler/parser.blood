@@ -16,7 +16,10 @@ priv fn Parser.cur_line(p: Parser) -> u32 {
 
 priv fn Parser.advance(mut p: Parser) -> Token {
     let tok = if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { Token { kind: .Eof, line: 1 } }
-    if p.pos < p.tokens.len() { p.pos += 1 }
+    if p.pos < p.tokens.len() {
+        p.pos += 1
+        p.ast.at = tok.line
+    }
     tok
 }
 
@@ -211,12 +214,14 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
             .Colon => {
                 let _ = p.advance()
                 let name = p.expect_ident()?
+                let line = p.cur_line()
                 let args = parse_call_args(mut p)?
-                cur = p.ast.add_expr(.MethodCall { obj: cur, name: move name, args: move args })
+                cur = p.ast.add_expr_at(.MethodCall { obj: cur, name: move name, args: move args }, line)
             }
             .LParen | .LBrace | .Str(_) => {
+                let line = p.cur_line()
                 let args = parse_call_args(mut p)?
-                cur = p.ast.add_expr(.Call { callee: cur, args: move args })
+                cur = p.ast.add_expr_at(.Call { callee: cur, args: move args }, line)
             }
             _ => break
         }
@@ -225,27 +230,28 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
 }
 
 priv fn parse_expr(mut p: Parser, min_prec: u8) -> u32 fails { CompileError } {
+    let line = p.cur_line()
     // Prefix unary operators (precedence 21)
     let lhs: u32 = match p.cur_kind() {
         .Minus => {
             let _ = p.advance()
             let e = parse_expr(mut p, 21)?
-            p.ast.add_expr(.Unary { op: .Neg, expr: e })
+            p.ast.add_expr_at(.Unary { op: .Neg, expr: e }, line)
         }
         .Not => {
             let _ = p.advance()
             let e = parse_expr(mut p, 21)?
-            p.ast.add_expr(.Unary { op: .Not, expr: e })
+            p.ast.add_expr_at(.Unary { op: .Not, expr: e }, line)
         }
         .Hash => {
             let _ = p.advance()
             let e = parse_expr(mut p, 21)?
-            p.ast.add_expr(.Unary { op: .Len, expr: e })
+            p.ast.add_expr_at(.Unary { op: .Len, expr: e }, line)
         }
         .Tilde => {
             let _ = p.advance()
             let e = parse_expr(mut p, 21)?
-            p.ast.add_expr(.Unary { op: .BNot, expr: e })
+            p.ast.add_expr_at(.Unary { op: .BNot, expr: e }, line)
         }
         _ => parse_primary(mut p)?
     }
@@ -254,9 +260,12 @@ priv fn parse_expr(mut p: Parser, min_prec: u8) -> u32 fails { CompileError } {
         let (lprec, rprec, op_opt) = binop_prec(p.cur_kind())
         let .Some(op) = op_opt else { break }
         if lprec < min_prec { break }
+        let line = p.cur_line()
         let _ = p.advance()
         let rhs = parse_expr(mut p, rprec)?
-        lhs = p.ast.add_expr(.Binary { op, lhs, rhs })
+        // Comparisons fail on the line of their last token, like in C Lua.
+        let compares = op == .Lt || op == .Le || op == .Gt || op == .Ge
+        lhs = p.ast.add_expr_at(.Binary { op, lhs, rhs }, if compares { p.ast.at } else { line })
     }
     lhs
 }
@@ -433,10 +442,12 @@ priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
                 }
                 if !(p.cur_kind() is .Do) { fail compile_err("expected 'do' in 'for'", p.cur_line()) }
                 let _ = p.advance()
+                // Bad bounds are reported there.
+                let at = p.ast.at
                 let body = parse_block(mut p)?
                 if !(p.cur_kind() is .End) { fail compile_err("expected 'end' to close 'for'", line) }
                 let _ = p.advance()
-                p.ast.add_stmt(.ForNum { var_name: move first, init, limit, step, body: move body, line })
+                p.ast.add_stmt(.ForNum { var_name: move first, init, limit, step, body: move body, line: at })
             } else {
                 let vars: Vec<str> = [move first]
                 while p.cur_kind() is .Comma {
@@ -478,7 +489,7 @@ priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
                 if !(p.cur_kind() is .Assign) { fail compile_err("expected '=' in assignment", p.cur_line()) }
                 let _ = p.advance()
                 let values = parse_expr_list(mut p)?
-                p.ast.add_stmt(.Assign { targets: move targets, values: move values, line })
+                p.ast.add_stmt(.Assign { targets: move targets, values: move values, line: p.ast.at })
             } else {
                 let is_call = match p.ast.exprs[first.to_u64()] {
                     .Call { .. } | .MethodCall { .. } => true

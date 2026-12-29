@@ -1367,7 +1367,16 @@ priv fn call_bin_mm(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoo
             if tag == TM_UNM {
                 return if x is .Float(f) { .Float(-f) } else { try_arith(TM_SUB, .Int(0), x)? ?? .Nil }
             }
-            if try_arith(tag, x, y)? is .Some(res) { return res }
+            let res: Result<Option<bloodmoon.runtime.Value>, VmError> = try try_arith(tag, x, y)
+            match res {
+                .Ok(v) => if v is .Some(out) { return out }
+                // The string library fails here, and C Lua gives its errors no position.
+                .Err(e) => {
+                    let out = e.clone()
+                    out.located = true
+                    fail out
+                }
+            }
         }
     }
     // C Lua leaves these to the string library, which words them differently.
@@ -1437,8 +1446,7 @@ pub fn Vm.val_le(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Va
         let res = vm.call_value(mm, [a, b])?
         return if res.len() > 0 { !res[0].is_falsy() } else { false }
     }
-    // Fallback: a <= b  <=>  not (b < a)
-    !vm.val_lt(b, a)?
+    fail vm_err(.TypeError, operand_message(mut vm, TM_LE, a, b), 0, 0)
 }
 
 // --- Execution & Call Dispatch ---
