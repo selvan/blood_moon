@@ -312,6 +312,16 @@ priv fn splice_stmts_from_subprog(mut dst: PlsProgram, src: PlsProgram, stmts: V
                 let nb = splice_stmts_from_subprog(mut dst, src, body)
                 out.push(dst.add_stmt(.While { cond: nc, body: nb, line }))
             }
+            .DoWhile { body, cond, line } => {
+                let nb = splice_stmts_from_subprog(mut dst, src, body)
+                let nc = splice_expr_from_subprog(mut dst, src, cond)
+                out.push(dst.add_stmt(.DoWhile { body: nb, cond: nc, line }))
+            }
+            .ForOf { item_name, is_mut, iter, body, line } => {
+                let ni = splice_expr_from_subprog(mut dst, src, iter)
+                let nb = splice_stmts_from_subprog(mut dst, src, body)
+                out.push(dst.add_stmt(.ForOf { item_name, is_mut, iter: ni, body: nb, line }))
+            }
             .For { init, cond, step, body, line } => {
                 let ni: Option<u32> = if init is .Some(i_id) { .Some(splice_stmts_from_subprog(mut dst, src, [i_id])[0]) } else { .None }
                 let nc: Option<u32> = if cond is .Some(c_id) { .Some(splice_expr_from_subprog(mut dst, src, c_id)) } else { .None }
@@ -529,6 +539,16 @@ priv fn expand_stmts(mut cvm: bloodmoon.vm.Vm, known_macros: Set<str>, mut prog:
                 let nc = expand_expr(mut cvm, known_macros, mut prog, cond, depth)?
                 let nb = expand_stmts(mut cvm, known_macros, mut prog, body, depth)?
                 out.push(prog.add_stmt(.While { cond: nc, body: nb, line }))
+            }
+            .DoWhile { body, cond, line } => {
+                let nb = expand_stmts(mut cvm, known_macros, mut prog, body, depth)?
+                let nc = expand_expr(mut cvm, known_macros, mut prog, cond, depth)?
+                out.push(prog.add_stmt(.DoWhile { body: nb, cond: nc, line }))
+            }
+            .ForOf { item_name, is_mut, iter, body, line } => {
+                let ni = expand_expr(mut cvm, known_macros, mut prog, iter, depth)?
+                let nb = expand_stmts(mut cvm, known_macros, mut prog, body, depth)?
+                out.push(prog.add_stmt(.ForOf { item_name, is_mut, iter: ni, body: nb, line }))
             }
             .For { init, cond, step, body, line } => {
                 let ni: Option<u32> = if init is .Some(i_id) { .Some(expand_stmts(mut cvm, known_macros, mut prog, [i_id], depth)?[0]) } else { .None }

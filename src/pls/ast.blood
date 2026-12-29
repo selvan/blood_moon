@@ -14,6 +14,7 @@ pub enum PlsBinOp {
     Mul
     Div
     Mod
+    Pow
     BitAnd
     BitOr
     BitXor
@@ -38,6 +39,10 @@ pub enum PlsAssignOp {
     Mul
     Div
     Mod
+    Pow
+    NullCoal
+    And
+    Or
 }
 
 pub struct TypeRef {
@@ -162,6 +167,14 @@ pub enum PlsStmt {
         line: u32
     }
     While { cond: u32, body: Vec<u32>, line: u32 }
+    DoWhile { body: Vec<u32>, cond: u32, line: u32 }
+    ForOf {
+        item_name: str
+        is_mut: bool
+        iter: u32
+        body: Vec<u32>
+        line: u32
+    }
     For {
         init: Option<u32>
         cond: Option<u32>

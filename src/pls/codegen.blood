@@ -413,6 +413,10 @@ priv fn emit_pls_expr(
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Mod, dst, r1, r2, false), bline)
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, r1, r2, 9, false), bline)
                 }
+                .Pow => {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Pow, dst, r1, r2, false), bline)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, r1, r2, 10, false), bline)
+                }
                 .BitAnd => {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.BAnd, dst, r1, r2, false), bline)
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, r1, r2, 13, false), bline)
@@ -1227,6 +1231,54 @@ priv fn emit_pls_assign(
 ) fails { PlsError } {
     let cur = stack.len() - 1
     let saved_free = stack[cur].free_reg
+    // Short-circuit logical assignments: `??=`, `&&=`, `||=`
+    if op == .NullCoal || op == .And || op == .Or {
+        let cur_r = emit_expr_to_reg(mut vm, prog, dp, mut stack, target, line)?
+        let jskip: u64 = if op == .NullCoal {
+            let nil_r = stack[cur].alloc_reg()
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, nil_r, 0, 0, false), line)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Eq, cur_r, nil_r, 0, false), line)
+            stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+        } else if op == .And {
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cur_r, 0, 0, true), line)
+            stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+        } else {
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cur_r, 0, 0, false), line)
+            stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+        }
+        let vr = stack[cur].alloc_reg()
+        emit_pls_expr(mut vm, prog, dp, mut stack, val_expr, vr, line)?
+        match prog.exprs[target.to_u64()] {
+            .Var(name) => {
+                if stack[cur].resolve_local(name) is .Some(lreg) {
+                    if lreg != vr {
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, lreg, vr, 0, false), line)
+                    }
+                } else if resolve_pls_upval(mut stack, cur, name) is .Some(uv) {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetUpval, vr, uv, 0, false), line)
+                } else {
+                    emit_set_global(mut stack, name, vr, line)
+                }
+            }
+            .Member { obj, field, .. } => {
+                let ro = stack[cur].alloc_reg()
+                emit_pls_expr(mut vm, prog, dp, mut stack, obj, ro, line)?
+                let k = stack[cur].add_str_const(field)
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, ro, k.to_u8(), vr, false), line)
+            }
+            .Index { obj, key, .. } => {
+                let ro = stack[cur].alloc_reg()
+                let rk = stack[cur].alloc_reg()
+                emit_pls_expr(mut vm, prog, dp, mut stack, obj, ro, line)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, key, rk, line)?
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, ro, rk, vr, false), line)
+            }
+            _ => fail pls_err("invalid assignment target", line, 1)
+        }
+        stack[cur].proto.patch_jmp(jskip, stack[cur].proto.code.len())
+        stack[cur].free_reg = saved_free
+        return
+    }
     // Fast path: in-place local compound assign (`sum += expr`) directly into local register
     if op != .Assign && prog.exprs[target.to_u64()] is .Var(vname) {
         if stack[cur].resolve_local(vname) is .Some(lreg) {
@@ -1237,7 +1289,8 @@ priv fn emit_pls_assign(
                 .Mul => (.Mul, 8)
                 .Div => (.Div, 11)
                 .Mod => (.Mod, 9)
-                .Assign => (.Add, 6)
+                .Pow => (.Pow, 10)
+                _ => (.Add, 6)
             }
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(opc, lreg, lreg, rhs_r, false), line)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, lreg, rhs_r, tm, false), line)
@@ -1257,7 +1310,8 @@ priv fn emit_pls_assign(
             .Mul => (.Mul, 8)
             .Div => (.Div, 11)
             .Mod => (.Mod, 9)
-            .Assign => (.Add, 6)
+            .Pow => (.Pow, 10)
+            _ => (.Add, 6)
         }
         let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(opc, vr, cur_r, rhs_r, false), line)
         let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, cur_r, rhs_r, tm, false), line)
@@ -1453,6 +1507,67 @@ priv fn emit_pls_stmt(
                 stack[cur].proto.patch_jmp(jexit, after)
                 for bj in lc.break_jmps { stack[cur].proto.patch_jmp(bj, after) }
             }
+        }
+        .DoWhile { body, cond, line } => {
+            let loop_start = stack[cur].proto.code.len()
+            stack[cur].loops.push(PlsLoopCtx { local_start: stack[cur].locals.len() })
+            let saved_locals = stack[cur].locals.len()
+            stack[cur].depth += 1
+            for s in body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
+            emit_close_from(mut stack[cur], saved_locals, line)
+            while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+            stack[cur].depth -= 1
+            let cond_pos = stack[cur].proto.code.len()
+            let sf = stack[cur].free_reg
+            let cr = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, dp, mut stack, cond, cr, line)?
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cr, 0, 0, true), line)
+            let jback = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+            stack[cur].proto.patch_jmp(jback, loop_start)
+            stack[cur].free_reg = sf
+            let after = stack[cur].proto.code.len()
+            let lctx = (try stack[cur].loops.pop()).ok()
+            if lctx is .Some(lc) {
+                for cj in lc.cont_jmps { stack[cur].proto.patch_jmp(cj, cond_pos) }
+                for bj in lc.break_jmps { stack[cur].proto.patch_jmp(bj, after) }
+            }
+        }
+        .ForOf { item_name, iter, body, line, .. } => {
+            let saved_locals = stack[cur].locals.len()
+            let saved_free = stack[cur].free_reg
+            let arr_r = stack[cur].alloc_reg()
+            emit_pls_expr(mut vm, prog, dp, mut stack, iter, arr_r, line)?
+            // Lua 5.5 3-register numeric FORPREP/FORLOOP over 0..#arr (PulseScript arrays are 0-based)
+            let base_r = stack[cur].alloc_reg()   // init / internal index
+            let limit_r = stack[cur].alloc_reg()  // #arr (last index for 0-based arrays)
+            let step_r = stack[cur].alloc_reg()   // step (1) / visible index
+            let k0 = stack[cur].proto.add_const(.Int(0))
+            let k1 = stack[cur].proto.add_const(.Int(1))
+            emit_load_k(mut stack[cur], base_r, k0, line)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Len, limit_r, arr_r, 0, false), line)
+            emit_load_k(mut stack[cur], step_r, k1, line)
+            let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForPrep, base_r, 0), line)
+            let body_pc = stack[cur].proto.code.len()
+            let item_r = stack[cur].alloc_reg()
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, item_r, arr_r, step_r, false), line)
+            stack[cur].depth += 1
+            stack[cur].locals.push(PlsLocal { name: item_name.clone(), reg: item_r, depth: stack[cur].depth, ty_name: "" })
+            stack[cur].loops.push(PlsLoopCtx { local_start: stack[cur].locals.len() })
+            for s in body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
+            let cont_pc = stack[cur].proto.code.len()
+            emit_close_from(mut stack[cur], saved_locals, line)
+            while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
+            stack[cur].depth -= 1
+            let loop_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForLoop, base_r, 0), line)
+            stack[cur].proto.code[prep_pc] = bloodmoon.isa.encode_abx(.ForPrep, base_r, (loop_pc - prep_pc - 1).to_u32())
+            stack[cur].proto.code[loop_pc] = bloodmoon.isa.encode_abx(.ForLoop, base_r, (loop_pc - body_pc + 1).to_u32())
+            let after = stack[cur].proto.code.len()
+            let lctx = (try stack[cur].loops.pop()).ok()
+            if lctx is .Some(lc) {
+                for cj in lc.cont_jmps { stack[cur].proto.patch_jmp(cj, cont_pc) }
+                for bj in lc.break_jmps { stack[cur].proto.patch_jmp(bj, after) }
+            }
+            stack[cur].free_reg = saved_free
         }
         .For { init, cond, step, body, line } => {
             if try_emit_numeric_for(mut vm, prog, dp, mut stack, init, cond, step, body, line)? {

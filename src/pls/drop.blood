@@ -135,6 +135,14 @@ priv fn scan_stmt_escapes(prog: PlsProgram, sid: u32, mut escaped: Set<str>, in_
             scan_expr_escapes(prog, cond, mut escaped, in_capture)
             for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
         }
+        .DoWhile { body, cond, .. } => {
+            for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+            scan_expr_escapes(prog, cond, mut escaped, in_capture)
+        }
+        .ForOf { iter, body, .. } => {
+            scan_expr_escapes(prog, iter, mut escaped, in_capture)
+            for s in body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
+        }
         .For { init, cond, step, body, .. } => {
             if init is .Some(is) { scan_stmt_escapes(prog, is, mut escaped, in_capture) }
             if cond is .Some(ce) { scan_expr_escapes(prog, ce, mut escaped, in_capture) }
@@ -239,6 +247,14 @@ priv fn scan_stmt_non_member_use(prog: PlsProgram, sid: u32, mut bad: Set<str>) 
             scan_expr_non_member_use(prog, cond, mut bad)
             for s in body { scan_stmt_non_member_use(prog, s, mut bad) }
         }
+        .DoWhile { body, cond, .. } => {
+            for s in body { scan_stmt_non_member_use(prog, s, mut bad) }
+            scan_expr_non_member_use(prog, cond, mut bad)
+        }
+        .ForOf { iter, body, .. } => {
+            scan_expr_non_member_use(prog, iter, mut bad)
+            for s in body { scan_stmt_non_member_use(prog, s, mut bad) }
+        }
         .For { init, cond, step, body, .. } => {
             if init is .Some(is) { scan_stmt_non_member_use(prog, is, mut bad) }
             if cond is .Some(ce) { scan_expr_non_member_use(prog, ce, mut bad) }
@@ -281,6 +297,8 @@ priv fn collect_auto_close_in_stmts(prog: PlsProgram, stmts: Vec<u32>, escaped: 
                 collect_auto_close_in_stmts(prog, else_body, escaped, bad_sroa, mut dp)
             }
             .While { body, .. } => collect_auto_close_in_stmts(prog, body, escaped, bad_sroa, mut dp)
+            .DoWhile { body, .. } => collect_auto_close_in_stmts(prog, body, escaped, bad_sroa, mut dp)
+            .ForOf { body, .. } => collect_auto_close_in_stmts(prog, body, escaped, bad_sroa, mut dp)
             .For { body, .. } => collect_auto_close_in_stmts(prog, body, escaped, bad_sroa, mut dp)
             .Switch { cases, .. } => {
                 for cs in cases {

@@ -72,14 +72,18 @@ pub enum PlsTokenKind {
     MinusMinus
     Star
     StarEq
+    StarStar
+    StarStarEq
     Slash
     SlashEq
     Percent
     PercentEq
     Amp
     AmpAmp
+    AmpAmpEq
     Pipe
     PipePipe
+    PipePipeEq
     Caret
     Tilde
     Bang
@@ -98,7 +102,13 @@ pub enum PlsTokenKind {
     Question
     QuestionDot
     QuestionQuestion
+    QuestionQuestionEq
     Dot
+    DotDotDot
+    TplSimple(str)
+    TplStart(str)
+    TplMid(str)
+    TplEnd(str)
     Colon
     Comma
     Semi

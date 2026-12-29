@@ -135,12 +135,66 @@ priv fn read_string(src: str, start: u64, quote: u8, mut line: u32, mut col: u32
     fail pls_err("unterminated string literal", start_line, start_col)
 }
 
+priv fn lex_tpl_part(src: str, start: u64, line: u32, col: u32) -> (str, u64, u32, u32, bool) fails { PlsError } {
+    let n = src.len()
+    let i = start
+    let l = line
+    let cl = col
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '`' {
+            let s = std.bytes.Bytes.to_str(buf) catch {
+                _ => fail pls_err("invalid UTF-8 in template literal", line, col)
+            }
+            return (s, i + 1, l, cl + 1, false)
+        }
+        if ch == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+            let s = std.bytes.Bytes.to_str(buf) catch {
+                _ => fail pls_err("invalid UTF-8 in template literal", line, col)
+            }
+            return (s, i + 2, l, cl + 2, true)
+        }
+        if ch == '\\' {
+            i += 1
+            cl += 1
+            if i >= n { fail pls_err("unterminated escape in template literal", l, cl) }
+            let esc = src.byte(i)
+            match esc {
+                'n' => buf.push_byte('\n')
+                'r' => buf.push_byte('\r')
+                't' => buf.push_byte('\t')
+                '\\' => buf.push_byte('\\')
+                '`' => buf.push_byte('`')
+                '$' => buf.push_byte('$')
+                _ => buf.push_byte(esc)
+            }
+            i += 1
+            cl += 1
+            continue
+        }
+        if ch == '\n' {
+            buf.push_byte('\n')
+            i += 1
+            l += 1
+            cl = 1
+            continue
+        }
+        buf.push_byte(ch)
+        i += 1
+        cl += 1
+    }
+    fail pls_err("unterminated template literal", line, col)
+}
+
 pub fn tokenize(src: str) -> Vec<PlsToken> fails { PlsError } {
     let tokens: Vec<PlsToken> = []
+
     let n = src.len()
     let i: u64 = 0
     let line: u32 = 1
     let col: u32 = 1
+    let tpl_braces: Vec<u32> = []
 
     while i < n {
         let c = src.byte(i)
@@ -198,7 +252,7 @@ pub fn tokenize(src: str) -> Vec<PlsToken> fails { PlsError } {
         }
 
         // Strings
-        if c == '"' || c == '\'' || c == '`' {
+        if c == '"' || c == '\'' {
             let tcol = col
             let (s, next_i) = read_string(src, i, c, mut line, mut col)?
             tokens.push(PlsToken { kind: .Str(move s), line, col: tcol })
@@ -281,14 +335,53 @@ pub fn tokenize(src: str) -> Vec<PlsToken> fails { PlsError } {
         match c {
             '(' => { tokens.push(PlsToken { kind: .LParen, line, col: tcol }); i += 1; col += 1 }
             ')' => { tokens.push(PlsToken { kind: .RParen, line, col: tcol }); i += 1; col += 1 }
-            '{' => { tokens.push(PlsToken { kind: .LBrace, line, col: tcol }); i += 1; col += 1 }
-            '}' => { tokens.push(PlsToken { kind: .RBrace, line, col: tcol }); i += 1; col += 1 }
+            '{' => {
+                if tpl_braces.len() > 0 {
+                    let top = tpl_braces.len() - 1
+                    tpl_braces[top] += 1
+                }
+                tokens.push(PlsToken { kind: .LBrace, line, col: tcol }); i += 1; col += 1
+            }
+            '}' => {
+                if tpl_braces.len() > 0 {
+                    let top = tpl_braces.len() - 1
+                    if tpl_braces[top] > 0 {
+                        tpl_braces[top] -= 1
+                        tokens.push(PlsToken { kind: .RBrace, line, col: tcol }); i += 1; col += 1
+                    } else {
+                        let _ = (try tpl_braces.pop()).ok()
+                        let (part, ni, nl, ncl, has_more) = lex_tpl_part(src, i + 1, line, col + 1)?
+                        if has_more {
+                            tpl_braces.push(0)
+                            tokens.push(PlsToken { kind: .TplMid(move part), line, col: tcol })
+                        } else {
+                            tokens.push(PlsToken { kind: .TplEnd(move part), line, col: tcol })
+                        }
+                        i = ni; line = nl; col = ncl
+                    }
+                } else {
+                    tokens.push(PlsToken { kind: .RBrace, line, col: tcol }); i += 1; col += 1
+                }
+            }
+            '`' => {
+                let (part, ni, nl, ncl, has_more) = lex_tpl_part(src, i + 1, line, col + 1)?
+                if has_more {
+                    tpl_braces.push(0)
+                    tokens.push(PlsToken { kind: .TplStart(move part), line, col: tcol })
+                } else {
+                    tokens.push(PlsToken { kind: .TplSimple(move part), line, col: tcol })
+                }
+                i = ni; line = nl; col = ncl
+            }
             '[' => { tokens.push(PlsToken { kind: .LBracket, line, col: tcol }); i += 1; col += 1 }
             ']' => { tokens.push(PlsToken { kind: .RBracket, line, col: tcol }); i += 1; col += 1 }
             ',' => { tokens.push(PlsToken { kind: .Comma, line, col: tcol }); i += 1; col += 1 }
             ';' => { tokens.push(PlsToken { kind: .Semi, line, col: tcol }); i += 1; col += 1 }
             ':' => { tokens.push(PlsToken { kind: .Colon, line, col: tcol }); i += 1; col += 1 }
-            '.' => { tokens.push(PlsToken { kind: .Dot, line, col: tcol }); i += 1; col += 1 }
+            '.' => {
+                if next_c == '.' && next2 == '.' { tokens.push(PlsToken { kind: .DotDotDot, line, col: tcol }); i += 3; col += 3 }
+                else { tokens.push(PlsToken { kind: .Dot, line, col: tcol }); i += 1; col += 1 }
+            }
             '~' => { tokens.push(PlsToken { kind: .Tilde, line, col: tcol }); i += 1; col += 1 }
             '^' => { tokens.push(PlsToken { kind: .Caret, line, col: tcol }); i += 1; col += 1 }
             '+' => {
@@ -302,7 +395,9 @@ pub fn tokenize(src: str) -> Vec<PlsToken> fails { PlsError } {
                 else { tokens.push(PlsToken { kind: .Minus, line, col: tcol }); i += 1; col += 1 }
             }
             '*' => {
-                if next_c == '=' { tokens.push(PlsToken { kind: .StarEq, line, col: tcol }); i += 2; col += 2 }
+                if next_c == '*' && next2 == '=' { tokens.push(PlsToken { kind: .StarStarEq, line, col: tcol }); i += 3; col += 3 }
+                else if next_c == '*' { tokens.push(PlsToken { kind: .StarStar, line, col: tcol }); i += 2; col += 2 }
+                else if next_c == '=' { tokens.push(PlsToken { kind: .StarEq, line, col: tcol }); i += 2; col += 2 }
                 else { tokens.push(PlsToken { kind: .Star, line, col: tcol }); i += 1; col += 1 }
             }
             '/' => {
@@ -314,15 +409,18 @@ pub fn tokenize(src: str) -> Vec<PlsToken> fails { PlsError } {
                 else { tokens.push(PlsToken { kind: .Percent, line, col: tcol }); i += 1; col += 1 }
             }
             '&' => {
-                if next_c == '&' { tokens.push(PlsToken { kind: .AmpAmp, line, col: tcol }); i += 2; col += 2 }
+                if next_c == '&' && next2 == '=' { tokens.push(PlsToken { kind: .AmpAmpEq, line, col: tcol }); i += 3; col += 3 }
+                else if next_c == '&' { tokens.push(PlsToken { kind: .AmpAmp, line, col: tcol }); i += 2; col += 2 }
                 else { tokens.push(PlsToken { kind: .Amp, line, col: tcol }); i += 1; col += 1 }
             }
             '|' => {
-                if next_c == '|' { tokens.push(PlsToken { kind: .PipePipe, line, col: tcol }); i += 2; col += 2 }
+                if next_c == '|' && next2 == '=' { tokens.push(PlsToken { kind: .PipePipeEq, line, col: tcol }); i += 3; col += 3 }
+                else if next_c == '|' { tokens.push(PlsToken { kind: .PipePipe, line, col: tcol }); i += 2; col += 2 }
                 else { tokens.push(PlsToken { kind: .Pipe, line, col: tcol }); i += 1; col += 1 }
             }
             '?' => {
-                if next_c == '?' { tokens.push(PlsToken { kind: .QuestionQuestion, line, col: tcol }); i += 2; col += 2 }
+                if next_c == '?' && next2 == '=' { tokens.push(PlsToken { kind: .QuestionQuestionEq, line, col: tcol }); i += 3; col += 3 }
+                else if next_c == '?' { tokens.push(PlsToken { kind: .QuestionQuestion, line, col: tcol }); i += 2; col += 2 }
                 else if next_c == '.' { tokens.push(PlsToken { kind: .QuestionDot, line, col: tcol }); i += 2; col += 2 }
                 else { tokens.push(PlsToken { kind: .Question, line, col: tcol }); i += 1; col += 1 }
             }
