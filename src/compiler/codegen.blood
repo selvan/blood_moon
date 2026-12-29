@@ -2346,6 +2346,16 @@ test "integer arithmetic wraps at the ends of its range" {
     assert run_ints(strings)? == [1, 1, -2, 1, 0]
 }
 
+test "comparing an integer with a float doesn't round the integer" {
+    let src = """
+        local hi, big = math.maxinteger, 2^53
+        local n = (1 << 53) + 1
+        return big < n, n < big, n <= big, big <= n, n > big, hi < 2^63, 2^63 <= hi, -2^63 < math.mininteger + 1,
+            1 < 1.5, 1.5 <= 1, 0/0 < 1, 1 <= 0/0, math.max(big, n) == n
+    """
+    assert run_ints(src)? == [1, 0, 0, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1]
+}
+
 test "for takes a float limit" {
     let src = """
         local a, b, c, d = 0, 0, 0, 0

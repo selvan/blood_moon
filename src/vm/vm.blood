@@ -1422,9 +1422,32 @@ pub fn Vm.val_eq(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Va
     false
 }
 
+/// `x < f`, or `x <= f`. The integer isn't rounded to a float, which would lose its low bits.
+priv fn int_below(x: i64, f: f64, or_equal: bool) -> bool {
+    if f >= 9223372036854775808.0 { return true }
+    if f < -9223372036854775808.0 || std.f64.is_nan(f) { return false }
+    if or_equal { x <= std.f64.floor(f).to_i64() } else { x < std.f64.ceil(f).to_i64() }
+}
+
+/// `a < b`, or `a <= b`, for numbers.
+priv fn num_below(a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value, or_equal: bool) -> Option<bool> {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => .Some(if or_equal { x <= y } else { x < y })
+            .Float(g) => .Some(int_below(x, g, or_equal))
+            _ => .None
+        }
+        .Float(f) => match b {
+            .Float(g) => .Some(if or_equal { f <= g } else { f < g })
+            .Int(y) => .Some(!std.f64.is_nan(f) && !int_below(y, f, !or_equal))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
 pub fn Vm.val_lt(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
-    if a is .Int(x) && b is .Int(y) { return x < y }
-    if a.to_float() is .Some(fa) && b.to_float() is .Some(fb) { return fa < fb }
+    if num_below(a, b, false) is .Some(below) { return below }
     if a is .Str(ha) && b is .Str(hb) {
         return vm.get_str(ha)? < vm.get_str(hb)?
     }
@@ -1433,8 +1456,7 @@ pub fn Vm.val_lt(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Va
 }
 
 pub fn Vm.val_le(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
-    if a is .Int(x) && b is .Int(y) { return x <= y }
-    if a.to_float() is .Some(fa) && b.to_float() is .Some(fb) { return fa <= fb }
+    if num_below(a, b, true) is .Some(below) { return below }
     if a is .Str(ha) && b is .Str(hb) {
         return vm.get_str(ha)? <= vm.get_str(hb)?
     }
