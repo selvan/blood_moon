@@ -35,7 +35,7 @@
 ### Build & Run (Native)
 
 ```bash
-# Type-check & run all 30 Blood unit/e2e tests
+# Type-check & run all 93 Blood unit/e2e tests
 blood check
 blood test
 

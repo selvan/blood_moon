@@ -1,0 +1,15 @@
+name: blood-release
+# Do the compiler patches still apply to Blood's newest release?
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: blood-vm-perf-patches/scripts/rebase-check.sh

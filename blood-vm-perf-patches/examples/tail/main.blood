@@ -1,0 +1,33 @@
+/// Two handlers that call each other ten million times on one frame, passing an owned vector, a
+/// fallible result and a wrapping accumulator. Exits 42 when every result is right.
+namespace tail
+
+struct Vm { steps: u64, regs: std.Vec<u64> }
+enum Halt { Bad }
+
+@musttail
+fn even(mut vm: Vm, pc: u64, acc: u64) -> u64 fails { Halt } {
+    if pc == 0 { return acc }
+    vm.regs[pc % 4] += 1
+    return odd(mut vm, pc - 1, wrap(acc, pc))?
+}
+
+@musttail
+fn odd(mut vm: Vm, pc: u64, acc: u64) -> u64 fails { Halt } {
+    if pc == 7 { fail Halt.Bad }
+    vm.steps += 1
+    even(mut vm, pc, acc)?
+}
+
+@inline(always) @overflow(wrap)
+fn wrap(acc: u64, pc: u64) -> u64 { acc * 31 + pc }
+
+pub fn main() -> u8 {
+    let vm = Vm { steps: 0, regs: [0, 0, 0, 0] }
+    let failed = try { let _ = even(mut vm, 10000000, 1)?; false } catch { Halt.Bad => true }
+    if !failed || vm.steps != 9999992 { return 1 }
+    vm.steps = 0
+    let acc = even(mut vm, 6, 1) catch { Halt.Bad => return 2 }
+    if vm.steps != 6 || acc == 0 { return 3 }
+    42
+}

@@ -1,0 +1,1736 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 14:33:47 +0000
+Subject: [PATCH] feat(llvm): @musttail, a guaranteed tail call or a build
+ error
+
+Functions that call each other in tail position, such as the handlers of
+an interpreter, grew the stack by one frame a call unless the optimiser
+happened to remove it, and `--dev` builds never do.
+
+`@musttail` on a function makes every call it returns (`return f(..)`,
+`f(..)?`) a `musttail call fastcc` followed by `ret`. Where that can't be
+guaranteed, the build fails and says why: a different signature, a defer
+or drop still to run, a pointer into this frame, or an indirect call.
+Signatures are compared before inlining, so every build mode refuses the
+same programs.
+
+A marked function names its result type `[N x i8]` in `sret`. Under
+ThinLTO an imported module's named structs are renamed, and LLVM then
+rejects the call for mismatched ABI attributes.
+
+wasm32 functions that use it get `+tail-call`; other modules don't change.
+
+The flag travels through the definition codec, the CFG and BIR, so the
+wire and cache formats move up one.
+
+The BIR interpreter still takes one heap frame a call, bounded by its
+step budget.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HCwhLAc1pvYGPHKwjmKGZq
+---
+ compiler/bir/bir.blood                        |   4 +-
+ compiler/bir/bir_ops_tests.blood              |  20 +-
+ compiler/bir/bir_tests.blood                  |  10 +-
+ compiler/bir/types.blood                      |   4 +-
+ compiler/cfg/cfg.blood                        |   6 +-
+ compiler/cfg/cfg_tests.blood                  |   2 +-
+ compiler/cfg/emit_bir/blocks.blood            |   2 +-
+ compiler/cfg/emit_bir_tests.blood             |   2 +-
+ compiler/cfg/expand_cfg.blood                 |   4 +-
+ compiler/check/service/layer.blood            |   2 +
+ compiler/check/stage.blood                    |   1 +
+ compiler/check/types/traits/impl_ops.blood    |   1 +
+ compiler/codec/function.blood                 |  26 +-
+ .../codec/tests/codec_function_tests.blood    |  15 +-
+ compiler/def.blood                            |   3 +
+ compiler/drive/build/musttail_tests.blood     | 135 +++++++
+ .../identity/store_vintage_tests.blood        |   6 +-
+ .../emit/check_bir_rewrite/analysis.blood     |   1 +
+ compiler/emit/dev/routes.blood                |   3 +
+ compiler/emit/inline_opt.blood                |   5 +-
+ compiler/emit/inline_opt/check.blood          |   2 +-
+ compiler/emit/inline_opt/rewrite.blood        |   1 +
+ compiler/emit/inline_opt_tests.blood          |   2 +-
+ compiler/ir/wire_domains.blood                |   2 +-
+ compiler/link/function_tests.blood            |   2 +-
+ compiler/link/inst_cfg.blood                  |   2 +-
+ compiler/link/plan_unit.blood                 |   2 +-
+ compiler/llvm/AGENTS.md                       |   2 +-
+ compiler/llvm/body/function.blood             |  29 +-
+ compiler/llvm/body/musttail.blood             | 357 ++++++++++++++++++
+ compiler/llvm/calls.blood                     |  29 +-
+ compiler/llvm/llvm_unit.blood                 |   3 +-
+ compiler/llvm/llvm_unit_input/verify.blood    |   2 +
+ compiler/print/items/items.blood              |   1 +
+ compiler/print/items_tests.blood              |  12 +
+ .../query/cache/borrow_digest_tests.blood     |   2 +-
+ compiler/query/cache/memo_shrink_tests.blood  |   2 +-
+ compiler/query/cache/verdict.blood            |   4 +-
+ compiler/query/cache/verdict_tests.blood      |   8 +-
+ compiler/query/close/c_symbol_tests.blood     |   2 +-
+ compiler/query/close/target_prune_tests.blood |   2 +-
+ compiler/query/stage/body/wire.blood          |   2 +-
+ compiler/query/stage_unit.blood               |   2 +-
+ compiler/resolve/items_more.blood             |  15 +-
+ compiler/resolve/items_more_tests.blood       |  31 +-
+ docs/guide/perf.md                            |   2 +-
+ docs/style.md                                 |   1 +
+ pkg/core/identity.blood                       |   5 +-
+ tools/docs-budget.tsv                         |   2 +-
+ 49 files changed, 695 insertions(+), 85 deletions(-)
+ create mode 100644 compiler/drive/build/musttail_tests.blood
+ create mode 100644 compiler/llvm/body/musttail.blood
+
+diff --git a/compiler/bir/bir.blood b/compiler/bir/bir.blood
+index 0b3c4da..9fde818 100644
+--- a/compiler/bir/bir.blood
++++ b/compiler/bir/bir.blood
+@@ -1,7 +1,7 @@
+ /// Single-source BIR wire envelope, packed cursor helpers, and the frame reader.
+ namespace compiler;
+ 
+-pub const WIRE_VERSION: u8 = 32
++pub const WIRE_VERSION: u8 = 33
+ 
+ /// Maximum BIR wire envelope or frame size in bytes (512 MiB, matching `blood.codec.DERIVED_FRAME_MAX`).
+ priv const MAX_WIRE_BYTES: u64 = 536_870_912
+@@ -12,7 +12,7 @@ priv const MAX_WIRE_BYTES: u64 = 536_870_912
+ /// `FnOwnership`: `1 + 3 * 5 (Vec)` (matches `FnOwnership`'s hand-written `Pack` impl in `types.blood`).
+ priv const FN_OWNERSHIP_COST: u64 = 16
+ /// `BirFunction` inline record cost (the `BirFunction` term of `PACKED_FN_COST` in `stream_frames.blood`).
+-priv const BIR_FN_COST: u64 = 105
++priv const BIR_FN_COST: u64 = 106
+ /// `BirWireEnvelope`: `1 + 4 (str) + 1 (EntryAbi) + 5 * 1 (scalars/bools) + 15 * 5 (Vec) + 21 (Option<AbiPlan>)`.
+ priv const WIRE_ENVELOPE_COST: u64 = 107
+ /// `BirConstDef`: `1 + 2 * 1 (u32) + BIR_FN_COST + 2 (Option<u32>) + 6 (Option<DefHash>) + 7 (Option<BirConstValue>)`.
+diff --git a/compiler/bir/bir_ops_tests.blood b/compiler/bir/bir_ops_tests.blood
+index c9fd045..7eb1577 100644
+--- a/compiler/bir/bir_ops_tests.blood
++++ b/compiler/bir/bir_ops_tests.blood
+@@ -82,7 +82,7 @@ test "LendPlace has aggregate family, stable tag, operands, and id remapping" {
+ /// moved up one) and dropped the four scope ops (every tag after them moved down three: `LendPlace`
+ /// above was 106).
+ test "BufDropFrom has sequence family, the tag after BufTruncate, operands, and id remapping" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let op = BirOp.BufDropFrom { place: BirPlace { root: 0, projections: [BirProj.Index { index: 1, elem_ty: 0, bounds: Bounds.Checked }] }, start: 2 }
+     assert bir_op_family(op) is BirOpFamily.Sequence
+     assert bir_op_tag(BirOp.BufTruncate { place: BirPlace { root: 0, projections: [] }, len: 0 }) == 58
+@@ -100,7 +100,7 @@ test "BufDropFrom has sequence family, the tag after BufTruncate, operands, and
+ }
+ 
+ test "VolatileZero appends after BufIntoStr with sequence family, write operand, and id remap" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let place = BirPlace { root: 0, projections: [BirProj.Index { index: 1, elem_ty: 0, bounds: Bounds.Checked }] }
+     let op = BirOp.VolatileZero { place }
+     assert bir_op_family(op) is BirOpFamily.Sequence
+@@ -118,7 +118,7 @@ test "VolatileZero appends after BufIntoStr with sequence family, write operand,
+ }
+ 
+ test "RtSliceFromParts, LaneOp, and CryptoSha256Blocks append after VolatileZero with operands and id remap" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let vz_tag = bir_op_tag(BirOp.VolatileZero { place: BirPlace { root: 0, projections: [] } })
+     let p = BirPlace { root: 0, projections: [BirProj.Index { index: 1, elem_ty: 0, bounds: Bounds.Checked }] }
+     let rsl = BirOp.RtSliceFromParts { dst: 2, elem_ty: 0, place: p.clone(), data: 3, len: 4 }
+@@ -154,7 +154,7 @@ test "RtSliceFromParts, LaneOp, and CryptoSha256Blocks append after VolatileZero
+ }
+ 
+ test "TypeSize appends after RtBufFromParts with Inst family, def operand, and id remap" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let prev = BirOp.RtBufFromParts { dst: 0, elem_ty: 0, elem_size: 8, data: 1, len: 2, cap: 3 }
+     let op = BirOp.TypeSize { dst: 0, ty: 0, query: LayoutQuery.Size }
+     assert bir_op_tag(op) == bir_op_tag(prev) + 1
+@@ -268,7 +268,7 @@ test "schema-backed op_bounds_ok_for and own_bounds_ok enforce bare_solved, call
+ }
+ 
+ test "InterruptTake appends after CarryArith with Inst family, def operand, and id remap" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let op = BirOp.InterruptTake { dst: 2 }
+     assert bir_op_tag(op) == 122
+     assert bir_op_tag(op) == bir_op_tag(BirOp.CarryArith { dst: 0, scalar: BirScalar.U64, op: BirCarryOp.Add, lhs: 0, rhs: 0, carry: 0 }) + 1
+@@ -286,7 +286,7 @@ test "InterruptTake appends after CarryArith with Inst family, def operand, and
+ }
+ 
+ test "CpuHas appends after InterruptTake with Inst family, def/read operands, and id remap" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let op = BirOp.CpuHas { dst: 1, mask: 2 }
+     assert bir_op_tag(op) == 123
+     assert bir_op_tag(op) == bir_op_tag(BirOp.InterruptTake { dst: 0 }) + 1
+@@ -302,7 +302,7 @@ test "CpuHas appends after InterruptTake with Inst family, def/read operands, an
+ }
+ 
+ test "BufPushWithinCap appends after CpuHas with Sequence family, def/write/read operands, and id remap" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let place = BirPlace { root: 0, projections: [BirProj.Index { index: 1, elem_ty: 2, bounds: Bounds.Checked }] }
+     let op = BirOp.BufPushWithinCap { dst: 3, enum_hash: 4, place, elem: 5 }
+     assert bir_op_tag(op) == 124
+@@ -336,7 +336,7 @@ test "VolatileLoad and VolatileStore append after BufPushWithinCap on the same w
+ }
+ 
+ test "LayoutQuery.FieldOffset preserves Size/Align wire bytes, round-trips, and leaves field index unremapped" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let sz_b = std.buf.new<u8>()
+     let al_b = std.buf.new<u8>()
+     bind.Pack.pack(LayoutQuery.Size, mut sz_b)
+@@ -363,7 +363,7 @@ test "LayoutQuery.FieldOffset preserves Size/Align wire bytes, round-trips, and
+ }
+ 
+ test "BirBinOp CompressBits, ExpandBits, and Crc32cRawU64 append after Clmul without shifting wire tags" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     let cases: Vec<(BirBinOp, u8)> = [
+         (.IntAddChecked, 0u8),
+         (.Clmul, 36u8),
+@@ -385,7 +385,7 @@ test "BirBinOp CompressBits, ExpandBits, and Crc32cRawU64 append after Clmul wit
+ }
+ 
+ test "LaneOpKind FromBitmask appends after Compress without shifting wire tags" {
+-    assert WIRE_VERSION == 32
++    assert WIRE_VERSION == 33
+     assert !LaneOpKind.stores_place(.FromBitmask)
+     assert !LaneOpKind.stores_place(.Bitcast)
+     let cases: Vec<(LaneOpKind, u8)> = [
+diff --git a/compiler/bir/bir_tests.blood b/compiler/bir/bir_tests.blood
+index a5f3c33..25a474b 100644
+--- a/compiler/bir/bir_tests.blood
++++ b/compiler/bir/bir_tests.blood
+@@ -116,10 +116,10 @@ test "write_envelope is exactly the BirWireEnvelope pack behind the BIR header"
+     let bytes: Vec<u8> = compiler.write_envelope(w.clone(), frames.clone(), WIRE_VERSION)?
+     assert bytes.len() > 5u64
+     assert bytes[0u64] == 'B' && bytes[1u64] == 'I' && bytes[2u64] == 'R' && bytes[3u64] == 1u8 && bytes[4u64] == WIRE_VERSION
+-    // Wire v32 adds BirFunction.fork_role (and BirOp.Fork).
+-    // BLAKE3 of the golden 257-byte envelope, so a field added, dropped, or reordered can never pass silently.
+-    assert bytes.len() == 257u64
+-    assert std.enc.hex_32(std.hash.blake3(bytes.view_of())) == "72a012413997f68fd84ab1906ff5300b60f407281a3d2f546a21591baa03e65d"
++    // Wire v32 adds BirFunction.fork_role (and BirOp.Fork); v33 adds BirFunction.musttail.
++    // BLAKE3 of the golden 258-byte envelope, so a field added, dropped, or reordered can never pass silently.
++    assert bytes.len() == 258u64
++    assert std.enc.hex_32(std.hash.blake3(bytes.view_of())) == "c0d083b5161413d655d7b81e4437858985532d888c0c602ac3ab6143bfa663b4"
+     // The envelope, packed on its own, is exactly what sits behind the header: one definition.
+     let fn_defs: Vec<u32> = Vec.with_capacity(w.module.functions.len())
+     for f in w.module.functions { fn_defs.push(f.def) }
+@@ -428,7 +428,7 @@ test "bind.Pack writes the v7 bytes of the const and ABI tables" {
+         blob: Option.Some(DefHash { a: 1, b: 2, c: 3, d: 4 }),
+         baked: Option.Some(BirConstValue.Failed { message: "no" }),
+     }
+-    assert wire_hex(cd) == "01000000000000000000000000000000000000000000ff000001010101010203040102026e6f"
++    assert wire_hex(cd) == "01000000000000000000000000000000000000000000ff00000100010101010203040102026e6f"
+ 
+     let pb = wire_bytes(n)
+     let pr = bind.reader(pb.view_of())?
+diff --git a/compiler/bir/types.blood b/compiler/bir/types.blood
+index d4e19e5..fb5bccb 100644
+--- a/compiler/bir/types.blood
++++ b/compiler/bir/types.blood
+@@ -358,7 +358,7 @@ priv fn box_any_reg_read(f: BirFunction, regs: Vec<u32>) -> bool {
+     false
+ }
+ 
+-priv fn same_ty_idx_or_node(types: Vec<BirTypeNode>, a: u32, b: u32) -> bool {
++pub fn same_ty_idx_or_node(types: Vec<BirTypeNode>, a: u32, b: u32) -> bool {
+     let nt = types.len()
+     if a.to_u64() >= nt || b.to_u64() >= nt { return false }
+     if a == b { return true }
+@@ -915,6 +915,8 @@ pub struct BirFunction {
+     target_features: u16 = 0u16,
+     /// Typed fork-cleanup protocol role; kept trailing so `counted` stays field 0.
+     pub fork_role: ForkRole = ForkRole.Ordinary,
++    /// `DefFn.musttail`: every call the body returns unchanged must reuse its frame.
++    pub musttail: bool = false,
+ }
+ 
+ pub struct BirFunctionEntry { def: u32, function: BirFunction }
+diff --git a/compiler/cfg/cfg.blood b/compiler/cfg/cfg.blood
+index eaa4572..a7c35ca 100644
+--- a/compiler/cfg/cfg.blood
++++ b/compiler/cfg/cfg.blood
+@@ -281,6 +281,8 @@ pub struct FnHeader {
+     inline_hint: bool = false
+     cold: bool = false
+     inline_never: bool = false
++    /// `DefFn.musttail`: every call the body returns unchanged reuses its frame.
++    musttail: bool = false
+     needs: Vec<blood.SlotPath> = []
+     fails: Vec<blood.SlotPath> = []
+     budget: Option<blood.DefBudget> = Option<blood.DefBudget>.None
+@@ -621,7 +623,7 @@ pub fn Cfg.compute_hash(g: Cfg) -> blood.Hash {
+     // the zero encoding at the end of that prefix so the body never moves.
+     if g.header.hash == blood.zero_hash() {
+         bind.Pack.pack(g, mut bytes)
+-        return blood.digest("b2.cfg.v9", bytes.view_of())
++        return blood.digest("b2.cfg.v10", bytes.view_of())
+     }
+     bind.Pack.pack(g.header.hash, mut bytes)
+     let width = bytes.len()
+@@ -631,5 +633,5 @@ pub fn Cfg.compute_hash(g: Cfg) -> blood.Hash {
+     bind.Pack.pack(blood.zero_hash(), mut zero)
+     let skip = width - zero.len()
+     for i in 0..zero.len() { bytes[skip + i] = zero[i] }
+-    blood.digest("b2.cfg.v9", bytes.slice(skip, bytes.len()))
++    blood.digest("b2.cfg.v10", bytes.slice(skip, bytes.len()))
+ }
+diff --git a/compiler/cfg/cfg_tests.blood b/compiler/cfg/cfg_tests.blood
+index 87889d5..731aa1f 100644
+--- a/compiler/cfg/cfg_tests.blood
++++ b/compiler/cfg/cfg_tests.blood
+@@ -121,7 +121,7 @@ test "Cfg.compute_hash matches packing a clone with zeroed header.hash" {
+     cloned.header.hash = blood.zero_hash()
+     let raw: buf<u8> = std.buf.new<u8>()
+     bind.Pack.pack(cloned, mut raw)
+-    let want = blood.hash_from_bytes(std.hash.blake3_derive_key("b2.cfg.v9", raw.view_of()))
++    let want = blood.hash_from_bytes(std.hash.blake3_derive_key("b2.cfg.v10", raw.view_of()))
+     assert g.compute_hash().eq(want)
+     assert cloned.compute_hash().eq(want)
+     // Same encoded width as zero, but different bytes.
+diff --git a/compiler/cfg/emit_bir/blocks.blood b/compiler/cfg/emit_bir/blocks.blood
+index 6951fbe..93ecaf7 100644
+--- a/compiler/cfg/emit_bir/blocks.blood
++++ b/compiler/cfg/emit_bir/blocks.blood
+@@ -430,7 +430,7 @@ priv fn emit_bir_core(env: WriteEnv, g: Cfg, plan: Plan) -> compiler.BirFunction
+     let has_arena_mark = for bi in 0..n_env_blocks { if env.blocks[bi].arena_mark is Option.Some { break true } } else { false }
+     let uses_arena = env.header.uses_arena || has_arena_mark || arena_ops
+     let function = compiler.BirFunction {
+-        def: env.header.def, always_inline: env.header.always_inline, inline_hint: env.header.inline_hint, cold: env.header.cold, inline_never: env.header.inline_never, budget: env.header.budget,
++        def: env.header.def, always_inline: env.header.always_inline, inline_hint: env.header.inline_hint, cold: env.header.cold, inline_never: env.header.inline_never, musttail: env.header.musttail, budget: env.header.budget,
+         export_name: env.header.export_name.clone(), target_mask: env.header.target_mask, signal_safe: env.header.signal_safe, target_features: env.header.target_features, overflow: env.header.overflow,
+         params: env.header.params.clone(), return_type: env.header.return_type,
+         fork_role: env.header.fork_role,
+diff --git a/compiler/cfg/emit_bir_tests.blood b/compiler/cfg/emit_bir_tests.blood
+index 14430a4..9b9cf14 100644
+--- a/compiler/cfg/emit_bir_tests.blood
++++ b/compiler/cfg/emit_bir_tests.blood
+@@ -683,7 +683,7 @@ test "a 46-block loop graph plans and emits to the same packed function" {
+     let env = writer_fixture().env.clone()
+     let first = bench_loop_once(g, layout, env)?
+     assert first.blocks.len() == g.blocks.rows.len()
+-    assert bench_digest(compiler.pack_function(first, Option.None)) == 1920746147942528228
++    assert bench_digest(compiler.pack_function(first, Option.None)) == 1995228310198984556
+     for k in 0..20 { assert (bench_loop_once(g, layout, env)?).blocks.len() == first.blocks.len() }
+ }
+ 
+diff --git a/compiler/cfg/expand_cfg.blood b/compiler/cfg/expand_cfg.blood
+index 9782723..c9882a2 100644
+--- a/compiler/cfg/expand_cfg.blood
++++ b/compiler/cfg/expand_cfg.blood
+@@ -316,7 +316,7 @@ priv fn x_expand_closure(mut x: XOut, i: u64, own_def: blood.Hash) fails { Expan
+ 
+ priv fn x_fold(own: blood.Hash, spliced: Vec<blood.Hash>) -> blood.Hash {
+     let bytes: buf<u8> = std.buf.new<u8>()
+-    std.buf.push_str(mut bytes, "b2.block.expand.cfg.v9")
++    std.buf.push_str(mut bytes, "b2.block.expand.cfg.v10")
+     bind.Pack.pack(own, mut bytes)
+     for h in spliced { bind.Pack.pack(h, mut bytes) }
+     blood.hash_from_bytes(std.hash.blake3(bytes.view_of()))
+@@ -324,7 +324,7 @@ priv fn x_fold(own: blood.Hash, spliced: Vec<blood.Hash>) -> blood.Hash {
+ 
+ priv fn x_arg_fold(h: blood.Hash, targs: Vec<blood.TyId>, evs: Vec<blood.EvidenceId>) -> blood.Hash {
+     let bytes: buf<u8> = std.buf.new<u8>()
+-    std.buf.push_str(mut bytes, "b2.block.inst.cfg.v9")
++    std.buf.push_str(mut bytes, "b2.block.inst.cfg.v10")
+     bind.Pack.pack(h, mut bytes)
+     for a in targs { bind.Pack.pack(blood.Ordinal.index(a).to_u32(), mut bytes) }
+     for e in evs { bind.Pack.pack(blood.Ordinal.index(e).to_u32(), mut bytes) }
+diff --git a/compiler/check/service/layer.blood b/compiler/check/service/layer.blood
+index 61661bf..225248b 100644
+--- a/compiler/check/service/layer.blood
++++ b/compiler/check/service/layer.blood
+@@ -308,6 +308,7 @@ priv fn layer_op_state(move ctx: Env, move func: blood.DefFn, def_op_idx: u64, s
+     let inline_hint = func.inline_hint
+     let cold = func.cold
+     let inline_never = func.inline_never
++    let musttail = func.musttail
+     let target_features = func.target_features
+     let fn_budget = func.budget
+     let actual: blood.Sig = sig_single_in_mut(ctx.d, mut ctx.sigs, Option.Some(move func))?
+@@ -326,6 +327,7 @@ priv fn layer_op_state(move ctx: Env, move func: blood.DefFn, def_op_idx: u64, s
+     s.b.g.header.inline_hint = inline_hint
+     s.b.g.header.cold = cold
+     s.b.g.header.inline_never = inline_never
++    s.b.g.header.musttail = musttail
+     s.b.g.header.target_features = target_features
+     s.b.g.header.needs = layer_needs.clone()
+     s.b.g.header.budget = fn_budget
+diff --git a/compiler/check/stage.blood b/compiler/check/stage.blood
+index 1c76d53..7d19cb1 100644
+--- a/compiler/check/stage.blood
++++ b/compiler/check/stage.blood
+@@ -661,6 +661,7 @@ priv fn check_pending_single(
+             s.b.g.header.inline_hint = func.inline_hint
+             s.b.g.header.cold = func.cold
+             s.b.g.header.inline_never = func.inline_never
++            s.b.g.header.musttail = func.musttail
+             s.b.g.header.target_features = func.target_features
+             s.b.g.header.export_name = func.export_name.clone()
+             s.b.g.header.target_mask = func.target_mask
+diff --git a/compiler/check/types/traits/impl_ops.blood b/compiler/check/types/traits/impl_ops.blood
+index 6015bd4..1e5465f 100644
+--- a/compiler/check/types/traits/impl_ops.blood
++++ b/compiler/check/types/traits/impl_ops.blood
+@@ -103,6 +103,7 @@ pub fn impl_op_state(move ctx: Env, type_params: Vec<blood.TypeParam>, op: blood
+     s.b.g.header.inline_hint = op.func.inline_hint
+     s.b.g.header.cold = op.func.cold
+     s.b.g.header.inline_never = op.func.inline_never
++    s.b.g.header.musttail = op.func.musttail
+     s.b.g.header.target_features = op.func.target_features
+     s.b.g.header.budget = op.func.budget
+     let self_ty = match saved_own.node { blood.SigNode.Impl { self_ty, .. } => import_inst(op_ctx, mut s, saved_own.types, empty, self_ty, own_subst(), at)?, _ => fail missing(at, blood.Construct.Malformed) }
+diff --git a/compiler/codec/function.blood b/compiler/codec/function.blood
+index eaba400..8fae5be 100644
+--- a/compiler/codec/function.blood
++++ b/compiler/codec/function.blood
+@@ -21,15 +21,16 @@ pub const EXPORT_SIGNAL_SAFE: u8 = 128;
+ pub const INTERPOLATOR_TRAILER: u8 = 73u8;
+ /// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte
+ /// immediately follows `tail`: low 2 bits hold the real `OverflowMode` (`0..=2`), bit 2 holds
+-/// `@inline(never)`, and bit 3 flags a trailing 2-byte LE `target_features` mask. Both are
+-/// omitted from the interface projection (only own `stem` changes).
++/// `@inline(never)`, bit 3 flags a trailing 2-byte LE `target_features` mask, and bit 4 holds
++/// `@musttail`. All three are omitted from the interface projection (only own `stem` changes).
+ pub const EXT_INLINE_NEVER: u8 = 4u8;
+ pub const EXT_TARGET_FEATURES: u8 = 8u8;
+-pub const EXT_KNOWN_MASK: u8 = TAIL_MODE | EXT_INLINE_NEVER | EXT_TARGET_FEATURES;
++pub const EXT_MUSTTAIL: u8 = 16u8;
++pub const EXT_KNOWN_MASK: u8 = TAIL_MODE | EXT_INLINE_NEVER | EXT_TARGET_FEATURES | EXT_MUSTTAIL;
+ 
+-priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64) -> (std.meta.OverflowMode, u8, bool, u16) fails { Malformed } {
++priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64) -> (std.meta.OverflowMode, u8, bool, u16, bool) fails { Malformed } {
+     let raw_mode = tail & TAIL_MODE
+-    if raw_mode != TAIL_MODE { return (overflow_from_wire(raw_mode.to_u64(), tail_at)?, raw_mode, false, 0u16) }
++    if raw_mode != TAIL_MODE { return (overflow_from_wire(raw_mode.to_u64(), tail_at)?, raw_mode, false, 0u16, false) }
+     let ext_at = r.at
+     let ext = read_le(bs, mut r, 1)?.to_u8()
+     if (ext & EXT_KNOWN_MASK) != ext { fail Malformed { at: ext_at } }
+@@ -37,7 +38,8 @@ priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64) -> (st
+     let mode = overflow_from_wire(mode_byte.to_u64(), ext_at)?
+     let inline_never = (ext & EXT_INLINE_NEVER) != 0u8
+     let has_tf = (ext & EXT_TARGET_FEATURES) != 0u8
+-    if !inline_never && !has_tf { fail Malformed { at: ext_at } }
++    let musttail = (ext & EXT_MUSTTAIL) != 0u8
++    if !inline_never && !has_tf && !musttail { fail Malformed { at: ext_at } }
+     let target_features: u16 = if has_tf {
+         let tf_at = r.at
+         let v = read_le(bs, mut r, 2)?.to_u16()
+@@ -46,7 +48,8 @@ priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64) -> (st
+     } else { 0u16 }
+     if inline_never && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_COLD) != 0 || (tail & TAIL_INTRINSIC) != 0) { fail Malformed { at: tail_at } }
+     if target_features != 0u16 && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_INTRINSIC) != 0 || (tail & TAIL_EXPORT) != 0) { fail Malformed { at: tail_at } }
+-    (mode, mode_byte, inline_never, target_features)
++    if musttail && ((tail & TAIL_INTRINSIC) != 0 || (tail & TAIL_EXPORT) != 0) { fail Malformed { at: tail_at } }
++    (mode, mode_byte, inline_never, target_features, musttail)
+ }
+ 
+ /// True when `name` is a valid `@intrinsic("...")` identifier: non-empty ASCII `[A-Za-z0-9_]+`.
+@@ -93,7 +96,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
+     let body = read_expr(bs, mut r, mut d)?
+     let tail_at = r.at
+     let tail = read_le(bs, mut r, 1)?.to_u8()
+-    let (mode, mode_byte, inline_never, target_features) = read_fn_tail_ext(bs, mut r, tail, tail_at)?
++    let (mode, mode_byte, inline_never, target_features, musttail) = read_fn_tail_ext(bs, mut r, tail, tail_at)?
+     if (tail & TAIL_TARGET) != 0 && (tail & TAIL_EXPORT) == 0 { fail Malformed { at: tail_at } }
+     let inline_marked = (tail & TAIL_INLINE) != 0
+     let inline_always = inline_marked && (tail & TAIL_COLD) != 0
+@@ -145,7 +148,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
+     if interpolator { iface.push(INTERPOLATOR_TRAILER) }
+     r.locals = base; r.in_iface = true
+     if site is FnSite.Member { r.type_params = ty_base }
+-    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features }
++    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features, musttail }
+ }
+ 
+ @inline
+@@ -184,6 +187,7 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
+         if (f.target_features & compiler.TARGET_FEATURE_ALL_MASK) != f.target_features { fail Malformed { at: out.len() } }
+         if f.always_inline || f.inline_hint || f.intrinsic is Option.Some || f.export_name is Option.Some { fail Malformed { at: out.len() } }
+     }
++    if f.musttail && (f.intrinsic is Option.Some || f.export_name is Option.Some) { fail Malformed { at: out.len() } }
+     let target_flag: u8 = if f.target_mask != 255u8 || f.signal_safe {
+         if f.export_name is Option.None || f.target_mask == 0u8 || (f.target_mask != 255u8 && f.target_mask > blood.TARGET_OS_MASK) { fail Malformed { at: out.len() } }
+         TAIL_TARGET
+@@ -191,11 +195,11 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
+     let mode: u8 = WireOrdinal_for_overflow_tag(f.overflow).to_u8()
+     let inline_flag: u8 = if f.always_inline || f.inline_hint { TAIL_INLINE } else { 0 }
+     let cold_flag: u8 = if f.cold || f.always_inline { TAIL_COLD } else { 0 }
+-    let has_ext = f.inline_never || f.target_features != 0u16
++    let has_ext = f.inline_never || f.musttail || f.target_features != 0u16
+     let tail_mode: u8 = if has_ext { TAIL_MODE } else { mode }
+     out.push(tail_mode | inline_flag | cold_flag | (if annotated { TAIL_ANNOTATED } else { 0 }) | export_flag | intrinsic_flag | target_flag)
+     if has_ext {
+-        out.push(mode | (if f.inline_never { EXT_INLINE_NEVER } else { 0u8 }) | (if f.target_features != 0u16 { EXT_TARGET_FEATURES } else { 0u8 }))
++        out.push(mode | (if f.inline_never { EXT_INLINE_NEVER } else { 0u8 }) | (if f.target_features != 0u16 { EXT_TARGET_FEATURES } else { 0u8 }) | (if f.musttail { EXT_MUSTTAIL } else { 0u8 }))
+         if f.target_features != 0u16 {
+             out.push((f.target_features & 0xFFu16).to_u8())
+             out.push((f.target_features >> 8u16).to_u8())
+diff --git a/compiler/codec/tests/codec_function_tests.blood b/compiler/codec/tests/codec_function_tests.blood
+index 00a12ce..301c885 100644
+--- a/compiler/codec/tests/codec_function_tests.blood
++++ b/compiler/codec/tests/codec_function_tests.blood
+@@ -880,7 +880,7 @@ test "@inline(never) and @target_feature extension malformed forms are rejected"
+     let ext = plain_bytes.len()
+ 
+     assert fn_read_rejects(fn_with_byte(never_bytes.view_of(), ext, 0u8))
+-    assert fn_read_rejects(fn_with_byte(never_bytes.view_of(), ext, EXT_INLINE_NEVER | 0x10u8))
++    assert fn_read_rejects(fn_with_byte(never_bytes.view_of(), ext, EXT_INLINE_NEVER | 0x20u8))
+     assert fn_read_rejects(fn_with_byte(never_bytes.view_of(), ext, 3u8 | EXT_INLINE_NEVER))
+     let tf_lo = fn_with_byte(tf_bytes.view_of(), ext + 1, 0u8)
+     let zero_tf = fn_with_byte(tf_lo.view_of(), ext + 2, 0u8)
+@@ -1037,3 +1037,16 @@ test "codec function: intrinsic_name_ok enforces ASCII identifier and fn_may_hav
+     let tf = encode(fn_ext_def(false, compiler.TARGET_FEATURE_AVX512_V4, .Default))?
+     assert !fn_may_have_trailer(tf.view_of())
+ }
++
++test "@musttail round-trips alone and beside @inline(never), and an unmarked function keeps its bytes" {
++    let plain = fn_ext_def(false, 0u16, std.meta.OverflowMode.Default)
++    assert encode(plain)? == encode(fn_unit_def())?
++    for never in [false, true] {
++        let d = fn_unit_def()
++        d.kind = blood.DefKind.Fn { func: blood.DefFn { musttail: true, ..fn_ext_func(never, 0u16, std.meta.OverflowMode.Wrap) } }
++        let bytes = encode(d)?
++        let back = decode(bytes.view_of())?
++        assert match back.kind { blood.DefKind.Fn { func } => func.musttail && func.inline_never == never && func.overflow is std.meta.OverflowMode.Wrap, _ => false }
++        assert encode(back)? == bytes && bytes != encode(fn_ext_def(never, 0u16, std.meta.OverflowMode.Wrap))?
++    }
++}
+diff --git a/compiler/def.blood b/compiler/def.blood
+index c1f4951..31c0fab 100644
+--- a/compiler/def.blood
++++ b/compiler/def.blood
+@@ -66,6 +66,9 @@ pub struct DefFn {
+     cold: bool = false
+     /// `@inline(never)`: keep the function out of line (emits `noinline` without `cold`, retaining loop `align 64`, and is never mirrored or spliced as a leaf).
+     inline_never: bool = false
++    /// `@musttail`: every call this function returns unchanged (`return f(..)`, `return f(..)?`)
++    /// compiles to a guaranteed tail call that reuses this frame, or the build is refused.
++    musttail: bool = false
+     export_name: Option<str> = Option<str>.None
+     intrinsic: Option<str> = Option<str>.None
+     /// `@target(os = ..)` on an `@export`/`@c_fn`: the OSes the C entry exists on, one bit per
+diff --git a/compiler/drive/build/musttail_tests.blood b/compiler/drive/build/musttail_tests.blood
+new file mode 100644
+index 0000000..dfde7b7
+--- /dev/null
++++ b/compiler/drive/build/musttail_tests.blood
+@@ -0,0 +1,135 @@
++/// `@musttail` through real builds: a marked recursion runs in constant stack at every optimisation
++/// level, and a returned call that can't be guaranteed is refused with the reason.
++namespace blood.drive
++
++/// Ten million mutual steps: far past an 8 MiB stack at even 16 bytes a frame.
++priv const MT_DEEP: str = """
++    namespace app;
++    struct S { n: u64, a: [u64; 8] }
++    enum E { Low }
++    @musttail
++    fn even(mut s: S, k: u64) -> bool { if k == 0 { return true }; s.n += 1; odd(mut s, k - 1) }
++    @musttail
++    fn odd(mut s: S, k: u64) -> bool { if k == 0 { return false }; s.n += 1; return even(mut s, k - 1) }
++    @musttail
++    fn step(mut s: S, k: u64) -> S fails { E } { if k == 0 { return S { n: s.n, a: s.a } }; s.n += 2; hop(mut s, k - 1)? }
++    @musttail
++    fn hop(mut s: S, k: u64) -> S fails { E } { if s.n == 7 { fail E.Low }; return step(mut s, k - 1)? }
++    @musttail @overflow(wrap)
++    fn mix(k: u64, x: u64) -> u64 { if k == 0 { return x }; return mix(k - 1, x * 31 + k) }
++    fn main() -> u8 {
++        let s = S { n: 0, a: [1, 2, 3, 4, 5, 6, 7, 8] }
++        if !even(mut s, 10000000) || s.n != 10000000 { return 1 }
++        s.n = 0
++        let r = step(mut s, 5000000) catch { E.Low => return 2 }
++        if r.n != 5000000 || r.a[7] != 8 { return 3 }
++        s.n = 5
++        let low = try { let _ = step(mut s, 10)?; false } catch { E.Low => true }
++        if !low { return 4 }
++        if mix(10000000, 1) == 0 { return 5 }
++        42
++    }
++    """
++
++test "@musttail recursion runs ten million steps in constant stack at every level and under ThinLTO" {
++    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
++        if blood.drive_core.host_target().is_windows() { return }
++        let dir = std.os.temp_dir(sse_tmp(), "b2-musttail")?
++        defer { std.os.remove_all(dir) ?? () }
++        let saved = bp_quiet()
++        defer { bp_restore(saved) }
++        let root = "$dir/app"
++        bp_write("$root/package.blood", "Package { name: \"app\" }\n")?
++        bp_write("$root/main.blood", MT_DEEP)?
++        let out = "$dir/out/app"
++        for cmd in [
++            Command.Build { entry: "app.main", out: out.clone(), dev: true },
++            Command.Build { entry: "app.main", out: out.clone(), lto: .Some(.Off), opt: .Some(.O0) },
++            Command.Build { entry: "app.main", out: out.clone(), lto: .Some(.Off), opt: .Some(.O3) },
++            Command.Build { entry: "app.main", out: out.clone(), lto: .Some(.Thin), opt: .Some(.O3) },
++        ] {
++            let built = bp_run("$dir/db", root, cmd)?
++            std.r#test.assert_msg(built.code == 0, built.text)
++            let ran = std.sys.Process.run_status(std.sys.argv_command([out.clone()]))?
++            assert blood.drive_core.exit_code(ran.status) == 42u32
++        }
++    }
++}
++
++test "@musttail emits musttail before ret, wraps without a trap, and adds the wasm feature only where marked" {
++    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
++        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { return }
++        let dir = std.os.temp_dir(sse_tmp(), "b2-musttail-ir")?
++        defer { std.os.remove_all(dir) ?? () }
++        let saved = bp_quiet()
++        defer { bp_restore(saved) }
++        let root = "$dir/app"
++        bp_write("$root/package.blood", "Package { name: \"app\" }\n")?
++        bp_write("$root/main.blood", MT_DEEP)?
++        let native = mt_ir("$dir/db", root, "$dir/native", "")?
++        let mix = mt_fn_ir(native, "app.mix$")
++        assert mix.contains("musttail call fastcc i64 @") && mix.contains(" = mul i64 ") && !mix.contains("llvm.umul.with.overflow")
++        let step = mt_fn_ir(native, "app.step$")
++        assert step.contains("musttail call fastcc void @") && step.contains("sret([")
++        let lines = step.split("\n")
++        for i in 0..lines.len() {
++            if lines[i].contains(" musttail call ") { assert i + 1 < lines.len() && lines[i + 1].trim().starts_with("ret ") }
++        }
++        assert !native.contains("+tail-call")
++
++        let wasm = mt_ir("$dir/db", root, "$dir/wasm", "wasm32-unknown-unknown")?
++        assert mt_fn_ir(wasm, "app.mix$").contains("+tail-call")
++        let mod = "$dir/out/app.wasm"
++        let built = bp_run("$dir/db", root, Command.Build { entry: "app.main", out: mod.clone(), target: "wasm32-unknown-unknown" })?
++        std.r#test.assert_msg(built.code == 0, built.text)
++
++        bp_write("$root/main.blood", "namespace app;\nfn f(k: u64) -> u64 { if k == 0 { 0 } else { f(k - 1) } }\nfn main() -> u8 { if f(3) == 0 { 1 } else { 0 } }\n")?
++        assert !mt_ir("$dir/db", root, "$dir/plain", "wasm32-unknown-unknown")?.contains("+tail-call")
++    }
++}
++
++/// Every emitted shard of `app.main` as one text.
++fn mt_ir(db: str, root: str, out: str, target: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.Malformed, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault, std.sys.IoError } {
++    let run = bp_run(db, root, Command.Build { entry: "app.main", out: out.clone(), emit_ir: true, target: target.clone() })?
++    std.r#test.assert_msg(run.code == 0, run.text)
++    let text = ""
++    for e in std.sys.Fs.list(out)? {
++        if e.name.ends_with(".ll") { text.push(std.sys.Fs.read_text("$out/${e.name}")?) }
++    }
++    text
++}
++
++/// The definition whose symbol contains `name`, or "".
++priv fn mt_fn_ir(ir: str, name: str) -> str {
++    for part in ir.split("\ndefine ") {
++        let head = part.split("\n")[0]
++        if head.contains(name) && head.contains("{") { return part.split("\n}\n")[0].clone() }
++    }
++    ""
++}
++
++test "@musttail refuses a returned call it can't guarantee and says why" {
++    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
++        if blood.drive_core.host_target().is_windows() { return }
++        let dir = std.os.temp_dir(sse_tmp(), "b2-musttail-no")?
++        defer { std.os.remove_all(dir) ?? () }
++        let saved = bp_quiet()
++        defer { bp_restore(saved) }
++        let root = "$dir/app"
++        bp_write("$root/package.blood", "Package { name: \"app\" }\n")?
++        let s = "struct S { n: u64, a: [u64; 8] }\n"
++        for (body, why) in [
++            ("@musttail\nfn a(k: u64) -> u64 { if k == 0 { return 0 }; return b(k - 1, 2) }\nfn b(k: u64, j: u64) -> u64 { if k == 5 { j } else { k * j } }\nfn main() -> u8 { if a(4) == 0 { 1 } else { 0 } }\n", "same parameter types"),
++            ("enum E { No }\nfn b(k: u64) -> u64 { if k == 5 { 1 } else { k * 3 } }\n@musttail\nfn a(k: u64) -> u64 fails { E } { if k == 9 { fail E.No }; return b(k) }\nfn main() -> u8 { let v = a(4) catch { E.No => 0 }; if v == 0 { 1 } else { 0 } }\n", "same parameter types"),
++            ("${s}@musttail\nfn a(mut s: S, k: u64) -> u64 { if k == 0 { return s.n }; defer { s.n += 1 }; return a(mut s, k - 1) }\nfn main() -> u8 { let s = S { n: 0, a: [1; 8] }; if a(mut s, 4) == 0 { 1 } else { 0 } }\n", "work is left after it returns"),
++            ("${s}@musttail\nfn a(mut s: S, k: u64) -> u64 { if k == 0 { return s.n }; let t = S { n: s.n + k, a: s.a }; return a(mut t, k - 1) }\nfn main() -> u8 { let s = S { n: 0, a: [1; 8] }; if a(mut s, 4) == 0 { 1 } else { 0 } }\n", "through this function's frame"),
++            ("@musttail\nfn a(f: u64 -> u64, k: u64) -> u64 { return f(k) }\nfn main() -> u8 { if a({ x => x + 1 }, 4) == 0 { 1 } else { 0 } }\n", "only a direct call"),
++        ] {
++            bp_write("$root/main.blood", "namespace app;\n$body")?
++            for dev in [false, true] {
++                let run = bp_run("$dir/db", root, Command.Build { entry: "app.main", out: "$dir/out/app", dev })?
++                std.r#test.assert_msg(run.code != 0 && run.text.contains("@musttail") && run.text.contains(why), "$why: ${run.text}")
++            }
++        }
++    }
++}
+diff --git a/compiler/drive_core/identity/store_vintage_tests.blood b/compiler/drive_core/identity/store_vintage_tests.blood
+index f294c4d..71afff0 100644
+--- a/compiler/drive_core/identity/store_vintage_tests.blood
++++ b/compiler/drive_core/identity/store_vintage_tests.blood
+@@ -8,7 +8,7 @@ test "store vintage digests exactly the listed live wire/format tags, so any cha
+     assert blood.codec.DEF_DOMAIN == "blood.def.v4" && blood.SIG_HASH_DOMAIN == "b2.sig.v16"
+     assert blood.codec.STEM_DOMAIN == "blood.stem.v1" && blood.codec.IFACE_STEM_DOMAIN == "blood.iface-stem.v1"
+     assert blood.FACTS_SIG_DOMAIN == "b2.facts-sig.v16"
+-    assert blood.SOLVED_UNIT_DOMAIN == "b2.solved-unit.v22"
++    assert blood.SOLVED_UNIT_DOMAIN == "b2.solved-unit.v23"
+     assert blood.ingest.LINEAGE_DOMAIN == "b2.store.lineage.v2"
+     assert blood.ingest.PRIVATE_KEY_DOMAIN == "b2.store.private-key.v2"
+     assert blood.ingest.RECORD_KEY_DOMAIN == "b2.store.record.v1" && blood.ingest.SLOT_DEF_DOMAIN == "b2.store.slot_def.v1"
+@@ -20,7 +20,7 @@ test "store vintage digests exactly the listed live wire/format tags, so any cha
+         "b2.store.slot_def.v1", "b2.store.sourcemap.v2",
+         "blood.def.v4", "blood.stem.v1", "blood.iface-stem.v1", "blood.group.v1", "blood.member.v1",
+         "blood.origin.v1", "b2.sig.v16", "b2.facts-sig.v16",
+-        "b2.solved-unit.v22",
++        "b2.solved-unit.v23",
+     ]
+     let joined: Vec<u8> = []
+     let at: Vec<u64> = []
+@@ -34,7 +34,7 @@ test "store vintage digests exactly the listed live wire/format tags, so any cha
+     for k in 0..listed.len() { assert listed.byte(k) == joined[k] }
+     let expected = blood.digest("b2.store.vintage.v1", joined.view_of())
+     assert store_vintage().eq(expected)
+-    let want_hex = "33f2e756688864bcbc952064089fa84073a1b6ed2eb1b9409b9452d736046e06"
++    let want_hex = "71806d94b5c639fc2a45354930a926240a75b6f87dcef341e35722ce889b7d91"
+     assert blood.Hash.hex(store_vintage()) == want_hex
+     // Retired V1 and phantom domains hash nothing and must never return.
+     assert !listed.contains("b2.store.form.v2") && !listed.contains("b2.store.binding.v3")
+diff --git a/compiler/emit/check_bir_rewrite/analysis.blood b/compiler/emit/check_bir_rewrite/analysis.blood
+index a7fdf3b..7c66e4b 100644
+--- a/compiler/emit/check_bir_rewrite/analysis.blood
++++ b/compiler/emit/check_bir_rewrite/analysis.blood
+@@ -132,6 +132,7 @@ priv fn cbr_check_headers(
+         || before.inline_hint != after.inline_hint
+         || before.cold != after.cold
+         || before.inline_never != after.inline_never
++        || before.musttail != after.musttail
+         || before.uses_arena != after.uses_arena
+         || before.target_mask != after.target_mask
+         || before.signal_safe != after.signal_safe
+diff --git a/compiler/emit/dev/routes.blood b/compiler/emit/dev/routes.blood
+index 3533031..fec69f8 100644
+--- a/compiler/emit/dev/routes.blood
++++ b/compiler/emit/dev/routes.blood
+@@ -56,6 +56,8 @@ priv fn dev_type_route(ty: compiler.BirTypeNode) -> DevRoute {
+ }
+ 
+ priv const DEV_SIGNAL_SAFE_GAP: str = "a signal_safe @c_fn lowers through LLVM"
++/// The dev backends have no guaranteed tail call, and an ordinary one would grow the stack.
++priv const DEV_MUSTTAIL_GAP: str = "a @musttail function lowers through LLVM"
+ 
+ /// Instruction-level route gap, omitting `f.signal_safe` so `dev_checked_closure` still rejects
+ /// unresolved host I/O and unsupported ops in `std` `signal_safe` units routed to LLVM.
+@@ -76,6 +78,7 @@ priv fn dev_op_route_gap(f: compiler.BirFunction) -> Option<str> {
+ priv fn dev_route_gap(f: compiler.BirFunction) -> Option<str> {
+     // A signal handler may run it: LLVM lowers its traps to `llvm.trap()` and its entry `hidden`.
+     if f.signal_safe { return .Some(DEV_SIGNAL_SAFE_GAP) }
++    if f.musttail { return .Some(DEV_MUSTTAIL_GAP) }
+     dev_op_route_gap(f)
+ }
+ 
+diff --git a/compiler/emit/inline_opt.blood b/compiler/emit/inline_opt.blood
+index 3b92bc0..e893cd2 100644
+--- a/compiler/emit/inline_opt.blood
++++ b/compiler/emit/inline_opt.blood
+@@ -105,6 +105,7 @@ priv fn il_leaf_matches_callee(lf: compiler.BirFunction, c: compiler.UnitCallee)
+ }
+ 
+ priv fn il_build_leaf_index(
++    caller: compiler.BirFunction,
+     callees: Vec<compiler.UnitCallee>,
+     leaves: Vec<compiler.UnitLeaf>,
+ ) -> IlLeafIndex {
+@@ -134,6 +135,8 @@ priv fn il_build_leaf_index(
+         if ci == IL_IDX_DUP || callees[ci].syms.fn_sym.raw != sym { continue }
+         if leaf_by_sym.get_cloned(sym) != .Some(li) || leaf_by_def.lookup(d) != .Some(li) { continue }
+         if !il_leaf_matches_callee(lf, callees[ci]) { continue }
++        // `@musttail` covers the calls its author wrote; a leaf's own returned call is not one.
++        if caller.musttail && !lf.musttail && compiler.calls_out(lf) { continue }
+         by_def.insert(d, li)
+     }
+     IlLeafIndex {
+@@ -596,7 +599,7 @@ priv fn il_prepare_leaf_index(
+     for si in 0..f.slots.len() {
+         if f.slots[si].id.to_u64() != si { return .None }
+     }
+-    let idx = il_build_leaf_index(callees, leaves)
++    let idx = il_build_leaf_index(f, callees, leaves)
+     if idx.by_def.len() == 0u64 { return .None }
+     .Some(idx)
+ }
+diff --git a/compiler/emit/inline_opt/check.blood b/compiler/emit/inline_opt/check.blood
+index bf8fb3d..cdbd2f1 100644
+--- a/compiler/emit/inline_opt/check.blood
++++ b/compiler/emit/inline_opt/check.blood
+@@ -443,7 +443,7 @@ priv fn cbr_check_inline_vm(
+     if !(before.counted is .Some) { return .Some(.VerifierFailed) }
+     if !(after.counted is .Some) { return .Some(.OwnershipMismatch) }
+     let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+-    let idx = il_build_leaf_index(callees, leaves)
++    let idx = il_build_leaf_index(before, callees, leaves)
+     let nw = witnesses.len()
+     let first_nb = before.blocks.len()
+     for bi in 0..first_nb {
+diff --git a/compiler/emit/inline_opt/rewrite.blood b/compiler/emit/inline_opt/rewrite.blood
+index f9a1503..75fbc89 100644
+--- a/compiler/emit/inline_opt/rewrite.blood
++++ b/compiler/emit/inline_opt/rewrite.blood
+@@ -423,6 +423,7 @@ priv fn il_apply_wave(
+         inline_hint: before.inline_hint,
+         cold: before.cold,
+         inline_never: before.inline_never,
++        musttail: before.musttail,
+         budget: before.budget,
+         overflow: before.overflow,
+         params: before.params.clone(),
+diff --git a/compiler/emit/inline_opt_tests.blood b/compiler/emit/inline_opt_tests.blood
+index ad1268e..f7f2aa8 100644
+--- a/compiler/emit/inline_opt_tests.blood
++++ b/compiler/emit/inline_opt_tests.blood
+@@ -1303,7 +1303,7 @@ test "inline_opt: il_apply_wave preserves all BirFunction metadata fields" {
+     let .Some(bo) = f.counted else { assert false; return }
+     let vm = blood.prove.VerifiedModule.new(m)?
+     let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+-    let idx = il_build_leaf_index(callees, leaves)
++    let idx = il_build_leaf_index(f, callees, leaves)
+     let layout = il_plan_wave(m, mut vm, f, bo, leaves, mut idx, 0u64, INLINE_MAX_GROWTH, mut loc)
+     assert layout.plans.len() == 1u64
+     let .Some(out) = il_apply_wave(f, bo, layout, leaves) else { assert false; return }
+diff --git a/compiler/ir/wire_domains.blood b/compiler/ir/wire_domains.blood
+index 5ff2355..f377f35 100644
+--- a/compiler/ir/wire_domains.blood
++++ b/compiler/ir/wire_domains.blood
+@@ -2,4 +2,4 @@
+ namespace blood;
+ 
+ pub const FACTS_SIG_DOMAIN: str = "b2.facts-sig.v16"
+-pub const SOLVED_UNIT_DOMAIN: str = "b2.solved-unit.v22"
++pub const SOLVED_UNIT_DOMAIN: str = "b2.solved-unit.v23"
+diff --git a/compiler/link/function_tests.blood b/compiler/link/function_tests.blood
+index bec6502..0ac5fdd 100644
+--- a/compiler/link/function_tests.blood
++++ b/compiler/link/function_tests.blood
+@@ -149,6 +149,6 @@ test "function frame round-trips BufDropFrom at WIRE_VERSION and refuses the wir
+         assert at == bytes.len()
+         assert back.blocks[0].insts[0].op is compiler.BirOp.BufDropFrom { place, start } && place.root == 0 && place.projections.len() == 0 && start == 0
+         assert write_function(back, mut pool, compiler.WIRE_VERSION)? == bytes
+-        assert compiler.WIRE_VERSION == 32 && frame_fixture_rejected(f, compiler.WIRE_VERSION - 1)
++        assert compiler.WIRE_VERSION == 33 && frame_fixture_rejected(f, compiler.WIRE_VERSION - 1)
+     }
+ }
+diff --git a/compiler/link/inst_cfg.blood b/compiler/link/inst_cfg.blood
+index 3e66de8..ccb4620 100644
+--- a/compiler/link/inst_cfg.blood
++++ b/compiler/link/inst_cfg.blood
+@@ -130,7 +130,7 @@ priv fn instance_proofs(src: Vec<blood.Evidence>, types: Vec<blood.TyId>, bounds
+ priv fn instance_hash(graph: blood.Hash, key: blood.Hash) -> blood.Hash {
+     let bytes: buf<u8> = std.buf.new<u8>()
+     bytes.reserve(128)
+-    std.buf.push_str(mut bytes, "b2.cfg.instance.v9")
++    std.buf.push_str(mut bytes, "b2.cfg.instance.v10")
+     bind.Pack.pack(graph, mut bytes)
+     bind.Pack.pack(key, mut bytes)
+     blood.hash_from_bytes(std.hash.blake3(bytes.view_of()))
+diff --git a/compiler/link/plan_unit.blood b/compiler/link/plan_unit.blood
+index 730fe7f..4e26323 100644
+--- a/compiler/link/plan_unit.blood
++++ b/compiler/link/plan_unit.blood
+@@ -372,7 +372,7 @@ priv fn plan_start(g: blood.cfg.Cfg, env: blood.Sigs, timed: bool = false) -> Pl
+         plan_ensure_scalar(mut m, compiler.BirScalar.U8)
+     }
+     let header = compiler.BirFunction {
+-        def: 0, always_inline: g.header.always_inline, inline_hint: g.header.inline_hint, cold: g.header.cold, inline_never: g.header.inline_never, budget: plan_bir_budget(g.header.budget),
++        def: 0, always_inline: g.header.always_inline, inline_hint: g.header.inline_hint, cold: g.header.cold, inline_never: g.header.inline_never, musttail: g.header.musttail, budget: plan_bir_budget(g.header.budget),
+         export_name: g.header.export_name.clone(), target_mask: g.header.target_mask, signal_safe: g.header.signal_safe, target_features: g.header.target_features, overflow: plan_bir_overflow(g.header.overflow),
+         params: [], return_type: ret_ty, slots: [], reg_types: [], blocks: [],
+         uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], fork_role,
+diff --git a/compiler/llvm/AGENTS.md b/compiler/llvm/AGENTS.md
+index bd0aa82..77fc0fe 100644
+--- a/compiler/llvm/AGENTS.md
++++ b/compiler/llvm/AGENTS.md
+@@ -6,7 +6,7 @@
+ - No boolean mode parameters: name the fact with an enum. `blood lint` holds the rules that can be checked; there is no fixed line or parameter cap.
+ - Shared flat-block and loop queries belong to `metadata/loops.blood` (with `backedges`, `loop_attachments`, and their public types/constants in `metadata.blood`).
+ - Writers state what they wrote: a typed definition's loop fact (`IrFnDef.looped`, `IrGlueHead.looped`), a text definition's `align 64` in its own header (`loop_align`), and the runtime unit's linkage word (`link`). Nothing reads emitted text back to learn either; an inline loop sets `fe.looped` (or `Tramp.looped`/`TagWalk.looped`) where it writes the back edge.
+-- `BirModule` uses unified `@derive(bind.Pack)` BIR wire v32 (`BirWireEnvelope`, `BirPackedFunction`, `BirFrames`); `BirModule.refs` is typed `BirRef`. Read a def's role through `EmitMemo.syms` (built once by `build_emit_syms` in `LlvmEmitMode.Unit` or `build_module_emit_syms` in `LlvmEmitMode.Module`), `ref_symbol_or_gap`, `bir_ref_layout`, or `nominal_hex`; never spell a name from another role's words or conflate `LlvmEmitMode` with symbol availability.
++- `BirModule` uses unified `@derive(bind.Pack)` BIR wire v33 (`BirWireEnvelope`, `BirPackedFunction`, `BirFrames`); `BirModule.refs` is typed `BirRef`. Read a def's role through `EmitMemo.syms` (built once by `build_emit_syms` in `LlvmEmitMode.Unit` or `build_module_emit_syms` in `LlvmEmitMode.Module`), `ref_symbol_or_gap`, `bir_ref_layout`, or `nominal_hex`; never spell a name from another role's words or conflate `LlvmEmitMode` with symbol availability.
+ - Target 32-bit WASM32 flows through the shared spine via `CAbi.Wasm32`, `WasmSimd128`, the freestanding 32-bit runtime `compiler/llvm/runtime/freestanding.blood`, and its Wasm32 page source `compiler/llvm/runtime/wasm.blood`.
+ - Preserve emitted LLVM bytes when consolidating code; attribute order and whitespace count.
+ - `Emit` owns shared output, ABI memo, metadata and glue; `FnEmit` owns one function walk.
+diff --git a/compiler/llvm/body/function.blood b/compiler/llvm/body/function.blood
+index 6e9388c..f5ace62 100644
+--- a/compiler/llvm/body/function.blood
++++ b/compiler/llvm/body/function.blood
+@@ -192,7 +192,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
+     )
+     let decl_attrs: str = if steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
+-    let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
++    let tail_attr: str = if f.musttail && target_is_wasm(c.target) { WASM_TAIL_CALL_ATTR.clone() } else { "" }
++    let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, if f.musttail { mt_sret_ty(c.abi.ret) } else { llvm_sret_ty(m, mut e.memo, c.abi.ret) }, fn_sym, run.linkage, "${attrs}${tail_attr}${mem}", dbg) }
+     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
+     let strip_blame = e.md.mode is LocateMode.Strip
+     let traps = trap_table()
+@@ -299,6 +300,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
+         && !(run.linkage is IrLinkage.AvailableExternally)
+         && (steps is StepCount.Off)
+         && allow_noalias_decl
++        && !f.musttail
+     {
+         plan_triangular_noalias(
+             c, m, ops, run.state.frame, homes.slots, blocks,
+@@ -492,9 +494,11 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails {
+     let batch_steps = steps_on && run.state.monotonic_contracts
+     let tail_fail = plan_tail_fail_calls(
+         m, mut e.memo.abi, run.ctx, run.ops, ret, run.flow.buf_pushes, run.flow.vec_lits,
+-        loop_pre, if tre.active || steps_on || has_tri { .Off } else { .Enabled },
++        loop_pre, if run.ctx.f.musttail { .Enabled } else if tre.active || steps_on || has_tri { .Off } else { .Enabled },
+     )
+-    let jt_gate = if tre.active || steps_on || batch_steps || tail_fail.active || has_tri {
++    let must_tail = plan_musttail_calls(run.ctx, run.ops, ret)
++    check_musttail_calls(mut e, run, m, ret, tail_fail, must_tail)?
++    let jt_gate = if tre.active || steps_on || batch_steps || tail_fail.active || run.ctx.f.musttail || has_tri {
+         JtGate.Off
+     } else {
+         JtGate.Enabled
+@@ -575,23 +579,34 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails {
+                 next = bstart + run.ctx.f.blocks[b].insts.len()
+                 break true
+             }
+-            if tail_fail.active && tail_fail.tail_blocks[b] && j + 2 == run.ctx.f.blocks[b].insts.len() {
++            let forwards_here = tail_fail.active && tail_fail.tail_blocks[b] && j + 2 == run.ctx.f.blocks[b].insts.len()
++            if forwards_here || mt_call_at(must_tail, b) == .Some(j) {
+                 if active_buf is .Some { fail BodyGap { reason: "uncommitted DestBuf reservation at tail-fail call" } }
+                 if active_veclit is .Some { fail BodyGap { reason: "uncommitted VecLit plan at tail-fail call" } }
+                 run.state.at = Option<InstPosition>.Some(InstPosition { block: id, index: j, origin })
+                 run.state.call_slots = CallSlots { block: id, inst: j, next: 0 }
+                 if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .Start)? }
+                 let BirOp.Call { dst, callee, args } = run.ops[next] else { fail BodyGap { reason: "tail-fail plan expected Call" } }
+-                let (ret_ty, ret_val) = push_direct_call_tail_ret(mut e, mut run.state, run.ctx, m, dst, callee, args)?
++                // Step metering is off for an unmarked forward (`TailFailPlan.Gate`); a marked call is
++                // charged before it leaves the frame.
++                if batch_steps { step_charge_n(mut e.out, mut run.state, pending_steps + 1, origin); pending_steps = 0 }
++                else if steps_on { step_inst(mut e.out, mut run.state, run.ops[next], origin) }
++                let tail_kind: TailCallKind = if run.ctx.f.musttail { .Guaranteed } else { .Forward }
++                let (ret_ty, ret_val) = push_direct_call_tail_ret(mut e, mut run.state, run.ctx, m, dst, callee, args, tail_kind)?
++                let after_call = e.out.len()
+                 if run.ctx.ownership.blocks[b].insts[j].changes.len() > 0 { step_ownership(mut run.state.states, run.ctx.ownership.blocks[b].insts[j]) }
+                 if run.ctx.ownership.blocks[b].insts[j].dead_uses.len() > 0 || run.state.moved.len() > 0 || run.ctx.ownership.blocks[b].insts[j].unused_def is Option.Some { post_kills(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].insts[j], run.ops[next])? }
+-                if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .End)? }
++                // The frame is gone once a guaranteed call jumps, so its lifetime ends say nothing.
++                if marker < run.flow.lifetimes.len() && tail_kind is .Forward { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .End)? }
+                 next = bstart + run.ctx.f.blocks[b].insts.len()
+                 while marker < run.flow.lifetimes.len() && run.flow.lifetimes[marker].inst < next { marker += 1 }
+                 run.state.at = Option<InstPosition>.None
+                 let pred: str = "bb_"
+                 pred.push_u64(id.to_u64())
+                 push_return(mut e.out, mut run.state, run.ctx, m, mut e.memo, pred, ret_val, ret_ty, mut ret)?
++                if tail_kind is .Guaranteed && !mt_only_ret_since(e.out, after_call) {
++                    fail mt_refusal(run, m, e.memo, .Some(callee), origin, "this function still owns a value to drop after it returns")
++                }
+                 break true
+             }
+             run.state.at = Option<InstPosition>.Some(InstPosition { block: id, index: j, origin })
+@@ -1279,7 +1294,7 @@ priv fn plan_checked_add_tre(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<
+         return TrePlan {}
+     }
+     let f = c.f
+-    if f.uses_arena || c.abi.caller_site || !(f.fails is Option.None) || !(f.export_name is Option.None)
++    if f.musttail || f.uses_arena || c.abi.caller_site || !(f.fails is Option.None) || !(f.export_name is Option.None)
+         || !(f.budget is Option.None) || f.wired.len() != 0u64 || f.call_caps.len() != 0u64
+         || f.blocks.len() == 0u64 || f.blocks[0].id != 0u32 {
+         return TrePlan {}
+diff --git a/compiler/llvm/body/musttail.blood b/compiler/llvm/body/musttail.blood
+new file mode 100644
+index 0000000..f7b7ed0
+--- /dev/null
++++ b/compiler/llvm/body/musttail.blood
+@@ -0,0 +1,357 @@
++/// `@musttail` lowering. A marked function promises that every call it returns unchanged
++/// (`return f(..)`, `return f(..)?`, or either as a tail expression) reuses its own frame. This file
++/// plans those calls, refuses the ones LLVM's `musttail` rules or Blood's own cleanup rule out, and
++/// leaves `emit_function_blocks` to write `musttail call fastcc` directly before `ret`.
++/// [[plan_tail_fail_calls]] still owns fallible forwards; this adds the plain ones.
++namespace compiler;
++
++/// How a direct call that returns its result straight to the caller is written.
++@derive(Copy)
++pub enum TailCallKind {
++    /// `call fastcc`: LLVM may turn it into a jump.
++    Forward
++    /// `musttail call fastcc`: LLVM must, and nothing may be written before the `ret`.
++    Guaranteed
++}
++
++/// A wasm module takes the tail-call feature only through the functions that need it, so one without
++/// `@musttail` keeps its bytes and its minimum engine. A function's own `target-features` replaces the
++/// module's, so this repeats the baseline (`WASM_BASE_FEATURE_FLAGS`, `WASM_DEFAULT_LTO_FEATURES`).
++priv const WASM_TAIL_CALL_ATTR: str = "\"target-features\"=\"+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+tail-call\" "
++
++/// The call of each block a marked function returns directly, by instruction index.
++priv struct MustTailPlan { calls: Vec<Option<u64>> = [] }
++
++priv fn mt_call_at(p: MustTailPlan, b: u64) -> Option<u64> {
++    if b < p.calls.len() { p.calls[b] } else { .None }
++}
++
++/// The LLVM parameter types one [[ParamAbi]] lowers to. `musttail` requires them equal, pairwise.
++priv fn mt_param_shape(pa: ParamAbi) -> str {
++    match pa {
++        .Scalar { value } => llvm_value_ty(value)
++        .Coerced => WORD_PAIR_TY.clone()
++        .AggregateByMovePtr { .. } | .RefPtr { .. } => "ptr"
++        .UnpackedSlice { .. } => "ptr, i64"
++    }
++}
++
++/// The `sret` pointee of a marked function's definition and of its guaranteed calls. `musttail`
++/// requires the two equal, and a ThinLTO import can rename a named struct in one and not the other,
++/// so both spell the result by its size.
++pub fn mt_sret_ty(ret: RetAbi) -> str {
++    match ret { .Sret { size, .. } => "[$size x i8]", _ => "" }
++}
++
++/// Whether `callee` lowers to the caller's own LLVM prototype, as `musttail` requires.
++priv fn mt_same_prototype(m: BirModule, mut memo: EmitMemo, caller: FnAbi, callee: FnAbi) -> bool {
++    if caller.caller_site != callee.caller_site || caller.params.len() != callee.params.len() { return false }
++    if !tf_same_ret_abi(caller.ret, callee.ret) { return false }
++    if llvm_sret_ty(m, mut memo, caller.ret) != llvm_sret_ty(m, mut memo, callee.ret) { return false }
++    for i in 0..caller.params.len() {
++        if mt_param_shape(caller.params[i]) != mt_param_shape(callee.params[i]) { return false }
++    }
++    true
++}
++
++/// Plan the plain tail calls of a marked function: a `Call` that ends its block, whose result the
++/// block returns, directly or through one whole-slot store and a join block that only loads it.
++priv fn plan_musttail_calls(c: FnCtx, ops: Vec<BirOp>, ret: RetEmit) -> MustTailPlan {
++    if !c.f.musttail || !(ret.plan is .Inline) { return MustTailPlan {} }
++    let f = c.f
++    let calls: Vec<Option<u64>> = Vec.filled(f.blocks.len(), .None)
++    let start: u64 = 0
++    for b in 0..f.blocks.len() {
++        let bl = f.blocks[b]
++        let n = bl.insts.len()
++        let first = start
++        start += n
++        if bl.term is .Return { value, .. } && n >= 1 {
++            if ops[first + n - 1] is .Call { dst, .. } && dst == value { calls[b] = .Some(n - 1) }
++            continue
++        }
++        let .Jump { target } = bl.term else { continue }
++        if n < 2 { continue }
++        let .Call { dst, .. } = ops[first + n - 2] else { continue }
++        let .StorePlace { place, src } = ops[first + n - 1] else { continue }
++        if src != dst || place.projections.len() != 0 { continue }
++        let .Some(jb) = tf_block_idx(f, target) else { continue }
++        if mt_join_returns(f, jb, place.root) { calls[b] = .Some(n - 2) }
++    }
++    MustTailPlan { calls }
++}
++
++/// Whether block `jb` only loads or takes the whole of `slot` and returns it.
++priv fn mt_join_returns(f: BirFunction, jb: u64, slot: u32) -> bool {
++    let jbl = f.blocks[jb]
++    if jbl.insts.len() != 1 { return false }
++    let .Return { value, .. } = jbl.term else { return false }
++    match jbl.insts[0].op {
++        .LoadPlace { dst, place } => dst == value && place.root == slot && place.projections.len() == 0
++        .TakeSlot { dst, slot: s } => dst == value && s == slot
++        _ => false
++    }
++}
++
++/// Whether a value of `ty` can hold an address: a view, slice, closure or function value, or an
++/// aggregate with one inside.
++priv fn mt_holds_ref(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
++    let work: Vec<u32> = [ty]
++    let seen = Set.new<u32>()
++    while work.len() != 0 {
++        let at = work.pop() ?? break
++        if !seen.insert(at) { continue }
++        match m.types[at.to_u64()] {
++            .View | .Mut | .Slice | .Fn | .Closure => return true
++            .Struct { def } => {
++                let .Some(row) = memo_struct_row(memo, def) else { return true }
++                for fld in m.structs[row.to_u64()].fields { work.push(fld.ty) }
++            }
++            .Enum { def } => {
++                let .Some(row) = memo_enum_row(memo, def) else { return true }
++                for v in m.enums[row.to_u64()].variants { for fld in v.fields { work.push(fld.ty) } }
++            }
++            .Tuple { items } => for it in items { work.push(it) }
++            .Array { elem, .. } | .Buf { elem } => work.push(elem)
++            .Unit | .Bool | .Scalar | .Str | .Simd | .RuntimeCell => ()
++        }
++    }
++    false
++}
++
++/// Whether `slot` is a parameter whose storage or referent the caller owns.
++priv fn mt_param_slot(f: BirFunction, slot: u32) -> bool {
++    f.slots[slot.to_u64()].kind is .ParamValue | .ParamBorrow | .ParamInout | .ParamSink
++}
++
++/// Whether the address of `place` is one this function was handed, not one in its own frame.
++priv fn mt_place_is_incoming(c: FnCtx, frame: ValueFrame, place: BirPlace) -> bool {
++    if !mt_param_slot(c.f, place.root) { return false }
++    match frame.slots[place.root.to_u64()] {
++        .Ptr { name } => name.starts_with("%arg_")
++        .SsaView { .. } => place.projections.len() == 0 || place.projections[0] is .Deref { .. }
++        .SsaSlice { .. } => true
++        .IndirectPtr { .. } | .Dead => false
++    }
++}
++
++/// Whether register `reg` holds a reference copied unchanged from a parameter, or one to static data.
++priv fn mt_reg_is_incoming(c: FnCtx, frame: ValueFrame, ops: Vec<BirOp>, reg: u32) -> bool {
++    for op in ops {
++        let (d0, d1) = op_defs(op)
++        if d0 != .Some(reg) && d1 != .Some(reg) { continue }
++        return match op {
++            .LoadPlace { place, .. } => mt_param_slot(c.f, place.root)
++            .LendPlace { place, .. } => mt_place_is_incoming(c, frame, place)
++            .LoadConstDef { .. } => true
++            _ => false
++        }
++    }
++    false
++}
++
++/// Whether argument `i` can still be read once this frame is gone.
++priv fn mt_arg_outlives_frame(
++    m: BirModule, mut memo: AbiMemo, c: FnCtx, frame: ValueFrame, ops: Vec<BirOp>, pa: ParamAbi, arg: BirCallArg,
++) -> bool {
++    let by_address = pa is .AggregateByMovePtr | .RefPtr | .UnpackedSlice
++    match arg {
++        .ByValue { reg, .. } => {
++            let ty = body_reg_ty(c, reg)
++            if !by_address { return !mt_holds_ref(m, memo, ty) || mt_reg_is_incoming(c, frame, ops, reg) }
++            // A register cell or a staging slot is in this frame; a reference may point outside it.
++            (is_thin_view(m, ty) || is_slice_header_ty(m, ty)) && mt_reg_is_incoming(c, frame, ops, reg)
++        }
++        .ByPlace { place, .. } => {
++            if by_address { return mt_place_is_incoming(c, frame, place) }
++            !mt_holds_ref(m, memo, place_type(c.f, place)) || mt_param_slot(c.f, place.root)
++        }
++    }
++}
++
++/// Registers and slots that hold a call's result, whole or as its unwrapped success value.
++priv struct MtCarriers { regs: Vec<u8>, slots: Vec<u8> }
++
++priv const MT_WHOLE: u8 = 1
++priv const MT_OK: u8 = 2
++
++priv fn MtCarriers.join(mut into: MtCarriers, from: MtCarriers) -> bool {
++    let grew = false
++    for i in 0..into.regs.len() {
++        let v = into.regs[i] | from.regs[i]
++        if v != into.regs[i] { into.regs[i] = v; grew = true }
++    }
++    for i in 0..into.slots.len() {
++        let v = into.slots[i] | from.slots[i]
++        if v != into.slots[i] { into.slots[i] = v; grew = true }
++    }
++    grew
++}
++
++priv fn MtCarriers.step(mut s: MtCarriers, op: BirOp) {
++    match op {
++        .LoadPlace { dst, place } if place.projections.len() == 0 =>
++            s.regs[dst.to_u64()] = s.slots[place.root.to_u64()]
++        .TakeSlot { dst, slot } => { s.regs[dst.to_u64()] = s.slots[slot.to_u64()]; s.slots[slot.to_u64()] = 0 }
++        .StorePlace { place, src } =>
++            s.slots[place.root.to_u64()] = if place.projections.len() == 0 { s.regs[src.to_u64()] } else { 0 }
++        // Variant 0 of a `fails` result is success; an error passed on by `?` is not a returned call.
++        .ExtractEnumField { dst, variant_idx: 0, field_idx: 0, src, .. } =>
++            s.regs[dst.to_u64()] = if (s.regs[src.to_u64()] & MT_WHOLE) != 0 { MT_OK } else { 0 }
++        .MakeEnum { dst, variant_idx: 0, fields, .. } =>
++            s.regs[dst.to_u64()] = if fields.len() == 1 && (s.regs[fields[0].to_u64()] & MT_OK) != 0 { MT_WHOLE } else { 0 }
++        _ => ()
++    }
++}
++
++/// Whether some path returns the result that instruction `j` of block `b` writes to `dst`,
++/// unchanged, whatever else runs in between. The result of an infallible call returned from a
++/// `fails` function counts: the source says `return f(..)`, and only the lowering wraps it.
++priv fn mt_result_returned(f: BirFunction, b: u64, j: u64, dst: u32, callee_fails: bool) -> bool {
++    let nb = f.blocks.len()
++    let entry: Vec<Option<MtCarriers>> = [.None for _ in 0..nb]
++    let work: Vec<(u64, u64)> = [(b, j + 1)]
++    let seed = MtCarriers { regs: Vec.filled(f.reg_types.len(), 0u8), slots: Vec.filled(f.slots.len(), 0u8) }
++    seed.regs[dst.to_u64()] = if f.fails is .Some && !callee_fails { MT_OK } else { MT_WHOLE }
++    let first = true
++    let succs: Vec<u32> = []
++    while work.len() != 0 {
++        let (at, from) = work.pop() ?? break
++        let s = if first { seed.clone() } else { entry[at].clone() ?? continue }
++        first = false
++        let bl = f.blocks[at]
++        for i in from..bl.insts.len() { MtCarriers.step(mut s, bl.insts[i].op) }
++        if bl.term is .Return { value, .. } && (s.regs[value.to_u64()] & MT_WHOLE) != 0 { return true }
++        succs.clear()
++        term_push_succs(bl.term, mut succs)
++        for t in succs {
++            let .Some(ti) = tf_block_idx(f, t) else { continue }
++            let grew = if entry[ti] is .Some(old) {
++                let next = old.clone()
++                let g = MtCarriers.join(mut next, s)
++                if g { entry[ti] = .Some(next) }
++                g
++            } else { entry[ti] = .Some(s.clone()); true }
++            if grew { work.push((ti, 0)) }
++        }
++    }
++    false
++}
++
++/// Whether the callee's own result is a `fails` enum. An indirect callee has no row here, so it is
++/// taken to match the function that returns it.
++priv fn mt_callee_fails(m: BirModule, memo: AbiMemo, callee: Option<u32>, f: BirFunction) -> bool {
++    let .Some(key) = callee else { return f.fails is .Some }
++    let .Some(ti) = fn_row(memo.functions, key) else { return f.fails is .Some }
++    m.functions[ti].function.fails is .Some
++}
++
++/// Refuse a marked function that returns a call of another signature. `verify_unit_input` asks this
++/// before any call is inlined, so one source is accepted or refused alike in every build mode.
++/// What is left to run after a call depends on its lowering; [[check_musttail_calls]] answers that.
++pub fn check_musttail_signatures(input: UnitInput) fails { BodyGap } {
++    let f = input.function
++    if !f.musttail { return }
++    for b in 0..f.blocks.len() {
++        for j in 0..f.blocks[b].insts.len() {
++            let .Call { dst, callee, .. } = f.blocks[b].insts[j].op else { continue }
++            let row: Option<u64> = for i in 0..input.callees.len() { if input.callees[i].def == callee { break .Some(i) } } else { .None }
++            let .Some(ci) = row else { continue }
++            let c = input.callees[ci]
++            if !mt_result_returned(f, b, j, dst, c.fails is .Some) || mt_same_signature(input.types, f, c) { continue }
++            let (line, col) = profile_origin_loc(input.source, f.blocks[b].insts[j].origin)
++            let at = if line == 0 { "" } else { " at line $line:$col" }
++            fail BodyGap { reason: "@musttail: the call${mt_named(c.syms.fn_sym.raw)}$at is returned but cannot be a guaranteed tail call: both functions must take the same parameter types and return the same type" }
++        }
++    }
++}
++
++/// ` to f` for an emitted symbol that carries its source name (`@blood$app.f$<hash>`), else nothing:
++/// the line in the message still says which call is meant.
++priv fn mt_named(sym: str) -> str {
++    let parts = sym.split("$")
++    if parts.len() >= 3 { " to `${parts[1]}`" } else { "" }
++}
++
++priv fn mt_same_signature(types: Vec<BirTypeNode>, f: BirFunction, c: UnitCallee) -> bool {
++    if f.params.len() != c.params.len() { return false }
++    for i in 0..f.params.len() { if !same_ty_idx_or_node(types, f.params[i].ty, c.params[i].ty) { return false } }
++    match (f.fails, c.fails) {
++        (.None, .None) => same_ty_idx_or_node(types, f.return_type, c.return_type)
++        (.Some(a), .Some(b)) => {
++            if a.variants.len() != b.variants.len() { return false }
++            for i in 0..a.variants.len() {
++                let av = a.variants[i]
++                let bv = b.variants[i]
++                if av.fields.len() != bv.fields.len() { return false }
++                for k in 0..av.fields.len() { if !same_ty_idx_or_node(types, av.fields[k].ty, bv.fields[k].ty) { return false } }
++            }
++            true
++        }
++        _ => false
++    }
++}
++
++priv fn mt_refusal(run: FnEmit, m: BirModule, memo: EmitMemo, callee: Option<u32>, origin: Option<u32>, why: str) -> BodyGap {
++    let (line, col) = profile_origin_loc(run.source, origin)
++    let at = if line == 0 { "" } else { " at line $line:$col" }
++    let to = match callee {
++        .Some(key) => match try { memo_fn_symbol(m, memo, key)? } { .Ok { value } => mt_named(value), .Err { .. } => "" }
++        .None => ""
++    }
++    BodyGap { reason: "@musttail: the call$to$at is returned but cannot be a guaranteed tail call: $why" }
++}
++
++/// Refuse a marked function when a call it returns unchanged is in neither plan, or passes an
++/// address in the frame the tail call gives up.
++priv fn check_musttail_calls(
++    mut e: Emit, run: FnEmit, m: BirModule, ret: RetEmit, tail_fail: TailFailPlan, plain: MustTailPlan,
++) fails { BodyGap } {
++    let f = run.ctx.f
++    if !f.musttail { return }
++    let next: u64 = 0
++    for b in 0..f.blocks.len() {
++        let n = f.blocks[b].insts.len()
++        let first = next
++        next += n
++        let planned: Option<u64> = if tail_fail.active && tail_fail.tail_blocks[b] { .Some(n - 2) } else { mt_call_at(plain, b) }
++        for j in 0..n {
++            let origin = f.blocks[b].insts[j].origin
++            let (dst, callee): (u32, Option<u32>) = match run.ops[first + j] {
++                .Call { dst, callee, .. } => (dst, .Some(callee))
++                .CallFn { dst, .. } | .CCall { dst, .. } => (dst, .None)
++                _ => continue
++            }
++            let is_planned = planned == .Some(j)
++            if !is_planned && !mt_result_returned(f, b, j, dst, mt_callee_fails(m, e.memo.abi, callee, f)) { continue }
++            let .Some(key) = callee else {
++                fail mt_refusal(run, m, e.memo, .None, origin, "only a direct call to a named Blood function can be")
++            }
++            let ti = fn_row_or_gap(e.memo.abi.functions, key)?
++            let cabi = callee_abi(m, mut e.memo.abi, key, m.functions[ti].function)
++            if !mt_same_prototype(m, mut e.memo, run.ctx.abi, cabi) {
++                fail mt_refusal(run, m, e.memo, callee, origin, "both functions must take the same parameter types and return the same type")
++            }
++            if !is_planned {
++                let why = if ret.plan is .Inline {
++                    "work is left after it returns, such as a drop, a `defer` or a conversion of its result"
++                } else { "this function still owns values to drop after it returns" }
++                fail mt_refusal(run, m, e.memo, callee, origin, why)
++            }
++            let .Call { args, .. } = run.ops[first + j] else { continue }
++            for i in 0..args.len() {
++                if !mt_arg_outlives_frame(m, mut e.memo.abi, run.ctx, run.state.frame, run.ops, cabi.params[i], args[i]) {
++                    let nth = i + 1
++                    fail mt_refusal(run, m, e.memo, callee, origin, "argument $nth is passed through this function's frame, which the call gives up")
++                }
++            }
++        }
++    }
++}
++
++/// Whether `out` holds exactly one line after `mark`: the `ret` that must follow a `musttail` call.
++priv fn mt_only_ret_since(out: str, mark: u64) -> bool {
++    let lines: u64 = 0
++    for i in mark..out.len() { if out.byte(i) == 10u8 { lines += 1 } }
++    lines == 1
++}
+diff --git a/compiler/llvm/calls.blood b/compiler/llvm/calls.blood
+index 05f4f15..1230fc1 100644
+--- a/compiler/llvm/calls.blood
++++ b/compiler/llvm/calls.blood
+@@ -1,17 +1,18 @@
+ namespace compiler;
+ 
+ pub fn push_direct_call(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, key: u32, args: Vec<BirCallArg>) fails { BodyGap } {
+-    let _ = push_direct_call_inner(mut e, mut fe, c, m, dst, key, args, false)?
++    let _ = push_direct_call_inner(mut e, mut fe, c, m, dst, key, args, .None)?
+ }
+ 
+ /// Direct call that returns its result straight to the caller for a fallible tail-forwarding
+ /// block: forwards `%__sret` and returns the `Coerced`/`Scalar` call result without
+ /// storing it into `%areg_<dst>`.
+-pub fn push_direct_call_tail_ret(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, key: u32, args: Vec<BirCallArg>) -> (str, str) fails { BodyGap } {
+-    push_direct_call_inner(mut e, mut fe, c, m, dst, key, args, true)?
++pub fn push_direct_call_tail_ret(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, key: u32, args: Vec<BirCallArg>, tail: TailCallKind) -> (str, str) fails { BodyGap } {
++    push_direct_call_inner(mut e, mut fe, c, m, dst, key, args, .Some(tail))?
+ }
+ 
+-priv fn push_direct_call_inner(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, key: u32, args: Vec<BirCallArg>, direct_ret: bool) -> (str, str) fails { BodyGap } {
++priv fn push_direct_call_inner(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, key: u32, args: Vec<BirCallArg>, tail: Option<TailCallKind>) -> (str, str) fails { BodyGap } {
++    let direct_ret = tail is .Some
+     if c.frame_addr_def is .Some(fd)
+         && key == fd
+         && args.len() == 0
+@@ -46,15 +47,19 @@ priv fn push_direct_call_inner(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirM
+     } else {
+         CallInlineAttr.Normal
+     }
+-    let ret_pair: (str, str) = if direct_ret {
+-        emit_call_result_tail(mut e, mut fe, abi, sym, list, call_inline)
++    let ret_pair: (str, str) = if tail is .Some(kind) {
++        emit_call_result_tail(mut e, mut fe, abi, sym, list, call_inline, kind)
+     } else {
+         emit_call_result_ref(mut e, mut fe, c, m, dst, abi, sym, list, call_inline)?
+         ("", "")
+     }
++    let after_call = e.out.len()
+     for r in zero_after { zero_value(mut e.out, fe, c, m, mut e.memo, body_reg_ty(c, r), reg_cell(fe, r), ValueStorage.Register) }
+     push_post_freezes(mut e.out, mut fe, post_freezes)
+     drop_call_args_ref(mut e, mut fe, c, m, args, Option<ClosureArg>.None)?
++    if tail is .Some(.Guaranteed) && e.out.len() != after_call {
++        fail BodyGap { reason: "@musttail: a call it returns still owns an argument to drop or clear after it returns" }
++    }
+     ret_pair
+ }
+ 
+@@ -1000,7 +1005,8 @@ priv fn render_call_args_ref(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirMod
+     }
+     let list: str = ""
+     if abi.ret is RetAbi.Sret { ty, size, align } {
+-        let sty = llvm_ty(m, mut e.memo, ty)
++        // `sret_ptr` is set only for a call that returns straight to the caller.
++        let sty = if c.f.musttail && sret_ptr != "" { mt_sret_ty(abi.ret) } else { llvm_ty(m, mut e.memo, ty) }
+         match kind {
+             CallSiteKind.Direct => {
+                 // `sret(ty)` is required on direct calls to match the callee signature, and
+@@ -1066,22 +1072,23 @@ priv fn emit_call_result_ref(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirMod
+     }
+ }
+ 
+-priv fn emit_call_result_tail(mut e: Emit, mut fe: FnEmitter, abi: FnAbi, target: str, list: str, inline_attr: CallInlineAttr) -> (str, str) {
++priv fn emit_call_result_tail(mut e: Emit, mut fe: FnEmitter, abi: FnAbi, target: str, list: str, inline_attr: CallInlineAttr, kind: TailCallKind) -> (str, str) {
+     let suffix = call_inline_suffix(inline_attr)
++    let word: str = match kind { .Forward => "call fastcc ", .Guaranteed => "musttail call fastcc " }
+     match abi.ret {
+         RetAbi.Sret { .. } => {
+-            e.out.push("  call fastcc void "); e.out.push(target); e.out.push("("); e.out.push(list); e.out.push(")"); e.out.push(suffix); push_inst_end(mut e.out, fe)
++            e.out.push("  "); e.out.push(word); e.out.push("void "); e.out.push(target); e.out.push("("); e.out.push(list); e.out.push(")"); e.out.push(suffix); push_inst_end(mut e.out, fe)
+             ("", "")
+         }
+         RetAbi.Coerced => {
+             let n = fresh_tmp(mut fe)
+-            e.out.push("  %callw_"); e.out.push_u64(n); e.out.push(" = call fastcc { i64, i64 } "); e.out.push(target); e.out.push("("); e.out.push(list); e.out.push(")"); e.out.push(suffix); push_inst_end(mut e.out, fe)
++            e.out.push("  %callw_"); e.out.push_u64(n); e.out.push(" = "); e.out.push(word); e.out.push("{ i64, i64 } "); e.out.push(target); e.out.push("("); e.out.push(list); e.out.push(")"); e.out.push(suffix); push_inst_end(mut e.out, fe)
+             (WORD_PAIR_TY.clone(), ir_id("%callw_", n))
+         }
+         RetAbi.Scalar { value: av } => {
+             let llvm_ty = llvm_value_ty(av)
+             let n = fresh_tmp(mut fe)
+-            e.out.push("  %callb_"); e.out.push_u64(n); e.out.push(" = call fastcc "); e.out.push(llvm_ty); e.out.push(" "); e.out.push(target); e.out.push("("); e.out.push(list); e.out.push(")"); e.out.push(suffix); push_inst_end(mut e.out, fe)
++            e.out.push("  %callb_"); e.out.push_u64(n); e.out.push(" = "); e.out.push(word); e.out.push(llvm_ty); e.out.push(" "); e.out.push(target); e.out.push("("); e.out.push(list); e.out.push(")"); e.out.push(suffix); push_inst_end(mut e.out, fe)
+             (llvm_ty, ir_id("%callb_", n))
+         }
+     }
+diff --git a/compiler/llvm/llvm_unit.blood b/compiler/llvm/llvm_unit.blood
+index d1ab7fb..1bdc5c1 100644
+--- a/compiler/llvm/llvm_unit.blood
++++ b/compiler/llvm/llvm_unit.blood
+@@ -91,6 +91,7 @@ priv fn self_stub_fn(f: BirFunction) -> BirFunction {
+         always_inline: f.always_inline,
+         inline_hint: f.inline_hint,
+         inline_never: f.inline_never,
++        musttail: f.musttail,
+         cold: f.cold,
+         budget: Option.None,
+         overflow: f.overflow,
+@@ -167,7 +168,7 @@ pub fn emit_fn_unit_in_shard(move input: UnitInput, mut shard_md: ShardMetadata,
+ /// (`emit_unit_body_in`, `finish_fn_unit_in`). It holds no params, slots or blocks.
+ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
+     BirFunction {
+-        def: f.def, always_inline: f.always_inline, inline_hint: f.inline_hint, inline_never: f.inline_never, cold: f.cold,
++        def: f.def, always_inline: f.always_inline, inline_hint: f.inline_hint, inline_never: f.inline_never, musttail: f.musttail, cold: f.cold,
+         budget: Option.None, overflow: f.overflow, params: Vec.new(), return_type: f.return_type,
+         slots: Vec.new(), reg_types: Vec.new(), blocks: Vec.new(), uses_arena: f.uses_arena,
+         fails: f.fails.clone(), wired: Vec.new(), needs: Vec.new(), call_caps: Vec.new(),
+diff --git a/compiler/llvm/llvm_unit_input/verify.blood b/compiler/llvm/llvm_unit_input/verify.blood
+index 4e67faa..6e5dec1 100644
+--- a/compiler/llvm/llvm_unit_input/verify.blood
++++ b/compiler/llvm/llvm_unit_input/verify.blood
+@@ -234,11 +234,13 @@ priv fn check_unit_body_invariants(input: UnitInput, n_tys: u64) fails { BodyGap
+     if f.always_inline && f.inline_hint { fail BodyGap { reason: "a function is both @inline and @inline(always)" } }
+     if (f.always_inline || f.inline_hint) && f.cold { fail BodyGap { reason: "a function is both @inline and @cold" } }
+     if f.inline_never && (f.always_inline || f.inline_hint || f.cold) { fail BodyGap { reason: "a function combines @inline(never) with @inline or @cold" } }
++    if f.musttail && f.export_name is Option.Some { fail BodyGap { reason: "a function is both @musttail and @export" } }
+     if (f.target_features & TARGET_FEATURE_ALL_MASK) != f.target_features { fail BodyGap { reason: "a function carries unknown @target_feature bits" } }
+     if f.target_features != 0u16 && (f.always_inline || f.inline_hint) { fail BodyGap { reason: "a function is both @target_feature and @inline" } }
+     if f.target_features != 0u16 && f.export_name is Option.Some { fail BodyGap { reason: "a function is both @target_feature and @export" } }
+     if !f.cold && unit_name_is_step_uncounted(input.self_sym.unit_name) { fail BodyGap { reason: "a step-uncounted runtime boundary must be @cold: ${input.self_sym.fn_sym.raw}" } }
+     if !f.cold && unit_name_is_test_skip(input.self_sym.unit_name) { fail BodyGap { reason: "std.rt.test_skip must be @cold: ${input.self_sym.fn_sym.raw}" } }
++    check_musttail_signatures(input)?
+     check_never_static_params(f, input.never_static_params)?
+     if input.internal_call_sites > 0u64 {
+         if f.export_name is Option.Some { fail BodyGap { reason: "internal_call_sites on an @export function" } }
+diff --git a/compiler/print/items/items.blood b/compiler/print/items/items.blood
+index e4191da..7b7b953 100644
+--- a/compiler/print/items/items.blood
++++ b/compiler/print/items/items.blood
+@@ -647,6 +647,7 @@ priv fn item_fn(d: blood.Def, p: blood.Presentation, name: str, f: blood.DefFn,
+     item_overflow(overflow_text(f.overflow), mut o)
+     if f.always_inline { put_word_attr("inline", "always", mut o) } else if f.inline_hint { put_flag_attr("inline", mut o) } else if f.inline_never { put_word_attr("inline", "never", mut o) }
+     if f.cold { put_flag_attr("cold", mut o) }
++    if f.musttail { put_flag_attr("musttail", mut o) }
+     if f.interpolator { put_flag_attr("interpolator", mut o) }
+     target_mask_attr(mut o, f.target_mask, true)?
+     target_features_attr(mut o, f.target_features)?
+diff --git a/compiler/print/items_tests.blood b/compiler/print/items_tests.blood
+index 9b6e3cd..6491241 100644
+--- a/compiler/print/items_tests.blood
++++ b/compiler/print/items_tests.blood
+@@ -1709,3 +1709,15 @@ test "forwarding fails row preserves error types named E across round-trip" {
+     let plain_root = item_roundtrip_bytes("fn p() fails { E } {}\n", "p", root_names)?
+     assert plain_root.contains("fails { E }") && !plain_root.contains("r#E")
+ }
++
++test "item fn prints @musttail on its own line and it parses back" {
++    let d = blood.codec.empty_def()
++    d.refs = []
++    d.types = [std.meta.TyNode.Str]
++    d.exprs = [std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "x" } }]
++    d.kind = blood.DefKind.Fn { func: blood.DefFn { type_params: [], budget: Option.None, todo: Option.None, params: [], ret: std.meta.Ty { id: 0 }, from_clause: std.meta.FromClause { rows: [] }, errors: [], services: [], pre: [], post: [], body: std.meta.Expr { id: 0 }, overflow: std.meta.OverflowMode.Default, always_inline: false, musttail: true } }
++    let p = print(d, blood.Presentation { name: "t.tail", docs: "", locals: [], slots: [] })?
++    assert p.text.contains("@musttail\n")
++    let back = blood.parse(p.text)?
++    assert back.items[0].attrs.len() == 1 && back.items[0].attrs[0].path == "musttail" && back.items[0].attrs[0].args.len() == 0
++}
+diff --git a/compiler/query/cache/borrow_digest_tests.blood b/compiler/query/cache/borrow_digest_tests.blood
+index 6659567..bbbc914 100644
+--- a/compiler/query/cache/borrow_digest_tests.blood
++++ b/compiler/query/cache/borrow_digest_tests.blood
+@@ -672,7 +672,7 @@ test "zstd compresses intern.pack pages, bands, and Run root and rejects corrupt
+ }
+ 
+ test "format-11 seals and format-3 intern packs are rejected cleanly" {
+-    assert blood_core.CACHE_FORMAT == 43
++    assert blood_core.CACHE_FORMAT == 44
+     provide { std.sim.SimDisk } {
+         provide { std.sys.SimFs, std.sys.Process.Test } {
+             let dir = "/w14-fmt"
+diff --git a/compiler/query/cache/memo_shrink_tests.blood b/compiler/query/cache/memo_shrink_tests.blood
+index 8139ace..bce3ab5 100644
+--- a/compiler/query/cache/memo_shrink_tests.blood
++++ b/compiler/query/cache/memo_shrink_tests.blood
+@@ -396,7 +396,7 @@ test "summarize deduplicates reads per page without inflating bloom width" {
+ }
+ 
+ test "CACHE_FORMAT 12 and previous format seals and INTERN_FORMAT 4 intern.pack are rejected cleanly" {
+-    assert blood_core.CACHE_FORMAT == 43
++    assert blood_core.CACHE_FORMAT == 44
+     assert INTERN_FORMAT == 5u32
+     provide { std.sim.SimDisk } {
+         provide { std.sys.SimFs, std.sys.Process.Test } {
+diff --git a/compiler/query/cache/verdict.blood b/compiler/query/cache/verdict.blood
+index 23948d0..370bb79 100644
+--- a/compiler/query/cache/verdict.blood
++++ b/compiler/query/cache/verdict.blood
+@@ -5,10 +5,10 @@ namespace blood.query;
+ // question's roots and parameters, the ban epoch and the interner prefix before a hit.
+ // The file sits beside the log as HEAD and is replaced whole, never appended or synced.
+ 
+-pub const SEAL_DOMAIN: str = "blood.query.seal.v39"
++pub const SEAL_DOMAIN: str = "blood.query.seal.v40"
+ /// Lockstep with `SEAL_DOMAIN`: bump alongside `SEAL_DOMAIN` whenever `QueryIndex` or its payload
+ /// semantics change so `selection.index` (`IndexKind.Selection`) never trails `HEAD`.
+-priv const SELECTION_SEAL_DOMAIN: str = "blood.query.selection.v33"
++priv const SELECTION_SEAL_DOMAIN: str = "blood.query.selection.v34"
+ priv const SEAL_COVERAGE_DOMAIN: str = "b2.query.coverage.v3"
+ priv const SEAL_TRAILER: u64 = 32
+ priv const SEAL_LIMIT: u64 = 4096
+diff --git a/compiler/query/cache/verdict_tests.blood b/compiler/query/cache/verdict_tests.blood
+index a62522d..5ede7bb 100644
+--- a/compiler/query/cache/verdict_tests.blood
++++ b/compiler/query/cache/verdict_tests.blood
+@@ -58,14 +58,14 @@ test "verdict: pinned seal.catalog is checked in admits_parent, reusable, and re
+             // Seal domains match `SEAL_DOMAIN` / `SELECTION_SEAL_DOMAIN` and reject prior trailers.
+             assert index_domain(.BranchGreen) == SEAL_DOMAIN
+             assert index_domain(.Selection) == SELECTION_SEAL_DOMAIN
+-            assert SEAL_DOMAIN == "blood.query.seal.v39"
+-            assert SELECTION_SEAL_DOMAIN == "blood.query.selection.v33"
++            assert SEAL_DOMAIN == "blood.query.seal.v40"
++            assert SELECTION_SEAL_DOMAIN == "blood.query.selection.v34"
+             assert index_domain(.Selection) != index_domain(.BranchGreen)
+ 
+             let raw_green = blood_core.packed(seal)
+             let legacy_green = std.bytes.Bytes.with_capacity(raw_green.len() + SEAL_TRAILER)
+             legacy_green.push_bytes(raw_green.view_of())
+-            blood_core.digest("blood.query.seal.v38", raw_green.view_of()).append_le(mut legacy_green)
++            blood_core.digest("blood.query.seal.v39", raw_green.view_of()).append_le(mut legacy_green)
+             std.sys.Fs.write_atomic(seal_path(request.cache_dir, .BranchGreen), legacy_green.view_of())?
+             assert (try read_index(request.cache_dir, .BranchGreen)) is .Err(.Damaged)
+ 
+@@ -73,7 +73,7 @@ test "verdict: pinned seal.catalog is checked in admits_parent, reusable, and re
+             let raw = blood_core.packed((seal, shared))
+             let legacy = std.bytes.Bytes.with_capacity(raw.len() + SEAL_TRAILER)
+             legacy.push_bytes(raw.view_of())
+-            blood_core.digest("blood.query.selection.v32", raw.view_of()).append_le(mut legacy)
++            blood_core.digest("blood.query.selection.v33", raw.view_of()).append_le(mut legacy)
+             std.sys.Fs.write_atomic(seal_path(request.cache_dir, .Selection), legacy.view_of())?
+             assert (try read_index(request.cache_dir, .Selection)) is .Err(.Damaged)
+ 
+diff --git a/compiler/query/close/c_symbol_tests.blood b/compiler/query/close/c_symbol_tests.blood
+index 4a6a2ba..48aeb3c 100644
+--- a/compiler/query/close/c_symbol_tests.blood
++++ b/compiler/query/close/c_symbol_tests.blood
+@@ -313,7 +313,7 @@ priv fn csym_link_reads_process(link: LinkInputs) -> bool {
+ }
+ 
+ test "k2 c_symbol: runtime @c_symbol resolves against full closure (no duplicate on override, shared when unanimous, exact cohort parity)" {
+-    assert blood_core.CACHE_FORMAT == 43
++    assert blood_core.CACHE_FORMAT == 44
+     provide { std.sim.SimDisk } {
+         provide { std.sys.SimFs, std.sys.Process.Test } {
+             let rtpkg = csym_pkg("pkg/rtpkg", false)
+diff --git a/compiler/query/close/target_prune_tests.blood b/compiler/query/close/target_prune_tests.blood
+index c9b6c15..d21565f 100644
+--- a/compiler/query/close/target_prune_tests.blood
++++ b/compiler/query/close/target_prune_tests.blood
+@@ -166,7 +166,7 @@ test "target prune: target_dead_stub_unit rejects non-self ResultOf and compacts
+ }
+ 
+ test "target prune: end-to-end link, 1-hop ABI stubs, cross-target, and close-cache v9 delta" {
+-    assert blood_core.CACHE_FORMAT == 43
++    assert blood_core.CACHE_FORMAT == 44
+     assert CLOSE_CACHE_VERSION == 9
+     provide { std.sim.SimDisk } {
+         provide { std.sys.SimFs, std.sys.Process.Test } {
+diff --git a/compiler/query/stage/body/wire.blood b/compiler/query/stage/body/wire.blood
+index ffbfb4c..1e1af3b 100644
+--- a/compiler/query/stage/body/wire.blood
++++ b/compiler/query/stage/body/wire.blood
+@@ -69,7 +69,7 @@ pub fn body_unit_cfg(move cfg: blood.cfg.Cfg, has_cl: bool) -> blood.cfg.Cfg {
+     let h = cfg.header
+     let header = blood.cfg.FnHeader {
+         hash: h.hash, param_count: h.param_count, overflow: h.overflow, cold: h.cold,
+-        always_inline: h.always_inline, inline_hint: h.inline_hint, inline_never: h.inline_never,
++        always_inline: h.always_inline, inline_hint: h.inline_hint, inline_never: h.inline_never, musttail: h.musttail,
+         target_features: h.target_features, fork_role: h.fork_role,
+     }
+     blood.cfg.Cfg { header, entry: blood.Ordinal.of(0) }
+diff --git a/compiler/query/stage_unit.blood b/compiler/query/stage_unit.blood
+index 2ef1cea..4ecbf4b 100644
+--- a/compiler/query/stage_unit.blood
++++ b/compiler/query/stage_unit.blood
+@@ -535,7 +535,7 @@ fn release_unit_stamp_only(
+ /// target features, and conflicting inline or cold marks. A Release unit still lowers and
+ /// verifies its input for these.
+ fn release_verifies(f: compiler.BirFunction) -> bool {
+-    f.export_name is .Some || f.target_features != 0u16 || (f.always_inline && f.inline_hint) || ((f.always_inline || f.inline_hint) && f.cold) || (f.inline_never && (f.always_inline || f.inline_hint || f.cold))
++    f.export_name is .Some || f.musttail || f.target_features != 0u16 || (f.always_inline && f.inline_hint) || ((f.always_inline || f.inline_hint) && f.cold) || (f.inline_never && (f.always_inline || f.inline_hint || f.cold))
+ }
+ 
+ /// The directory contains witnesses only. Unit bodies are addressed by
+diff --git a/compiler/resolve/items_more.blood b/compiler/resolve/items_more.blood
+index 55f7eb6..d7b6ef1 100644
+--- a/compiler/resolve/items_more.blood
++++ b/compiler/resolve/items_more.blood
+@@ -133,7 +133,7 @@ priv fn refuse_fn_attr(
+         "derive" => word_reject(.DeriveAttr, a.span, "attribute `@derive` is not allowed on ${owner}")
+         _ => {
+             if is_intrinsic { return refuse_attr(a, owner, "`@inline`, `@overflow`, `@budget`") }
+-            let allowed: str = "`@inline`, `@cold`, `@overflow`, `@budget`"
++            let allowed: str = "`@inline`, `@cold`, `@musttail`, `@overflow`, `@budget`"
+             if top_level { allowed.push(", `@export`, `@c_fn`, `@target`, `@interpolator`, `@derive`") }
+             if in_std_realm_trusted(c.ns, c.self_key.bind_ns, c.path, c.trust) {
+                 allowed.push(", `@target_feature`")
+@@ -184,6 +184,7 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
+     let inline_span: Option<blood.TextSpan> = Option.None
+     let cold_fn = false
+     let cold_span: Option<blood.TextSpan> = Option.None
++    let musttail_span: Option<blood.TextSpan> = Option.None
+     let overflow: std.meta.OverflowMode = std.meta.OverflowMode.Default
+     let overflow_span: Option<blood.TextSpan> = Option.None
+     let budget: Option<blood.DefBudget> = Option.None
+@@ -229,6 +230,12 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
+             cold_fn = true
+             cold_span = Option.Some(a.span)
+         }
++        "musttail" => {
++            if it.intrinsic is Option.Some { fail refuse_fn_attr(c, it, a, policy) }
++            if musttail_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @musttail attribute; a function is marked once") }
++            if a.args.len() != 0 { fail word_reject(.Syntax, a.span, "@musttail takes no arguments") }
++            musttail_span = Option.Some(a.span)
++        }
+         "overflow" => {
+             let bad = word_reject(
+                 .Syntax, a.span, "@overflow expects `wrap` or `trap`, e.g. @overflow(wrap)",
+@@ -333,7 +340,11 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
+             fail word_reject(blood.Code.UnsupportedType, at, "@target_feature cannot be placed on an @export or @c_fn function; C callers do not run Blood's runtime feature check")
+         }
+     }
+-    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features }, scope }
++    // A C entry's wrapper restores its trap firewall and export frame after the body returns.
++    if musttail_span is Option.Some(at) && export_name is Option.Some {
++        fail word_reject(blood.Code.UnsupportedType, at, "@musttail cannot be placed on an @export or @c_fn function; put it on a function the entry calls")
++    }
++    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features, musttail: musttail_span is Option.Some }, scope }
+ }
+ 
+ /// The expression holding one `@target` argument's OS string: `os = "linux"` (`Assign`) or
+diff --git a/compiler/resolve/items_more_tests.blood b/compiler/resolve/items_more_tests.blood
+index cacf220..84d33f4 100644
+--- a/compiler/resolve/items_more_tests.blood
++++ b/compiler/resolve/items_more_tests.blood
+@@ -1931,7 +1931,7 @@ test "built-in attributes reject invalid literal and mode arguments with user-fa
+ }
+ 
+ test "unknown and misplaced function attributes report clear diagnostics" {
+-    let mem = "`@inline`, `@cold`, `@overflow`, `@budget`"
++    let mem = "`@inline`, `@cold`, `@musttail`, `@overflow`, `@budget`"
+     let top = "${mem}, `@export`, `@c_fn`, `@target`, `@interpolator`, `@derive`"
+     let intr = "`@inline`, `@overflow`, `@budget`"
+     let app_names = spec_names(["t.T", "t.S"])
+@@ -1986,3 +1986,32 @@ test "unknown and misplaced function attributes report clear diagnostics" {
+         assert ok
+     }
+ }
++
++/// `@musttail` marks any Blood function with a body, beside `@inline`, `@cold` or `@overflow`. A C
++/// entry has another calling convention, and an intrinsic no call to return.
++test "items more accepts @musttail and refuses arguments, a repeat, C entries and intrinsics" {
++    for src in [
++        "namespace t; @musttail fn f() -> u64 { 1 }",
++        "namespace t; @musttail @inline(always) fn f() -> u64 { 1 }",
++        "namespace t; @cold @musttail fn f() -> u64 { 1 }",
++        "namespace t; @overflow(wrap) @musttail fn f() -> u64 { 1 }",
++    ] {
++        let d = spec_resolve(src, spec_names([]))?.def
++        assert match d.kind { blood.DefKind.Fn { func } => func.musttail, _ => false }
++    }
++    let method = spec_resolve("namespace t; impl T for u64 { @musttail fn a(x: Self) -> Self { x } }", spec_names(["t.T"]))?.def
++    assert match method.kind { blood.DefKind.Impl { ops, .. } => ops.len() == 1 && ops[0].func.musttail, _ => false }
++    let plain = spec_resolve("namespace t; fn f() -> u64 { 1 }", spec_names([]))?.def
++    assert match plain.kind { blood.DefKind.Fn { func } => !func.musttail, _ => false }
++    for (src, word) in [
++        ("namespace t; @musttail(1) fn f() -> u64 { 1 }", "takes no arguments"),
++        ("namespace t; @musttail @musttail fn f() -> u64 { 1 }", "@musttail"),
++        ("namespace t; @musttail @export(\"sym\") fn f() -> u64 { 1 }", "@export or @c_fn"),
++        ("namespace std.x; @musttail fn f(x: u64) -> u64 = @intrinsic(\"cast\")", "@musttail"),
++    ] {
++        assert try { spec_resolve(src, spec_names([]))?; false } catch {
++            blood.Rejected { diags } => diags.len() == 1 && match diags[0].args[0] { blood.DiagArg.Word { text } => text.contains(word), _ => false }
++            blood.Unsupported {} => false
++        }
++    }
++}
+diff --git a/docs/guide/perf.md b/docs/guide/perf.md
+index 2b799d2..59f9ce3 100644
+--- a/docs/guide/perf.md
++++ b/docs/guide/perf.md
+@@ -46,7 +46,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
+ 
+ ## Hints, SIMD, layout
+ 
+-- `@inline` is a hint, `@inline(always)` forces, `@inline(never)` keeps a hot helper out of line. Split a tiny `@inline` fast path from a `@cold` slow path; never put both on one function.
++- `@inline` is a hint, `@inline(always)` forces, `@inline(never)` keeps a hot helper out of line. `@musttail`: [`style`](../style.md). Split a tiny `@inline` fast path from a `@cold` slow path; never put both on one function.
+ - SIMD: `std.simd.*.load_slice`/`store_slice`. On x86-64-v3 prefer two `u8x32` with `boolx32.bitmask()` over `u8x64`, and don't use `pdep`/`pext` without a check (slow on AMD Zen 1 and 2).
+ - Parallelism: `std.tasks.par_for_chunks_mut`, `par_map_dynamic`; pad atomics written by different threads with `@align(128)` or `std.sync.CachePadded<T>`.
+ - `@derive(Eq, Ord)` compares tags first; `@derive(std.SoA)` stores each field in its own `Vec`.
+diff --git a/docs/style.md b/docs/style.md
+index 1533322..c56efa7 100644
+--- a/docs/style.md
++++ b/docs/style.md
+@@ -27,6 +27,7 @@ Domain vocabulary is open (`Handshake`, `Glyph`, `Invoice`); operation vocabular
+ - **Effects at the edges:** keep transforms pure and I/O behind services wired by `provide` at entry or test. All 16 `std.sys` host services declare explicit `default` layers with no implicit machine-layer fallback ([`entry_needs.blood`](../compiler/query/stage/entry_needs.blood)). Use closed failure sets and fail closed naming `Feature` (never `Feature.Other`) via `blood.check.gap(at, feature)`. Tests infer failure rows; `main` propagates with `?` unless a CLI needs custom diagnostics.
+ - **Thread-pinning:** `@interior_mut` stays in `std`/compiler (apps use `std.sync`). Thread-pinned types (neither `Portable` nor `Shareable`) embed `priv _pin: std.Pinned` today; *(target)* bare `@thread_pinned` on `struct`/`enum` (retires `std.Pinned` post-seed-bump; `@repr(transparent)` stays single-field; privileged `@crossing(...)` stays `std`/compiler-only, plus `opaque_shared` for FFI plain-scalar fields).
+ - **Inlining and budgets:** see [`guide/perf.md`](guide/perf.md) (`@inline(never)` keeps `align 64` without `cold`; `@intrinsic` allows `@inline`, refuses `@cold`/`@inline(never)`/`@target_feature`). Put runtime `@budget(max_heap_allocs: 0)`/`max_buffer_copies: 0` on a private test helper so production leaves stay inlinable.
++- **Tail calls:** `@musttail` makes every call the function returns (`return f(..)`, `f(..)?`) reuse its frame, so handlers that call each other run in constant stack; `blood build` refuses one it can't guarantee. Caller and callee need the same parameters, result and `fails`, no `defer` or drop may run after the call, and it may not receive a pointer to a local. On wasm32 the engine needs tail calls.
+ - **Docs and tests:** write `///` only for contracts the signature omits (invariant, unit, range, ownership, ordering); `//` notes stay inside items across branch write-back. Write test titles as sentences (`test "a body edit keeps the sig hash"`), one `assert` per fact, real data, defaults before test literals.
+ 
+ ### Tuned kernels
+diff --git a/pkg/core/identity.blood b/pkg/core/identity.blood
+index 9352f37..3f7ade0 100644
+--- a/pkg/core/identity.blood
++++ b/pkg/core/identity.blood
+@@ -90,6 +90,9 @@ pub fn ContentDigest.load_le(raw: [u8], at: u64) -> Option<ContentDigest> {
+     })
+ }
+ 
++/// Format 44 adds `BirFunction.musttail` and `FnHeader.musttail` (BIR wire v33, `b2.cfg.v10`,
++/// `b2.block.expand.cfg.v10`, `b2.block.inst.cfg.v10`, `b2.cfg.instance.v10`,
++/// `b2.solved-unit.v23`, `blood.query.seal.v40`, `blood.query.selection.v34`).
+ /// Format 43 bumps `SLOT_FORM_VERSION` to 5 for `Open.BracedEnumInit` so default workspace
+ /// stores do not reuse accepted v4 slot forms across upgrades.
+ /// Format 42 adds `BirOp.Fork`, `ForkRole`, `FnHeader.fork_role`, `BodyMarks.fork_role`
+@@ -143,7 +146,7 @@ pub fn ContentDigest.load_le(raw: [u8], at: u64) -> Option<ContentDigest> {
+ /// Format 24 adds `SigGeneric.default` (`b2.sig.v14`, `b2.sig.shell.v3`) for trailing default
+ /// generic type arguments on `struct`, `enum`, and `trait` declarations.
+ /// Format 23 adds `FailureSet.fail_exit_owner` (`EFTC`, `scan-table.v11` / `BLST` v12) so `$own` move twins of fallible functions share their base function's `fail_exit` symbol, on top of format 22 (`FrontBodyKind.Trait` and `SigNode.Trait.defaults`, `b2.sig.v13`, `b2.sig.shell.v2`), format 21 (`BirField.private`, BIR wire v25, `b2.solved-unit.v13`, `EFTB`), format 20 (`SigNode.Fn.defaults` and the empty `SigOp.defaults` slot, `b2.sig.v12`, for trailing default function parameters), format 19 (`ProvideCheck.in_nested_body` so `Access` agrees with `Check` on excluding nested `BodyAmbient.Inherit` closures and forked tasks from the direct-dep FFI waiver), format 18 (`FactsSig.host_reach` / `b2.facts-sig.v12` and `FrontTypesAnswer.Checked.provides`), format 17 (`SigShellRow.interpolator` for `@interpolator` enforcement across modules), format 16 (`UnitAbi.callback_results` for canonical `UnitRef.CallbackResult` layouts reachable from an instance's ABI or failure set), and format 15 (raw 32 B/16 B pack digests and DefIds, sorted delta-encoded memo reads, omitted trailing empty Diagnostics, content-deduplicated output blobs, deduplicated bloom bands, `ContractEffects.default_layer`, and Release `UnitBody` bound to `b2.query.checked-unit.v1`).
+-pub const CACHE_FORMAT: u32 = 43
++pub const CACHE_FORMAT: u32 = 44
+ 
+ /// A toolchain and wire format shared by all targets and runners.
+ @derive(Eq, Hash, bind.Pack, Copy)
+diff --git a/tools/docs-budget.tsv b/tools/docs-budget.tsv
+index d9aa127..df15e83 100644
+--- a/tools/docs-budget.tsv
++++ b/tools/docs-budget.tsv
+@@ -8,7 +8,7 @@ docs/features/ownership-spec.md	8000
+ docs/guide/README.md	2500
+ docs/invariants.md	8192
+ docs/releasing.md	8500
+-docs/style.md	34000
++docs/style.md	34500
+ docs/targets.md	4500
+ docs/windows-bootstrap.md	5500
+ pkg/README.md	7500
+-- 
+2.43.0
+

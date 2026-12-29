@@ -1,0 +1,540 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 14:33:47 +0000
+Subject: [PATCH] perf(llvm): copy 16-byte cells in two halves on x86-64
+
+A 16-byte tagged enum, `str` view or two-word struct is written a word at
+a time. `memcpy` of such a cell becomes one 16-byte vector load, which an
+x86-64 core can't serve from two 8-byte stores still in its store buffer,
+so the load waits for both to reach the cache.
+
+Copy these cells as two 8-byte loads and two 8-byte stores. The loads are
+`<8 x i8>` and not `i64`, so a poison padding byte stays one byte. Other
+targets keep the `memcpy`.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HCwhLAc1pvYGPHKwjmKGZq
+---
+ compiler/drive/build/pair_copy_tests.blood  | 37 +++++++++++++++++++++
+ compiler/llvm/body/fn_emit.blood            | 22 ++++++++++++
+ compiler/llvm/body/place_ops.blood          |  8 ++---
+ compiler/llvm/body/places.blood             |  8 ++---
+ compiler/llvm/body/values.blood             | 16 +++++----
+ compiler/llvm/buf.blood                     |  4 +--
+ compiler/llvm/buf/resize.blood              |  2 +-
+ compiler/llvm/glue/ownership.blood          |  4 +--
+ compiler/llvm/home_inline_store_tests.blood | 28 +++++++++++-----
+ compiler/llvm/home_tests.blood              |  5 +--
+ compiler/llvm/llvm_abi_tests.blood          |  2 +-
+ compiler/llvm/llvm_buf_emplace_tests.blood  |  4 +--
+ compiler/llvm/llvm_const_struct_tests.blood |  4 +--
+ compiler/llvm/llvm_enum_drop_tests.blood    |  2 +-
+ compiler/llvm/llvm_lifetime_tests.blood     |  7 ++--
+ compiler/llvm/llvm_metadata_tests.blood     |  2 +-
+ compiler/llvm/llvm_rt_glue.blood            |  4 +--
+ compiler/llvm/llvm_values_tests.blood       |  2 +-
+ 18 files changed, 118 insertions(+), 43 deletions(-)
+ create mode 100644 compiler/drive/build/pair_copy_tests.blood
+
+diff --git a/compiler/drive/build/pair_copy_tests.blood b/compiler/drive/build/pair_copy_tests.blood
+new file mode 100644
+index 0000000..b12fbe3
+--- /dev/null
++++ b/compiler/drive/build/pair_copy_tests.blood
+@@ -0,0 +1,37 @@
++/// 16-byte copies through real builds: two halves on x86-64, one `memcpy` elsewhere, same values.
++namespace blood.drive
++
++priv const PC_SRC: str = """
++    namespace app;
++    @derive(Copy)
++    enum V { Nil, Int { v: i64 }, Num { v: f64 } }
++    @inline(never) fn put(mut xs: [V; 3], i: u64, v: V) { xs[i] = v }
++    @inline(never) fn take(xs: [V; 3], i: u64) -> V { xs[i] }
++    fn sum(v: V) -> i64 { match v { .Nil => 1, .Int { v } => v, .Num { v } => if v == 2.5 { 10 } else { 0 } } }
++    fn main() -> u8 {
++        let xs: [V; 3] = [.Nil, .Int { v: 7 }, .Num { v: 2.5 }]
++        for k in 0..3000 { put(mut xs, k % 3, take(xs, k % 3)); put(mut xs, 0, take(xs, 0)) }
++        if sum(take(xs, 0)) == 1 && sum(take(xs, 1)) == 7 && sum(take(xs, 2)) == 10 { 42 } else { 1 }
++    }
++    """
++
++test "a 16-byte enum is copied in halves on x86-64 and by memcpy on wasm32, and keeps its value" {
++    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
++        if blood.drive_core.host_target().is_windows() { return }
++        let dir = std.os.temp_dir(sse_tmp(), "b2-pair-copy")?
++        defer { std.os.remove_all(dir) ?? () }
++        let saved = bp_quiet()
++        defer { bp_restore(saved) }
++        let root = "$dir/app"
++        bp_write("$root/package.blood", "Package { name: \"app\" }\n")?
++        bp_write("$root/main.blood", PC_SRC)?
++        assert mt_ir("$dir/db", root, "$dir/x86", "x86_64-unknown-linux-gnu")?.contains("load <8 x i8>, ptr %hcs_")
++        if bp_have_wasm_ld() { assert !mt_ir("$dir/db", root, "$dir/wasm", "wasm32-unknown-unknown")?.contains("%hcs_") }
++        for opt in [blood.drive_core.OptLevel.O0, blood.drive_core.OptLevel.O3] {
++            let built = bp_run("$dir/db", root, Command.Build { entry: "app.main", out: "$dir/out/app", lto: .Some(.Off), opt: .Some(opt) })?
++            std.r#test.assert_msg(built.code == 0, built.text)
++            let ran = std.sys.Process.run_status(std.sys.argv_command(["$dir/out/app"]))?
++            assert blood.drive_core.exit_code(ran.status) == 42u32
++        }
++    }
++}
+diff --git a/compiler/llvm/body/fn_emit.blood b/compiler/llvm/body/fn_emit.blood
+index c33029b..3f412a5 100644
+--- a/compiler/llvm/body/fn_emit.blood
++++ b/compiler/llvm/body/fn_emit.blood
+@@ -784,6 +784,28 @@ priv fn push_dest_field_gep(mut out: str, fe: FnEmitter, m: BirModule, mut memo:
+     }
+ }
+ 
++/// Whether a copy of `size` bytes between cells of `da` and `sa` alignment is written as two 8-byte
++/// halves ([[push_halves_copy]]) and not one `memcpy`. A 16-byte tagged enum, `str` view or two-word
++/// struct is written a word at a time, and an x86-64 core can't forward two 8-byte stores to the one
++/// 16-byte vector load a `memcpy` becomes: the load waits until both stores reach the cache.
++pub fn copies_in_halves(fe: FnEmitter, da: u64, sa: u64, size: u64) -> bool {
++    let x86 = match fe.target { .X86_64Linux | .X86_64MacOs | .X86_64Windows => true, _ => false }
++    x86 && size == 16 && da == 8 && sa == 8
++}
++
++/// Copies 16 bytes in two halves, both read before either is written, so the cells may be one.
++/// `<8 x i8>` and not `i64`: a load of an integer with one poison byte (a tag's padding) is poison
++/// whole, where a vector keeps the poison to its own byte, as `memcpy` does.
++pub fn push_halves_copy(mut out: str, mut fe: FnEmitter, dst: str, src: str) {
++    let n = ir_id("", fresh_tmp(mut fe))
++    inst_ir2(mut out, fe, "  %hcl_~0 = load <8 x i8>, ptr ~1, align 8", n, src)
++    inst_ir2(mut out, fe, "  %hcs_~0 = getelementptr inbounds i8, ptr ~1, i64 8", n, src)
++    inst_ir1(mut out, fe, "  %hch_~0 = load <8 x i8>, ptr %hcs_~0, align 8", n)
++    inst_ir2(mut out, fe, "  store <8 x i8> %hcl_~0, ptr ~1, align 8", n, dst)
++    inst_ir2(mut out, fe, "  %hcd_~0 = getelementptr inbounds i8, ptr ~1, i64 8", n, dst)
++    inst_ir1(mut out, fe, "  store <8 x i8> %hch_~0, ptr %hcd_~0, align 8", n)
++}
++
+ pub fn push_memcpy(mut out: str, fe: FnEmitter, dst: str, da: u64, src: str, sa: u64, size: u64) {
+     if size != 0 {
+         out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(da); out.push(" "); out.push(dst)
+diff --git a/compiler/llvm/body/place_ops.blood b/compiler/llvm/body/place_ops.blood
+index 181d498..0cee226 100644
+--- a/compiler/llvm/body/place_ops.blood
++++ b/compiler/llvm/body/place_ops.blood
+@@ -131,7 +131,7 @@ priv fn push_extract_field(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut m
+     }
+     let .Some(at) = base_at else {
+         if !owns_buf(ctx.m, dst_ty, mut memo.abi) {
+-            push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?
++            push_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+         } else if ctx.m.types[dst_ty.to_u64()] is BirTypeNode.Str {
+             emit_staged_const_str_load(mut out, mut fe, ctx.m, mut memo, dst, fp, dst_ty)
+         } else {
+@@ -144,7 +144,7 @@ priv fn push_extract_field(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut m
+         if owns_buf(ctx.m, dst_ty, mut memo.abi) { glue_retain(mut out, mut fe, ctx.c, ctx.m, mut memo, dst_ty, reg_cell(fe, dst))? }
+         return
+     }
+-    if !owns_buf(ctx.m, dst_ty, mut memo.abi) { push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?; return }
++    if !owns_buf(ctx.m, dst_ty, mut memo.abi) { push_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?; return }
+     if !moving(fe, ctx.c, ctx.m, mut memo.abi, base) { retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?; return }
+     match ctx.m.types[base_ty.to_u64()] {
+         BirTypeNode.Struct { def } => match memo_struct_row(memo.abi, def) {
+@@ -152,13 +152,13 @@ priv fn push_extract_field(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut m
+                 let fs = ctx.m.structs[value.to_u64()].fields
+                 let out_tys: Vec<u32> = Vec.with_capacity(fs.len())
+                 for j in 0..fs.len() { let ft = fs[j].ty; out_tys.push(ft) }
+-                push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?
++                push_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+                 take_or_retain_field(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, base, at, out_tys, field_idx, Option<(u32, u32, u64)>.None)?
+             }
+             Option.None => retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+         }
+         BirTypeNode.Tuple { items } => {
+-            push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?
++            push_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+             take_or_retain_field(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, base, at, items, field_idx, Option<(u32, u32, u64)>.None)?
+         }
+         _ => retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+diff --git a/compiler/llvm/body/places.blood b/compiler/llvm/body/places.blood
+index f162be7..e225436 100644
+--- a/compiler/llvm/body/places.blood
++++ b/compiler/llvm/body/places.blood
+@@ -1390,7 +1390,7 @@ pub fn push_fields(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
+     }
+ }
+ 
+-pub fn push_take_slot(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, slot: u32) fails { BodyGap } {
++pub fn push_take_slot(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, slot: u32) fails { BodyGap } {
+     invalidate_union_caps_slot(mut out, fe, slot)
+     // A moved slice parameter kept as its SSA `{ ptr, len }` pair has no storage to load from or
+     // clear: the new owner takes the pair itself, and a slice owns nothing the frame would drop.
+@@ -1403,7 +1403,7 @@ pub fn push_take_slot(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut m
+         return
+     }
+     let ptr = slot_ptr(fe, slot)?
+-    push_load(mut out, fe, c, m, mut memo, dst, ptr)?
++    push_load(mut out, mut fe, c, m, mut memo, dst, ptr)?
+     consume_slot_place(mut out, fe, c, m, mut memo, slot, body_reg_ty(c, dst), ptr)
+ }
+ 
+@@ -1556,7 +1556,7 @@ pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
+     if place_load_ssa_view(fe, place) is Option.Some(ptr) { push_select(mut out, fe, reg_ssa(fe, dst), "ptr", ptr); return }
+     if place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.Ptr { name } {
+         if retain { retained_load(mut out, mut fe, c, m, mut memo, dst, name)?; return }
+-        push_load(mut out, fe, c, m, mut memo, dst, name)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, name)?; return
++        push_load(mut out, mut fe, c, m, mut memo, dst, name)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, name)?; return
+     }
+     let dst_is_str = m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Str
+     if place_load_ssa_slice(fe, place) is Option.Some((ptr, len)) {
+@@ -1586,7 +1586,7 @@ pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
+         } else if dst_is_str && staged_const_read_only_place(c, fe, m, place) {
+             emit_staged_const_str_load(mut out, mut fe, m, mut memo, dst, ptr, body_reg_ty(c, dst))
+         } else if retain { retained_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
+-        else { push_load(mut out, fe, c, m, mut memo, dst, ptr)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, ptr)? }
++        else { push_load(mut out, mut fe, c, m, mut memo, dst, ptr)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, ptr)? }
+     }
+ }
+ 
+diff --git a/compiler/llvm/body/values.blood b/compiler/llvm/body/values.blood
+index 96fc7dd..0ea2b62 100644
+--- a/compiler/llvm/body/values.blood
++++ b/compiler/llvm/body/values.blood
+@@ -35,12 +35,13 @@ priv fn copy_is_ssa_alias(m: BirModule, mut abi: AbiMemo, ty: u32) -> bool {
+     ty.to_u64() < m.types.len() && !uses_reg_cell(m, mut abi, ty)
+ }
+ 
+-pub fn push_load(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, ptr: str) fails { BodyGap } {
++pub fn push_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, ptr: str) fails { BodyGap } {
+     let ty = body_reg_ty(c, dst)
+     let sa = type_size_align(m, mut memo.abi, ty)
+     if uses_reg_cell(m, mut memo.abi, ty) {
+         if word_pair(m, mut memo.abi, ty) is Option.Some(value) && value < 16 { push_ir_store(mut out, fe, "{ i64, i64 }", "zeroinitializer", reg_cell(fe, dst), 8) }
+-        if sa.size != 0 {
++        if copies_in_halves(fe, sa.align, sa.align, sa.size) { let cell = reg_cell(fe, dst); push_halves_copy(mut out, mut fe, cell, ptr) }
++        else if sa.size != 0 {
+             // Never attach active_alias_md to memcpy: LLVM applies it to both %areg_<dst> and ptr.
+             out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(sa.align); out.push(" "); push_reg_cell(mut out, fe, dst); out.push(", ptr nonnull align "); out.push_u64(sa.align); out.push(" "); out.push(ptr); out.push(", i64 "); out.push_u64(sa.size); out.push(", i1 false)")
+             push_inst_end(mut out, fe)
+@@ -226,7 +227,7 @@ pub fn push_frozen_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
+ }
+ 
+ pub fn retained_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, ptr: str) fails { BodyGap } {
+-    push_load(mut out, fe, c, m, mut memo, dst, ptr)?
++    push_load(mut out, mut fe, c, m, mut memo, dst, ptr)?
+     if owns_buf(m, body_reg_ty(c, dst), mut memo.abi) { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), reg_cell(fe, dst))? }
+ }
+ 
+@@ -248,8 +249,11 @@ pub fn push_store_aligned(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModul
+             // An H5 `InlinePlace` marked `PtrAlias.NoAlias` is proved disjoint from its sole store target.
+             let mv: str = if (reg_home_ptr(fe, src) == "" && !reg_borrows_slot(fe, src)) || reg_inline_noalias(fe, src) { "memcpy" } else { "memmove" }
+             // Never attach active_alias_md to memcpy/memmove: LLVM applies it to both ptr and %areg_<src>.
++            if copies_in_halves(fe, dst_align, sa.align, sa.size) { let cell = reg_cell(fe, src); push_halves_copy(mut out, mut fe, ptr, cell) }
++            else {
+             out.push("  call void @llvm."); out.push(mv); out.push(".p0.p0.i64(ptr nonnull align "); out.push_u64(dst_align); out.push(" "); out.push(ptr); out.push(", ptr nonnull align "); out.push_u64(sa.align); out.push(" "); push_reg_cell(mut out, fe, src); out.push(", i64 "); out.push_u64(sa.size); out.push(", i1 false)")
+             push_inst_end(mut out, fe)
++            }
+             // A borrowed read homed at its slot skipped its rehome, so the copy it hands on still holds
+             // the lender's inline bytes: point it at them, or a view of the copy outlives them.
+             if reg_borrows_slot(fe, src) && src.to_u64() < c.ownership.regs.len() && c.ownership.regs[src.to_u64()].borrowed && holds_inline_str(m, ty, mut memo.abi) { rehome_strs_at(mut out, mut fe, c, m, mut memo, ty, ptr, reg_cell(fe, src))? }
+@@ -847,7 +851,7 @@ pub fn push_enum_field(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
+                 return
+             }
+             let pay = fs[0].ty
+-            push_load(mut out, fe, c, m, mut memo, dst, reg_cell(fe, src))?
++            push_load(mut out, mut fe, c, m, mut memo, dst, reg_cell(fe, src))?
+             if owns_buf(m, out_ty, mut memo.abi) {
+                 take_or_retain_field(
+                     mut out, mut fe, c, m, mut memo, dst, src, reg_cell(fe, src), [pay], 0,
+@@ -904,7 +908,7 @@ pub fn push_enum_field(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
+                     mark_move(mut out, mut fe, c, m, mut memo, src)
+                 }
+             } else {
+-                push_load(mut out, fe, c, m, mut memo, dst, fp)?
++                push_load(mut out, mut fe, c, m, mut memo, dst, fp)?
+                 if owns_buf(m, dst_ty, mut memo.abi) {
+                     let tys: Vec<u32> = [f.ty for f in m.enums[row].variants[vi.to_u64()].fields]
+                     take_or_retain_field(
+@@ -1385,7 +1389,7 @@ pub fn take_field(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut m
+         emit_ir3(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr %h_~n, i64 0,i32 ~2\n", n, out_fp, enum_variant_type_name(h, vi), ir_id("", variant_field_slot(m, mut memo.abi, m.enums[row].def, vi, fi)))
+         out_fp
+     }
+-    push_load(mut out, fe, c, m, mut memo, dst, fp)?
++    push_load(mut out, mut fe, c, m, mut memo, dst, fp)?
+     let ty = body_reg_ty(c, dst)
+     if owns_buf(m, ty, mut memo.abi) { zero_value(mut out, fe, c, m, mut memo, ty, fp, ValueStorage.Slot) }
+ }
+diff --git a/compiler/llvm/buf.blood b/compiler/llvm/buf.blood
+index 4e4d3e3..fb0117a 100644
+--- a/compiler/llvm/buf.blood
++++ b/compiler/llvm/buf.blood
+@@ -316,7 +316,7 @@ pub fn push_buf_get(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
+     let ep: str = "%bgep_$n";
+     emit_unsigned_gep(mut out, fe, ep, "%bgepi_$n", mem_ty(m, mut memo, ty), h, idx)
+     if take_owned {
+-        push_load(mut out, fe, c, m, mut memo, dst, ep)?
++        push_load(mut out, mut fe, c, m, mut memo, dst, ep)?
+     } else if take_owns {
+         let nid = ir_id("", n)
+         inst_ir2(mut out, fe, "  %bgtksh_~0 = icmp eq i64 ~1, 0", nid, cap)
+@@ -325,7 +325,7 @@ pub fn push_buf_get(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
+         retained_load(mut out, mut fe, c, m, mut memo, dst, ep)?
+         inst_ir1(mut out, fe, "  br label %bgtk_done_~0", nid)
+         push_ir_label_id(mut out, "bgtk_move_", n)
+-        push_load(mut out, fe, c, m, mut memo, dst, ep)?
++        push_load(mut out, mut fe, c, m, mut memo, dst, ep)?
+         inst_ir1(mut out, fe, "  br label %bgtk_done_~0", nid)
+         push_ir_label_id(mut out, "bgtk_done_", n)
+     } else { retained_load(mut out, mut fe, c, m, mut memo, dst, ep)? }
+diff --git a/compiler/llvm/buf/resize.blood b/compiler/llvm/buf/resize.blood
+index 0b39210..97a6610 100644
+--- a/compiler/llvm/buf/resize.blood
++++ b/compiler/llvm/buf/resize.blood
+@@ -142,7 +142,7 @@ priv fn push_buf_pop(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
+     if !in_place { emit_ir1(mut out, fe, "  %bosh_~n = icmp eq i64 ~0, 0\n", n, pc) }
+     let last_ptr = ir_id("%bolast_", n)
+     emit_unsigned_gep(mut out, fe, last_ptr, ir_id("%bonli_", n), elem_lty, ph, ir_id("%bonl_", n))
+-    push_load(mut out, fe, c, m, mut memo, dst, last_ptr)?
++    push_load(mut out, mut fe, c, m, mut memo, dst, last_ptr)?
+     if in_place {
+         emit_ir1(mut out, fe, "  br label %bo_uniq_~n\nbo_uniq_~:  %bonl_~n_lp = getelementptr inbounds ~h, ptr ~0, i64 0, i32 1\n  store i64 %bonl_~n, ptr %bonl_~n_lp, align 8\n  br label %bo_done_~n\nbo_done_~:", n, p)
+     } else {
+diff --git a/compiler/llvm/glue/ownership.blood b/compiler/llvm/glue/ownership.blood
+index ad31297..66811ee 100644
+--- a/compiler/llvm/glue/ownership.blood
++++ b/compiler/llvm/glue/ownership.blood
+@@ -948,7 +948,7 @@ pub fn push_ownership_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModu
+         OwnershipOp.Read { dst, access, loan: _ } => push_place_load(mut out, mut fe, c, m, mut memo, dst, access_place(access), false)?
+         OwnershipOp.Copy { dst, access } => { let retain = owns_buf(m, body_reg_ty(c, dst), mut memo.abi); push_place_load(mut out, mut fe, c, m, mut memo, dst, access_place(access), retain)? }
+         OwnershipOp.Take { dst, access } => match access {
+-            BirMem.Root { at } => if at.projections.len() == 0 { push_take_slot(mut out, fe, c, m, mut memo, dst, at.root)? } else {
++            BirMem.Root { at } => if at.projections.len() == 0 { push_take_slot(mut out, mut fe, c, m, mut memo, dst, at.root)? } else {
+                 invalidate_union_caps(mut out, fe, at)
+                 let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, at, false)?
+                 if compact is .Some(count) {
+@@ -956,7 +956,7 @@ pub fn push_ownership_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModu
+                     return
+                 }
+                 if place_has_union_field(at) { push_frozen_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
+-                else { push_load(mut out, fe, c, m, mut memo, dst, ptr)? }
++                else { push_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
+                 if owns_buf(m, ty, mut memo.abi) { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot) }
+             }
+             _ => fail BodyGap { reason: "take requires a whole slot" }
+diff --git a/compiler/llvm/home_inline_store_tests.blood b/compiler/llvm/home_inline_store_tests.blood
+index dce55d9..5ff64ae 100644
+--- a/compiler/llvm/home_inline_store_tests.blood
++++ b/compiler/llvm/home_inline_store_tests.blood
+@@ -77,7 +77,7 @@ priv fn inline_store_fn(move params: Vec<BirParam>, move slots: Vec<BirSlot>, mo
+     }
+ }
+ 
+-test "H5: disjoint Copy LoadPlace into StorePlace emits NoAlias InlinePlace and single memcpy without bounce alloca" {
++test "H5: disjoint Copy LoadPlace into StorePlace emits NoAlias InlinePlace and a single copy without bounce alloca" {
+     provide { Arena, std.os.Libc } {
+         let m = inline_store_module()
+         let cc = ir_judge_cc()
+@@ -113,9 +113,9 @@ test "H5: disjoint Copy LoadPlace into StorePlace emits NoAlias InlinePlace and
+         assert h_slice.regs[1] is .InlinePlace { alias: .NoAlias }
+         let ir_slice = inline_store_emit(m, f_slice)?
+         assert !ir_slice.contains("%areg_1")
+-        assert ir_slice.contains(", ptr nonnull align 8 %gep_s_")
+-        assert tp_count_substr(ir_slice, "call void @llvm.memcpy.p0.p0.i64(") == 1u64
+-        assert !ir_slice.contains("call void @llvm.memmove.")
++        assert ir_slice.contains(" = load <8 x i8>, ptr %gep_s_")
++        assert tp_count_substr(ir_slice, " = load <8 x i8>, ptr ") == 2u64 && tp_count_substr(ir_slice, "  store <8 x i8> ") == 2u64
++        assert !ir_slice.contains("call void @llvm.mem")
+         ir_judge(cc, "h5_inline_store_slice", ir_slice)?
+ 
+         // 2. Read-only RefPtr ParamBorrow struct field `dst.inner = src.inner`.
+@@ -147,8 +147,8 @@ test "H5: disjoint Copy LoadPlace into StorePlace emits NoAlias InlinePlace and
+         assert inline_store_home(m, f_ref, own2).regs[0] is .InlinePlace { alias: .NoAlias }
+         let ir_ref = inline_store_emit(m, f_ref)?
+         assert !ir_ref.contains("%areg_0")
+-        assert tp_count_substr(ir_ref, "call void @llvm.memcpy.p0.p0.i64(") == 1u64
+-        assert !ir_ref.contains("call void @llvm.memmove.")
++        assert tp_count_substr(ir_ref, " = load <8 x i8>, ptr ") == 2u64 && tp_count_substr(ir_ref, "  store <8 x i8> ") == 2u64
++        assert !ir_ref.contains("call void @llvm.mem")
+         ir_judge(cc, "h5_inline_store_ref", ir_ref)?
+ 
+         // 3. Distinct non-escaped local slot `b.inner = a.inner` with a pure read between them.
+@@ -202,17 +202,27 @@ test "H5: disjoint Copy LoadPlace into StorePlace emits NoAlias InlinePlace and
+         )
+         assert inline_store_home(m, f_whole, own4).regs[0] is .InlinePlace { alias: .NoAlias }
+ 
+-        // 5. Default `InlinePlace { alias: PtrAlias.Shared }` keeps `memmove`; `NoAlias` emits `memcpy`.
++        // 5. Off x86-64, a default `InlinePlace { alias: PtrAlias.Shared }` keeps `memmove`; `NoAlias` emits
++        // `memcpy`.
+         let memo_s = emit_memo(m)
+         let c_s = FnCtx { f: f_ref.clone(), target: .X86_64Linux, abi: for_function(m, mut memo_s.abi, f_ref), ownership: FnOwnership { slots: [plain(), plain()], regs: [plain(), plain()], blocks: [] }, strings: static_strings() }
+-        let fe_shared = FnEmitter { frame: ValueFrame { slots: [], regs: ["", ""], next: 0u64, homes: [.InlinePlace {}] }, key: tsym(1u64), traps: trap_table(), glue: [], states: [], moved: [], at: .None }
++        let fe_shared = FnEmitter { frame: ValueFrame { slots: [], regs: ["", ""], next: 0u64, homes: [.InlinePlace {}] }, key: tsym(1u64), traps: trap_table(), glue: [], states: [], moved: [], at: .None, target: .Aarch64Linux }
+         let out_shared = ""
+         push_store_aligned(mut out_shared, mut fe_shared, c_s, m, mut memo_s, 0u32, "%dst", 8u64)?
+         assert out_shared.contains("llvm.memmove.")
+-        let fe_noalias = FnEmitter { frame: ValueFrame { slots: [], regs: ["", ""], next: 0u64, homes: [.InlinePlace { alias: .NoAlias }] }, key: tsym(1u64), traps: trap_table(), glue: [], states: [], moved: [], at: .None }
++        let fe_noalias = FnEmitter { frame: ValueFrame { slots: [], regs: ["", ""], next: 0u64, homes: [.InlinePlace { alias: .NoAlias }] }, key: tsym(1u64), traps: trap_table(), glue: [], states: [], moved: [], at: .None, target: .Aarch64Linux }
+         let out_noalias = ""
+         push_store_aligned(mut out_noalias, mut fe_noalias, c_s, m, mut memo_s, 0u32, "%dst", 8u64)?
+         assert out_noalias.contains("llvm.memcpy.")
++
++        // 6. On x86-64 a 16 B cell is copied in halves, both read before either is written, so a `Shared`
++        // source may be the destination.
++        let fe_x86 = FnEmitter { target: .X86_64Linux, ..fe_shared }
++        let out_x86 = ""
++        push_store_aligned(mut out_x86, mut fe_x86, c_s, m, mut memo_s, 0u32, "%dst", 8u64)?
++        assert !out_x86.contains("llvm.mem") && tp_count_substr(out_x86, "  store <8 x i8> ") == 2u64
++        let writes = out_x86.split("  store <8 x i8> ")
++        assert tp_count_substr(writes[0], " = load <8 x i8>, ptr ") == 2u64
+     }
+ }
+ 
+diff --git a/compiler/llvm/home_tests.blood b/compiler/llvm/home_tests.blood
+index a8887e4..4de8eaf 100644
+--- a/compiler/llvm/home_tests.blood
++++ b/compiler/llvm/home_tests.blood
+@@ -2953,9 +2953,10 @@ test "H5: ExtractEnumField uses InlinePlace for LargeAggregate, dead, nested, Ni
+         let m6 = m.clone(); m6.functions.push(BirFunctionEntry { def: 14, function: f6 })
+         let ir6 = emit_fn_unit(fixture_unit_input(BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m6, library: Option<AbiPlan>.None }, 14, StepCount.Off, false)?)?
+         // H1 keeps the `WordPair` parameter load in `%areg_0` (`{ i64, i64 }` != `%E_`), while
+-        // H5 eliminates `%areg_1`'s `alloca` and its `ExtractEnumField` `memcpy` (only the load remains).
++        // H5 eliminates `%areg_1`'s `alloca` and its `ExtractEnumField` copy: only the load remains, 16 B in
++        // two halves.
+         assert !ir6.contains("%areg_1 = alloca") && !ir6.contains("align 8 %areg_1,")
+-        assert ir6.count("call void @llvm.memcpy") == 1
++        assert ir6.count("call void @llvm.memcpy") == 0 && ir6.count(" = load <8 x i8>, ptr ") == 2
+         assert ir6.contains("%areg_1 = getelementptr inbounds ")
+         ir_judge(cc, "h5_eef_word_pair", ir6)?
+ 
+diff --git a/compiler/llvm/llvm_abi_tests.blood b/compiler/llvm/llvm_abi_tests.blood
+index d332d88..f25e5cb 100644
+--- a/compiler/llvm/llvm_abi_tests.blood
++++ b/compiler/llvm/llvm_abi_tests.blood
+@@ -366,7 +366,7 @@ priv fn zero_field_frame() -> (FnCtx, FnEmitter, EmitMemo, BirModule) {
+ test "zero-sized loads stores and copies emit no memory access" {
+     let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = zero_field_frame()
+     let out = ""
+-    push_load(mut out, fe, c, m, mut memo, 0, "%field")?
++    push_load(mut out, mut fe, c, m, mut memo, 0, "%field")?
+     push_store(mut out, mut fe, c, m, mut memo, 0, "%field")?
+     push_copy(mut out, mut fe, c, m, mut memo, 1, 0, true)?
+     assert out == ""
+diff --git a/compiler/llvm/llvm_buf_emplace_tests.blood b/compiler/llvm/llvm_buf_emplace_tests.blood
+index 8d3ae9d..a6b134f 100644
+--- a/compiler/llvm/llvm_buf_emplace_tests.blood
++++ b/compiler/llvm/llvm_buf_emplace_tests.blood
+@@ -675,7 +675,7 @@ test "push_take_slot and rehome_strs_at fail with BodyGap on out-of-range slot o
+     let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [], blocks: [] }, strings: static_strings() }
+     let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.SsaSlice { ptr: "%p", len: "%l" }], regs: [], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option<InstPosition>.None }
+     let out = ""
+-    assert (try { push_take_slot(mut out, fe, c, m, mut memo, 0u32, 9u32)?; false } catch { BodyGap { .. } => true })
+-    assert (try { push_take_slot(mut out, fe, c, m, mut memo, 0u32, 0u32)?; false } catch { BodyGap { .. } => true })
++    assert (try { push_take_slot(mut out, mut fe, c, m, mut memo, 0u32, 9u32)?; false } catch { BodyGap { .. } => true })
++    assert (try { push_take_slot(mut out, mut fe, c, m, mut memo, 0u32, 0u32)?; false } catch { BodyGap { .. } => true })
+     assert (try { rehome_strs_at(mut out, mut fe, c, m, mut memo, 99u32, "%d", "%s")?; false } catch { BodyGap { .. } => true })
+ }
+diff --git a/compiler/llvm/llvm_const_struct_tests.blood b/compiler/llvm/llvm_const_struct_tests.blood
+index baddb35..6ea4a90 100644
+--- a/compiler/llvm/llvm_const_struct_tests.blood
++++ b/compiler/llvm/llvm_const_struct_tests.blood
+@@ -980,7 +980,7 @@ test "staged const struct excludes structs reaching recursive enum cells or nest
+             let u = fixture_with_runtime(fixture_unit_input_with(w, 2, StepCount.Off, false, [cref])?, w.module, rt_names)?
+             let ir = cs_emit("rec_$ci", u)
+             let body = cs_callee_body(ir)
+-            assert body.contains("call void @llvm.memcpy") && body.contains("call void @__blood_retain_") && body.contains("call void @__blood_drop_")
++            assert body.contains(" = load <8 x i8>, ptr ") && body.contains("call void @__blood_retain_") && body.contains("call void @__blood_drop_")
+             provide { std.os.Libc } {
+                 cs_judge("x86_64-unknown-linux-gnu", "cs_rec_enum_excl", ir)?
+             }
+@@ -1340,7 +1340,7 @@ test "staged const @repr(C) ExtractField widens compact handles on wasm32 in uni
+                 assert body.contains("freeze i32") && body.contains("zext i32")
+                 assert body.contains("store i64") && body.contains(", ptr %cw64_") && body.contains(", align 8")
+             } else {
+-                assert !body.contains("cw_loop_") && !body.contains("zext i32") && body.contains("i64 16, i1 false")
++                assert !body.contains("cw_loop_") && !body.contains("zext i32") && body.count(" = load <8 x i8>, ptr ") == 2
+             }
+         }
+ 
+diff --git a/compiler/llvm/llvm_enum_drop_tests.blood b/compiler/llvm/llvm_enum_drop_tests.blood
+index b73866c..d808dd7 100644
+--- a/compiler/llvm/llvm_enum_drop_tests.blood
++++ b/compiler/llvm/llvm_enum_drop_tests.blood
+@@ -988,7 +988,7 @@ test "NullablePtr enum IR preserves ptr provenance on B64 and B32" {
+         assert !ex_view.contains("select i1 true") && !ex_view.contains("%evp_")
+ 
+         let ld: str = ""
+-        push_load(mut ld, fe, c, m, mut memo, 0u32, "%slot_0")?
++        push_load(mut ld, mut fe, c, m, mut memo, 0u32, "%slot_0")?
+         assert ld.contains("%r_0 = load ptr, ptr %slot_0, align $pb") && !ld.contains("!nonnull")
+ 
+         let all = "$mk$tg_dir$tg_view$tg_flip$tg_only$tg_rec$ex$ex_view$ld"
+diff --git a/compiler/llvm/llvm_lifetime_tests.blood b/compiler/llvm/llvm_lifetime_tests.blood
+index 9f32108..6301d6a 100644
+--- a/compiler/llvm/llvm_lifetime_tests.blood
++++ b/compiler/llvm/llvm_lifetime_tests.blood
+@@ -1445,7 +1445,7 @@ priv fn life_defer_unit(move caller: BirFunction) -> UnitInput fails { Malformed
+ 
+ test "stack lifetimes defer sret end past extract copy and drop 24 B empty-arm brackets" {
+     // Err16 is a 16 B WordPair, so H6 leaves %areg_3 as ScratchAlloca. Without an intervening
+-    // call, %areg_0's lifetime.end moves past MakeEnum's second memcpy; with a call, it stays
++    // call, %areg_0's lifetime.end moves past MakeEnum's second copy; with a call, it stays
+     // right after ExtractEnumField so the 104 B slot is not held live across the call.
+     for with_call in [false, true] {
+         let f = ir_probe_fn(0, [], [], 5, [5, 2, 5, 4, 5, 1], [], 0)
+@@ -1465,8 +1465,9 @@ test "stack lifetimes defer sret end past extract copy and drop 24 B empty-arm b
+         let ir = emit_fn_unit(life_defer_unit(life_own(move f))?)?
+         assert !ir.contains("lifetime.start.p0(i64 16,")
+         let b2 = ir[ir.find("bb_2:\n")?..ir.len()]
+-        let cp1 = b2.find("align 8 %areg_3, ptr nonnull align 8 %eef_")?
+-        let cp2 = b2.find(", ptr nonnull align 8 %areg_3, i64 16")?
++        // Both copies are 16 B, so each is two halves: into %areg_3, then out of it.
++        let cp1 = b2.find(", ptr %areg_3, align 8")?
++        let cp2 = b2.find(" = load <8 x i8>, ptr %areg_3, align 8")?
+         let en = b2.find("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_0)")?
+         if with_call {
+             let cl = b2.find("%r_5 = call fastcc")?
+diff --git a/compiler/llvm/llvm_metadata_tests.blood b/compiler/llvm/llvm_metadata_tests.blood
+index 0a0b00d..15ff85a 100644
+--- a/compiler/llvm/llvm_metadata_tests.blood
++++ b/compiler/llvm/llvm_metadata_tests.blood
+@@ -4277,7 +4277,7 @@ test "push_bool_load and push_bool_store attach optional alias_md only to the me
+             fe.active_alias_md = alias_md
+             fe.frame.next = 0u64
+             let via_ld = ""
+-            push_load(mut via_ld, fe, c, m, mut memo, 0u32, "%bp")?
++            push_load(mut via_ld, mut fe, c, m, mut memo, 0u32, "%bp")?
+             assert via_ld == want_via_ld
+ 
+             let via_st = ""
+diff --git a/compiler/llvm/llvm_rt_glue.blood b/compiler/llvm/llvm_rt_glue.blood
+index 8a90c6b..9002b16 100644
+--- a/compiler/llvm/llvm_rt_glue.blood
++++ b/compiler/llvm/llvm_rt_glue.blood
+@@ -457,7 +457,7 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
+             let n = fresh_tmp(mut fe)
+             emit_ir1(mut out, fe, "  %clp_~n = inttoptr i64 ~0 to ptr\n", n, reg_ssa(fe, addr))
+             let clp = ir_id("%clp_", n)
+-            push_load(mut out, fe, c, m, mut memo, dst, clp)?
++            push_load(mut out, mut fe, c, m, mut memo, dst, clp)?
+             if owns_buf(m, ty, mut memo.abi) {
+                 zero_value(mut out, fe, c, m, mut memo, ty, clp, ValueStorage.Slot)
+             }
+@@ -621,7 +621,7 @@ priv fn push_fork_op(
+             push_fork_seal(mut out, fe, c, m, mut memo, n, dst, raw_task, ticket)?
+         .ReadToken { dst, cell } => {
+             let p = fork_payload_ptr(mut out, fe, n, cell)
+-            push_load(mut out, fe, c, m, mut memo, dst, p)?
++            push_load(mut out, mut fe, c, m, mut memo, dst, p)?
+         }
+         .Publish { cell, outcome, cleanup, .. } => {
+             let cs = reg_ssa(fe, cell)
+diff --git a/compiler/llvm/llvm_values_tests.blood b/compiler/llvm/llvm_values_tests.blood
+index b365ebe..48821e1 100644
+--- a/compiler/llvm/llvm_values_tests.blood
++++ b/compiler/llvm/llvm_values_tests.blood
+@@ -440,7 +440,7 @@ test "push_load annotates thin borrows and default-repr fieldless enums, withhol
+     let memo = emit_memo(m)
+     let (c, fe) = wn_ctx(m, mut memo, [4, 5, 6, 7, 8, 9, 0, 7])
+     let out: str = ""
+-    for r in 0u32..7u32 { push_load(mut out, fe, c, m, mut memo, r, "%p")? }
++    for r in 0u32..7u32 { push_load(mut out, mut fe, c, m, mut memo, r, "%p")? }
+     push_frozen_load(mut out, mut fe, c, m, mut memo, 7u32, "%p")?
+     assert out.contains("  %r_0 = load ptr, ptr %p, align 8, !nonnull !{}, !align !{i64 8}, !dereferenceable !{i64 8}, !noundef !{}\n")
+     assert out.contains("  %r_1 = load ptr, ptr %p, align 8, !nonnull !{}, !noundef !{}\n")
+-- 
+2.43.0
+
