@@ -1,0 +1,1121 @@
+namespace bloodmoon.pls
+
+// Writes a checked PulseScript program as readable Lua 5.5 source for C Lua.
+//
+// A PulseScript expression may need Lua statements (`try`, `match`, `??` on a bool, …). `lua_expr` prints those
+// statements first and returns the Lua expression that holds the result.
+
+/// The first line of every exported file. The command only overwrites files that start with it.
+pub fn lua_export_marker() -> str { "-- Generated from PulseScript by `bloodmoon export-lua`." }
+
+// Lua operator precedence, low to high.
+priv fn prec_or() -> u32 { 1 }
+priv fn prec_and() -> u32 { 2 }
+priv fn prec_cmp() -> u32 { 3 }
+priv fn prec_concat() -> u32 { 8 }
+priv fn prec_add() -> u32 { 9 }
+priv fn prec_unary() -> u32 { 11 }
+/// Literals, tables and functions: atoms that still need parentheses before `.`, `[` or `(`.
+priv fn prec_value() -> u32 { 19 }
+/// Names, calls and field reads.
+priv fn prec_prefix() -> u32 { 20 }
+
+struct LuaEx {
+    text: str
+    prec: u32 = 20
+    /// Reading it later gives the same value, so later statements can't disturb it.
+    stable: bool = false
+    is_call: bool = false
+    /// A call that may return no value or several, where one is wanted.
+    multi: bool = false
+}
+
+struct LuaLine {
+    indent: u32
+    text: str
+}
+
+struct LuaVar {
+    pls: str
+    lua: str
+    is_mut: bool
+}
+
+struct LuaName {
+    name: str
+    /// Only read right after it is set, so the same name can be declared again.
+    scratch: bool = false
+}
+
+struct LuaHandler {
+    key: str
+    saved: str
+}
+
+struct LuaLoop {
+    is_switch: bool
+    handler_depth: u64
+    label: str
+    used: bool = false
+}
+
+/// The Lua function being written.
+struct LuaFn {
+    has_fails: bool
+    name_base: u64
+    loops: Vec<LuaLoop> = []
+    handlers: Vec<LuaHandler> = []
+    labels: Vec<str> = []
+    /// Inside `try <expr>`: a failing call leaves this function, as with `?`.
+    catches_calls: bool = false
+}
+
+struct LuaExporter {
+    typed: PlsTyped
+    changed: Set<str>
+    out: Vec<LuaLine> = []
+    indent: u32 = 0
+    vars: Vec<LuaVar> = []
+    names: Vec<LuaName> = []
+    fns: Vec<LuaFn> = []
+    /// Name for the result of the expression being written, set by `const x = …`.
+    want: Option<str> = .None
+    /// The result isn't used.
+    discard: bool = false
+    /// Lua name of each struct or enum that has methods.
+    type_tables: Map<str, str> = Map.new()
+    /// Top-level variables declared before the functions that read them.
+    declared_early: Set<str> = Set.new()
+    uses_last_index: bool = false
+}
+
+/// An exported file, plus what its author should know.
+pub struct LuaExport {
+    pub text: str
+    /// Functions the program calls that C Lua doesn't have.
+    pub missing: Vec<str> = []
+}
+
+// --- Text helpers ---
+
+priv fn is_lua_keyword(s: str) -> bool {
+    has_str([
+        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto", "if", "in",
+        "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
+    ], s)
+}
+
+priv fn is_lua_name(s: str) -> bool {
+    if s.is_empty() || is_lua_keyword(s) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !letter && !(i > 0 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+/// Names that exported code reads as globals. A local never takes one of them.
+priv fn is_lua_global(s: str) -> bool {
+    has_str([
+        "_G", "_ENV", "arg", "assert", "collectgarbage", "coroutine", "debug", "dofile", "error", "getmetatable",
+        "io", "ipairs", "load", "loadfile", "math", "next", "os", "package", "pairs", "pcall", "print", "rawequal",
+        "rawget", "rawlen", "rawset", "require", "select", "setmetatable", "string", "table", "tonumber",
+        "tostring", "type", "utf8", "warn", "xpcall", "last_index"
+    ], s)
+}
+
+priv fn lua_string(s: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != 127 && c != '"' && c != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else {
+            // Three digits, so a digit that follows isn't read as part of the escape.
+            let n = c.to_u64()
+            let digits = if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+            out.push("\\")
+            out.push(digits)
+        }
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+    out
+}
+
+priv fn lua_float(f: f64) -> LuaEx {
+    if std.f64.is_nan(f) { return LuaEx { text: "(0/0)", stable: true } }
+    if !std.f64.is_finite(f) {
+        return if f > 0.0 {
+            LuaEx { text: "math.huge", stable: true }
+        } else {
+            LuaEx { text: "-math.huge", prec: prec_unary(), stable: true }
+        }
+    }
+    let text = bloodmoon.vm.float_to_str(f)
+    let prec = if text.starts_with("-") { prec_unary() } else { prec_value() }
+    LuaEx { text, prec, stable: true }
+}
+
+priv fn lua_int(n: i64) -> LuaEx {
+    if n >= 0 { return LuaEx { text: "$n", prec: prec_value(), stable: true } }
+    // `-9223372036854775808` would be read as a float.
+    if n == -9223372036854775807 - 1 { return LuaEx { text: "math.mininteger", stable: true } }
+    LuaEx { text: "$n", prec: prec_unary(), stable: true }
+}
+
+priv fn field_of(obj: str, field: str) -> str {
+    if is_lua_name(field) { "$obj.$field" } else { "$obj[${lua_string(field)}]" }
+}
+
+priv fn table_key(field: str) -> str {
+    if is_lua_name(field) { field.clone() } else { "[${lua_string(field)}]" }
+}
+
+/// `e` where Lua needs a name, call or parenthesis, as in `e.x`.
+priv fn as_prefix(e: LuaEx) -> str {
+    if e.prec == prec_prefix() { e.text.clone() } else { "(${e.text})" }
+}
+
+/// `e` as an operand of an operator with precedence `prec`.
+priv fn as_operand(e: LuaEx, prec: u32) -> str {
+    if e.prec >= prec { e.text.clone() } else { "(${e.text})" }
+}
+
+/// `e` in a place that takes every value of a call, cut to one.
+priv fn as_single(e: LuaEx) -> str {
+    if e.multi { "(${e.text})" } else { e.text.clone() }
+}
+
+priv fn join_text(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// The generic arguments and union narrowing of a type name removed: `Box<int>` and `Shape::Circle`.
+priv fn type_base(ty: str) -> str {
+    let (base, _) = split_generic_name(ty)
+    if (try std.text.find(base, "::")).ok() is .Some(at) { return base[0..at].clone() }
+    base
+}
+
+// --- Output ---
+
+fn LuaExporter.line(mut x: LuaExporter, text: str) {
+    x.out.push(LuaLine { indent: x.indent, text: text.clone() })
+}
+
+/// Takes back every line from `mark` on.
+fn LuaExporter.take_from(mut x: LuaExporter, mark: u64) -> Vec<LuaLine> {
+    let out: Vec<LuaLine> = []
+    for i in mark..x.out.len() { out.push(LuaLine { indent: x.out[i].indent, text: x.out[i].text.clone() }) }
+    x.out.truncate(mark)
+    out
+}
+
+fn LuaExporter.put_back(mut x: LuaExporter, lines: Vec<LuaLine>, deeper: u32) {
+    for l in lines { x.out.push(LuaLine { indent: l.indent + deeper, text: l.text.clone() }) }
+}
+
+priv fn lines_to_text(lines: Vec<LuaLine>) -> str {
+    let out = ""
+    for l in lines {
+        if !l.text.is_empty() {
+            let pad = std.text.repeat("    ", l.indent.to_u64())
+            out.push(pad)
+            // Only function and table texts hold line breaks: strings have theirs escaped.
+            out.push(l.text.replace("\n", "\n$pad"))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+// --- Names ---
+
+fn LuaExporter.name_taken(x: LuaExporter, name: str, scratch: bool) -> bool {
+    if !is_lua_name(name) || is_lua_global(name) { return true }
+    for n in x.names {
+        if n.name == name && !(scratch && n.scratch) { return true }
+    }
+    false
+}
+
+/// Picks a free Lua name like `wanted` and keeps it until the block ends.
+fn LuaExporter.new_name(mut x: LuaExporter, wanted: str, scratch: bool) -> str {
+    let name = wanted.clone()
+    let n: u64 = 2
+    while x.name_taken(name, scratch) {
+        name = "${wanted}_$n"
+        n += 1
+    }
+    x.names.push(LuaName { name: name.clone(), scratch })
+    name
+}
+
+fn LuaExporter.check_local_limit(x: LuaExporter, line: u32) fails { PlsError } {
+    // C Lua allows 200 locals in a function, and a loop takes up to three hidden ones.
+    if x.fns.len() > 0 && x.names.len() - x.fns[x.fns.len() - 1].name_base > 195 {
+        fail pls_err("cannot export to Lua: more than 195 local variables in one function; split it up", line, 1)
+    }
+}
+
+fn LuaExporter.bind(mut x: LuaExporter, pls: str, is_mut: bool) -> str {
+    let lua = x.new_name(pls, false)
+    x.vars.push(LuaVar { pls: pls.clone(), lua: lua.clone(), is_mut })
+    lua
+}
+
+fn LuaExporter.find_var(x: LuaExporter, name: str) -> Option<LuaVar> {
+    let i = x.vars.len()
+    while i > 0 {
+        i -= 1
+        if x.vars[i].pls == name {
+            return .Some(LuaVar { pls: name.clone(), lua: x.vars[i].lua.clone(), is_mut: x.vars[i].is_mut })
+        }
+    }
+    .None
+}
+
+fn LuaExporter.new_label(mut x: LuaExporter, wanted: str) -> str {
+    let f = x.fns.len() - 1
+    let name = wanted.clone()
+    let n: u64 = 2
+    while has_str(x.fns[f].labels, name) {
+        name = "${wanted}_$n"
+        n += 1
+    }
+    x.fns[f].labels.push(name.clone())
+    name
+}
+
+/// The name for an expression's result: the variable being declared, or a new one.
+fn LuaExporter.result_name(mut x: LuaExporter, want: Option<str>, otherwise: str) -> str {
+    if want is .Some(w) { return w.clone() }
+    x.new_name(otherwise, false)
+}
+
+// --- Types ---
+
+fn LuaExporter.type_of(x: LuaExporter, eid: u32) -> str {
+    if (try x.typed.expr_types.get(eid)).ok() is .Some(t) { t.clone() } else { "unknown" }
+}
+
+/// Whether a value of this type is never `false`, so that Lua's `or` tests just for nil.
+priv fn never_false(prog: PlsProgram, ty: str) -> bool {
+    if is_num_ty(ty) || ty == "string" || is_array_ty(ty) { return true }
+    let base = type_base(ty)
+    if base == "Map" || base == "Set" || base == "Task" || base == "Symbol" { return true }
+    for sd in prog.structs { if sd.name == base { return true } }
+    for td in prog.aliases { if td.name == base && td.union_variants.len() > 0 { return true } }
+    false
+}
+
+/// `Counter.inc` for the method `inc` of `Counter`, if that type has one.
+fn LuaExporter.method_ref(x: LuaExporter, ty: str, method: str) -> Option<str> {
+    if (try x.type_tables.get(ty)).ok() is .Some(tbl) && x.typed.fn_sigs.contains_str("${ty}__$method") {
+        return .Some(field_of(tbl, method))
+    }
+    .None
+}
+
+/// Where a field read on a value of type `ty` really is, given Go-style embedding.
+priv fn field_path(prog: PlsProgram, obj: str, ty: str, field: str) -> str {
+    let base = type_base(ty)
+    if !find_struct_field_direct(prog, base, field) {
+        if find_embedded_for_field(prog, base, field) is .Some(emb) { return field_of(field_of(obj, emb), field) }
+    }
+    field_of(obj, field)
+}
+
+priv fn returns_one_value(name: str) -> bool {
+    (name.starts_with("math.") && name != "math.randomseed")
+        || has_str([
+            "string.len", "string.upper", "string.lower", "string.reverse", "string.rep", "string.sub",
+            "string.char", "string.format", "string.pack", "string.packsize", "utf8.char", "table.concat",
+            "table.create", "os.time", "os.clock", "os.date", "os.getenv", "tostring", "type", "rawget",
+            "rawset", "setmetatable"
+        ], name)
+}
+
+// --- Expressions ---
+
+/// Expressions in order. If a later one needs statements, earlier results are kept in locals first.
+fn LuaExporter.exprs(mut x: LuaExporter, prog: PlsProgram, ids: Vec<u32>) -> Vec<LuaEx> fails { PlsError } {
+    let marks: Vec<u64> = []
+    let done: Vec<LuaEx> = []
+    for id in ids {
+        marks.push(x.out.len())
+        done.push(x.expr(prog, id)?)
+    }
+    marks.push(x.out.len())
+    let last_busy: i64 = -1
+    for i in 0..ids.len() {
+        if marks[i + 1] > marks[i] { last_busy = i.to_i64() }
+    }
+    if last_busy < 1 { return done }
+
+    let lines = x.take_from(marks[0])
+    let out: Vec<LuaEx> = []
+    for i in 0..ids.len() {
+        for li in marks[i] - marks[0]..marks[i + 1] - marks[0] {
+            x.out.push(LuaLine { indent: lines[li].indent, text: lines[li].text.clone() })
+        }
+        let stable = done[i].stable
+        if prog.exprs[ids[i].to_u64()] is .Var(nm) {
+            for j in i + 1..ids.len() {
+                if use_of_expr(prog, ids[j]).assigned.contains(nm) { stable = false }
+            }
+        }
+        if i.to_i64() < last_busy && !stable {
+            let tmp = x.new_name("value", false)
+            x.line("local $tmp = ${done[i].text}")
+            out.push(LuaEx { text: tmp, stable: true })
+        } else {
+            out.push(done[i].clone())
+        }
+    }
+    out
+}
+
+/// An expression whose result is read more than once: kept in a local unless it already is a fixed name.
+fn LuaExporter.named(mut x: LuaExporter, e: LuaEx, wanted: str) -> str {
+    if e.stable && is_lua_name(e.text) { return e.text.clone() }
+    let tmp = x.new_name(wanted, false)
+    x.line("local $tmp = ${e.text}")
+    tmp
+}
+
+priv fn bin_ex(op: str, prec: u32, l: LuaEx, r: LuaEx) -> LuaEx {
+    LuaEx { text: "${as_operand(l, prec)} $op ${as_operand(r, prec + 1)}", prec }
+}
+
+fn LuaExporter.is_concat(x: LuaExporter, prog: PlsProgram, lhs: u32, rhs: u32) -> bool {
+    x.type_of(lhs) == "string" && x.type_of(rhs) == "string"
+}
+
+priv fn arith_ex(op: PlsBinOp, concat: bool, l: LuaEx, r: LuaEx) -> LuaEx {
+    match op {
+        // `..` can be chained without parentheses: `a .. (b .. c)` is the same text.
+        .Add => if concat {
+            LuaEx { text: "${as_operand(l, prec_concat())} .. ${as_operand(r, prec_concat())}", prec: prec_concat() }
+        } else { bin_ex("+", prec_add(), l, r) }
+        .Sub => bin_ex("-", prec_add(), l, r)
+        .Mul => bin_ex("*", 10, l, r)
+        .Div => bin_ex("/", 10, l, r)
+        .Mod => bin_ex("%", 10, l, r)
+        .Pow => LuaEx { text: "${as_operand(l, 13)} ^ ${as_operand(r, 12)}", prec: 12 }
+        .BitAnd => bin_ex("&", 6, l, r)
+        .BitOr => bin_ex("|", 4, l, r)
+        .BitXor => bin_ex("~", 5, l, r)
+        .Shl => bin_ex("<<", 7, l, r)
+        .Shr => bin_ex(">>", 7, l, r)
+        .Eq => bin_ex("==", prec_cmp(), l, r)
+        .Ne => bin_ex("~=", prec_cmp(), l, r)
+        .Lt => bin_ex("<", prec_cmp(), l, r)
+        .Le => bin_ex("<=", prec_cmp(), l, r)
+        .Gt => bin_ex(">", prec_cmp(), l, r)
+        .Ge => bin_ex(">=", prec_cmp(), l, r)
+        .And => bin_ex("and", prec_and(), l, r)
+        .Or | .NullCoal => bin_ex("or", prec_or(), l, r)
+    }
+}
+
+priv fn nil_ex() -> LuaEx { LuaEx { text: "nil", prec: prec_value(), stable: true } }
+
+fn LuaExporter.last_index(mut x: LuaExporter, arr: str) -> str {
+    x.uses_last_index = true
+    "last_index($arr)"
+}
+
+fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fails { PlsError } {
+    let want = std.mem.replace(mut x.want, .None)
+    let discard = std.mem.replace(mut x.discard, false)
+    match prog.exprs[eid.to_u64()] {
+        .Null => nil_ex()
+        .Bool(b) => LuaEx { text: if b { "true" } else { "false" }, prec: prec_value(), stable: true }
+        .Int(n) => lua_int(n)
+        .Float(f) => lua_float(f)
+        .Str(s) => LuaEx { text: lua_string(s), prec: prec_value(), stable: true }
+        .Var(name) => {
+            if x.find_var(name) is .Some(v) {
+                return LuaEx { text: v.lua, stable: !v.is_mut || !x.changed.contains(name) }
+            }
+            LuaEx { text: if is_lua_name(name) { name.clone() } else { "_G[${lua_string(name)}]" }, stable: true }
+        }
+        .Unary { op, expr, .. } => {
+            let e = x.expr(prog, expr)?
+            let inner = as_operand(e, prec_unary())
+            match op {
+                // `- -x`: two dashes together would start a comment.
+                .Neg => LuaEx { text: if inner.starts_with("-") { "-($inner)" } else { "-$inner" }, prec: prec_unary() }
+                .Not => LuaEx { text: "not $inner", prec: prec_unary() }
+                .BitNot => LuaEx { text: "~$inner", prec: prec_unary() }
+            }
+        }
+        .Binary { op, lhs, rhs, line } => {
+            if op == .And || op == .Or || op == .NullCoal {
+                return x.short_circuit(prog, op, lhs, rhs, want, line)?
+            }
+            let es = x.exprs(prog, [lhs, rhs])?
+            arith_ex(op, x.is_concat(prog, lhs, rhs), es[0], es[1])
+        }
+        .Member { obj, field, .. } => {
+            if prog.exprs[obj.to_u64()] is .Var(tname) && x.find_var(tname) is .None {
+                if find_enum_variant(prog, tname, field) is .Some(_) {
+                    return LuaEx { text: "{ kind = ${lua_string(field)} }", prec: prec_value() }
+                }
+                if x.method_ref(tname, field) is .Some(m) { return LuaEx { text: m, stable: true } }
+            }
+            let ty = x.type_of(obj)
+            let o = as_prefix(x.expr(prog, obj)?)
+            if is_array_ty(ty) && field == "len" {
+                return LuaEx { text: "${x.last_index(o)} + 1", prec: prec_add() }
+            }
+            LuaEx { text: field_path(prog, o, ty, field) }
+        }
+        .OptMember { obj, field, line } => {
+            let ty = x.type_of(obj)
+            let e = x.expr(prog, obj)?
+            if never_false(prog, ty) && is_lua_name(e.text) {
+                return LuaEx { text: "${e.text} and ${field_path(prog, e.text, ty, field)}", prec: prec_and() }
+            }
+            let res = x.result_name(want, "value")
+            x.line("local $res = ${e.text}")
+            x.check_local_limit(line)?
+            x.line("if $res ~= nil then $res = ${field_path(prog, res, ty, field)} end")
+            LuaEx { text: res, stable: true }
+        }
+        .Index { obj, key, .. } => {
+            let es = x.exprs(prog, [obj, key])?
+            LuaEx { text: "${as_prefix(es[0])}[${es[1].text}]" }
+        }
+        .ObjLit { fields, line } => x.object(prog, fields, want, line)?
+        .ArrayLit { elems, elem_spread, line } => x.array(prog, elems, elem_spread, want, line)?
+        .Cast { expr, .. } => {
+            x.want = want.clone()
+            x.expr(prog, expr)?
+        }
+        .NonNullAssert { expr, line } => {
+            let e = x.expr(prog, expr)?
+            let name = if want is .None && e.stable && is_lua_name(e.text) { e.text.clone() } else {
+                let res = x.result_name(want, "value")
+                x.line("local $res = ${e.text}")
+                res
+            }
+            x.check_local_limit(line)?
+            x.line("if $name == nil then error(\"null assertion failed (!)\") end")
+            LuaEx { stable: e.stable || name != e.text, text: name }
+        }
+        .MacroCall { name, line, .. } => fail pls_err("unexpanded macro '$name!' reached the Lua export", line, 1)
+        .TryProp { expr, line } => {
+            if !x.may_fail(prog, expr) {
+                x.want = want.clone()
+                return x.expr(prog, expr)?
+            }
+            x.propagate(prog, expr, want, line)?
+        }
+        .TryCatch { expr, err_var, catch_body, line } => x.try_catch(prog, expr, err_var, catch_body, want, discard, line)?
+        .Perform { effect_name, op_name, args, .. } => {
+            let ids: Vec<u32> = []
+            for a in args { ids.push(a.expr) }
+            let es = x.exprs(prog, ids)?
+            LuaEx {
+                text: "${field_of(handler_global(effect_name), op_name)}(${x.arg_text(es, 0)})"
+                is_call: true
+                multi: true
+            }
+        }
+        .HandleWith { body, arms, line } => {
+            x.handle_with(prog, body, arms, line)?
+            nil_ex()
+        }
+        .Arrow { params, body, expr_body, line, .. } => {
+            let names: Vec<(str, bool)> = []
+            for p in params { names.push((p.name.clone(), p.is_mut)) }
+            LuaEx { text: x.function_text(prog, "", names, body, expr_body, false, line)?, prec: prec_value(), stable: true }
+        }
+        .Call { line, .. } => {
+            if x.fns.len() > 0 && x.fns[x.fns.len() - 1].catches_calls && x.typed.fallible_calls.contains(eid) {
+                return x.propagate(prog, eid, want, line)?
+            }
+            x.call(prog, eid, want, discard)?
+        }
+        .Match { expr, arms, line } => x.match_expr(prog, expr, arms, want, discard, line)?
+    }
+}
+
+fn LuaExporter.short_circuit(
+    mut x: LuaExporter,
+    prog: PlsProgram,
+    op: PlsBinOp,
+    lhs: u32,
+    rhs: u32,
+    want: Option<str>,
+    line: u32
+) -> LuaEx fails { PlsError } {
+    let l = x.expr(prog, lhs)?
+    let mark = x.out.len()
+    let r = x.expr(prog, rhs)?
+    let plain = op != .NullCoal || never_false(prog, x.type_of(lhs))
+    if x.out.len() == mark && plain { return arith_ex(op, false, l, r) }
+    let rhs_lines = x.take_from(mark)
+    let res = x.result_name(want, "value")
+    x.line("local $res = ${l.text}")
+    x.check_local_limit(line)?
+    let check = if op == .And { res.clone() } else if op == .Or { "not $res" } else { "$res == nil" }
+    if rhs_lines.len() == 0 {
+        x.line("if $check then $res = ${r.text} end")
+    } else {
+        x.line("if $check then")
+        x.put_back(rhs_lines, 1)
+        x.indent += 1
+        x.line("$res = ${r.text}")
+        x.indent -= 1
+        x.line("end")
+    }
+    LuaEx { text: res, stable: true }
+}
+
+fn LuaExporter.object(
+    mut x: LuaExporter,
+    prog: PlsProgram,
+    fields: Vec<ObjField>,
+    want: Option<str>,
+    line: u32
+) -> LuaEx fails { PlsError } {
+    if fields.len() == 0 { return LuaEx { text: "{}", prec: prec_value() } }
+    let ids: Vec<u32> = []
+    let simple = true
+    let seen: Vec<str> = []
+    for f in fields {
+        ids.push(f.value)
+        if f.is_spread {
+            // A spread after other fields may replace them, and an unknown type has to be copied at run time.
+            if seen.len() > 0 || spread_fields(prog, x.type_of(f.value)).len() == 0 { simple = false }
+        } else {
+            if has_str(seen, f.name) { simple = false }
+            seen.push(f.name.clone())
+        }
+    }
+    let es = x.exprs(prog, ids)?
+    if simple {
+        let parts: Vec<str> = []
+        for i in 0..fields.len() {
+            if fields[i].is_spread {
+                let ty = x.type_of(fields[i].value)
+                let from = x.named(es[i], "from")
+                for name in spread_fields(prog, ty) {
+                    if !has_str(seen, name) { parts.push("${table_key(name)} = ${field_of(from, name)}") }
+                }
+            } else {
+                let text = if i + 1 == fields.len() { as_single(es[i]) } else { es[i].text.clone() }
+                parts.push("${table_key(fields[i].name)} = $text")
+            }
+        }
+        return LuaEx { text: table_text(parts), prec: prec_value() }
+    }
+    let res = x.result_name(want, "object")
+    x.line("local $res = {}")
+    x.check_local_limit(line)?
+    for i in 0..fields.len() {
+        if fields[i].is_spread {
+            let k = x.new_name("k", true)
+            let v = x.new_name("v", true)
+            x.line("for $k, $v in next, ${es[i].text} do $res[$k] = $v end")
+        } else {
+            x.line("${field_of(res, fields[i].name)} = ${es[i].text}")
+        }
+    }
+    LuaEx { text: res, stable: true }
+}
+
+priv fn spread_fields(prog: PlsProgram, ty: str) -> Vec<str> {
+    let base = type_base(ty)
+    let out: Vec<str> = []
+    for sd in prog.structs {
+        if sd.name == base {
+            for f in sd.fields { out.push(f.name.clone()) }
+            return out
+        }
+    }
+    out
+}
+
+/// A table constructor on one line, or with one entry on each line if that is long.
+priv fn table_text(parts: Vec<str>) -> str {
+    let one = "{ ${join_text(parts, ", ")} }"
+    if one.len() <= 100 && !one.contains("\n") { return one }
+    let out = "{\n"
+    for p in parts {
+        out.push("    ")
+        out.push(p.replace("\n", "\n    "))
+        out.push(",\n")
+    }
+    out.push("}")
+    out
+}
+
+fn LuaExporter.array(
+    mut x: LuaExporter,
+    prog: PlsProgram,
+    elems: Vec<u32>,
+    elem_spread: Vec<bool>,
+    want: Option<str>,
+    line: u32
+) -> LuaEx fails { PlsError } {
+    if elems.len() == 0 { return LuaEx { text: "{}", prec: prec_value() } }
+    let has_spread = false
+    for s in elem_spread { if s { has_spread = true } }
+    let es = x.exprs(prog, elems)?
+    if !has_spread {
+        // Arrays start at 0. The other elements follow at 1, 2, … as Lua counts them.
+        let parts: Vec<str> = []
+        for i in 0..es.len() {
+            let text = if i + 1 == es.len() { as_single(es[i]) } else { es[i].text.clone() }
+            parts.push(if i == 0 { "[0] = $text" } else { text })
+        }
+        return LuaEx { text: table_text(parts), prec: prec_value() }
+    }
+    let res = x.result_name(want, "list")
+    let n = x.new_name("n", false)
+    x.line("local $res, $n = {}, 0")
+    x.check_local_limit(line)?
+    for i in 0..es.len() {
+        if i < elem_spread.len() && elem_spread[i] {
+            let from = x.named(es[i], "from")
+            let idx = x.new_name("i", true)
+            x.line("for $idx = 0, ${x.last_index(from)} do")
+            x.indent += 1
+            x.line("$res[$n] = $from[$idx]")
+            x.line("$n = $n + 1")
+            x.indent -= 1
+            x.line("end")
+        } else {
+            x.line("$res[$n] = ${es[i].text}")
+            x.line("$n = $n + 1")
+        }
+    }
+    LuaEx { text: res, stable: true }
+}
+
+// --- Functions ---
+
+/// `function name(params) … end`, written at indent 0. `name` is empty for a closure.
+fn LuaExporter.function_text(
+    mut x: LuaExporter,
+    prog: PlsProgram,
+    name: str,
+    params: Vec<(str, bool)>,
+    body: Vec<u32>,
+    expr_body: Option<u32>,
+    has_fails: bool,
+    line: u32
+) -> str fails { PlsError } {
+    let mark = x.out.len()
+    let saved_indent = x.indent
+    let saved_names = x.names.len()
+    let saved_vars = x.vars.len()
+    x.fns.push(LuaFn { has_fails, name_base: saved_names })
+    x.indent = 1
+    let lua_params: Vec<str> = []
+    for (p, is_mut) in params { lua_params.push(x.bind(p, is_mut)) }
+    if expr_body is .Some(eb) {
+        let e = x.expr(prog, eb)?
+        x.check_local_limit(line)?
+        x.line("return ${as_single(e)}")
+    } else {
+        let ended = x.stmts(prog, body)?
+        if has_fails && !ended && !block_always_returns(prog, body) { x.line("return true") }
+    }
+    let _ = (try x.fns.pop()).ok()
+    x.vars.truncate(saved_vars)
+    x.names.truncate(saved_names)
+    x.indent = saved_indent
+    let lines = x.take_from(mark)
+    let head = "function${if name.is_empty() { "" } else { " $name" }}(${join_text(lua_params, ", ")})"
+    if lines.len() == 0 { return "$head end" }
+    if name.is_empty() && lines.len() == 1 && !lines[0].text.contains("\n") && head.len() + lines[0].text.len() <= 80 {
+        return "$head ${lines[0].text} end"
+    }
+    "$head\n${lines_to_text(lines)}end"
+}
+
+// --- Errors ---
+
+/// Whether this call hands back `ok, value`. Unknown functions are taken to, as Blood Moon does.
+fn LuaExporter.may_fail(x: LuaExporter, prog: PlsProgram, eid: u32) -> bool {
+    if !(prog.exprs[eid.to_u64()] is .Call { .. }) { return false }
+    if x.typed.fallible_calls.contains(eid) { return true }
+    let ty = x.type_of(eid)
+    ty == "unknown" || ty == "any"
+}
+
+/// Whether a failing call hides inside `eid`, besides `eid` itself.
+fn LuaExporter.has_inner_failure(x: LuaExporter, prog: PlsProgram, eid: u32) -> bool {
+    match prog.exprs[eid.to_u64()] {
+        .Call { callee, args, .. } => {
+            if x.hides_failure(prog, callee) { return true }
+            for a in args { if x.hides_failure(prog, a.expr) { return true } }
+            false
+        }
+        _ => x.hides_failure(prog, eid)
+    }
+}
+
+fn LuaExporter.hides_failure(x: LuaExporter, prog: PlsProgram, eid: u32) -> bool {
+    if x.typed.fallible_calls.contains(eid) { return true }
+    match prog.exprs[eid.to_u64()] {
+        .Unary { expr, .. } => x.hides_failure(prog, expr)
+        .Binary { lhs, rhs, .. } => x.hides_failure(prog, lhs) || x.hides_failure(prog, rhs)
+        .Member { obj, .. } => x.hides_failure(prog, obj)
+        .OptMember { obj, .. } => x.hides_failure(prog, obj)
+        .Index { obj, key, .. } => x.hides_failure(prog, obj) || x.hides_failure(prog, key)
+        .Call { callee, args, .. } => {
+            if x.hides_failure(prog, callee) { return true }
+            for a in args { if x.hides_failure(prog, a.expr) { return true } }
+            false
+        }
+        .ObjLit { fields, .. } => {
+            for f in fields { if x.hides_failure(prog, f.value) { return true } }
+            false
+        }
+        .ArrayLit { elems, .. } => {
+            for e in elems { if x.hides_failure(prog, e) { return true } }
+            false
+        }
+        .Cast { expr, .. } => x.hides_failure(prog, expr)
+        .TryProp { .. } => true
+        .TryCatch { expr, .. } => x.has_inner_failure(prog, expr)
+        .Perform { args, .. } => {
+            for a in args { if x.hides_failure(prog, a.expr) { return true } }
+            false
+        }
+        .Match { expr, arms, .. } => {
+            if x.hides_failure(prog, expr) { return true }
+            for arm in arms {
+                if arm.guard is .Some(g) && x.hides_failure(prog, g) { return true }
+                if x.hides_failure(prog, arm.value) { return true }
+            }
+            false
+        }
+        .NonNullAssert { expr, .. } => x.hides_failure(prog, expr)
+        _ => false
+    }
+}
+
+/// `f()?`: hands an error on to the caller.
+fn LuaExporter.propagate(
+    mut x: LuaExporter,
+    prog: PlsProgram,
+    call_id: u32,
+    want: Option<str>,
+    line: u32
+) -> LuaEx fails { PlsError } {
+    let c = x.call(prog, call_id, .None, false)?
+    let ok = x.new_name("ok", true)
+    let res = x.result_name(want, "value")
+    x.line("local $ok, $res = ${c.text}")
+    x.check_local_limit(line)?
+    if x.fns.len() > 0 && x.fns[x.fns.len() - 1].handlers.len() > 0 {
+        x.line("if not $ok then")
+        x.indent += 1
+        x.restore_handlers(0)
+        x.line("return false, $res")
+        x.indent -= 1
+        x.line("end")
+    } else {
+        x.line("if not $ok then return false, $res end")
+    }
+    LuaEx { text: res, stable: true }
+}
+
+fn LuaExporter.try_catch(
+    mut x: LuaExporter,
+    prog: PlsProgram,
+    expr: u32,
+    err_var: str,
+    catch_body: Vec<u32>,
+    want: Option<str>,
+    discard: bool,
+    line: u32
+) -> LuaEx fails { PlsError } {
+    let inner = x.has_inner_failure(prog, expr)
+    if !inner && !x.may_fail(prog, expr) {
+        x.want = want.clone()
+        return x.expr(prog, expr)?
+    }
+    let call_text = if inner {
+        // Several calls can fail: run them in a function that stops at the first error.
+        x.fns.push(LuaFn { has_fails: true, name_base: x.names.len(), catches_calls: true })
+        let mark = x.out.len()
+        let saved_indent = x.indent
+        let saved_names = x.names.len()
+        x.indent = 1
+        if returns_from_catch(prog, expr) {
+            fail pls_err("cannot export to Lua: `return` in a `catch` inside another `try`; use a separate variable", line, 1)
+        }
+        let e = x.expr(prog, expr)?
+        x.line("return true, ${as_single(e)}")
+        let _ = (try x.fns.pop()).ok()
+        x.names.truncate(saved_names)
+        x.indent = saved_indent
+        "(function()\n${lines_to_text(x.take_from(mark))}end)()"
+    } else {
+        x.call(prog, expr, .None, false)?.text
+    }
+    let ok = x.new_name("ok", true)
+    let res = x.result_name(want, "value")
+    x.line("local $ok, $res = $call_text")
+    x.check_local_limit(line)?
+    x.line("if not $ok then")
+    x.indent += 1
+    let saved_names = x.names.len()
+    let saved_vars = x.vars.len()
+    if use_of_stmts(prog, catch_body).vars.contains(err_var) {
+        // The error arrives in the result's place.
+        x.vars.push(LuaVar { pls: err_var.clone(), lua: res.clone(), is_mut: false })
+        if use_of_stmts(prog, catch_body).captured.contains(err_var) {
+            let e = x.new_name(err_var, false)
+            x.line("local $e = $res")
+            x.vars[x.vars.len() - 1].lua = e
+        }
+    }
+    let ended = x.stmts(prog, catch_body)?
+    if !ended && !discard && !block_always_returns(prog, catch_body) { x.line("$res = nil") }
+    x.vars.truncate(saved_vars)
+    x.names.truncate(saved_names)
+    x.indent -= 1
+    x.line("end")
+    LuaEx { text: res, stable: true }
+}
+
+/// Whether running `eid` can `return` from the function around it. `?` doesn't count.
+priv fn returns_from_catch(prog: PlsProgram, eid: u32) -> bool {
+    match prog.exprs[eid.to_u64()] {
+        .TryCatch { expr, catch_body, .. } => use_of_stmts(prog, catch_body).has_return || returns_from_catch(prog, expr)
+        .Unary { expr, .. } => returns_from_catch(prog, expr)
+        .Binary { lhs, rhs, .. } => returns_from_catch(prog, lhs) || returns_from_catch(prog, rhs)
+        .Member { obj, .. } => returns_from_catch(prog, obj)
+        .OptMember { obj, .. } => returns_from_catch(prog, obj)
+        .Index { obj, key, .. } => returns_from_catch(prog, obj) || returns_from_catch(prog, key)
+        .Call { callee, args, .. } => {
+            if returns_from_catch(prog, callee) { return true }
+            for a in args { if returns_from_catch(prog, a.expr) { return true } }
+            false
+        }
+        .ObjLit { fields, .. } => {
+            for f in fields { if returns_from_catch(prog, f.value) { return true } }
+            false
+        }
+        .ArrayLit { elems, .. } => {
+            for e in elems { if returns_from_catch(prog, e) { return true } }
+            false
+        }
+        .Cast { expr, .. } => returns_from_catch(prog, expr)
+        .TryProp { expr, .. } => returns_from_catch(prog, expr)
+        .NonNullAssert { expr, .. } => returns_from_catch(prog, expr)
+        .HandleWith { body, .. } => use_of_stmts(prog, body).has_return
+        .Match { expr, arms, .. } => {
+            if returns_from_catch(prog, expr) { return true }
+            for arm in arms { if returns_from_catch(prog, arm.value) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+// --- Effects ---
+
+/// Handlers live in a global, so a module can `perform` what its caller handles.
+priv fn handler_global(effect_name: str) -> str {
+    let name = "__pls_h_$effect_name"
+    if is_lua_name(name) { name } else { "_G[${lua_string(name)}]" }
+}
+
+/// Puts back the handlers that were active when `depth` of them were installed.
+fn LuaExporter.restore_handlers(mut x: LuaExporter, depth: u64) {
+    let f = x.fns.len() - 1
+    let i = x.fns[f].handlers.len()
+    while i > depth {
+        i -= 1
+        x.line("${x.fns[f].handlers[i].key} = ${x.fns[f].handlers[i].saved}")
+    }
+}
+
+fn LuaExporter.handle_with(
+    mut x: LuaExporter,
+    prog: PlsProgram,
+    body: Vec<u32>,
+    arms: Vec<HandlerArm>,
+    line: u32
+) fails { PlsError } {
+    let f = x.fns.len() - 1
+    let depth = x.fns[f].handlers.len()
+    let seen: Vec<str> = []
+    let installed: Vec<LuaHandler> = []
+    for arm in arms {
+        if has_str(seen, arm.effect_name) { continue }
+        seen.push(arm.effect_name.clone())
+        let parts: Vec<str> = []
+        for a in arms {
+            if a.effect_name != arm.effect_name { continue }
+            let params: Vec<(str, bool)> = []
+            for p in a.params { params.push((p.clone(), false)) }
+            let text = x.function_text(prog, "", params, a.body, .None, false, a.line)?
+            parts.push("${table_key(a.op_name)} = $text")
+        }
+        let key = handler_global(arm.effect_name)
+        let saved = x.new_name("outer_${arm.effect_name}", false)
+        x.line("local $saved = $key")
+        x.line("$key = ${table_text(parts)}")
+        installed.push(LuaHandler { key, saved })
+    }
+    x.check_local_limit(line)?
+    for h in installed { x.fns[f].handlers.push(LuaHandler { key: h.key.clone(), saved: h.saved.clone() }) }
+    x.line("do")
+    let ended = x.block(prog, body)?
+    x.line("end")
+    if !ended { x.restore_handlers(depth) }
+    x.fns[f].handlers.truncate(depth)
+}
+
+// --- Match ---
+
+fn LuaExporter.match_expr(
+    mut x: LuaExporter,
+    prog: PlsProgram,
+    expr: u32,
+    arms: Vec<MatchArm>,
+    want: Option<str>,
+    discard: bool,
+    line: u32
+) -> LuaEx fails { PlsError } {
+    let subject_ex = x.expr(prog, expr)?
+    let subject = x.named(subject_ex, "subject")
+    let res = if discard { "" } else { x.result_name(want, "value") }
+    if !discard { x.line("local $res") }
+    x.check_local_limit(line)?
+
+    // A guard that needs statements can only run after its pattern matched: such arms jump to the end instead.
+    let jumps = false
+    for arm in arms {
+        if arm.guard is .Some(g) {
+            let mark = x.out.len()
+            let saved_names = x.names.len()
+            let saved_vars = x.vars.len()
+            x.bind_variant(prog, subject, arm, false)
+            let _ = x.expr(prog, g)?
+            if x.out.len() > mark { jumps = true }
+            x.out.truncate(mark)
+            x.vars.truncate(saved_vars)
+            x.names.truncate(saved_names)
+        }
+    }
+    let done = if jumps { x.new_label("matched") } else { "" }
+
+    let open: u32 = 0
+    let first = true
+    for arm in arms {
+        let saved_names = x.names.len()
+        let saved_vars = x.vars.len()
+        let mark = x.out.len()
+        let tests: Vec<str> = []
+        match arm.pat {
+            .Wildcard => {}
+            .Literal(le) => tests.push("$subject == ${as_operand(x.expr(prog, le)?, prec_cmp() + 1)}")
+            .Variant { tag, .. } => tests.push("$subject.kind == ${lua_string(tag)}")
+        }
+        if !jumps && arm.guard is .Some(g) {
+            x.bind_variant(prog, subject, arm, false)
+            tests.push(as_operand(x.expr(prog, g)?, prec_and()))
+            x.vars.truncate(saved_vars)
+        }
+        let setup = x.take_from(mark)
+        let last = tests.len() == 0
+        let cond = join_text(tests, " and ")
+        if jumps {
+            x.put_back(setup, 0)
+            x.line(if last { "do" } else { "if $cond then" })
+        } else if first {
+            x.put_back(setup, 0)
+            x.line(if last { "do" } else { "if $cond then" })
+        } else if last {
+            x.line("else")
+        } else if setup.len() > 0 {
+            x.line("else")
+            x.put_back(setup, 1)
+            x.indent += 1
+            open += 1
+            x.line("if $cond then")
+        } else {
+            x.line("elseif $cond then")
+        }
+        x.indent += 1
+        x.bind_variant(prog, subject, arm, true)
+        let guarded = false
+        if jumps && arm.guard is .Some(g) {
+            let gx = x.expr(prog, g)?
+            x.line("if ${gx.text} then")
+            x.indent += 1
+            guarded = true
+        }
+        if discard {
+            x.expr_stmt(prog, arm.value)?
+        } else {
+            let v = x.expr(prog, arm.value)?
+            x.line("$res = ${v.text}")
+        }
+        if jumps { x.line("goto $done") }
+        x.check_local_limit(arm.line)?
+        if guarded {
+            x.indent -= 1
+            x.line("end")
+        }
+        x.indent -= 1
+        if jumps { x.line("end") }
+        x.vars.truncate(saved_vars)
+        x.names.truncate(saved_names)
+        first = false
+        if last && !(jumps && guarded) { break }
+    }
+    if !jumps && !first { x.line("end") }
+    while open > 0 {
+        x.indent -= 1
+        x.line("end")
+        open -= 1
+    }
+    if jumps { x.line("::$done::") }
+    if discard { nil_ex() } else { LuaEx { text: res, stable: true } }
+}
+
+/// Binds the fields a variant pattern names: as locals, or directly as `subject.field`.
+fn LuaExporter.bind_variant(mut x: LuaExporter, prog: PlsProgram, subject: str, arm: MatchArm, as_locals: bool) {
+    let .Variant { enum_name, tag, bindings } = arm.pat else { return }
+    let found = if enum_name.is_empty() { find_variant_any_enum(prog, tag) } else { find_enum_variant(prog, enum_name, tag) }
+    let .Some(variant) = found else { return }
+    let used = use_of_expr(prog, arm.value)
+    if arm.guard is .Some(g) { scan_expr(prog, g, mut used, false) }
+    for i in 0..bindings.len() {
+        if bindings[i] == "_" || i >= variant.fields.len() || !used.vars.contains(bindings[i]) { continue }
+        let from = field_of(subject, variant.fields[i].name)
+        if as_locals {
+            let lua = x.bind(bindings[i], false)
+            x.line("local $lua = $from")
+        } else {
+            x.vars.push(LuaVar { pls: bindings[i].clone(), lua: from, is_mut: false })
+        }
+    }
+}

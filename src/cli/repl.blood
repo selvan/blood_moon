@@ -261,6 +261,69 @@ pub fn compile_to_luac_file_opts(in_path: str, out_path: str, strip: bool) -> u8
     0
 }
 
+/// Writes a PulseScript program as Lua source, with each `.pls` module it imports beside it.
+/// Only replaces files that an earlier export wrote.
+pub fn export_lua_file(in_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !in_path.ends_with(".pls") {
+        std.sys.Stdio.eprintln("export-lua expects a PulseScript file (.pls): $in_path")
+        return 1
+    }
+    if !out_path.ends_with(".lua") {
+        std.sys.Stdio.eprintln("export-lua writes a .lua file, not: $out_path")
+        return 1
+    }
+    let src = std.sys.Fs.read_text(in_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Failed to read file: $in_path")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("File is not valid UTF-8: $in_path")
+            return 1
+        }
+    }
+    let decls = load_sibling_pls_decls(in_path)
+    let full_src = if decls.is_empty() { src.clone() } else { "$decls\n$src" }
+    let files = bloodmoon.pls.export_pls_to_lua(full_src, load_sibling_pls_modules(in_path)) catch {
+        e => {
+            std.sys.Stdio.eprintln("PulseScript export error ($in_path): ${e.display()}")
+            return 1
+        }
+    }
+    let out_dir = std.path.parent(out_path) catch { _ => "." }
+    let paths: Vec<str> = []
+    for (name, _) in files {
+        let path = if name.is_empty() { out_path.clone() } else { std.path.join(out_dir, "$name.lua") }
+        for p in paths {
+            if p == path {
+                std.sys.Stdio.eprintln("The program and its module '$name' would both be written to $path: choose another output name")
+                return 1
+            }
+        }
+        // Check every file before writing the first one.
+        if (try std.sys.Fs.exists(path)).ok() ?? true {
+            let old = (try std.sys.Fs.read_text(path)).ok() ?? ""
+            if !old.starts_with(bloodmoon.pls.lua_export_marker()) {
+                std.sys.Stdio.eprintln("Not overwriting $path: export-lua did not write it")
+                return 1
+            }
+        }
+        paths.push(path)
+    }
+    for i in 0..files.len() {
+        std.sys.write_text(paths[i], files[i].1.text) catch {
+            _ => {
+                std.sys.Stdio.eprintln("Failed to write output: ${paths[i]}")
+                return 1
+            }
+        }
+        for m in files[i].1.missing {
+            std.sys.Stdio.eprintln("Note: ${paths[i]} calls '$m', which C Lua does not have")
+        }
+    }
+    0
+}
+
 pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let src = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {

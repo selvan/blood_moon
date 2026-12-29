@@ -39,18 +39,9 @@ pub fn compile_pls_module(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32,
     (pid, report, info)
 }
 
-pub fn compile_pls_chunk_with_modules(
-    mut vm: bloodmoon.vm.Vm,
-    src: str,
-    name: str,
-    mod_sources: Map<str, str>
-) -> (u32, PlsEffectReport) fails { PlsError } {
-    vm.compile_hook = .Some(pls_or_lua_compile_hook)
-    let tokens = tokenize(src)?
-    let prog = parse_program(tokens)?
-    expand_macros(mut prog)?
+/// The public interface of each module that `prog` imports and `mod_sources` holds.
+priv fn import_infos(prog: PlsProgram, mod_sources: Map<str, str>) -> Map<str, PlsModuleInfo> fails { PlsError } {
     let mod_infos: Map<str, PlsModuleInfo> = Map.new()
-    // First pass: extract direct module interfaces from mod_sources
     for imp in prog.import_decls {
         if (try mod_sources.get(imp.path)).ok() is .Some(msrc) {
             let mt = tokenize(msrc)?
@@ -69,6 +60,20 @@ pub fn compile_pls_chunk_with_modules(
             mod_infos.insert(imp.path.clone(), move minfo)
         }
     }
+    mod_infos
+}
+
+pub fn compile_pls_chunk_with_modules(
+    mut vm: bloodmoon.vm.Vm,
+    src: str,
+    name: str,
+    mod_sources: Map<str, str>
+) -> (u32, PlsEffectReport) fails { PlsError } {
+    vm.compile_hook = .Some(pls_or_lua_compile_hook)
+    let tokens = tokenize(src)?
+    let prog = parse_program(tokens)?
+    expand_macros(mut prog)?
+    let mod_infos = import_infos(prog, mod_sources)?
     let report = check_program_with_modules(prog, mod_infos)?
     inline_small_fns(mut prog)
     let dp = analyze_drops(prog)

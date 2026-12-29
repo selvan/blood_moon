@@ -23,6 +23,16 @@ struct Checker {
     handled_effects: Vec<str> = []
     in_try_catch: bool = false
     report: PlsEffectReport = PlsEffectReport {}
+    expr_types: Map<u32, str> = Map.new()
+    fallible_calls: Set<u32> = Set.new()
+}
+
+/// What the checker learned about a program: the type of each expression, which calls can fail, and all signatures.
+pub struct PlsTyped {
+    pub report: PlsEffectReport
+    pub expr_types: Map<u32, str>
+    pub fallible_calls: Set<u32>
+    pub fn_sigs: Map<str, FnSig>
 }
 
 priv fn canon_prim_ty(t: str) -> str {
@@ -634,6 +644,12 @@ priv fn check_expr(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_prop: 
 }
 
 priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_prop: bool, expected: str) -> str fails { PlsError } {
+    let ty = check_expr_inner(mut c, prog, expr_id, expect_prop, expected)?
+    c.expr_types.insert(expr_id, ty.clone())
+    ty
+}
+
+priv fn check_expr_inner(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_prop: bool, expected: str) -> str fails { PlsError } {
     let e = prog.exprs[expr_id.to_u64()]
     match e {
         .Null => "null"
@@ -1457,6 +1473,7 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 for eff in sig.needs {
                     c.require_effect(eff, line)?
                 }
+                if sig.fails.len() > 0 { let _ = c.fallible_calls.insert(expr_id) }
                 if sig.fails.len() > 0 && !expect_prop && !c.in_try_catch {
                     fail pls_err(
                         "call to '${sig.name}' may fail with '${sig.fails[0]}'; use `?` or `try ... catch`",
@@ -2029,6 +2046,10 @@ pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
 }
 
 pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleInfo>) -> PlsEffectReport fails { PlsError } {
+    check_program_typed(prog, modules)?.report
+}
+
+pub fn check_program_typed(prog: PlsProgram, modules: Map<str, PlsModuleInfo>) -> PlsTyped fails { PlsError } {
     let c = Checker {}
     c.seed_builtins()
     c.seed_imports(prog.imports)
@@ -2222,7 +2243,7 @@ pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleI
     c.cur_no_alloc = false
     for sid in prog.top_stmts { check_stmt(mut c, prog, sid)? }
 
-    c.report
+    PlsTyped { report: c.report, expr_types: c.expr_types, fallible_calls: c.fallible_calls, fn_sigs: c.fn_sigs }
 }
 
 test "pls checker catches immutable mutation, use-after-move, overlapping mut, and missing needs/fails" {
