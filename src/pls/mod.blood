@@ -4,7 +4,8 @@ pub fn compile_pls_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32, 
     let tokens = tokenize(src)?
     let prog = parse_program(tokens)?
     let report = check_program(prog)?
-    let pid = emit_program(mut vm, prog, name)?
+    let dp = analyze_drops(prog)
+    let pid = emit_program(mut vm, prog, dp, name)?
     (pid, report)
 }
 
@@ -34,4 +35,29 @@ test "pls e2e compiles and runs arithmetic, structs, and typed errors" {
     let res = vm.run_proto(pid)?
     assert res.len() == 1
     assert bloodmoon.runtime.value_raw_eq(res[0], .Int(39))
+}
+
+test "pls deterministic Tier 0 auto-close frees loop temps with tracer OFF" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    vm.tracer.enabled = false
+    let baseline = vm.tables.live_count
+    let src = """
+        function run(): i64 {
+            let mut sum: i64 = 0;
+            for (let mut i: i64 = 1; i <= 2000; i++) {
+                const t = { x: i, y: i + 1 };
+                sum += t.x + t.y;
+            }
+            return sum;
+        }
+        return run();
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_zero_gc")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(4004000))
+    // Every single per-iteration table was freed deterministically via Tbc + Close!
+    assert vm.tables.live_count == baseline
+    assert vm.tracer.minor_cycles == 0
+    assert vm.tracer.major_cycles == 0
 }

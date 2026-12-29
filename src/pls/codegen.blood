@@ -5,11 +5,22 @@ struct PlsLocal {
     reg: u8
     depth: u32
     ty_name: str = ""
+    is_tbc: bool = false
+}
+
+priv fn emit_close_from(mut fg: PlsFuncGen, start_idx: u64, line: u32) {
+    for i in start_idx..fg.locals.len() {
+        if fg.locals[i].is_tbc {
+            let _ = fg.proto.emit(bloodmoon.isa.encode_abc(.Close, fg.locals[i].reg, 0, 0, false), line)
+            return
+        }
+    }
 }
 
 struct PlsLoopCtx {
     break_jmps: Vec<u64> = []
     cont_jmps: Vec<u64> = []
+    local_start: u64 = 0
 }
 
 struct PlsFuncGen {
@@ -155,6 +166,7 @@ priv fn is_failing_fn(prog: PlsProgram, name: str) -> bool {
 priv fn emit_pls_expr(
     mut vm: bloodmoon.vm.Vm,
     prog: PlsProgram,
+    dp: DropPlan,
     mut stack: Vec<PlsFuncGen>,
     eid: u32,
     dst: u8,
@@ -200,7 +212,7 @@ priv fn emit_pls_expr(
             }
         }
         .Unary { op, expr, line: uline } => {
-            emit_pls_expr(mut vm, prog, mut stack, expr, dst, uline)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, expr, dst, uline)?
             let opc: bloodmoon.isa.OpCode = match op {
                 .Neg => .Unm
                 .Not => .Not
@@ -210,24 +222,24 @@ priv fn emit_pls_expr(
         }
         .Binary { op, lhs, rhs, line: bline } => {
             if op == .And {
-                emit_pls_expr(mut vm, prog, mut stack, lhs, dst, bline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, lhs, dst, bline)?
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, dst, 0, 0, false), bline)
                 let jend = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), bline)
-                emit_pls_expr(mut vm, prog, mut stack, rhs, dst, bline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, rhs, dst, bline)?
                 stack[cur].proto.patch_jmp(jend, stack[cur].proto.code.len())
                 return
             }
             if op == .Or || op == .NullCoal {
-                emit_pls_expr(mut vm, prog, mut stack, lhs, dst, bline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, lhs, dst, bline)?
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, dst, 0, 0, true), bline)
                 let jend = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), bline)
-                emit_pls_expr(mut vm, prog, mut stack, rhs, dst, bline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, rhs, dst, bline)?
                 stack[cur].proto.patch_jmp(jend, stack[cur].proto.code.len())
                 return
             }
             let saved_free = stack[cur].free_reg
-            let r1 = emit_expr_to_reg(mut vm, prog, mut stack, lhs, bline)?
-            let r2 = emit_expr_to_reg(mut vm, prog, mut stack, rhs, bline)?
+            let r1 = emit_expr_to_reg(mut vm, prog, dp, mut stack, lhs, bline)?
+            let r2 = emit_expr_to_reg(mut vm, prog, dp, mut stack, rhs, bline)?
             match op {
                 .Add => {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, dst, r1, r2, false), bline)
@@ -281,7 +293,7 @@ priv fn emit_pls_expr(
         }
         .Member { obj, field, line: mline } => {
             let saved_free = stack[cur].free_reg
-            let ro = emit_expr_to_reg(mut vm, prog, mut stack, obj, mline)?
+            let ro = emit_expr_to_reg(mut vm, prog, dp, mut stack, obj, mline)?
             let k = stack[cur].add_str_const(field)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, dst, ro, k.to_u8(), false), mline)
             stack[cur].free_reg = saved_free
@@ -290,8 +302,8 @@ priv fn emit_pls_expr(
             let saved_free = stack[cur].free_reg
             let ro = stack[cur].alloc_reg()
             let rk = stack[cur].alloc_reg()
-            emit_pls_expr(mut vm, prog, mut stack, obj, ro, iline)?
-            emit_pls_expr(mut vm, prog, mut stack, key, rk, iline)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, obj, ro, iline)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, key, rk, iline)?
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, dst, ro, rk, false), iline)
             stack[cur].free_reg = saved_free
         }
@@ -301,7 +313,7 @@ priv fn emit_pls_expr(
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, 0), oline)
             let tmp = stack[cur].alloc_reg()
             for f in fields {
-                emit_pls_expr(mut vm, prog, mut stack, f.value, tmp, oline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, f.value, tmp, oline)?
                 let k = stack[cur].add_str_const(f.name)
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k.to_u8(), tmp, false), oline)
             }
@@ -313,20 +325,20 @@ priv fn emit_pls_expr(
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, 0), aline)
             let tmp = stack[cur].alloc_reg()
             for i in 0..elems.len() {
-                emit_pls_expr(mut vm, prog, mut stack, elems[i], tmp, aline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, elems[i], tmp, aline)?
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetI, dst, i.to_u8(), tmp, false), aline)
             }
             stack[cur].free_reg = saved_free
         }
         .Cast { expr, line: cline, .. } => {
             // Types are checked/erased in v1
-            emit_pls_expr(mut vm, prog, mut stack, expr, dst, cline)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, expr, dst, cline)?
         }
         .TryProp { expr, line: tline } => {
             let saved_free = stack[cur].free_reg
             let ok_r = stack[cur].alloc_reg()
             let val_r = stack[cur].alloc_reg()
-            emit_pls_call_multi(mut vm, prog, mut stack, expr, ok_r, 2, tline)?
+            emit_pls_call_multi(mut vm, prog, dp, mut stack, expr, ok_r, 2, tline)?
             // if !ok_r { return (false, val_r) }
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, ok_r, 0, 0, true), tline)
             let jok = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), tline)
@@ -341,7 +353,7 @@ priv fn emit_pls_expr(
             let saved_free = stack[cur].free_reg
             let ok_r = stack[cur].alloc_reg()
             let val_r = stack[cur].alloc_reg()
-            emit_pls_call_multi(mut vm, prog, mut stack, expr, ok_r, 2, tline)?
+            emit_pls_call_multi(mut vm, prog, dp, mut stack, expr, ok_r, 2, tline)?
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, ok_r, 0, 0, false), tline)
             let jfail = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), tline)
             // Happy path: move value into dst
@@ -355,7 +367,7 @@ priv fn emit_pls_expr(
             stack[cur].depth += 1
             stack[cur].locals.push(PlsLocal { name: err_var.clone(), reg: val_r, depth: stack[cur].depth })
             for sid in catch_body {
-                emit_pls_stmt(mut vm, prog, mut stack, sid)?
+                emit_pls_stmt(mut vm, prog, dp, mut stack, sid)?
             }
             while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
             stack[cur].depth -= 1
@@ -375,7 +387,7 @@ priv fn emit_pls_expr(
                 let ar = (base + 1 + i.to_u8())
                 if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
                 if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
-                emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, pline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, args[i].expr, ar, pline)?
             }
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 1, 2, false), pline)
             if base != dst {
@@ -398,7 +410,7 @@ priv fn emit_pls_expr(
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, 0), hline)
                     for a2 in arms {
                         if a2.effect_name == arm.effect_name {
-                            let hfn_pid = compile_handler_arm(mut vm, prog, a2)?
+                            let hfn_pid = compile_handler_arm(mut vm, prog, dp, a2)?
                             let cidx = stack[cur].proto.protos.len().to_u32()
                             stack[cur].proto.protos.push(hfn_pid)
                             let fr = stack[cur].alloc_reg()
@@ -415,7 +427,7 @@ priv fn emit_pls_expr(
             let saved_locals = stack[cur].locals.len()
             stack[cur].depth += 1
             for sid in body {
-                emit_pls_stmt(mut vm, prog, mut stack, sid)?
+                emit_pls_stmt(mut vm, prog, dp, mut stack, sid)?
             }
             while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
             stack[cur].depth -= 1
@@ -439,10 +451,10 @@ priv fn emit_pls_expr(
             if expr_body is .Some(eb) {
                 let cidx_top = stack.len() - 1
                 let rr = stack[cidx_top].alloc_reg()
-                emit_pls_expr(mut vm, prog, mut stack, eb, rr, aline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, eb, rr, aline)?
                 let _ = stack[cidx_top].proto.emit(bloodmoon.isa.encode_abc(.Return1, rr, 0, 0, false), aline)
             } else {
-                for sid in body { emit_pls_stmt(mut vm, prog, mut stack, sid)? }
+                for sid in body { emit_pls_stmt(mut vm, prog, dp, mut stack, sid)? }
                 let cidx_top = stack.len() - 1
                 let _ = stack[cidx_top].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), aline)
             }
@@ -470,7 +482,7 @@ priv fn emit_pls_expr(
                         let ar = base + 1 + i.to_u8()
                         if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
                         if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
-                        emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, cline)?
+                        emit_pls_expr(mut vm, prog, dp, mut stack, args[i].expr, ar, cline)?
                     }
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 1, 2, false), cline)
                     if base != dst {
@@ -487,12 +499,12 @@ priv fn emit_pls_expr(
                         let r0 = base + 1
                         if r0 >= stack[cur].free_reg { stack[cur].free_reg = r0 + 1 }
                         if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
-                        emit_pls_expr(mut vm, prog, mut stack, m_obj, r0, cline)?
+                        emit_pls_expr(mut vm, prog, dp, mut stack, m_obj, r0, cline)?
                         for i in 0..args.len() {
                             let ar = base + 2 + i.to_u8()
                             if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
                             if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
-                            emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, cline)?
+                            emit_pls_expr(mut vm, prog, dp, mut stack, args[i].expr, ar, cline)?
                         }
                         let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 2, 2, false), cline)
                         if base != dst {
@@ -502,15 +514,15 @@ priv fn emit_pls_expr(
                         return
                     }
                 }
-                emit_pls_expr(mut vm, prog, mut stack, callee, base, cline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, callee, base, cline)?
             } else {
-                emit_pls_expr(mut vm, prog, mut stack, callee, base, cline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, callee, base, cline)?
             }
             for i in 0..args.len() {
                 let ar = base + 1 + i.to_u8()
                 if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
                 if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
-                emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, cline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, args[i].expr, ar, cline)?
             }
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 1, 2, false), cline)
             if base != dst {
@@ -524,6 +536,7 @@ priv fn emit_pls_expr(
 priv fn emit_pls_call_multi(
     mut vm: bloodmoon.vm.Vm,
     prog: PlsProgram,
+    dp: DropPlan,
     mut stack: Vec<PlsFuncGen>,
     expr_id: u32,
     base: u8,
@@ -536,24 +549,24 @@ priv fn emit_pls_call_multi(
             let saved_free = stack[cur].free_reg
             if stack[cur].free_reg <= base { stack[cur].free_reg = base + 1 }
             if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
-            emit_pls_expr(mut vm, prog, mut stack, callee, base, cline)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, callee, base, cline)?
             for i in 0..args.len() {
                 let ar = base + 1 + i.to_u8()
                 if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
                 if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
-                emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, cline)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, args[i].expr, ar, cline)?
             }
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 1, nrets + 1, false), cline)
             stack[cur].free_reg = saved_free
         }
         _ => {
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, base, 0, 0, false), line)
-            emit_pls_expr(mut vm, prog, mut stack, expr_id, base + 1, line)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, expr_id, base + 1, line)?
         }
     }
 }
 
-priv fn compile_handler_arm(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, arm: HandlerArm) -> u32 fails { PlsError } {
+priv fn compile_handler_arm(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, arm: HandlerArm) -> u32 fails { PlsError } {
     let fg = PlsFuncGen.new("${arm.effect_name}.${arm.op_name}", false, false)
     fg.proto.num_params = arm.params.len().to_u8()
     fg.upvals.push(bloodmoon.isa.UpvalDesc { in_stack: false, idx: 0, kind: 0, name: "_ENV" })
@@ -562,7 +575,7 @@ priv fn compile_handler_arm(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, arm: Hand
         fg.locals.push(PlsLocal { name: p.clone(), reg: r, depth: 0 })
     }
     let stack: Vec<PlsFuncGen> = [move fg]
-    for sid in arm.body { emit_pls_stmt(mut vm, prog, mut stack, sid)? }
+    for sid in arm.body { emit_pls_stmt(mut vm, prog, dp, mut stack, sid)? }
     let cur = stack.len() - 1
     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), arm.line)
     let finished = (try stack.pop()).ok()
@@ -576,6 +589,7 @@ priv fn compile_handler_arm(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, arm: Hand
 priv fn emit_expr_to_reg(
     mut vm: bloodmoon.vm.Vm,
     prog: PlsProgram,
+    dp: DropPlan,
     mut stack: Vec<PlsFuncGen>,
     eid: u32,
     line: u32
@@ -587,13 +601,14 @@ priv fn emit_expr_to_reg(
         }
     }
     let tmp = stack[cur].alloc_reg()
-    emit_pls_expr(mut vm, prog, mut stack, eid, tmp, line)?
+    emit_pls_expr(mut vm, prog, dp, mut stack, eid, tmp, line)?
     tmp
 }
 
 priv fn try_emit_numeric_for(
     mut vm: bloodmoon.vm.Vm,
     prog: PlsProgram,
+    dp: DropPlan,
     mut stack: Vec<PlsFuncGen>,
     init: Option<u32>,
     cond: Option<u32>,
@@ -630,16 +645,18 @@ priv fn try_emit_numeric_for(
     let step_r = stack[cur].alloc_reg()   // step / visible loop variable (Lua 5.5 3-register FORPREP/FORLOOP)
     let var_r = step_r
 
-    emit_pls_expr(mut vm, prog, mut stack, init_expr, base_r, line)?
-    emit_pls_expr(mut vm, prog, mut stack, cmp_rhs, lim_r, line)?
+    emit_pls_expr(mut vm, prog, dp, mut stack, init_expr, base_r, line)?
+    emit_pls_expr(mut vm, prog, dp, mut stack, cmp_rhs, lim_r, line)?
     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_asbx(.LoadI, step_r, 1), line)
     let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForPrep, base_r, 0), line)
 
     stack[cur].locals.push(PlsLocal { name: var_name.clone(), reg: var_r, depth: stack[cur].depth })
-    stack[cur].loops.push(PlsLoopCtx {})
+    stack[cur].loops.push(PlsLoopCtx { local_start: stack[cur].locals.len() })
 
     let body_start = stack[cur].proto.code.len()
-    for s in body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+    let body_locals = stack[cur].locals.len()
+    for s in body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
+    emit_close_from(mut stack[cur], body_locals, line)
     let loop_pc = stack[cur].proto.code.len()
     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForLoop, base_r, (loop_pc - body_start + 1).to_u32()), line)
     stack[cur].proto.code[prep_pc] = bloodmoon.isa.encode_abx(.ForPrep, base_r, (loop_pc - prep_pc - 1).to_u32())
@@ -660,6 +677,7 @@ priv fn try_emit_numeric_for(
 priv fn emit_pls_cond_jmp_false(
     mut vm: bloodmoon.vm.Vm,
     prog: PlsProgram,
+    dp: DropPlan,
     mut stack: Vec<PlsFuncGen>,
     cond: u32,
     line: u32
@@ -668,8 +686,8 @@ priv fn emit_pls_cond_jmp_false(
     let saved_free = stack[cur].free_reg
     if prog.exprs[cond.to_u64()] is .Binary { op, lhs, rhs, line: bline } {
         if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
-            let r1 = emit_expr_to_reg(mut vm, prog, mut stack, lhs, bline)?
-            let r2 = emit_expr_to_reg(mut vm, prog, mut stack, rhs, bline)?
+            let r1 = emit_expr_to_reg(mut vm, prog, dp, mut stack, lhs, bline)?
+            let r2 = emit_expr_to_reg(mut vm, prog, dp, mut stack, rhs, bline)?
             // In Lua 5.5, cmp skips JMP when (cmp_result != k).
             // To fall through when TRUE and JMP when FALSE, set k = false (invert for !=).
             match op {
@@ -686,7 +704,7 @@ priv fn emit_pls_cond_jmp_false(
             return jp
         }
     }
-    let cr = emit_expr_to_reg(mut vm, prog, mut stack, cond, line)?
+    let cr = emit_expr_to_reg(mut vm, prog, dp, mut stack, cond, line)?
     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cr, 0, 0, false), line)
     let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
     stack[cur].free_reg = saved_free
@@ -696,6 +714,7 @@ priv fn emit_pls_cond_jmp_false(
 priv fn emit_pls_assign(
     mut vm: bloodmoon.vm.Vm,
     prog: PlsProgram,
+    dp: DropPlan,
     mut stack: Vec<PlsFuncGen>,
     target: u32,
     op: PlsAssignOp,
@@ -707,7 +726,7 @@ priv fn emit_pls_assign(
     // Fast path: in-place local compound assign (`sum += expr`) directly into local register
     if op != .Assign && prog.exprs[target.to_u64()] is .Var(vname) {
         if stack[cur].resolve_local(vname) is .Some(lreg) {
-            let rhs_r = emit_expr_to_reg(mut vm, prog, mut stack, val_expr, line)?
+            let rhs_r = emit_expr_to_reg(mut vm, prog, dp, mut stack, val_expr, line)?
             let (opc, tm): (bloodmoon.isa.OpCode, u8) = match op {
                 .Add => (.Add, 6)
                 .Sub => (.Sub, 7)
@@ -724,10 +743,10 @@ priv fn emit_pls_assign(
     }
     let vr = stack[cur].alloc_reg()
     if op == .Assign {
-        emit_pls_expr(mut vm, prog, mut stack, val_expr, vr, line)?
+        emit_pls_expr(mut vm, prog, dp, mut stack, val_expr, vr, line)?
     } else {
-        let cur_r = emit_expr_to_reg(mut vm, prog, mut stack, target, line)?
-        let rhs_r = emit_expr_to_reg(mut vm, prog, mut stack, val_expr, line)?
+        let cur_r = emit_expr_to_reg(mut vm, prog, dp, mut stack, target, line)?
+        let rhs_r = emit_expr_to_reg(mut vm, prog, dp, mut stack, val_expr, line)?
         let (opc, tm): (bloodmoon.isa.OpCode, u8) = match op {
             .Add => (.Add, 6)
             .Sub => (.Sub, 7)
@@ -754,15 +773,15 @@ priv fn emit_pls_assign(
         }
         .Member { obj, field, .. } => {
             let ro = stack[cur].alloc_reg()
-            emit_pls_expr(mut vm, prog, mut stack, obj, ro, line)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, obj, ro, line)?
             let k = stack[cur].add_str_const(field)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, ro, k.to_u8(), vr, false), line)
         }
         .Index { obj, key, .. } => {
             let ro = stack[cur].alloc_reg()
             let rk = stack[cur].alloc_reg()
-            emit_pls_expr(mut vm, prog, mut stack, obj, ro, line)?
-            emit_pls_expr(mut vm, prog, mut stack, key, rk, line)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, obj, ro, line)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, key, rk, line)?
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, ro, rk, vr, false), line)
         }
         _ => fail pls_err("invalid assignment target", line, 1)
@@ -773,6 +792,7 @@ priv fn emit_pls_assign(
 priv fn emit_pls_stmt(
     mut vm: bloodmoon.vm.Vm,
     prog: PlsProgram,
+    dp: DropPlan,
     mut stack: Vec<PlsFuncGen>,
     sid: u32
 ) fails { PlsError } {
@@ -780,7 +800,11 @@ priv fn emit_pls_stmt(
     match prog.stmts[sid.to_u64()] {
         .Let { name, ty, init, line, .. } => {
             let r = stack[cur].alloc_reg()
-            emit_pls_expr(mut vm, prog, mut stack, init, r, line)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, init, r, line)?
+            let is_tbc = dp.should_auto_close(sid)
+            if is_tbc {
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, 0, 0, false), line)
+            }
             let tname = if ty is .Some(tr) {
                 tr.name.clone()
             } else if prog.exprs[init.to_u64()] is .Call { callee: lc, .. } {
@@ -789,15 +813,15 @@ priv fn emit_pls_stmt(
                     if prog.exprs[lo.to_u64()] is .Var(vn) && has_pls_fn(prog, "${vn}__${lf}") { vn.clone() } else { "" }
                 } else { "" }
             } else { "" }
-            stack[cur].locals.push(PlsLocal { name: name.clone(), reg: r, depth: stack[cur].depth, ty_name: tname })
+            stack[cur].locals.push(PlsLocal { name: name.clone(), reg: r, depth: stack[cur].depth, ty_name: tname, is_tbc })
         }
         .Assign { target, op, value, line } => {
-            emit_pls_assign(mut vm, prog, mut stack, target, op, value, line)?
+            emit_pls_assign(mut vm, prog, dp, mut stack, target, op, value, line)?
         }
         .ExprStmt { expr, line } => {
             let saved_free = stack[cur].free_reg
             let tmp = stack[cur].alloc_reg()
-            emit_pls_expr(mut vm, prog, mut stack, expr, tmp, line)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, expr, tmp, line)?
             stack[cur].free_reg = saved_free
         }
         .Return { value, line } => {
@@ -806,17 +830,20 @@ priv fn emit_pls_stmt(
                 let vr = stack[cur].alloc_reg()
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadTrue, ok_r, 0, 0, false), line)
                 if value is .Some(ve) {
-                    emit_pls_expr(mut vm, prog, mut stack, ve, vr, line)?
+                    emit_pls_expr(mut vm, prog, dp, mut stack, ve, vr, line)?
                 } else {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, vr, 0, 0, false), line)
                 }
+                emit_close_from(mut stack[cur], 0, line)
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return, ok_r, 3, 0, false), line)
             } else {
                 if value is .Some(ve) {
                     let vr = stack[cur].alloc_reg()
-                    emit_pls_expr(mut vm, prog, mut stack, ve, vr, line)?
+                    emit_pls_expr(mut vm, prog, dp, mut stack, ve, vr, line)?
+                    emit_close_from(mut stack[cur], 0, line)
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return1, vr, 0, 0, false), line)
                 } else {
+                    emit_close_from(mut stack[cur], 0, line)
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), line)
                 }
             }
@@ -825,39 +852,46 @@ priv fn emit_pls_stmt(
             let ok_r = stack[cur].alloc_reg()
             let er = stack[cur].alloc_reg()
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadFalse, ok_r, 0, 0, false), line)
-            emit_pls_expr(mut vm, prog, mut stack, value, er, line)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, value, er, line)?
+            emit_close_from(mut stack[cur], 0, line)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return, ok_r, 3, 0, false), line)
         }
         .Break { line } => {
             if stack[cur].loops.len() == 0 {
                 fail pls_err("`break` outside loop", line, 1)
             }
-            let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
             let li = stack[cur].loops.len() - 1
+            let lstart = stack[cur].loops[li].local_start
+            emit_close_from(mut stack[cur], lstart, line)
+            let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
             stack[cur].loops[li].break_jmps.push(jp)
         }
         .Continue { line } => {
             if stack[cur].loops.len() == 0 {
                 fail pls_err("`continue` outside loop", line, 1)
             }
-            let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
             let li = stack[cur].loops.len() - 1
+            let lstart = stack[cur].loops[li].local_start
+            emit_close_from(mut stack[cur], lstart, line)
+            let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
             stack[cur].loops[li].cont_jmps.push(jp)
         }
-        .Scope { body, .. } => {
+        .Scope { body, line } => {
             let saved_locals = stack[cur].locals.len()
             let saved_free = stack[cur].free_reg
             stack[cur].depth += 1
-            for s in body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+            for s in body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
+            emit_close_from(mut stack[cur], saved_locals, line)
             while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
             stack[cur].depth -= 1
             stack[cur].free_reg = saved_free
         }
         .If { cond, then_body, else_body, line } => {
-            let jelse = emit_pls_cond_jmp_false(mut vm, prog, mut stack, cond, line)?
+            let jelse = emit_pls_cond_jmp_false(mut vm, prog, dp, mut stack, cond, line)?
             let saved_locals = stack[cur].locals.len()
             stack[cur].depth += 1
-            for s in then_body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+            for s in then_body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
+            emit_close_from(mut stack[cur], saved_locals, line)
             while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
             stack[cur].depth -= 1
             if else_body.len() > 0 {
@@ -865,7 +899,8 @@ priv fn emit_pls_stmt(
                 stack[cur].proto.patch_jmp(jelse, stack[cur].proto.code.len())
                 let saved_locals2 = stack[cur].locals.len()
                 stack[cur].depth += 1
-                for s in else_body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+                for s in else_body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
+                emit_close_from(mut stack[cur], saved_locals2, line)
                 while stack[cur].locals.len() > saved_locals2 { let _ = (try stack[cur].locals.pop()).ok() }
                 stack[cur].depth -= 1
                 stack[cur].proto.patch_jmp(jend, stack[cur].proto.code.len())
@@ -875,11 +910,12 @@ priv fn emit_pls_stmt(
         }
         .While { cond, body, line } => {
             let loop_start = stack[cur].proto.code.len()
-            let jexit = emit_pls_cond_jmp_false(mut vm, prog, mut stack, cond, line)?
-            stack[cur].loops.push(PlsLoopCtx {})
+            let jexit = emit_pls_cond_jmp_false(mut vm, prog, dp, mut stack, cond, line)?
+            stack[cur].loops.push(PlsLoopCtx { local_start: stack[cur].locals.len() })
             let saved_locals = stack[cur].locals.len()
             stack[cur].depth += 1
-            for s in body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+            for s in body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
+            emit_close_from(mut stack[cur], saved_locals, line)
             while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
             stack[cur].depth -= 1
             let lctx = (try stack[cur].loops.pop()).ok()
@@ -893,27 +929,27 @@ priv fn emit_pls_stmt(
             }
         }
         .For { init, cond, step, body, line } => {
-            if try_emit_numeric_for(mut vm, prog, mut stack, init, cond, step, body, line)? {
+            if try_emit_numeric_for(mut vm, prog, dp, mut stack, init, cond, step, body, line)? {
                 return
             }
             let saved_locals = stack[cur].locals.len()
             let saved_free = stack[cur].free_reg
             stack[cur].depth += 1
-            if init is .Some(is) { emit_pls_stmt(mut vm, prog, mut stack, is)? }
+            if init is .Some(is) { emit_pls_stmt(mut vm, prog, dp, mut stack, is)? }
             let loop_start = stack[cur].proto.code.len()
             let jexit: Option<u64> = if cond is .Some(ce) {
                 let sf = stack[cur].free_reg
                 let cr = stack[cur].alloc_reg()
-                emit_pls_expr(mut vm, prog, mut stack, ce, cr, line)?
+                emit_pls_expr(mut vm, prog, dp, mut stack, ce, cr, line)?
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Test, cr, 0, 0, false), line)
                 let je = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
                 stack[cur].free_reg = sf
                 .Some(je)
             } else { .None }
-            stack[cur].loops.push(PlsLoopCtx {})
-            for s in body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+            stack[cur].loops.push(PlsLoopCtx { local_start: stack[cur].locals.len() })
+            for s in body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
             let step_pc = stack[cur].proto.code.len()
-            if step is .Some(ss) { emit_pls_stmt(mut vm, prog, mut stack, ss)? }
+            if step is .Some(ss) { emit_pls_stmt(mut vm, prog, dp, mut stack, ss)? }
             let lctx = (try stack[cur].loops.pop()).ok()
             if lctx is .Some(lc) {
                 for cj in lc.cont_jmps { stack[cur].proto.patch_jmp(cj, step_pc) }
@@ -930,17 +966,17 @@ priv fn emit_pls_stmt(
         .Switch { expr, cases, line } => {
             let saved_free = stack[cur].free_reg
             let sr = stack[cur].alloc_reg()
-            emit_pls_expr(mut vm, prog, mut stack, expr, sr, line)?
+            emit_pls_expr(mut vm, prog, dp, mut stack, expr, sr, line)?
             let end_jmps: Vec<u64> = []
             for cs in cases {
                 if cs.match_expr is .Some(te) {
                     let tr = stack[cur].alloc_reg()
-                    emit_pls_expr(mut vm, prog, mut stack, te, tr, cs.line)?
+                    emit_pls_expr(mut vm, prog, dp, mut stack, te, tr, cs.line)?
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Eq, sr, tr, 0, false), cs.line)
                     let jnext = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cs.line)
                     let saved_locals = stack[cur].locals.len()
                     stack[cur].depth += 1
-                    for s in cs.body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+                    for s in cs.body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
                     while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
                     stack[cur].depth -= 1
                     end_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), cs.line))
@@ -948,7 +984,7 @@ priv fn emit_pls_stmt(
                 } else {
                     let saved_locals = stack[cur].locals.len()
                     stack[cur].depth += 1
-                    for s in cs.body { emit_pls_stmt(mut vm, prog, mut stack, s)? }
+                    for s in cs.body { emit_pls_stmt(mut vm, prog, dp, mut stack, s)? }
                     while stack[cur].locals.len() > saved_locals { let _ = (try stack[cur].locals.pop()).ok() }
                     stack[cur].depth -= 1
                 }
@@ -960,7 +996,7 @@ priv fn emit_pls_stmt(
     }
 }
 
-pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, name: str) -> u32 fails { PlsError } {
+pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, name: str) -> u32 fails { PlsError } {
     let chunk_fg = PlsFuncGen.new(name, true, false)
     let stack: Vec<PlsFuncGen> = [move chunk_fg]
 
@@ -975,7 +1011,7 @@ pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, name: str) -> u32
             stack[fcur].locals.push(PlsLocal { name: p.name.clone(), reg: r, depth: 0, ty_name: p.ty.name.clone() })
         }
         for sid in fd.body {
-            emit_pls_stmt(mut vm, prog, mut stack, sid)?
+            emit_pls_stmt(mut vm, prog, dp, mut stack, sid)?
         }
         let fcur2 = stack.len() - 1
         if stack[fcur2].has_fails {
@@ -1001,7 +1037,7 @@ pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, name: str) -> u32
 
     // Emit top-level statements
     for sid in prog.top_stmts {
-        emit_pls_stmt(mut vm, prog, mut stack, sid)?
+        emit_pls_stmt(mut vm, prog, dp, mut stack, sid)?
     }
     let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), 1)
     let root_fg = (try stack.pop()).ok()
