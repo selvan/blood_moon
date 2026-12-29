@@ -7,6 +7,8 @@ struct LocalSlot {
     is_const: bool
     is_close: bool
     is_vararg_param: bool = false
+    /// A closure holds this local, so leaving its scope must close the upvalue.
+    captured: bool = false
 }
 
 struct LoopCtx {
@@ -102,6 +104,7 @@ priv fn resolve_upval(mut stack: Vec<FuncCompiler>, level: u64, name: str) -> Op
     let parent = level - 1
     if stack[parent].resolve_local(name) is .Some(lidx) {
         let reg = stack[parent].locals[lidx].reg
+        stack[parent].locals[lidx].captured = true
         return .Some(stack[level].add_upval(true, reg, name))
     }
     if resolve_upval(mut stack, parent, name) is .Some(puv) {
@@ -473,17 +476,17 @@ priv fn emit_method_call(
 
 /// Emits the clean-up for the locals of the current scope and leaves them declared.
 priv fn emit_scope_exit(mut fc: FuncCompiler, line: u32) {
-    let had_close = false
+    let needs_close = false
     let min_reg: u8 = fc.free_reg
     let count: u8 = 0
     let i = fc.locals.len()
     while i > 0 && fc.locals[i - 1].depth == fc.depth {
         i -= 1
-        if fc.locals[i].is_close { had_close = true }
+        if fc.locals[i].is_close || fc.locals[i].captured { needs_close = true }
         if fc.locals[i].reg < min_reg { min_reg = fc.locals[i].reg }
         count += 1
     }
-    if had_close {
+    if needs_close {
         let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.Close, min_reg, 0, 0, false), line)
     }
     if count > 0 {
@@ -1876,4 +1879,24 @@ test "repeat ends when its body declares locals, and its condition sees them" {
         return n, breaks, m
     """
     assert run_ints(src)? == [3, 3, 4]
+}
+
+test "each scope and loop pass gives closures their own locals" {
+    let src = """
+        local f = {}
+        for i = 1, 3 do f[i] = function() i2 = i; return i end end
+        local g = {}
+        for i = 1, 2 do local x = i * 10; g[i] = function() x = x + 1; return x end end
+        local h
+        do local x = 4; h = function() return x end end
+        local y = 9
+        local w, n = {}, 0
+        while n < 2 do n = n + 1; local z = n; w[n] = function() return z end end
+        local r, k = {}, 0
+        repeat k = k + 1; local q = k; r[k] = function() return q end until q == 2
+        local e = {}
+        for k, v in ipairs({ 5, 6 }) do e[k] = function() return v end end
+        return f[1](), f[3](), g[1](), g[1](), g[2](), h(), y, w[1](), w[2](), r[1](), r[2](), e[1](), e[2]()
+    """
+    assert run_ints(src)? == [1, 3, 11, 12, 21, 4, 9, 1, 2, 1, 2, 5, 6]
 }
