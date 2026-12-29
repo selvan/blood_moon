@@ -2560,3 +2560,12 @@ test "an uncaught error shows its value's text" {
         assert text == want
     }
 }
+
+test "string.byte returns every byte of its range" {
+    let src = """
+        local s = "abc"
+        local a, b, c = s:byte(1, -1)
+        return a, b, c, s:byte(), s:byte(-1), select("#", s:byte(10)), select("#", s:byte(3, 2)), select("#", s:byte(-10, 10)), select("#", s:byte(0, 1))
+    """
+    assert run_ints(src)? == [97, 98, 99, 97, 99, 0, 0, 3, 1]
+}

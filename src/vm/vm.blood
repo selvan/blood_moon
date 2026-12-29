@@ -437,7 +437,7 @@ pub fn Vm.value_to_str(mut vm: Vm, v: bloodmoon.runtime.Value) -> str fails { Vm
         .Nil => "nil"
         .Bool(b) => if b { "true" } else { "false" }
         .Int(n) => "$n"
-        .Float(f) => "$f"
+        .Float(f) => float_to_str(f)
         .Str(h) => vm.get_str(h)?.to_owned()
         .Table(h) => "table: #${h.index}"
         .Closure(h) => "function: #${h.index}"

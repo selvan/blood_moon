@@ -427,6 +427,23 @@ priv fn format_float(x: f64, conv: u8, prec: i64, alt: bool) -> str {
     plain_digits(digits, first, if decimals > 0 { decimals } else { 0 }, alt)
 }
 
+/// A float as `tostring` and `..` write it: 15 digits, or 17 if 15 don't read back as the same value.
+pub fn float_to_str(x: f64) -> str {
+    let sign = if std.f64.to_bits(x) >> 63 == 1 { "-" } else { "" }
+    if std.f64.is_nan(x) { return "${sign}nan" }
+    if !std.f64.is_finite(x) { return "${sign}inf" }
+    let a = std.f64.abs(x)
+    if a < 1000000000000000.0 && std.f64.floor(a) == a { return "$sign${a.to_i64()}.0" }
+    let text = format_float(a, 'g', 15, false)
+    if !((try std.num.parse_f64(text)).ok() == .Some(a)) { text = format_float(a, 'g', 17, false) }
+    // `1e+15` is plainly a float, `9007199254740992` needs a mark.
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' || c == 'e' { return "$sign$text" }
+    }
+    "$sign$text.0"
+}
+
 /// Pads `sign` and `body` to the width. Zeros go between them.
 priv fn push_padded(mut out: str, sign: str, body: str, spec: FmtSpec, zeros: bool) {
     let len = sign.len() + body.len()
@@ -572,6 +589,15 @@ pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<bloodmoon.runtime.Value
         }
     }
     out
+}
+
+test "floats print as C Lua prints them" {
+    let cases: Vec<(f64, str)> = [
+        (1e100, "1e+100"), (1e15, "1e+15"), (1e14, "100000000000000.0"), (123456789012345.0, "123456789012345.0"), (9007199254740992.0, "9007199254740992.0"),
+        (0.1, "0.1"), (1.0 / 3.0, "0.33333333333333331"), (0.1 + 0.2, "0.30000000000000004"), (-0.0, "-0.0"), (5e-324, "4.94065645841247e-324"),
+        (0.00001, "1e-05"), (3.0, "3.0"), (-2.5, "-2.5"), (1.0 / 0.0, "inf"), (-1.0 / 0.0, "-inf"),
+    ]
+    for (x, want) in cases { assert float_to_str(x) == want }
 }
 
 test "string.format writes floats exactly as C does" {
