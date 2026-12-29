@@ -36,6 +36,8 @@ priv fn keyword_or_ident(s: str) -> PlsTokenKind {
         "in" => .In
         "import" => .Import
         "struct" => .Struct
+        "enum" => .Enum
+        "match" => .Match
         "impl" => .Impl
         "type" => .Type
         "effect" => .Effect

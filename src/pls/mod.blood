@@ -193,3 +193,70 @@ test "pls optional param ? marker enforces required params" {
     """)?)?
     assert (try check_program(bad)).ok() is .None
 }
+
+test "pls Elixir-style enum and match with guards and exhaustiveness" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        enum Status {
+            Idle,
+            Running(pct: int),
+            Failed(msg: string),
+        }
+        function describe(s: Status): string {
+            return match s {
+                Status.Idle => "idle",
+                Status.Running(pct) if pct >= 50 => "almost done",
+                Status.Running(_) => "working",
+                Status.Failed(msg) => msg,
+            };
+        }
+        function main(): string {
+            const a = describe(Status.Idle);
+            const b = describe(Status.Running(75));
+            const c = describe(Status.Running(20));
+            const d = describe(Status.Failed("boom"));
+            return a;
+        }
+        return describe(Status.Running(75));
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_enum_match")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert vm.value_to_str(res[0])? == "almost done"
+
+    // Non-exhaustive match (missing Failed) must fail compile-time checking
+    let bad = parse_program(tokenize("""
+        enum Status { Idle, Failed(msg: string) }
+        function f(s: Status): string {
+            return match s { Status.Idle => "idle" };
+        }
+    """)?)?
+    assert (try check_program(bad)).ok() is .None
+}
+
+test "pls spawn<io> default and spawn<compute> decorator tags" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        function main(): int needs { task.Compute } {
+            const h_io = spawn<io>((x: int): int => x + 1, 10);
+            const h_def = spawn((x: int): int => x + 2, 20);
+            const h_cpu = spawn<compute>((x: int): int => x * 2, 30);
+            return h_io.await() + h_def.await() + h_cpu.await();
+        }
+        return main();
+    """
+    let (pid, rep) = compile_pls_chunk(mut vm, src, "pls_spawn_tags")?
+    assert has_str(rep.needs, "task.Compute")
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(93))
+
+    // spawn<compute> without `needs { task.Compute }` must fail
+    let bad = parse_program(tokenize("""
+        function f(): int {
+            const h = spawn<compute>((x: int): int => x, 1);
+            return h.await();
+        }
+    """)?)?
+    assert (try check_program(bad)).ok() is .None
+}

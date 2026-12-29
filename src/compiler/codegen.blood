@@ -1275,7 +1275,7 @@ test "e2e structured concurrency: task.scope, s:spawn, and task.race" {
     assert vm.value_to_str(res[5])? == "fast"
     assert bloodmoon.runtime.value_raw_eq(res[6], .Int(1))
 
-    // 3. Invalid spawn kind fails cleanly
+    // 3. Invalid / malformed spawn options fail with specific error kinds and messages
     let bad_src = """
         return task.scope(function(s)
             return s:spawn({ kind = "bogus" }, function() return 1 end):await()
@@ -1283,10 +1283,43 @@ test "e2e structured concurrency: task.scope, s:spawn, and task.race" {
     """
     let bad_pid = compile_chunk(mut vm, bad_src, "task_bad_kind")?
     let bad_res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try { vm.run_proto(bad_pid)? }
-    assert bad_res is .Err(_)
+    match bad_res {
+        .Err(e) => {
+            assert e.kind == .TypeError
+            assert e.msg.contains("unknown spawn kind 'bogus'")
+        }
+        .Ok(_) => assert false
+    }
 
-    // 4. Static verifier flags s:spawn({ kind = "compute" }, ...) when allow_compute is false,
-    //    while allowing default cooperative s:spawn(...)
+    let non_str_src = """
+        return task.scope(function(s)
+            return s:spawn({ kind = 123 }, function() return 1 end):await()
+        end)
+    """
+    let non_str_pid = compile_chunk(mut vm, non_str_src, "task_non_str_kind")?
+    let non_str_res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try { vm.run_proto(non_str_pid)? }
+    match non_str_res {
+        .Err(e) => {
+            assert e.kind == .TypeError
+            assert e.msg.contains("must be a string")
+        }
+        .Ok(_) => assert false
+    }
+
+    let missing_fn_src = """
+        return task.scope(function(s)
+            return s:spawn({})
+        end)
+    """
+    let missing_fn_pid = compile_chunk(mut vm, missing_fn_src, "task_missing_fn")?
+    let missing_fn_res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try { vm.run_proto(missing_fn_pid)? }
+    match missing_fn_res {
+        .Err(e) => assert e.kind == .ArityMismatch
+        .Ok(_) => assert false
+    }
+
+    // 4. Static verifier: flags s:spawn({ kind = "compute" }, ...) when allow_compute == false,
+    //    allows it when allow_compute == true, and allows default / { kind = "io" } / {} when false
     let comp_src = """
         return task.scope(function(s)
             return s:spawn({ kind = "compute" }, function() return 1 end):await()
@@ -1295,11 +1328,19 @@ test "e2e structured concurrency: task.scope, s:spawn, and task.race" {
     let vm_ro = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.sandbox())?
     let comp_pid = compile_chunk(mut vm_ro, comp_src, "task_comp_cap")?
     let comp_viols = bloodmoon.isa.verify_capabilities(vm_ro.protos, false, false, false, true, true, false, false, false, true)
-    assert comp_viols.len() > 0
+    assert comp_viols.len() == 1
+    assert comp_viols[0].symbol == "spawn({kind=\"compute\"})"
+    assert comp_viols[0].reason == "task_compute capability disabled"
+
+    let comp_allowed_viols = bloodmoon.isa.verify_capabilities(vm_ro.protos, false, false, false, true, true, true, false, false, true)
+    assert comp_allowed_viols.len() == 0
 
     let io_only_src = """
         return task.scope(function(s)
-            return s:spawn(function() return 1 end):await()
+            local a = s:spawn(function() return 1 end)
+            local b = s:spawn({ kind = "io" }, function() return 2 end)
+            local c = s:spawn({}, function() return 3 end)
+            return a:await() + b:await() + c:await()
         end)
     """
     let vm_io = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.sandbox())?
@@ -1307,9 +1348,74 @@ test "e2e structured concurrency: task.scope, s:spawn, and task.race" {
     let io_viols = bloodmoon.isa.verify_capabilities(vm_io.protos, false, false, false, true, true, false, false, false, true)
     assert io_viols.len() == 0
 
-    // 5. Runtime rejects s:spawn({ kind = "compute" }, ...) when max_workers == 0
+    // 5. Runtime rejects s:spawn({ kind = "compute" }, ...) (both literal and dynamic opts table)
+    //    when max_workers == 0
     let run_comp_res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try { vm_ro.run_proto(comp_pid)? }
-    assert run_comp_res is .Err(_)
+    match run_comp_res {
+        .Err(e) => {
+            assert e.kind == .RuntimeError
+            assert e.msg.contains("compute spawn is disabled")
+        }
+        .Ok(_) => assert false
+    }
+
+    let dyn_comp_src = """
+        return task.scope(function(s)
+            local opts = { kind = "compute" }
+            return s:spawn(opts, function() return 1 end):await()
+        end)
+    """
+    let dyn_comp_pid = compile_chunk(mut vm_ro, dyn_comp_src, "task_dyn_comp")?
+    let dyn_comp_res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try { vm_ro.run_proto(dyn_comp_pid)? }
+    match dyn_comp_res {
+        .Err(e) => {
+            assert e.kind == .RuntimeError
+            assert e.msg.contains("compute spawn is disabled")
+        }
+        .Ok(_) => assert false
+    }
+
+    // 6. Per-scope max_workers limit enforced
+    let lim_cfg = bloodmoon.vm.StdlibConfig.full()
+    lim_cfg.max_workers = 1
+    let vm_lim = bloodmoon.vm.Vm.new(lim_cfg)?
+    let lim_src = """
+        return task.scope(function(s)
+            local a = s:spawn({ kind = "compute" }, function() return 1 end)
+            local b = s:spawn({ kind = "compute" }, function() return 2 end)
+            return a:await() + b:await()
+        end)
+    """
+    let lim_pid = compile_chunk(mut vm_lim, lim_src, "task_worker_limit")?
+    let lim_res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try { vm_lim.run_proto(lim_pid)? }
+    match lim_res {
+        .Err(e) => {
+            assert e.kind == .RuntimeError
+            assert e.msg.contains("worker limit exceeded")
+        }
+        .Ok(_) => assert false
+    }
+
+    // 7. Nested compute spawn inside a compute worker is disabled (fork-bomb guard)
+    let nested_src = """
+        return task.scope(function(s)
+            local outer = s:spawn({ kind = "compute" }, function()
+                return task.scope(function(inner)
+                    return inner:spawn({ kind = "compute" }, function() return 99 end):await()
+                end)
+            end)
+            return outer:await()
+        end)
+    """
+    let nested_pid = compile_chunk(mut vm, nested_src, "task_nested_compute")?
+    let nested_res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try { vm.run_proto(nested_pid)? }
+    match nested_res {
+        .Err(e) => {
+            assert e.kind == .RuntimeError
+            assert e.msg.contains("compute spawn is disabled")
+        }
+        .Ok(_) => assert false
+    }
 }
 
 priv fn fake_clib_add(

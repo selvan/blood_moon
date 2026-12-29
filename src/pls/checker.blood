@@ -613,6 +613,7 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 return c.vars[idx].ty_name.clone()
             }
             if c.fn_sigs.contains_str(name) { return "fn" }
+            if c.union_variants.contains_str(name) { return "enum:$name" }
             if name == "math" || name == "string" || name == "utf8" || name == "table"
                 || name == "os" || name == "io" || name == "stdio" || name == "env"
                 || name == "fs" || name == "mem" || name == "task" || name == "std" {
@@ -708,6 +709,15 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 fail pls_err("union '$obj_ty' must be narrowed with `switch` before accessing '.$field'", line, 1)
             }
             if is_array_ty(obj_ty) && field == "len" { return "i64" }
+            if obj_ty.starts_with("enum:") {
+                let ename = obj_ty[5..obj_ty.len()].clone()
+                if (try c.union_variants.get(ename)).ok() is .Some(vs) {
+                    for v in vs {
+                        if v.tag == field { return ename }
+                    }
+                    fail pls_err("enum '$ename' has no variant '$field'", line, 1)
+                }
+            }
             if obj_ty == "stdlib:math" {
                 if field == "pi" || field == "huge" { return "f64" }
                 if field == "maxinteger" || field == "mininteger" { return "i64" }
@@ -914,12 +924,19 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             c.cur_ret_ty = prev_ret
             "fn"
         }
-        .Call { callee, args, line } => {
+        .Call { callee, args, type_args, line } => {
             let mut_roots: Vec<str> = []
             let read_roots: Vec<str> = []
 
-            // Compiler-instrumented `spawn(fn, args...)` -> returns `Task<R>` (lowers to Lua 5.5 coroutine.*)
+            // Compiler-instrumented `spawn(fn, args...)` / `spawn<io>(...)` / `spawn<compute>(...)`
             if prog.exprs[callee.to_u64()] is .Var(sp_name) && sp_name == "spawn" {
+                let spawn_kind = if type_args.len() > 0 { type_args[0].clone() } else { "io" }
+                if spawn_kind != "io" && spawn_kind != "compute" {
+                    fail pls_err("unknown spawn tag '$spawn_kind' (expected 'io' or 'compute')", line, 1)
+                }
+                if spawn_kind == "compute" {
+                    c.require_effect("task.Compute", line)?
+                }
                 if args.len() < 1 {
                     fail pls_err("`spawn` expects at least 1 function argument", line, 1)
                 }
@@ -974,6 +991,31 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                     return recv_ty[5..recv_ty.len() - 1].clone()
                 }
                 return "unknown"
+            }
+
+            // Enum payload constructor: `Status.Running(50)`
+            if prog.exprs[callee.to_u64()] is .Member { obj: e_obj, field: e_tag, .. } {
+                if prog.exprs[e_obj.to_u64()] is .Var(enm) && c.union_variants.contains_str(enm) {
+                    let .Some(vs) = (try c.union_variants.get(enm)).ok() else { return enm.clone() }
+                    let matched_v: Option<UnionVariant> = .None
+                    for v in vs {
+                        if v.tag == e_tag { matched_v = .Some(v.clone()); break }
+                    }
+                    let .Some(uv) = matched_v else {
+                        fail pls_err("enum '$enm' has no variant '$e_tag'", line, 1)
+                    }
+                    if args.len() != uv.fields.len() {
+                        fail pls_err("enum variant '$enm.$e_tag' expects ${uv.fields.len()} arg(s), got ${args.len()}", line, 1)
+                    }
+                    for i in 0..args.len() {
+                        let pty = format_type_ref(uv.fields[i].ty)
+                        let aty = check_expr_exp(mut c, prog, args[i].expr, false, pty)?
+                        if !types_compat(pty, aty) {
+                            fail pls_err("enum variant '$enm.$e_tag' arg ${i + 1} expects $pty, got $aty", line, 1)
+                        }
+                    }
+                    return enm.clone()
+                }
             }
 
             // Kotlin-style built-in scope functions: `x.let((v) => ...)` and `x.also((v) => ...)`
@@ -1160,6 +1202,83 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                     sig.ret_ty_name.clone()
                 }
             } else { "unknown" }
+        }
+        .Match { expr, arms, line } => {
+            let scrut_ty = check_expr_exp(mut c, prog, expr, false, "unknown")?
+            let is_union = c.union_variants.contains_str(scrut_ty)
+            let covered: Vec<str> = []
+            let has_wild = false
+            let result_ty = "unknown"
+            for arm in arms {
+                c.depth += 1
+                let saved = c.depth - 1
+                match arm.pat {
+                    .Wildcard => {
+                        if arm.guard is .None { has_wild = true }
+                    }
+                    .Literal(le) => {
+                        let lt = check_expr_exp(mut c, prog, le, false, scrut_ty)?
+                        if !types_compat(scrut_ty, lt) && !types_compat(lt, scrut_ty) {
+                            fail pls_err("match literal pattern type $lt does not match $scrut_ty", arm.line, 1)
+                        }
+                    }
+                    .Variant { enum_name, tag, bindings } => {
+                        let uname = if !enum_name.is_empty() { enum_name.clone() } else { scrut_ty.clone() }
+                        if c.union_variants.contains_str(uname) {
+                            if (try c.union_variants.get(uname)).ok() is .Some(vs) {
+                                let found: Option<UnionVariant> = .None
+                                for v in vs {
+                                    if v.tag == tag { found = .Some(v.clone()); break }
+                                }
+                                let .Some(uv) = found else {
+                                    fail pls_err("enum '$uname' has no variant '$tag'", arm.line, 1)
+                                }
+                                if bindings.len() > uv.fields.len() {
+                                    fail pls_err("pattern '$tag' has too many bindings (${bindings.len()} > ${uv.fields.len()})", arm.line, 1)
+                                }
+                                for bi in 0..bindings.len() {
+                                    if bindings[bi] != "_" {
+                                        c.push_var(bindings[bi], format_type_ref(uv.fields[bi].ty), false, true)
+                                    }
+                                }
+                                if arm.guard is .None {
+                                    covered.push(tag.clone())
+                                }
+                            }
+                        } else {
+                            for bi in 0..bindings.len() {
+                                if bindings[bi] != "_" {
+                                    c.push_var(bindings[bi], "unknown", false, true)
+                                }
+                            }
+                        }
+                    }
+                }
+                if arm.guard is .Some(ge) {
+                    let gt = check_expr_exp(mut c, prog, ge, false, "bool")?
+                    if gt != "bool" && gt != "unknown" {
+                        fail pls_err("match guard must be bool, got $gt", arm.line, 1)
+                    }
+                }
+                let vt = check_expr_exp(mut c, prog, arm.value, false, expected)?
+                if result_ty == "unknown" {
+                    result_ty = vt
+                } else if !types_compat(result_ty, vt) && !types_compat(vt, result_ty) {
+                    fail pls_err("match arm returns $vt, expected $result_ty", arm.line, 1)
+                }
+                c.pop_scope(saved)
+                c.depth = saved
+            }
+            if is_union && !has_wild {
+                if (try c.union_variants.get(scrut_ty)).ok() is .Some(vs) {
+                    for v in vs {
+                        if !has_str(covered, v.tag) {
+                            fail pls_err("non-exhaustive match on '$scrut_ty': missing variant '${v.tag}'", line, 1)
+                        }
+                    }
+                }
+            }
+            result_ty
         }
     }
 }

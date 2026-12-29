@@ -97,6 +97,19 @@ pub struct SwitchCase {
     pub line: u32
 }
 
+pub enum MatchPat {
+    Wildcard
+    Literal(u32)
+    Variant { enum_name: str, tag: str, bindings: Vec<str> }
+}
+
+pub struct MatchArm {
+    pub pat: MatchPat
+    pub guard: Option<u32> = .None
+    pub value: u32
+    pub line: u32
+}
+
 pub enum PlsExpr {
     Null
     Bool(bool)
@@ -109,7 +122,7 @@ pub enum PlsExpr {
     Member { obj: u32, field: str, line: u32 }
     OptMember { obj: u32, field: str, line: u32 }
     Index { obj: u32, key: u32, line: u32 }
-    Call { callee: u32, args: Vec<CallArg>, line: u32 }
+    Call { callee: u32, args: Vec<CallArg>, type_args: Vec<str> = [], line: u32 }
     ObjLit { fields: Vec<ObjField>, line: u32 }
     ArrayLit { elems: Vec<u32>, line: u32 }
     Cast { expr: u32, ty: TypeRef, line: u32 }
@@ -118,6 +131,7 @@ pub enum PlsExpr {
     Perform { effect_name: str, op_name: str, args: Vec<CallArg>, line: u32 }
     HandleWith { body: Vec<u32>, arms: Vec<HandlerArm>, line: u32 }
     Arrow { params: Vec<Param>, ret_ty: Option<TypeRef>, body: Vec<u32>, expr_body: Option<u32>, line: u32 }
+    Match { expr: u32, arms: Vec<MatchArm>, line: u32 }
 }
 
 pub enum PlsStmt {

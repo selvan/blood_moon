@@ -341,6 +341,74 @@ priv fn parse_primary(mut p: PlsParser) -> u32 fails { PlsError } {
             let catch_body = parse_block(mut p)?
             p.prog.add_expr(.TryCatch { expr: e, err_var: move err_var, catch_body: move catch_body, line: tok.line })
         }
+        .Match => {
+            let _ = p.advance() // 'match'
+            let target = parse_expr(mut p, 0)?
+            if !(p.cur_kind() is .LBrace) { fail pls_err("expected '{' after match expression", p.cur_line(), p.cur_col()) }
+            let _ = p.advance()
+            let arms: Vec<MatchArm> = []
+            while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
+                let aline = p.cur_line()
+                let pat: MatchPat = match p.cur_kind() {
+                    .Ident(nm) => {
+                        if nm == "_" {
+                            let _ = p.advance()
+                            .Wildcard
+                        } else if p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].kind is .Dot {
+                            let ename = nm.clone()
+                            let _ = p.advance()
+                            let _ = p.advance()
+                            let tag = p.expect_ident()?
+                            let bindings: Vec<str> = []
+                            if p.cur_kind() is .LParen {
+                                let _ = p.advance()
+                                while !(p.cur_kind() is .RParen) && !(p.cur_kind() is .Eof) {
+                                    bindings.push(p.expect_ident()?)
+                                    if p.cur_kind() is .Comma { let _ = p.advance() }
+                                }
+                                if !(p.cur_kind() is .RParen) { fail pls_err("expected ')'", p.cur_line(), p.cur_col()) }
+                                let _ = p.advance()
+                            }
+                            .Variant { enum_name: ename, tag, bindings }
+                        } else {
+                            let le = parse_expr(mut p, 0)?
+                            .Literal(le)
+                        }
+                    }
+                    .Dot => {
+                        let _ = p.advance()
+                        let tag = p.expect_ident()?
+                        let bindings: Vec<str> = []
+                        if p.cur_kind() is .LParen {
+                            let _ = p.advance()
+                            while !(p.cur_kind() is .RParen) && !(p.cur_kind() is .Eof) {
+                                bindings.push(p.expect_ident()?)
+                                if p.cur_kind() is .Comma { let _ = p.advance() }
+                            }
+                            if !(p.cur_kind() is .RParen) { fail pls_err("expected ')'", p.cur_line(), p.cur_col()) }
+                            let _ = p.advance()
+                        }
+                        .Variant { enum_name: "", tag, bindings }
+                    }
+                    _ => {
+                        let le = parse_expr(mut p, 0)?
+                        .Literal(le)
+                    }
+                }
+                let guard: Option<u32> = if p.cur_kind() is .If {
+                    let _ = p.advance()
+                    .Some(parse_expr(mut p, 0)?)
+                } else { .None }
+                if !(p.cur_kind() is .FatArrow) { fail pls_err("expected '=>' in match arm", p.cur_line(), p.cur_col()) }
+                let _ = p.advance()
+                let val = parse_expr(mut p, 0)?
+                arms.push(MatchArm { pat, guard, value: val, line: aline })
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            if !(p.cur_kind() is .RBrace) { fail pls_err("expected '}'", p.cur_line(), p.cur_col()) }
+            let _ = p.advance()
+            p.prog.add_expr(.Match { expr: target, arms: move arms, line: tok.line })
+        }
         .Handle => {
             let _ = p.advance()
             let body = parse_block(mut p)?
@@ -390,6 +458,10 @@ priv fn parse_primary(mut p: PlsParser) -> u32 fails { PlsError } {
     }
 }
 
+priv fn prog_is_var_named(prog: PlsProgram, eid: u32, name: str) -> bool {
+    if prog.exprs[eid.to_u64()] is .Var(v) { v == name } else { false }
+}
+
 priv fn parse_postfix(mut p: PlsParser) -> u32 fails { PlsError } {
     let expr = parse_primary(mut p)?
     while true {
@@ -415,6 +487,19 @@ priv fn parse_postfix(mut p: PlsParser) -> u32 fails { PlsError } {
             .LParen => {
                 let args = parse_call_args(mut p)?
                 expr = p.prog.add_expr(.Call { callee: expr, args: move args, line })
+            }
+            .Lt => {
+                // Decorator tag on `spawn<io>(...)` / `spawn<compute>(...)`
+                if prog_is_var_named(p.prog, expr, "spawn") {
+                    let _ = p.advance()
+                    let tag = p.expect_ident()?
+                    if !(p.cur_kind() is .Gt) { fail pls_err("expected '>' after spawn tag", p.cur_line(), p.cur_col()) }
+                    let _ = p.advance()
+                    let args = parse_call_args(mut p)?
+                    expr = p.prog.add_expr(.Call { callee: expr, args: move args, type_args: [move tag], line })
+                } else {
+                    break
+                }
             }
             .Question => {
                 let _ = p.advance()
@@ -829,6 +914,46 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
             .Struct => {
                 let sd = parse_struct_decl(mut p)?
                 p.prog.structs.push(move sd)
+            }
+            .Enum => {
+                let line = p.cur_line()
+                let _ = p.advance() // 'enum'
+                let ename = p.expect_ident()?
+                if !(p.cur_kind() is .LBrace) { fail pls_err("expected '{'", p.cur_line(), p.cur_col()) }
+                let _ = p.advance()
+                let vnames: Vec<str> = []
+                let uvs: Vec<UnionVariant> = []
+                while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
+                    let vtag = p.expect_ident()?
+                    let vfields: Vec<StructField> = []
+                    if p.cur_kind() is .LParen {
+                        let _ = p.advance()
+                        let fidx: u64 = 0
+                        while !(p.cur_kind() is .RParen) && !(p.cur_kind() is .Eof) {
+                            let fname = p.expect_ident()?
+                            let fty = if p.cur_kind() is .Colon {
+                                let _ = p.advance()
+                                parse_type_ref(mut p)?
+                            } else {
+                                // Shorthand unnamed payload type: e.g. `Ok(int)` -> field `_0: int`
+                                let t = TypeRef.simple(fname.clone())
+                                fname = "_$fidx"
+                                t
+                            }
+                            vfields.push(StructField { name: move fname, ty: move fty, embedded: false })
+                            fidx += 1
+                            if p.cur_kind() is .Comma { let _ = p.advance() }
+                        }
+                        if !(p.cur_kind() is .RParen) { fail pls_err("expected ')'", p.cur_line(), p.cur_col()) }
+                        let _ = p.advance()
+                    }
+                    vnames.push(vtag.clone())
+                    uvs.push(UnionVariant { tag: move vtag, fields: move vfields })
+                    if (p.cur_kind() is .Comma) || (p.cur_kind() is .Semi) { let _ = p.advance() }
+                }
+                if !(p.cur_kind() is .RBrace) { fail pls_err("expected '}'", p.cur_line(), p.cur_col()) }
+                let _ = p.advance()
+                p.prog.aliases.push(TypeAliasDecl { name: move ename, variants: move vnames, union_variants: move uvs, line })
             }
             .Impl => {
                 let line = p.cur_line()
