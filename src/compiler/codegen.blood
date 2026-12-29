@@ -2816,3 +2816,18 @@ test "errors say where they happened, as in C Lua" {
     let got = vm.get_str(h)?.to_owned()
     assert got.trim() == want.trim()
 }
+
+test "a tail call of a closure that its own frame would free" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let pid = compile_chunk(mut vm, """
+        local function outer(x)
+            local f = function(n) return n + x end
+            return f(4)
+        end
+        local function deep(n) if n == 0 then return "deep" end return deep(n - 1) end
+        return outer(5), deep(300000)
+    """, "tail")?
+    let res = vm.run_proto(pid)?
+    std.testing.assert_eq_str("closure result", vm.value_to_str(res[0])?, "9")
+    std.testing.assert_eq_str("deep tail calls", vm.value_to_str(res[1])?, "deep")
+}

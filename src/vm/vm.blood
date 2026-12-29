@@ -640,6 +640,16 @@ priv fn has_close_handler(mut vm: Vm, from: u64) -> bool fails { VmError } {
     false
 }
 
+/// Whether leaving the frame at `from` frees the function `cl_h` itself.
+priv fn frees_on_exit(vm: Vm, from: u64, cl_h: bloodmoon.mem.Handle) -> bool {
+    let i = vm.tbc_slots.len()
+    while i > 0 && vm.tbc_slots[i - 1] >= from {
+        i -= 1
+        if get_slot(vm, vm.tbc_slots[i]) is .Closure(h) && h == cl_h { return true }
+    }
+    false
+}
+
 priv fn close_tbc_slots(mut vm: Vm, from: u64, err: bloodmoon.runtime.Value) fails { VmError } {
     while vm.tbc_slots.len() > 0 {
         let slot = vm.tbc_slots[vm.tbc_slots.len() - 1]
@@ -2458,7 +2468,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let b = bloodmoon.isa.decode_b(inst)
                     vm.frames[fidx].pc = pc
                     let func = base + a.to_u64()
-                    if vm.stack[func] is .Closure(cl_h) && !has_close_handler(mut vm, base)? {
+                    if vm.stack[func] is .Closure(cl_h) && !has_close_handler(mut vm, base)? && !frees_on_exit(vm, base, cl_h) {
                         let args = copy_slots(vm, func + 1, arg_count(vm, func + 1, b))
                         close_upvals_from(mut vm, base)
                         close_tbc_from(mut vm, base, .Nil)?
