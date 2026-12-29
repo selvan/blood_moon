@@ -105,12 +105,22 @@ pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.s
     run_script_file_cfg(path, cfg)?
 }
 
+/// The folder a script is in: `.` when `path` is only a file name.
+priv fn script_dir(path: str) -> str {
+    let dir = (try std.path.parent(path)).ok() ?? ""
+    if dir.is_empty() { "." } else { dir }
+}
+
+priv fn is_same_file(dir: str, name: str, path: str) -> bool {
+    path == name || path == std.path.join(dir, name)
+}
+
 priv fn load_sibling_pls_decls(path: str) -> str needs { std.sys.Fs } {
-    let dir = std.path.parent(path) catch { _ => "." }
+    let dir = script_dir(path)
     let entries = std.sys.Fs.list(dir) catch { _ => [] }
     let out = ""
     for ent in entries {
-        if ent.name.ends_with(".d.pls") && !path.ends_with(ent.name) {
+        if ent.name.ends_with(".d.pls") && !is_same_file(dir, ent.name, path) {
             let full = std.path.join(dir, ent.name)
             if (try std.sys.Fs.read_text(full)).ok() is .Some(dsrc) {
                 out.push(dsrc)
@@ -122,11 +132,11 @@ priv fn load_sibling_pls_decls(path: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn load_sibling_pls_modules(path: str) -> Map<str, str> needs { std.sys.Fs } {
-    let dir = std.path.parent(path) catch { _ => "." }
+    let dir = script_dir(path)
     let entries = std.sys.Fs.list(dir) catch { _ => [] }
     let out: Map<str, str> = Map.new()
     for ent in entries {
-        if ent.name.ends_with(".pls") && !ent.name.ends_with(".d.pls") && !path.ends_with(ent.name) {
+        if ent.name.ends_with(".pls") && !ent.name.ends_with(".d.pls") && !is_same_file(dir, ent.name, path) {
             let full = std.path.join(dir, ent.name)
             if (try std.sys.Fs.read_text(full)).ok() is .Some(msrc) {
                 let mod_name = ent.name[0..ent.name.len() - 4].clone()
@@ -159,10 +169,10 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
     }
     if cfg.io || cfg.package {
         // Load sibling `.lua` and `.pls` modules in script directory so `require` / `import` work on disk!
-        let dir = std.path.parent(path) catch { _ => "." }
+        let dir = script_dir(path)
         let entries = std.sys.Fs.list(dir) catch { _ => [] }
         for ent in entries {
-            if ent.name.ends_with(".lua") || (ent.name.ends_with(".pls") && !ent.name.ends_with(".d.pls") && !path.ends_with(ent.name)) {
+            if ent.name.ends_with(".lua") || (ent.name.ends_with(".pls") && !ent.name.ends_with(".d.pls") && !is_same_file(dir, ent.name, path)) {
                 let full = std.path.join(dir, ent.name)
                 if (try std.sys.Fs.read_text(full)).ok() is .Some(msrc) {
                     vm.add_module_source(ent.name.clone(), msrc)
