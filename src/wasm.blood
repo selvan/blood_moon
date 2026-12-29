@@ -13,6 +13,8 @@ priv fn eval_to_string(src: str, sandbox: bool) -> (bool, str) {
     let vm = bloodmoon.vm.Vm.new(cfg) catch {
         bloodmoon.vm.VmError { msg, .. } => return (false, "VM init error: $msg")
     }
+    // The module's stack is 1 MB.
+    vm.max_native_depth = 40
     let pid = bloodmoon.compiler.compile_chunk(mut vm, src, "<wasm>") catch {
         bloodmoon.compiler.CompileError { msg, line } => return (false, "Compile error (line $line): $msg")
     }

@@ -1,6 +1,8 @@
 namespace bloodmoon.vm
 
-pub const MAX_CALL_DEPTH: u64 = 256
+/// Lua calls Lua without using the native stack, so only memory limits the depth.
+pub const MAX_CALL_DEPTH: u64 = 200000
+pub const MAX_STACK_SLOTS: u64 = 4000000
 pub const HOST_FN_BASE: u32 = 10000
 pub const WRAP_FN_BASE: u32 = 20000
 
@@ -47,6 +49,11 @@ pub struct Vm {
     pub in_hook: bool = false
     pub last_hook_line: u32 = 0
     pub tm_handles: Vec<bloodmoon.mem.Handle> = []
+    pub native_depth: u64 = 0
+    /// The limit for calls that do use the native stack: a metamethod, a callback of a library
+    /// function, `pcall`, or a coroutine. The default is C Lua's. An optimised build needs up to 4 MB
+    /// of stack for it. Set it lower for a smaller stack or an unoptimised build.
+    pub max_native_depth: u64 = 200
 }
 
 pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
@@ -528,12 +535,14 @@ priv fn write_open_upval(mut vm: Vm, owner: bloodmoon.mem.Handle, pos: u64, val:
         vm.stack[pos] = val
         return
     }
+    if !vm.threads.is_alive(owner) { return }
     let idx = owner.index.to_u64()
-    if vm.threads.is_alive(owner) && vm.threads.slots[idx].state is .Occupied(th) {
-        let copy_th = th.clone()
-        while copy_th.stack.len() <= pos { copy_th.stack.push(.Nil) }
-        copy_th.stack[pos] = val
-        let _ = try vm.threads.replace(owner, move copy_th)
+    match std.mem.replace(mut vm.threads.slots[idx].state, .Free(.None)) {
+        .Occupied(th) => {
+            if pos < th.stack.len() { th.stack[pos] = val }
+            vm.threads.slots[idx].state = .Occupied(move th)
+        }
+        .Free(_) => {}
     }
 }
 
@@ -819,13 +828,13 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     for i in 0..vm.threads.slots.len() {
         if vm.threads.slots[i].state is .Occupied(th) {
             let entry_cl = th.entry_closure
-            let th_stk = th.stack.clone()
-            let tlim = live_slots(th.stack, th.top, th.frames)
+            let th_stk: Vec<bloodmoon.runtime.Value> = []
+            for j in 0..live_slots(th.stack, th.top, th.frames) { th_stk.push(th.stack[j]) }
             let th_uvs = th.open_upvals.clone()
             let th_fcls: Vec<bloodmoon.mem.Handle> = []
             for f in th.frames { th_fcls.push(f.closure) }
             mark_value(mut vm, .Closure(entry_cl), minor_only)
-            for j in 0..tlim { mark_value(mut vm, th_stk[j], minor_only) }
+            for v in th_stk { mark_value(mut vm, v, minor_only) }
             for ch in th_fcls { mark_value(mut vm, .Closure(ch), minor_only) }
             for open in th_uvs { mark_upval(mut vm, open.upval, minor_only) }
         }
@@ -1180,6 +1189,11 @@ priv fn stale_closure(h: bloodmoon.mem.Handle) -> VmError {
     vm_err(.StaleHandle, "stale closure handle #${h.index}", 0, 0)
 }
 
+@cold
+priv fn stack_overflow(msg: str) -> VmError {
+    vm_err(.StackOverflow, msg, 0, 0)
+}
+
 /// Starts a Lua function on the `nargs` arguments at slot `src`, without allocating.
 @inline(always)
 priv fn push_frame(
@@ -1191,9 +1205,7 @@ priv fn push_frame(
     ret_c: u8
 ) fails { VmError } {
     let depth = vm.frames.len()
-    if depth >= MAX_CALL_DEPTH {
-        fail vm_err(.StackOverflow, "Lua call stack overflow", 0, 0)
-    }
+    if depth >= MAX_CALL_DEPTH { fail stack_overflow("stack overflow") }
     let cl = vm.closures.get_view(cl_h) catch { _ => fail stale_closure(cl_h) }
     let pid = cl.proto_id
     let nparams = vm.protos[pid.to_u64()].num_params.to_u64()
@@ -1203,7 +1215,10 @@ priv fn push_frame(
     let num_varargs: u64 = if nargs > nparams { nargs - nparams } else { 0 }
     let base = start + num_varargs
     let limit = base + max_stk + 8
-    if vm.stack.len() < limit { ensure_stack(mut vm, limit) }
+    if vm.stack.len() < limit {
+        if limit > MAX_STACK_SLOTS { fail stack_overflow("stack overflow") }
+        ensure_stack(mut vm, limit)
+    }
     for i in 0..num_varargs { vm.stack[start + i] = vm.stack[src + nparams + i] }
     let given = if nargs < nparams { nargs } else { nparams }
     for i in 0..given { vm.stack[base + i] = vm.stack[src + i] }
@@ -1245,79 +1260,69 @@ pub fn Vm.coroutine_wrap(mut vm: Vm, cl_h: bloodmoon.mem.Handle) -> u32 {
     id
 }
 
+/// Moves the running stack into its thread, which stops running.
+priv fn park_thread(mut vm: Vm, status: ThreadStatus) {
+    let th_h = vm.active_thread
+    let entry_closure = thread_entry(vm, th_h)
+    let _ = try vm.threads.replace(th_h, Thread {
+        stack: std.mem.take(mut vm.stack)
+        top: vm.top
+        frames: std.mem.take(mut vm.frames)
+        open_upvals: std.mem.take(mut vm.open_upvals)
+        tbc_slots: std.mem.take(mut vm.tbc_slots)
+        status
+        entry_closure
+        started: true
+        yield_a: vm.yield_a
+        yield_c: vm.yield_c
+    })
+}
+
+/// Moves a parked thread's stack back and makes it the running one.
+priv fn enter_thread(mut vm: Vm, th_h: bloodmoon.mem.Handle) {
+    let running = Thread { entry_closure: thread_entry(vm, th_h), status: .Running, started: true }
+    vm.active_thread = th_h
+    if !vm.threads.is_alive(th_h) { return }
+    let idx = th_h.index.to_u64()
+    match std.mem.replace(mut vm.threads.slots[idx].state, .Occupied(move running)) {
+        .Occupied(th) => {
+            vm.top = th.top
+            vm.stack = std.mem.take(mut th.stack)
+            vm.frames = std.mem.take(mut th.frames)
+            vm.open_upvals = std.mem.take(mut th.open_upvals)
+            vm.tbc_slots = std.mem.take(mut th.tbc_slots)
+        }
+        .Free(_) => {}
+    }
+}
+
+priv fn thread_entry(vm: Vm, th_h: bloodmoon.mem.Handle) -> bloodmoon.mem.Handle {
+    if (try vm.threads.get_view(th_h)).ok() is .Some(th) { return th.entry_closure }
+    bloodmoon.mem.Handle { index: 0, gen: 0 }
+}
+
+/// Ends the running thread and goes back to `caller`.
+priv fn finish_thread(mut vm: Vm, caller: bloodmoon.mem.Handle) {
+    let th_h = vm.active_thread
+    let dead = Thread { entry_closure: thread_entry(vm, th_h), status: .Dead, started: true }
+    let _ = try vm.threads.replace(th_h, move dead)
+    enter_thread(mut vm, caller)
+}
+
 pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, bloodmoon.runtime.Value) fails { VmError } {
     let th = vm.threads.get_view(th_h) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
-    if th.status == .Running || th.status == .Normal {
-        return (false, .Str(vm.intern_str("cannot close a ${th.status.name()} coroutine")))
+    let status = th.status
+    if status == .Running || status == .Normal {
+        return (false, .Str(vm.intern_str("cannot close a ${status.name()} coroutine")))
     }
-    if th.status == .Dead {
-        return (true, .Nil)
-    }
-    // Swap in thread state to deterministically unwind TBC <close> variables and upvalues
-    let entry_cl = th.entry_closure
-    let th_stack = th.stack.clone()
-    let th_top = th.top
-    let th_frames = th.frames.clone()
-    let th_uvs = th.open_upvals.clone()
-    let th_tbc = th.tbc_slots.clone()
-
-    let caller_th = vm.active_thread
-    let caller_entry = {
-        let idx = caller_th.index.to_u64()
-        if vm.threads.is_alive(caller_th) && vm.threads.slots[idx].state is .Occupied(cobj) {
-            cobj.entry_closure
-        } else {
-            bloodmoon.mem.Handle { index: 0, gen: 0 }
-        }
-    }
-    let saved_caller = Thread {
-        stack: vm.stack.clone()
-        top: vm.top
-        frames: vm.frames.clone()
-        open_upvals: vm.open_upvals.clone()
-        tbc_slots: vm.tbc_slots.clone()
-        status: .Normal
-        entry_closure: caller_entry
-        started: true
-    }
-    let _ = try vm.threads.replace(caller_th, move saved_caller)
-
-    vm.stack = move th_stack
-    vm.top = th_top
-    vm.frames = move th_frames
-    vm.open_upvals = move th_uvs
-    vm.tbc_slots = move th_tbc
-    vm.active_thread = th_h
-
+    if status == .Dead { return (true, .Nil) }
+    let caller = vm.active_thread
+    park_thread(mut vm, .Normal)
+    enter_thread(mut vm, th_h)
     let close_err = vm.unwind_to_depth(0, 0, .None)
-
-    let restored_caller = vm.threads.get_view(caller_th) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale caller thread #$index", 0, 0)
-    }
-    let rc_stack = restored_caller.stack.clone()
-    let rc_top = restored_caller.top
-    let rc_frames = restored_caller.frames.clone()
-    let rc_uvs = restored_caller.open_upvals.clone()
-    let rc_tbc = restored_caller.tbc_slots.clone()
-    vm.stack = move rc_stack
-    vm.top = rc_top
-    vm.frames = move rc_frames
-    vm.open_upvals = move rc_uvs
-    vm.tbc_slots = move rc_tbc
-    vm.active_thread = caller_th
-    let active_caller = Thread { entry_closure: caller_entry, status: .Running, started: true }
-    let _ = try vm.threads.replace(caller_th, move active_caller)
-
-    let dead_th = Thread {
-        entry_closure: entry_cl
-        status: .Dead
-        started: true
-    }
-    vm.threads.replace(th_h, move dead_th) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
-    }
+    finish_thread(mut vm, caller)
     if close_err is .Some(e) { return (false, vm.error_value(e)) }
     (true, .Nil)
 }
@@ -1327,147 +1332,80 @@ pub fn Vm.coroutine_resume(
     th_h: bloodmoon.mem.Handle,
     args: Vec<bloodmoon.runtime.Value>
 ) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
-    let th_snap = vm.threads.get_view(th_h) catch {
+    let th = vm.threads.get_view(th_h) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
-    if th_snap.status != .Suspended {
-        let eh = vm.intern_str("cannot resume ${th_snap.status.name()} coroutine")
-        return (false, [.Str(eh)])
+    let status = th.status
+    let started = th.started
+    let entry = th.entry_closure
+    let ya = th.yield_a
+    let yc = th.yield_c
+    if status != .Suspended {
+        return (false, [.Str(vm.intern_str("cannot resume ${status.name()} coroutine"))])
     }
-    let co_stack = th_snap.stack.clone()
-    let co_top = th_snap.top
-    let co_frames = th_snap.frames.clone()
-    let co_uvs = th_snap.open_upvals.clone()
-    let co_tbc = th_snap.tbc_slots.clone()
-    let co_entry = th_snap.entry_closure
-    let co_started = th_snap.started
-    let co_ya = th_snap.yield_a
-    let co_yc = th_snap.yield_c
+    if vm.native_depth >= vm.max_native_depth { return (false, [.Str(vm.intern_str("C stack overflow"))]) }
 
-    let caller_th = vm.active_thread
-    let caller_entry = {
-        let idx = caller_th.index.to_u64()
-        if vm.threads.is_alive(caller_th) && vm.threads.slots[idx].state is .Occupied(cobj) {
-            cobj.entry_closure
-        } else {
-            bloodmoon.mem.Handle { index: 0, gen: 0 }
-        }
-    }
-    let saved_caller = Thread {
-        stack: vm.stack.clone()
-        top: vm.top
-        frames: vm.frames.clone()
-        open_upvals: vm.open_upvals.clone()
-        tbc_slots: vm.tbc_slots.clone()
-        status: .Normal
-        entry_closure: caller_entry
-        started: true
-    }
-    let _ = try vm.threads.replace(caller_th, move saved_caller)
-
-    let running_th = Thread {
-        entry_closure: co_entry
-        status: .Running
-        started: true
-    }
-    vm.threads.replace(th_h, move running_th) catch { _ => {} }
-
-    vm.stack = move co_stack
-    vm.top = co_top
-    vm.frames = move co_frames
-    vm.open_upvals = move co_uvs
-    vm.tbc_slots = move co_tbc
-    vm.active_thread = th_h
+    let caller = vm.active_thread
+    park_thread(mut vm, .Normal)
+    enter_thread(mut vm, th_h)
     vm.yield_signal = .None
-
+    vm.native_depth += 1
     let run_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
-        if !co_started {
-            push_closure_frame(mut vm, co_entry, args, 0, 0)?
+        if !started {
+            push_closure_frame(mut vm, entry, args, 0, 0)?
         } else if vm.frames.len() > 0 {
             let fbase = vm.frames[vm.frames.len() - 1].base
-            put_results(mut vm, fbase + co_ya.to_u64(), co_yc, args)
+            put_results(mut vm, fbase + ya.to_u64(), yc, args)
         }
         execute_loop(mut vm, 0)?
     }
+    vm.native_depth -= 1
 
     let yielded = vm.yield_signal.clone()
     vm.yield_signal = .None
-    let ya = vm.yield_a
-    let yc = vm.yield_c
-
-    let ok_flag = true
-    let out_vals: Vec<bloodmoon.runtime.Value> = []
-
-    if yielded is .Some(yvals) {
-        let susp_th = Thread {
-            stack: vm.stack.clone()
-            top: vm.top
-            frames: vm.frames.clone()
-            open_upvals: vm.open_upvals.clone()
-            tbc_slots: vm.tbc_slots.clone()
-            status: .Suspended
-            entry_closure: co_entry
-            started: true
-            yield_a: ya
-            yield_c: yc
+    if yielded is .Some(vals) {
+        park_thread(mut vm, .Suspended)
+        enter_thread(mut vm, caller)
+        return (true, move vals)
+    }
+    match move run_res {
+        .Ok(vals) => {
+            let _ = vm.unwind_to_depth(0, 0, .None)
+            finish_thread(mut vm, caller)
+            (true, move vals)
         }
-        let _ = try vm.threads.replace(th_h, move susp_th)
-        out_vals = move yvals
-    } else {
-        match run_res {
-            .Ok(rvals) => {
-                let _ = vm.unwind_to_depth(0, 0, .None)
-                let dead_th = Thread { entry_closure: co_entry, status: .Dead, started: true }
-                let _ = try vm.threads.replace(th_h, move dead_th)
-                out_vals = move rvals
-            }
-            .Err(first) => {
-                let err = vm.unwind_to_depth(0, 0, .Some(first.clone())) ?? first
-                let dead_th = Thread { entry_closure: co_entry, status: .Dead, started: true }
-                let _ = try vm.threads.replace(th_h, move dead_th)
-                ok_flag = false
-                out_vals = [vm.error_value(err)]
-            }
+        .Err(first) => {
+            let err = vm.unwind_to_depth(0, 0, .Some(first.clone())) ?? first
+            finish_thread(mut vm, caller)
+            (false, [vm.error_value(err)])
         }
     }
-
-    let restored_caller = vm.threads.get_view(caller_th) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale caller thread #$index", 0, 0)
-    }
-    let rc_stack = restored_caller.stack.clone()
-    let rc_top = restored_caller.top
-    let rc_frames = restored_caller.frames.clone()
-    let rc_uvs = restored_caller.open_upvals.clone()
-    let rc_tbc = restored_caller.tbc_slots.clone()
-    vm.stack = move rc_stack
-    vm.top = rc_top
-    vm.frames = move rc_frames
-    vm.open_upvals = move rc_uvs
-    vm.tbc_slots = move rc_tbc
-    vm.active_thread = caller_th
-    let active_caller = Thread { entry_closure: caller_entry, status: .Running, started: true }
-    let _ = try vm.threads.replace(caller_th, move active_caller)
-    (ok_flag, move out_vals)
 }
 
 pub fn Vm.call_value(mut vm: Vm, callee: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
-    match callee {
-        .NativeFn(id) => return call_native(mut vm, id, args)?
-        .Closure(cl_h) => {
-            let stop_depth = vm.frames.len()
-            push_closure_frame(mut vm, cl_h, args, 0, 0)?
-            return execute_loop(mut vm, stop_depth)?
-        }
-        .Table(_) => {
-            if vm.get_metamethod(callee, TM_CALL)? is .Some(mm) {
-                let all_args: Vec<bloodmoon.runtime.Value> = [callee]
-                for a in args { all_args.push(a) }
-                return vm.call_value(mm, all_args)?
-            }
-            fail vm_err(.TypeError, "attempt to call a table value", 0, 0)
-        }
-        _ => fail vm_err(.TypeError, "attempt to call a ${callee.type_name()} value", 0, 0)
+    if callee is .NativeFn(id) { return call_native(mut vm, id, args)? }
+    if vm.native_depth >= vm.max_native_depth { fail stack_overflow("C stack overflow") }
+    vm.native_depth += 1
+    let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try call_nested(mut vm, callee, args)
+    vm.native_depth -= 1
+    match move res {
+        .Ok(vals) => move vals
+        .Err(e) => fail e
     }
+}
+
+priv fn call_nested(mut vm: Vm, callee: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    if callee is .Closure(cl_h) {
+        let stop_depth = vm.frames.len()
+        push_closure_frame(mut vm, cl_h, args, 0, 0)?
+        return execute_loop(mut vm, stop_depth)?
+    }
+    if callee is .Table(_) && (vm.get_metamethod(callee, TM_CALL)? is .Some(mm)) {
+        let all_args: Vec<bloodmoon.runtime.Value> = [callee]
+        for a in args { all_args.push(a) }
+        return vm.call_value(mm, all_args)?
+    }
+    fail vm_err(.TypeError, "attempt to call a ${callee.type_name()} value", 0, 0)
 }
 
 /// How many arguments a call instruction passes from slot `first` on. `b` 0 means up to `vm.top`.

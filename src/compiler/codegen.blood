@@ -2569,3 +2569,39 @@ test "string.byte returns every byte of its range" {
     """
     assert run_ints(src)? == [97, 98, 99, 97, 99, 0, 0, 3, 1]
 }
+
+test "recursion is deep, and endless recursion is an error" {
+    let src = """
+        local function sum(n) if n == 0 then return 0 end return 1 + sum(n - 1) end
+        local depth = 0
+        local function endless(n) depth = n; return 1 + endless(n + 1) end
+        local ok, msg = pcall(endless, 1)
+        local t = setmetatable({}, { __index = function(t, k) return t[k + 1] end })
+        local ok2, msg2 = pcall(function() return t[1] end)
+        local call = {}
+        setmetatable(call, { __call = call })
+        local ok3 = pcall(call)
+        local function nest(n) return coroutine.wrap(function() return n == 0 and 0 or 1 + nest(n - 1) end)() end
+        local ok4 = pcall(nest, 1000)
+        return sum(150000), ok, msg == "stack overflow", depth > 150000, ok2, msg2 == "C stack overflow", ok3, nest(30), ok4, sum(1000)
+    """
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    vm.max_native_depth = 40
+    let res = vm.run_proto(compile_chunk(mut vm, src, "deep")?)?
+    let ints: Vec<i64> = []
+    for v in res { ints.push(if v is .Bool(b) { if b { 1 } else { 0 } } else { v.to_int() ?? -1 }) }
+    assert ints == [150000, 0, 1, 1, 0, 1, 0, 30, 0, 1000]
+}
+
+test "coroutines switch from a deep stack and write each other's locals" {
+    let src = """
+        local n, sum = 0, 0
+        local function deep(d) if d == 0 then
+            local gen = coroutine.wrap(function() while true do n = n + 1; coroutine.yield(n) end end)
+            for i = 1, 2000 do sum = sum + gen() end
+            return 0
+        end return 1 + deep(d - 1) end
+        return deep(20000), n, sum
+    """
+    assert run_ints(src)? == [20000, 2000, 2001000]
+}
