@@ -120,7 +120,10 @@ pub fn value_raw_eq(a: Value, b: Value) -> bool {
 }
 
 /// Lua 5.5 floor integer division (rounds toward -infinity).
+@overflow(wrap)
 pub fn lua_idiv(a: i64, b: i64) -> i64 {
+    // The machine instruction traps on the smallest integer divided by -1.
+    if b == -1 { return 0 - a }
     let q = a / b
     let r = a % b
     if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
@@ -128,12 +131,20 @@ pub fn lua_idiv(a: i64, b: i64) -> i64 {
 
 /// Lua 5.5 floor modulo (result has same sign as divisor b).
 pub fn lua_imod(a: i64, b: i64) -> i64 {
+    if b == -1 { return 0 }
     let r = a % b
     if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }
 }
 
+/// Lua 5.5 float modulo: the remainder is exact, then moved to the sign of `b`.
+pub fn lua_fmod(a: f64, b: f64) -> f64 {
+    let r = a % b
+    if r != 0.0 && ((r < 0.0) != (b < 0.0)) { r + b } else { r }
+}
+
 /// Lua 5.5 shift left (handles negative and >= 64 shift counts).
 pub fn lua_shl(a: i64, b: i64) -> i64 {
+    if b <= -64 { return 0 }
     if b < 0 { return lua_shr(a, -b) }
     if b >= 64 { return 0 }
     (a.to_u64() << b.to_u64()).to_i64()
@@ -141,6 +152,7 @@ pub fn lua_shl(a: i64, b: i64) -> i64 {
 
 /// Lua 5.5 logical shift right (handles negative and >= 64 shift counts).
 pub fn lua_shr(a: i64, b: i64) -> i64 {
+    if b <= -64 { return 0 }
     if b < 0 { return lua_shl(a, -b) }
     if b >= 64 { return 0 }
     (a.to_u64() >> b.to_u64()).to_i64()

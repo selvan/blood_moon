@@ -99,6 +99,80 @@ impl<T: FromLua> FromLua for Option<T> {
     }
 }
 
+// --- Strings as Numbers ---
+
+/// `v` if it is a number, or the number a string spells. `.None` for anything else.
+pub fn Vm.to_number(vm: Vm, v: bloodmoon.runtime.Value) -> Option<bloodmoon.runtime.Value> fails { VmError } {
+    match v {
+        .Int(_) | .Float(_) => .Some(v)
+        .Str(h) => parse_number(vm.get_str(h)?)
+        _ => .None
+    }
+}
+
+/// Reads a Lua numeral: decimal or hexadecimal, with spaces around it and a sign allowed.
+/// A decimal integer that doesn't fit becomes a float; a hexadecimal one wraps.
+pub fn parse_number(text: str) -> Option<bloodmoon.runtime.Value> {
+    let s = text.trim()
+    let n = s.len()
+    let neg = n > 0 && s.byte(0) == '-'
+    let i: u64 = if n > 0 && (s.byte(0) == '-' || s.byte(0) == '+') { 1 } else { 0 }
+    if i + 1 < n && s.byte(i) == '0' && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X') {
+        return parse_hex(s, i + 2, neg)
+    }
+    // Rules out what the float parser also takes, such as `inf` and `nan`.
+    let j = i
+    let digits = false
+    while j < n {
+        let c = s.byte(j)
+        if c >= '0' && c <= '9' { digits = true }
+        else if c != '.' && c != 'e' && c != 'E' && c != '+' && c != '-' { return .None }
+        j += 1
+    }
+    if !digits { return .None }
+    let body = s[i..n]
+    let signed = if neg { "-$body" } else { "$body" }
+    if (try std.num.parse_i64(signed)).ok() is .Some(x) { return .Some(.Int(x)) }
+    if (try std.num.parse_f64(signed)).ok() is .Some(f) { return .Some(.Float(f)) }
+    .None
+}
+
+@overflow(wrap)
+priv fn parse_hex(s: str, from: u64, neg: bool) -> Option<bloodmoon.runtime.Value> {
+    let n = s.len()
+    let i = from
+    let int: u64 = 0
+    let mant: f64 = 0.0
+    let exp: i64 = 0
+    let digits = false
+    let is_float = false
+    while i < n {
+        let c = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+            else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+            else if c == '.' && !is_float { is_float = true; i += 1; continue }
+            else { break }
+        digits = true
+        int = int * 16 + d
+        mant = mant * 16.0 + d.to_f64()
+        if is_float { exp -= 4 }
+        i += 1
+    }
+    if !digits { return .None }
+    if i < n {
+        if s.byte(i) != 'p' && s.byte(i) != 'P' { return .None }
+        is_float = true
+        let digits_at = if i + 1 < n && s.byte(i + 1) == '+' { i + 2 } else { i + 1 }
+        let .Some(e) = (try std.num.parse_i64(s[digits_at..n])).ok() else { return .None }
+        if e > 100000 || e < -100000 { return .None }
+        exp += e
+    }
+    if !is_float { return .Some(.Int(if neg { 0 - int.to_i64() } else { int.to_i64() })) }
+    let f = mant * std.f64.pow(2.0, exp.to_f64())
+    .Some(.Float(if neg { -f } else { f }))
+}
+
 // --- Ergonomic Callsite Helpers on Vm ---
 
 pub fn Vm.to_lua<T: ToLua>(mut vm: Vm, x: T) -> bloodmoon.runtime.Value fails { VmError } {

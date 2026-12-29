@@ -375,16 +375,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             let v = arg_or_nil(args, 0)
             match v {
                 .Int(_) | .Float(_) => [v]
-                .Str(h) => {
-                    let s = vm.get_str(h)?.trim()
-                    if (try std.num.parse_i64(s)).ok() is .Some(n) {
-                        return [.Int(n)]
-                    }
-                    if (try std.num.parse_f64(s)).ok() is .Some(f) {
-                        return [.Float(f)]
-                    }
-                    [.Nil]
-                }
+                .Str(_) => [vm.to_number(v)? ?? .Nil]
                 _ => [.Nil]
             }
         }
@@ -547,7 +538,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
         NAT_MATH_ABS => {
             let v = arg_or_nil(args, 0)
             match v {
-                .Int(n) => [.Int(if n < 0 { -n } else { n })]
+                .Int(n) => [.Int(if n < 0 && n != std.i64.MIN { -n } else { n })]
                 .Float(f) => [.Float(std.f64.abs(f))]
                 _ => fail vm_err(.TypeError, "math.abs expects number", 0, 0)
             }

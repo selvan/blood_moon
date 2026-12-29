@@ -960,6 +960,14 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
 
 // --- Arithmetic & Comparison Helpers ---
 
+/// The integer limit that gives the same passes as the float `limit`.
+priv fn clip_for_limit(limit: f64, step: i64) -> i64 {
+    let f = if step > 0 { std.f64.floor(limit) } else { std.f64.ceil(limit) }
+    if f >= 9223372036854775808.0 { return std.i64.MAX }
+    if f < -9223372036854775808.0 || std.f64.is_nan(f) { return std.i64.MIN }
+    f.to_i64()
+}
+
 @overflow(wrap)
 priv fn try_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> Option<bloodmoon.runtime.Value> fails { VmError } {
     // Integer fast path for +, -, *, %, //
@@ -1003,10 +1011,15 @@ priv fn try_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value
         TM_MUL => .Some(.Float(fa * fb))
         TM_DIV => .Some(.Float(fa / fb))
         TM_IDIV => .Some(.Float(std.f64.floor(fa / fb)))
-        TM_MOD => .Some(.Float(fa - std.f64.floor(fa / fb) * fb))
+        TM_MOD => .Some(.Float(bloodmoon.runtime.lua_fmod(fa, fb)))
         TM_POW => .Some(.Float(std.f64.pow(fa, fb)))
         _ => .None
     }
+}
+
+/// Bitwise operators are not in this list: Lua 5.5 has no string metamethods for them.
+priv fn arith_on_strings(tag: u8) -> bool {
+    (tag >= TM_ADD && tag <= TM_IDIV) || tag == TM_UNM
 }
 
 priv fn call_bin_mm(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
@@ -1017,6 +1030,15 @@ priv fn call_bin_mm(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoo
     if vm.get_metamethod(b, tag)? is .Some(mm) {
         let res = vm.call_value(mm, [a, b])?
         return if res.len() > 0 { res[0] } else { .Nil }
+    }
+    // The string library's arithmetic metamethods: numeric strings count as numbers.
+    if arith_on_strings(tag) && (a is .Str(_) || b is .Str(_)) {
+        if vm.to_number(a)? is .Some(x) && vm.to_number(b)? is .Some(y) {
+            if tag == TM_UNM {
+                return if x is .Float(f) { .Float(-f) } else { try_arith(TM_SUB, .Int(0), x)? ?? .Nil }
+            }
+            if try_arith(tag, x, y)? is .Some(res) { return res }
+        }
     }
     fail vm_err(.TypeError, "attempt to perform '${tm_name(tag)}' on ${a.type_name()} and ${b.type_name()}", 0, 0)
 }
@@ -1814,9 +1836,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                             24 => { vm.stack[base + a] = .Int(x * y); done = true }
                             25 => {
                                 if y != 0 {
-                                    let rem = x % y
-                                    let fres = if rem != 0 && ((rem < 0) != (y < 0)) { rem + y } else { rem }
-                                    vm.stack[base + a] = .Int(fres)
+                                    vm.stack[base + a] = .Int(bloodmoon.runtime.lua_imod(x, y))
                                     done = true
                                 }
                             }
@@ -2321,7 +2341,8 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let s1 = vm.stack[ba + 1]
                     let v2 = vm.stack[ba + 2]
                     if c0 is .Int(cnt) && s1 is .Int(si) && v2 is .Int(cur) {
-                        if cnt > 0 {
+                        // An unsigned count, so any range fits.
+                        if cnt != 0 {
                             vm.stack[ba] = .Int(cnt - 1)
                             vm.stack[ba + 2] = .Int(cur + si)
                             pc -= bx
@@ -2344,10 +2365,11 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let step = vm.stack[ba + 2]
                     if init is .Int(i0) && step is .Int(st) {
                         if st == 0 { fail vm_err(.RuntimeError, "'for' step is zero", pc - 1, pc_line(vm, pid, pc - 1)) }
-                        let .Some(lim) = limit.to_int() else {
+                        let .Some(fl) = limit.to_float() else {
                             fail vm_err(.TypeError, "'for' limit must be a number", pc - 1, pc_line(vm, pid, pc - 1))
                         }
-                        let skip = if st > 0 { i0 > lim } else { i0 < lim }
+                        let lim: i64 = if limit is .Int(n) { n } else { clip_for_limit(fl, st) }
+                        let skip = std.f64.is_nan(fl) || (if st > 0 { i0 > lim } else { i0 < lim })
                         if skip {
                             pc += bx + 1
                         } else {
