@@ -1526,6 +1526,22 @@ pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, nam
     let chunk_fg = PlsFuncGen.new(name, true, false)
     let stack: Vec<PlsFuncGen> = [move chunk_fg]
 
+    // Emit `alias = require("path")` for Lua module imports (skip built-in effect packages)
+    for imp in prog.import_decls {
+        if imp.path == "stdio" || imp.path == "fs" || imp.path == "env" {
+            continue
+        }
+        let saved_free = stack[0].free_reg
+        let fr = stack[0].alloc_reg()
+        let ar = stack[0].alloc_reg()
+        emit_get_global(mut stack, "require", fr, imp.line)
+        let k = stack[0].add_str_const(imp.path)
+        emit_load_k(mut stack[0], ar, k, imp.line)
+        let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Call, fr, 2, 2, false), imp.line)
+        emit_set_global(mut stack, imp.alias, fr, imp.line)
+        stack[0].free_reg = saved_free
+    }
+
     // Compile each top-level function declaration and bind in _ENV
     for fd in prog.funcs {
         stack.push(PlsFuncGen.new(fd.name.clone(), false, fd.fails.len() > 0))

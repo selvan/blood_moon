@@ -1,6 +1,7 @@
 namespace bloodmoon.pls
 
 pub fn compile_pls_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32, PlsEffectReport) fails { PlsError } {
+    bloodmoon.compiler.attach_compile_hook(mut vm)
     let tokens = tokenize(src)?
     let prog = parse_program(tokens)?
     expand_macros(mut prog)?
@@ -488,4 +489,75 @@ test "pls runtime method calling with fn.call and reflect.method" {
     let res2 = vm2.run_proto(pid2)?
     assert res2.len() == 1
     assert bloodmoon.runtime.value_raw_eq(res2[0], .Int(15))
+}
+
+test "pls Lua interop: untyped import, aliased import, direct require, extern module, and extern globals" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    vm.add_module_source("mathx.lua", "local M = { BASE = 2 }; function M.add(a, b) return a + b end; return M")
+
+    // 1. Untyped import
+    let (pid1, _) = compile_pls_chunk(mut vm, """
+        import "mathx"
+        return mathx.add(20, 22)
+    """, "pls_lua_untyped")?
+    let r1 = vm.run_proto(pid1)?
+    assert r1.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(r1[0], .Int(42))
+
+    // 2. Aliased import
+    let (pid2, _) = compile_pls_chunk(mut vm, """
+        import mx = "mathx"
+        return mx.add(10, 32)
+    """, "pls_lua_alias")?
+    let r2 = vm.run_proto(pid2)?
+    assert r2.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(r2[0], .Int(42))
+
+    // 3. Direct require("mathx") returning any
+    let (pid3, _) = compile_pls_chunk(mut vm, """
+        const m = require("mathx")
+        return m.add(40, m.BASE)
+    """, "pls_lua_require")?
+    let r3 = vm.run_proto(pid3)?
+    assert r3.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(r3[0], .Int(42))
+
+    // 4. Typed extern module: valid call passes, wrong arg type and unknown member fail
+    let (pid4, _) = compile_pls_chunk(mut vm, """
+        extern module "mathx" {
+            const BASE: int
+            fn add(a: int, b: int): int
+        }
+        import mx = "mathx"
+        return mx.add(40, mx.BASE)
+    """, "pls_lua_typed")?
+    let r4 = vm.run_proto(pid4)?
+    assert r4.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(r4[0], .Int(42))
+
+    let bad_arg = parse_program(tokenize("""
+        extern module "mathx" { fn add(a: int, b: int): int }
+        import "mathx"
+        return mathx.add("oops", 2)
+    """)?)?
+    assert (try check_program(bad_arg)).ok() is .None
+
+    let bad_mem = parse_program(tokenize("""
+        extern module "mathx" { fn add(a: int, b: int): int }
+        import "mathx"
+        return mathx.missing(1, 2)
+    """)?)?
+    assert (try check_program(bad_mem)).ok() is .None
+
+    // 5. Global extern fn + extern const calling Lua global
+    let lpid = bloodmoon.compiler.compile_chunk(mut vm, "LUA_BONUS = 7; function luaDouble(x) return x * 2 end", "lua_globals")?
+    let _ = vm.run_proto(lpid)?
+    let (pid5, _) = compile_pls_chunk(mut vm, """
+        extern const LUA_BONUS: int
+        extern fn luaDouble(x: int): int
+        return luaDouble(10) + LUA_BONUS
+    """, "pls_lua_globals")?
+    let r5 = vm.run_proto(pid5)?
+    assert r5.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(r5[0], .Int(27))
 }

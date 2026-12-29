@@ -822,7 +822,7 @@ priv fn parse_type_params(mut p: PlsParser) -> Vec<str> fails { PlsError } {
     tps
 }
 
-priv fn parse_fn_decl(mut p: PlsParser) -> FnDecl fails { PlsError } {
+priv fn parse_fn_decl_opt_body(mut p: PlsParser, has_body: bool) -> FnDecl fails { PlsError } {
     let line = p.cur_line()
     let _ = p.advance() // 'fn'
     let name = p.expect_ident()?
@@ -847,8 +847,32 @@ priv fn parse_fn_decl(mut p: PlsParser) -> FnDecl fails { PlsError } {
             for item in fs { fails_list.push(item.clone()) }
         } else { break }
     }
-    let body = parse_block(mut p)?
+    let body: Vec<u32> = if has_body { parse_block(mut p)? } else { [] }
     FnDecl { name: move name, type_params: move type_params, params: move params, ret_ty: move ret_ty, needs: move needs, fails: move fails_list, body: move body, line }
+}
+
+priv fn parse_fn_decl(mut p: PlsParser) -> FnDecl fails { PlsError } {
+    parse_fn_decl_opt_body(mut p, true)?
+}
+
+priv fn parse_extern_const(mut p: PlsParser) -> ExternConstDecl fails { PlsError } {
+    let line = p.cur_line()
+    let _ = p.advance() // 'const'
+    let name = p.expect_ident()?
+    if !(p.cur_kind() is .Colon) { fail pls_err("expected ':' after extern const name", p.cur_line(), p.cur_col()) }
+    let _ = p.advance()
+    let ty = parse_type_ref(mut p)?
+    p.eat_semi()
+    ExternConstDecl { name: move name, ty: move ty, line }
+}
+
+priv fn default_import_alias(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch == '.' || ch == '/' { start = i + 1 }
+    }
+    if start < path.len() { path[start..path.len()].clone() } else { path.clone() }
 }
 
 priv fn parse_struct_decl(mut p: PlsParser) -> StructDecl fails { PlsError } {
@@ -975,13 +999,77 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
     while !(p.cur_kind() is .Eof) {
         match p.cur_kind() {
             .Import => {
+                let line = p.cur_line()
                 let _ = p.advance() // 'import'
                 let tok = p.advance()
                 match tok.kind {
-                    .Str(pkg) => p.prog.imports.push(move pkg)
-                    _ => fail pls_err("expected package string literal after 'import'", tok.line, tok.col)
+                    .Str(pkg) => {
+                        let alias = default_import_alias(pkg)
+                        p.prog.imports.push(pkg.clone())
+                        p.prog.import_decls.push(ImportDecl { path: move pkg, alias: move alias, line })
+                    }
+                    .Ident(alias) => {
+                        if !(p.cur_kind() is .Eq) {
+                            fail pls_err("expected '=' after import alias '$alias'", p.cur_line(), p.cur_col())
+                        }
+                        let _ = p.advance()
+                        let ptok = p.advance()
+                        match ptok.kind {
+                            .Str(pkg) => {
+                                p.prog.imports.push(pkg.clone())
+                                p.prog.import_decls.push(ImportDecl { path: move pkg, alias: move alias, line })
+                            }
+                            _ => fail pls_err("expected module string literal after '='", ptok.line, ptok.col)
+                        }
+                    }
+                    _ => fail pls_err("expected package string literal or alias after 'import'", tok.line, tok.col)
                 }
                 p.eat_semi()
+            }
+            .Extern => {
+                let line = p.cur_line()
+                let _ = p.advance() // 'extern'
+                match p.cur_kind() {
+                    .Function => {
+                        let fd = parse_fn_decl_opt_body(mut p, false)?
+                        p.eat_semi()
+                        p.prog.extern_fns.push(move fd)
+                    }
+                    .Const => {
+                        let cd = parse_extern_const(mut p)?
+                        p.prog.extern_consts.push(move cd)
+                    }
+                    .Ident(kw) if kw == "module" => {
+                        let _ = p.advance() // 'module'
+                        let ptok = p.advance()
+                        let mpath = match ptok.kind {
+                            .Str(s) => move s
+                            _ => fail pls_err("expected module path string after 'extern module'", ptok.line, ptok.col)
+                        }
+                        if !(p.cur_kind() is .LBrace) { fail pls_err("expected '{' after extern module path", p.cur_line(), p.cur_col()) }
+                        let _ = p.advance()
+                        let mfuncs: Vec<FnDecl> = []
+                        let mconsts: Vec<ExternConstDecl> = []
+                        while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
+                            match p.cur_kind() {
+                                .Function => {
+                                    let fd = parse_fn_decl_opt_body(mut p, false)?
+                                    p.eat_semi()
+                                    mfuncs.push(move fd)
+                                }
+                                .Const => {
+                                    let cd = parse_extern_const(mut p)?
+                                    mconsts.push(move cd)
+                                }
+                                _ => fail pls_err("expected 'fn' or 'const' inside extern module", p.cur_line(), p.cur_col())
+                            }
+                        }
+                        if !(p.cur_kind() is .RBrace) { fail pls_err("expected '}'", p.cur_line(), p.cur_col()) }
+                        let _ = p.advance()
+                        p.prog.extern_modules.push(ExternModuleDecl { path: move mpath, funcs: move mfuncs, consts: move mconsts, line })
+                    }
+                    _ => fail pls_err("expected 'fn', 'const', or 'module' after 'extern'", p.cur_line(), p.cur_col())
+                }
             }
             .Function => {
                 let fd = parse_fn_decl(mut p)?

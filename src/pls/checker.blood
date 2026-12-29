@@ -7,6 +7,10 @@ struct Checker {
     union_variants: Map<str, Vec<UnionVariant>> = Map.new()
     union_tparams: Map<str, Vec<str>> = Map.new()
     effect_ops: Map<str, Vec<EffectOp>> = Map.new()
+    extern_consts: Map<str, str> = Map.new()
+    extern_mod_consts: Map<str, str> = Map.new()
+    extern_mod_aliases: Map<str, str> = Map.new()
+    untyped_imports: Vec<str> = []
     vars: Vec<VarBinding> = []
     depth: u32 = 0
     loop_depth: u32 = 0
@@ -24,6 +28,10 @@ priv fn canon_prim_ty(t: str) -> str {
     if t == "f64" { return "float" }
     if t == "u64" { return "uint" }
     t.clone()
+}
+
+priv fn is_dyn_ty(t: str) -> bool {
+    t == "unknown" || t == "any"
 }
 
 priv fn is_int_ty(t: str) -> bool {
@@ -429,13 +437,27 @@ priv fn Checker.seed_lua_stdlib(mut c: Checker) {
     // --- mem.* (requires `needs { mem }`) ---
     add_std_fn(mut c, "mem.collect", [], "i64", ["mem"], [])
     add_std_fn(mut c, "mem.stats", [], "object", ["mem"], [])
+
+    // --- Lua interop builtins ---
+    add_std_fn(mut c, "require", [Param { name: "modname", ty: str_p.clone() }], "any", [], [])
+    add_std_fn(mut c, "dofile", [Param { name: "path", ty: str_p.clone() }], "any", ["io"], [])
+    add_std_fn(mut c, "loadfile", [Param { name: "path", ty: str_p.clone() }], "any", ["io"], [])
+    add_std_fn(mut c, "load", [Param { name: "chunk", ty: str_p.clone() }], "any", [], [])
+    add_std_fn(mut c, "pcall", [Param { name: "f", ty: TypeRef.simple("any") }], "any", [], [])
+    add_std_fn(mut c, "pairs", [Param { name: "t", ty: TypeRef.simple("any") }], "any", [], [])
+    add_std_fn(mut c, "ipairs", [Param { name: "t", ty: TypeRef.simple("any") }], "any", [], [])
+    add_std_fn(mut c, "next", [Param { name: "t", ty: TypeRef.simple("any") }], "any", [], [])
+    add_std_fn(mut c, "rawget", [Param { name: "t", ty: TypeRef.simple("any") }, Param { name: "k", ty: TypeRef.simple("any") }], "any", [], [])
+    add_std_fn(mut c, "rawset", [Param { name: "t", ty: TypeRef.simple("any") }, Param { name: "k", ty: TypeRef.simple("any") }, Param { name: "v", ty: TypeRef.simple("any") }], "any", [], [])
+    add_std_fn(mut c, "getmetatable", [Param { name: "t", ty: TypeRef.simple("any") }], "any", [], [])
+    add_std_fn(mut c, "setmetatable", [Param { name: "t", ty: TypeRef.simple("any") }, Param { name: "mt", ty: TypeRef.simple("any") }], "any", [], [])
 }
 
 priv fn is_variadic_builtin(name: str) -> bool {
     name == "print" || name == "std.sys.Stdio.println" || name == "stdio.println" || name == "io.println" || name == "yield"
         || name == "math.min" || name == "math.max" || name == "math.random"
         || name == "string.char" || name == "string.format" || name == "string.pack"
-        || name == "utf8.char" || name == "os.time"
+        || name == "utf8.char" || name == "os.time" || name == "pcall"
 }
 
 priv fn Checker.seed_imports(mut c: Checker, imports: Vec<str>) {
@@ -622,25 +644,28 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 || name == "reflect" {
                 return "stdlib:$name"
             }
+            if (try c.extern_consts.get(name)).ok() is .Some(cty) { return cty }
+            if c.extern_mod_aliases.contains_str(name) { return "externmod:$name" }
+            if has_str(c.untyped_imports, name) { return "any" }
             fail pls_err("unknown variable '$name'", 0, 1)
         }
         .Unary { op, expr, line } => {
             let t = check_expr_exp(mut c, prog, expr, false, "unknown")?
             match op {
                 .Not => {
-                    if t != "bool" && t != "unknown" {
+                    if t != "bool" && !is_dyn_ty(t) {
                         fail pls_err("operator '!' requires bool, got $t", line, 1)
                     }
                     "bool"
                 }
                 .Neg => {
-                    if !is_num_ty(t) && t != "unknown" {
+                    if !is_num_ty(t) && !is_dyn_ty(t) {
                         fail pls_err("unary '-' requires numeric type, got $t", line, 1)
                     }
                     t
                 }
                 .BitNot => {
-                    if !is_int_ty(t) && t != "unknown" {
+                    if !is_int_ty(t) && !is_dyn_ty(t) {
                         fail pls_err("operator '~' requires integer type, got $t", line, 1)
                     }
                     t
@@ -658,19 +683,19 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                     "bool"
                 }
                 .Lt | .Le | .Gt | .Ge => {
-                    if (!is_num_ty(lt) && lt != "string" && lt != "unknown") || (!is_num_ty(rt) && rt != "string" && rt != "unknown") {
+                    if (!is_num_ty(lt) && lt != "string" && !is_dyn_ty(lt)) || (!is_num_ty(rt) && rt != "string" && !is_dyn_ty(rt)) {
                         fail pls_err("ordered comparison requires numeric or string operands, got $lt and $rt", line, 1)
                     }
-                    if lt == "string" && rt != "string" && rt != "unknown" {
+                    if lt == "string" && rt != "string" && !is_dyn_ty(rt) {
                         fail pls_err("cannot compare string with $rt", line, 1)
                     }
-                    if rt == "string" && lt != "string" && lt != "unknown" {
+                    if rt == "string" && lt != "string" && !is_dyn_ty(lt) {
                         fail pls_err("cannot compare $lt with string", line, 1)
                     }
                     "bool"
                 }
                 .And | .Or => {
-                    if (lt != "bool" && lt != "unknown") || (rt != "bool" && rt != "unknown") {
+                    if (lt != "bool" && !is_dyn_ty(lt)) || (rt != "bool" && !is_dyn_ty(rt)) {
                         fail pls_err("logical operator requires bool operands, got $lt and $rt", line, 1)
                     }
                     "bool"
@@ -680,19 +705,21 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 }
                 .Add => {
                     if lt == "string" && rt == "string" { return "string" }
-                    if (!is_num_ty(lt) && lt != "unknown") || (!is_num_ty(rt) && rt != "unknown") {
+                    if (!is_num_ty(lt) && !is_dyn_ty(lt)) || (!is_num_ty(rt) && !is_dyn_ty(rt)) {
                         fail pls_err("operator '+' requires numeric or string operands, got $lt and $rt", line, 1)
                     }
-                    if lt == "f64" || rt == "f64" { "f64" } else { lt }
+                    if lt == "any" || rt == "any" { "any" }
+                    else if lt == "f64" || rt == "f64" { "f64" } else { lt }
                 }
                 .Sub | .Mul | .Div | .Mod => {
-                    if (!is_num_ty(lt) && lt != "unknown") || (!is_num_ty(rt) && rt != "unknown") {
+                    if (!is_num_ty(lt) && !is_dyn_ty(lt)) || (!is_num_ty(rt) && !is_dyn_ty(rt)) {
                         fail pls_err("arithmetic operator requires numeric operands, got $lt and $rt", line, 1)
                     }
-                    if lt == "f64" || rt == "f64" { "f64" } else { lt }
+                    if lt == "any" || rt == "any" { "any" }
+                    else if lt == "f64" || rt == "f64" { "f64" } else { lt }
                 }
                 .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
-                    if (!is_int_ty(lt) && lt != "unknown") || (!is_int_ty(rt) && rt != "unknown") {
+                    if (!is_int_ty(lt) && !is_dyn_ty(lt)) || (!is_int_ty(rt) && !is_dyn_ty(rt)) {
                         fail pls_err("bitwise operator requires integer operands, got $lt and $rt", line, 1)
                     }
                     lt
@@ -701,6 +728,14 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
         }
         .Member { obj, field, line } => {
             let obj_ty = check_expr_exp(mut c, prog, obj, false, "unknown")?
+            if obj_ty == "any" { return "any" }
+            if obj_ty.starts_with("externmod:") {
+                let alias = obj_ty[10..obj_ty.len()].clone()
+                let qname = "${alias}.${field}"
+                if (try c.extern_mod_consts.get(qname)).ok() is .Some(cty) { return cty }
+                if c.fn_sigs.contains_str(qname) { return "unknown" }
+                fail pls_err("extern module '$alias' has no member '$field'", line, 1)
+            }
             if obj_ty != "unknown" && is_known_struct_or_variant(c, obj_ty) {
                 if find_struct_field(c, obj_ty, field) is .Some(fty) {
                     return fty
@@ -1188,6 +1223,9 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                         sig_opt = (try c.fn_sigs.get(mangled)).ok()
                         is_instance_method = true
                         method_recv_var = root_var_name(prog, m_obj)
+                    } else if recv_ty.starts_with("externmod:") {
+                        let em_alias = recv_ty[10..recv_ty.len()].clone()
+                        fail pls_err("extern module '$em_alias' has no function '$m_field'", line, 1)
                     } else if find_promoted_method(c, recv_ty, m_field) is .Some((_, psig)) {
                         // Go-style promoted method from embedded struct
                         sig_opt = .Some(psig)
@@ -1655,6 +1693,54 @@ pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
     let c = Checker {}
     c.seed_builtins()
     c.seed_imports(prog.imports)
+
+    // Register ambient `extern fn` and `extern const` declarations (zero codegen)
+    for fd in prog.extern_fns {
+        c.fn_sigs.insert(fd.name.clone(), FnSig {
+            name: fd.name.clone()
+            type_params: fd.type_params.clone()
+            params: fd.params.clone()
+            ret_ty_name: format_type_ref(fd.ret_ty)
+            needs: fd.needs.clone()
+            fails: fd.fails.clone()
+        })
+    }
+    for cd in prog.extern_consts {
+        c.extern_consts.insert(cd.name.clone(), format_type_ref(cd.ty))
+    }
+
+    // Bind `import` declarations to either a typed `extern module` or untyped `any`
+    for imp in prog.import_decls {
+        if imp.path == "stdio" || imp.path == "fs" || imp.path == "env" {
+            continue
+        }
+        let found_mod: Option<ExternModuleDecl> = .None
+        for em in prog.extern_modules {
+            if em.path == imp.path {
+                found_mod = .Some(em.clone())
+                break
+            }
+        }
+        if found_mod is .Some(em) {
+            c.extern_mod_aliases.insert(imp.alias.clone(), em.path.clone())
+            for fd in em.funcs {
+                let qn = "${imp.alias}.${fd.name}"
+                c.fn_sigs.insert(qn.clone(), FnSig {
+                    name: qn
+                    type_params: fd.type_params.clone()
+                    params: fd.params.clone()
+                    ret_ty_name: format_type_ref(fd.ret_ty)
+                    needs: fd.needs.clone()
+                    fails: fd.fails.clone()
+                })
+            }
+            for cd in em.consts {
+                c.extern_mod_consts.insert("${imp.alias}.${cd.name}", format_type_ref(cd.ty))
+            }
+        } else {
+            push_unique_str(mut c.untyped_imports, imp.alias)
+        }
+    }
 
     for sd in prog.structs {
         c.struct_fields.insert(sd.name.clone(), sd.fields.clone())

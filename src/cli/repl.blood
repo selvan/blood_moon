@@ -101,6 +101,22 @@ pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.s
     run_script_file_cfg(path, cfg)?
 }
 
+priv fn load_sibling_pls_decls(path: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(path) catch { _ => "." }
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
+    let out = ""
+    for ent in entries {
+        if ent.name.ends_with(".d.pls") && !path.ends_with(ent.name) {
+            let full = std.path.join(dir, ent.name)
+            if (try std.sys.Fs.read_text(full)).ok() is .Some(dsrc) {
+                out.push(dsrc)
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
 pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let src = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {
@@ -135,7 +151,9 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
         }
     }
     let pid = if path.ends_with(".pls") {
-        let (p, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, src, path) catch {
+        let decls = load_sibling_pls_decls(path)
+        let full_src = if decls.is_empty() { src.clone() } else { "$decls\n$src" }
+        let (p, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, full_src, path) catch {
             e => {
                 std.sys.Stdio.eprintln("PulseScript compile error ($path): ${e.display()}")
                 return 1
@@ -186,7 +204,9 @@ pub fn compile_to_luac_file(in_path: str, out_path: str) -> u8 needs { std.sys.F
         }
     }
     let root_pid = if in_path.ends_with(".pls") {
-        let (p, _) = bloodmoon.pls.compile_pls_chunk(mut vm, src, in_path) catch {
+        let decls = load_sibling_pls_decls(in_path)
+        let full_src = if decls.is_empty() { src.clone() } else { "$decls\n$src" }
+        let (p, _) = bloodmoon.pls.compile_pls_chunk(mut vm, full_src, in_path) catch {
             e => {
                 std.sys.Stdio.eprintln("PulseScript compile error ($in_path): ${e.display()}")
                 return 1
