@@ -19,6 +19,7 @@ struct Checker {
     cur_ret_ty: str = "void"
     cur_needs: Vec<str> = []
     cur_fails: Vec<str> = []
+    cur_no_alloc: bool = false
     handled_effects: Vec<str> = []
     in_try_catch: bool = false
     report: PlsEffectReport = PlsEffectReport {}
@@ -454,6 +455,10 @@ priv fn Checker.seed_lua_stdlib(mut c: Checker) {
     add_std_fn(mut c, "setmetatable", [Param { name: "t", ty: TypeRef.simple("any") }, Param { name: "mt", ty: TypeRef.simple("any") }], "any", [], [])
 }
 
+priv fn is_no_alloc_builtin(name: str) -> bool {
+    name.starts_with("math.") || name == "tonumber" || name == "type" || name == "assert"
+}
+
 priv fn is_variadic_builtin(name: str) -> bool {
     name == "print" || name == "std.sys.Stdio.println" || name == "stdio.println" || name == "io.println" || name == "yield"
         || name == "math.min" || name == "math.max" || name == "math.random"
@@ -716,7 +721,12 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                     if lt != "null" { lt } else { rt }
                 }
                 .Add => {
-                    if lt == "string" && rt == "string" { return "string" }
+                    if lt == "string" && rt == "string" {
+                        if c.cur_no_alloc {
+                            fail pls_err("string concatenation allocates and is forbidden inside `no_alloc` function '${c.cur_fn_name}'", line, 1)
+                        }
+                        return "string"
+                    }
                     if (!is_num_ty(lt) && !is_dyn_ty(lt)) || (!is_num_ty(rt) && !is_dyn_ty(rt)) {
                         fail pls_err("operator '+' requires numeric or string operands, got $lt and $rt", line, 1)
                     }
@@ -878,6 +888,9 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             spread_ty
         }
         .ArrayLit { elems, elem_spread, line } => {
+            if c.cur_no_alloc {
+                fail pls_err("array literal allocates and is forbidden inside `no_alloc` function '${c.cur_fn_name}'", line, 1)
+            }
             let elem_exp = if is_array_ty(expected) { array_elem_ty(expected) } else { "unknown" }
             let inferred_elem = elem_exp.clone()
             for i in 0..elems.len() {
@@ -998,7 +1011,10 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             }
             "void"
         }
-        .Arrow { params, ret_ty, body, expr_body, .. } => {
+        .Arrow { params, ret_ty, body, expr_body, line } => {
+            if c.cur_no_alloc {
+                fail pls_err("closure allocation is forbidden inside `no_alloc` function '${c.cur_fn_name}'", line, 1)
+            }
             let prev_ret = c.cur_ret_ty.clone()
             c.cur_ret_ty = if ret_ty is .Some(rt) { format_type_ref(rt) } else { "unknown" }
             c.depth += 1
@@ -1427,6 +1443,13 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
 
             // Check arity, effects, and errors for known callee (with named & optional params)
             let eff_args = args.clone()
+            if callee_name is .Some(cnm) && cnm == "spawn" && c.cur_no_alloc {
+                fail pls_err("`spawn` allocates a coroutine/task and is forbidden inside `no_alloc` function '${c.cur_fn_name}'", line, 1)
+            }
+            if c.cur_no_alloc && sig_opt is .Some(nsig) && !nsig.no_alloc && !is_no_alloc_builtin(nsig.name) {
+                fail pls_err("cannot call allocating function '${nsig.name}' inside `no_alloc` function '${c.cur_fn_name}'", line, 1)
+            }
+
             if sig_opt is .Some(sig) {
                 if !is_variadic_builtin(sig.name) {
                     eff_args = resolve_named_call_args(sig.params, args, param_offset, sig.name, line)?
@@ -1968,6 +1991,7 @@ pub fn extract_module_info_with_deps(prog: PlsProgram, path: str, deps: Map<str,
             ret_ty_name: format_type_ref(fd.ret_ty)
             needs: fd.needs.clone()
             fails: fd.fails.clone()
+            no_alloc: fd.no_alloc
         })
     }
     for sid in prog.top_stmts {
@@ -2018,6 +2042,7 @@ pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleI
             ret_ty_name: format_type_ref(fd.ret_ty)
             needs: fd.needs.clone()
             fails: fd.fails.clone()
+            no_alloc: fd.no_alloc
         })
     }
     for cd in prog.extern_consts {
@@ -2078,6 +2103,7 @@ pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleI
                         ret_ty_name: sig.ret_ty_name.clone()
                         needs: sig.needs.clone()
                         fails: sig.fails.clone()
+                        no_alloc: sig.no_alloc
                     })
                 }
             }
@@ -2110,6 +2136,7 @@ pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleI
                     ret_ty_name: format_type_ref(fd.ret_ty)
                     needs: fd.needs.clone()
                     fails: fd.fails.clone()
+                    no_alloc: fd.no_alloc
                 })
             }
             for cd in em.consts {
@@ -2148,6 +2175,7 @@ pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleI
             ret_ty_name: format_type_ref(fd.ret_ty)
             needs: fd.needs.clone()
             fails: fd.fails.clone()
+            no_alloc: fd.no_alloc
         })
         for n in fd.needs { push_unique_str(mut c.report.needs, n) }
         for f in fd.fails { push_unique_str(mut c.report.fails, f) }
@@ -2162,6 +2190,7 @@ pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleI
         c.cur_ret_ty = format_type_ref(fd.ret_ty)
         c.cur_needs = fd.needs.clone()
         c.cur_fails = fd.fails.clone()
+        c.cur_no_alloc = fd.no_alloc
         c.handled_effects.clear()
         c.in_try_catch = false
         for p in fd.params {
@@ -2190,6 +2219,7 @@ pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleI
     c.cur_ret_ty = "unknown"
     c.cur_needs = c.report.needs.clone()
     c.cur_fails = c.report.fails.clone()
+    c.cur_no_alloc = false
     for sid in prog.top_stmts { check_stmt(mut c, prog, sid)? }
 
     c.report

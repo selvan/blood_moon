@@ -1005,6 +1005,7 @@ priv fn parse_fn_decl_opt_body(mut p: PlsParser, has_body: bool) -> FnDecl fails
     }
     let needs: Vec<str> = []
     let fails_list: Vec<str> = []
+    let no_alloc = false
     while true {
         if p.cur_kind() is .Needs {
             let _ = p.advance()
@@ -1014,10 +1015,13 @@ priv fn parse_fn_decl_opt_body(mut p: PlsParser, has_body: bool) -> FnDecl fails
             let _ = p.advance()
             let fs = parse_name_list_braced(mut p)?
             for item in fs { fails_list.push(item.clone()) }
+        } else if p.cur_kind() is .Ident(kw) && kw == "no_alloc" {
+            let _ = p.advance()
+            no_alloc = true
         } else { break }
     }
     let body: Vec<u32> = if has_body { parse_block(mut p)? } else { [] }
-    FnDecl { name: move name, type_params: move type_params, params: move params, ret_ty: move ret_ty, needs: move needs, fails: move fails_list, body: move body, line }
+    FnDecl { name: move name, type_params: move type_params, params: move params, ret_ty: move ret_ty, needs: move needs, fails: move fails_list, no_alloc, body: move body, line }
 }
 
 priv fn parse_fn_decl(mut p: PlsParser) -> FnDecl fails { PlsError } {

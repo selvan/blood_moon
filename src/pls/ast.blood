@@ -204,6 +204,7 @@ pub struct FnDecl {
     pub ret_ty: TypeRef
     pub needs: Vec<str> = []
     pub fails: Vec<str> = []
+    pub no_alloc: bool = false
     pub body: Vec<u32> = []
     pub line: u32 = 1
 }

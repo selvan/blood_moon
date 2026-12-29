@@ -331,3 +331,187 @@ pub fn analyze_drops(prog: PlsProgram) -> DropPlan {
     collect_auto_close_in_stmts(prog, prog.top_stmts, top_esc, top_bad, mut dp)
     dp
 }
+
+priv fn is_pure_cheap_arg(prog: PlsProgram, eid: u32) -> bool {
+    match prog.exprs[eid.to_u64()] {
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) | .Var(_) => true
+        .Member { obj, .. } => is_pure_cheap_arg(prog, obj)
+        _ => false
+    }
+}
+
+priv fn clone_expr_subst(mut prog: PlsProgram, eid: u32, subst: Map<str, u32>) -> u32 {
+    let e = prog.exprs[eid.to_u64()].clone()
+    match e {
+        .Var(nm) => {
+            if (try subst.get(nm)).ok() is .Some(repl) {
+                return repl
+            }
+            eid
+        }
+        .Unary { op, expr, line } => {
+            let ne = clone_expr_subst(mut prog, expr, subst)
+            prog.add_expr(.Unary { op, expr: ne, line })
+        }
+        .Binary { op, lhs, rhs, line } => {
+            let nl = clone_expr_subst(mut prog, lhs, subst)
+            let nr = clone_expr_subst(mut prog, rhs, subst)
+            prog.add_expr(.Binary { op, lhs: nl, rhs: nr, line })
+        }
+        .Member { obj, field, line } => {
+            let no = clone_expr_subst(mut prog, obj, subst)
+            prog.add_expr(.Member { obj: no, field, line })
+        }
+        .OptMember { obj, field, line } => {
+            let no = clone_expr_subst(mut prog, obj, subst)
+            prog.add_expr(.OptMember { obj: no, field, line })
+        }
+        .ObjLit { fields, line } => {
+            let nfs: Vec<ObjField> = []
+            for f in fields {
+                let nv = clone_expr_subst(mut prog, f.value, subst)
+                nfs.push(ObjField { name: f.name.clone(), value: nv, is_spread: f.is_spread })
+            }
+            prog.add_expr(.ObjLit { fields: move nfs, line })
+        }
+        .Cast { expr, ty, line } => {
+            let ne = clone_expr_subst(mut prog, expr, subst)
+            prog.add_expr(.Cast { expr: ne, ty, line })
+        }
+        .NonNullAssert { expr, line } => {
+            let ne = clone_expr_subst(mut prog, expr, subst)
+            prog.add_expr(.NonNullAssert { expr: ne, line })
+        }
+        _ => eid
+    }
+}
+
+priv fn expr_has_call_to(prog: PlsProgram, eid: u32, target: str) -> bool {
+    match prog.exprs[eid.to_u64()] {
+        .Unary { expr, .. } => expr_has_call_to(prog, expr, target)
+        .Binary { lhs, rhs, .. } => expr_has_call_to(prog, lhs, target) || expr_has_call_to(prog, rhs, target)
+        .Member { obj, .. } | .OptMember { obj, .. } | .Cast { expr: obj, .. } | .NonNullAssert { expr: obj, .. } => {
+            expr_has_call_to(prog, obj, target)
+        }
+        .ObjLit { fields, .. } => {
+            for f in fields { if expr_has_call_to(prog, f.value, target) { return true } }
+            false
+        }
+        .Call { callee, args, .. } => {
+            if prog.exprs[callee.to_u64()] is .Var(cnm) && cnm == target { return true }
+            if expr_has_call_to(prog, callee, target) { return true }
+            for a in args { if expr_has_call_to(prog, a.expr, target) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_inlinable_expr(prog: PlsProgram, eid: u32) -> bool {
+    match prog.exprs[eid.to_u64()] {
+        .Null | .Bool(_) | .Int(_) | .Float(_) | .Str(_) | .Var(_) => true
+        .Unary { expr, .. } | .Member { obj: expr, .. } | .OptMember { obj: expr, .. } | .Cast { expr, .. } | .NonNullAssert { expr, .. } => {
+            is_inlinable_expr(prog, expr)
+        }
+        .Binary { lhs, rhs, .. } => is_inlinable_expr(prog, lhs) && is_inlinable_expr(prog, rhs)
+        .ObjLit { fields, .. } => {
+            if fields.len() > 8 { return false }
+            for f in fields {
+                if f.is_spread || !is_inlinable_expr(prog, f.value) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn try_inline_call_expr(mut prog: PlsProgram, eid: u32) -> u32 {
+    let e = prog.exprs[eid.to_u64()].clone()
+    let .Call { callee, args, .. } = e else { return eid }
+    let .Var(fn_name) = prog.exprs[callee.to_u64()].clone() else { return eid }
+    for fd in prog.funcs {
+        if fd.name != fn_name { continue }
+        if fd.needs.len() > 0 || fd.fails.len() > 0 || fd.body.len() != 1 { return eid }
+        if fd.params.len() != args.len() { return eid }
+        let .Return { value: .Some(ret_eid), .. } = prog.stmts[fd.body[0].to_u64()] else { return eid }
+        if expr_has_call_to(prog, ret_eid, fn_name) || !is_inlinable_expr(prog, ret_eid) { return eid }
+        let subst: Map<str, u32> = Map.new()
+        for i in 0..fd.params.len() {
+            let pm = fd.params[i]
+            let ag = args[i]
+            if pm.is_mut || pm.is_move || ag.name is .Some(_) || !is_pure_cheap_arg(prog, ag.expr) {
+                return eid
+            }
+            subst.insert(pm.name.clone(), ag.expr)
+        }
+        return clone_expr_subst(mut prog, ret_eid, subst)
+    }
+    eid
+}
+
+priv fn inline_in_stmts(mut prog: PlsProgram, stmts: Vec<u32>) {
+    for sid in stmts {
+        let s = prog.stmts[sid.to_u64()].clone()
+        match s {
+            .Let { name, is_const, is_mut, ty, init, line } => {
+                let ni = try_inline_call_expr(mut prog, init)
+                if ni != init {
+                    prog.stmts[sid.to_u64()] = .Let { name, is_const, is_mut, ty, init: ni, line }
+                }
+            }
+            .If { then_body, else_body, .. } => {
+                inline_in_stmts(mut prog, then_body)
+                inline_in_stmts(mut prog, else_body)
+            }
+            .While { body, .. } | .DoWhile { body, .. } | .ForOf { body, .. } | .For { body, .. } | .Scope { body, .. } => {
+                inline_in_stmts(mut prog, body)
+            }
+            .Switch { cases, .. } => {
+                for cs in cases { inline_in_stmts(mut prog, cs.body) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Inlines small single-`return` pure helper functions at `.Let` bindings so SROA can eliminate allocations.
+pub fn inline_small_fns(mut prog: PlsProgram) {
+    for i in 0..prog.funcs.len() {
+        let body = prog.funcs[i].body.clone()
+        inline_in_stmts(mut prog, body)
+    }
+    let top = prog.top_stmts.clone()
+    inline_in_stmts(mut prog, top)
+}
+
+priv fn check_no_alloc_stmts(prog: PlsProgram, dp: DropPlan, fn_name: str, stmts: Vec<u32>) fails { PlsError } {
+    for sid in stmts {
+        match prog.stmts[sid.to_u64()] {
+            .Let { init, line, .. } => {
+                if prog.exprs[init.to_u64()] is .ObjLit { .. } && !dp.should_sroa(sid) {
+                    fail pls_err("object literal escapes or exceeds SROA limit inside `no_alloc` function '$fn_name'", line, 1)
+                }
+            }
+            .If { then_body, else_body, .. } => {
+                check_no_alloc_stmts(prog, dp, fn_name, then_body)?
+                check_no_alloc_stmts(prog, dp, fn_name, else_body)?
+            }
+            .While { body, .. } | .DoWhile { body, .. } | .ForOf { body, .. } | .For { body, .. } | .Scope { body, .. } => {
+                check_no_alloc_stmts(prog, dp, fn_name, body)?
+            }
+            .Switch { cases, .. } => {
+                for cs in cases { check_no_alloc_stmts(prog, dp, fn_name, cs.body)? }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Verifies every object literal in a `no_alloc` function was scalar-replaced (0 heap allocations).
+pub fn check_no_alloc_drops(prog: PlsProgram, dp: DropPlan) fails { PlsError } {
+    for fd in prog.funcs {
+        if fd.no_alloc {
+            check_no_alloc_stmts(prog, dp, fd.name, fd.body)?
+        }
+    }
+}

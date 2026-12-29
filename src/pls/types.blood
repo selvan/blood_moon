@@ -25,6 +25,7 @@ pub struct FnSig {
     pub ret_ty_name: str
     pub needs: Vec<str>
     pub fails: Vec<str>
+    pub no_alloc: bool = false
 }
 
 pub struct PlsEffectReport {

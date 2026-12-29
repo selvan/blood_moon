@@ -24,7 +24,9 @@ pub fn compile_pls_module(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32,
     expand_macros(mut prog)?
     let info = extract_module_info(prog, name)
     let report = check_program(prog)?
+    inline_small_fns(mut prog)
     let dp = analyze_drops(prog)
+    check_no_alloc_drops(prog, dp)?
     let pid = emit_module(mut vm, prog, dp, name)?
     (pid, report, info)
 }
@@ -60,7 +62,9 @@ pub fn compile_pls_chunk_with_modules(
         }
     }
     let report = check_program_with_modules(prog, mod_infos)?
+    inline_small_fns(mut prog)
     let dp = analyze_drops(prog)
+    check_no_alloc_drops(prog, dp)?
     let pid = emit_program(mut vm, prog, dp, name)?
     (pid, report)
 }
@@ -880,4 +884,55 @@ test "pls Phase 2 low-cost JS ergonomics: spread, inline array helpers, Map, Set
     assert res.len() == 1
     let got = vm.value_to_str(res[0])?
     assert got == "10,2|2,4|30|4|true,true|42,true,false|true,false|false,true"
+}
+
+test "pls no_alloc enforcement and small-fn inlining for zero-alloc SROA" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    vm.tracer.enabled = false
+    let baseline = vm.tables.live_count
+
+    // 1. addVec is inlined and SROA'd inside a no_alloc loop -> 0 heap allocations, 0 GC cycles
+    let ok_src = """
+        struct Vec2 { x: int; y: int }
+        fn addVec(a: Vec2, b: Vec2): Vec2 no_alloc {
+            return { x: a.x + b.x, y: a.y + b.y }
+        }
+        fn tick(n: int): int no_alloc {
+            let mut sum: int = 0
+            for (let mut i: int = 1; i <= n; i++) {
+                const v1: Vec2 = { x: i, y: i + 1 }
+                const v2: Vec2 = { x: 2, y: 3 }
+                const s = addVec(v1, v2)
+                sum += s.x + s.y
+            }
+            return sum
+        }
+        return tick(500)
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, ok_src, "pls_no_alloc_ok")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    // sum_{i=1..500} (2i + 6) = 500 * 501 + 3000 = 253500
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(253500))
+    assert vm.tables.live_count == baseline
+    assert vm.tracer.minor_cycles == 0
+    assert vm.tracer.major_cycles == 0
+
+    // 2. Array literal rejected inside no_alloc
+    assert (try check_program(parse_program(tokenize("fn bad(): int no_alloc { const a = [1, 2]; return a[0] }")?)?)).ok() is .None
+
+    // 3. Closure rejected inside no_alloc
+    assert (try check_program(parse_program(tokenize("fn bad(): int no_alloc { const f = () => 1; return 1 }")?)?)).ok() is .None
+
+    // 4. String concat rejected inside no_alloc
+    assert (try check_program(parse_program(tokenize("fn bad(): string no_alloc { return \"a\" + \"b\" }")?)?)).ok() is .None
+
+    // 5. Calling non-no_alloc function rejected inside no_alloc
+    assert (try check_program(parse_program(tokenize("fn allocFn(): int { return 1 } fn bad(): int no_alloc { return allocFn() }")?)?)).ok() is .None
+
+    // 6. Escaping object literal rejected by check_no_alloc_drops
+    let esc_prog = parse_program(tokenize("struct V { x: int } fn bad(): V no_alloc { const v: V = { x: 1 }; return v }")?)?
+    let _ = check_program(esc_prog)?
+    let esc_dp = analyze_drops(esc_prog)
+    assert (try check_no_alloc_drops(esc_prog, esc_dp)).ok() is .None
 }
