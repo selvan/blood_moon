@@ -22,6 +22,8 @@ pub struct Vm {
     pub tbc_slots: Vec<u64> = []
     pub protos: Vec<bloodmoon.isa.Proto> = []
     pub proto_consts: Vec<Vec<bloodmoon.runtime.Value>> = []
+    /// Whether the last entry of `output` has no line break yet.
+    pub output_open: bool = false
     pub strings: bloodmoon.runtime.StringPool = bloodmoon.runtime.StringPool.new()
     pub tables: bloodmoon.mem.Arena<bloodmoon.runtime.Table> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Table>()
     pub closures: bloodmoon.mem.Arena<bloodmoon.runtime.Closure> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Closure>()
@@ -44,7 +46,6 @@ pub struct Vm {
     pub compile_hook: Option<fn(mut Vm, str, str) -> Result<u32, str>> = .None
     pub rng_state: u64 = 0x9E37_79B9_7F4A_7C15
     pub os_io: OsIoState = OsIoState {}
-    pub bin_blobs: Map<bloodmoon.mem.Handle, Vec<u8>> = Map.new()
     pub string_mt: Option<bloodmoon.mem.Handle> = .None
     pub hook_fn: Option<bloodmoon.runtime.Value> = .None
     pub hook_mask: str = ""
@@ -89,10 +90,51 @@ pub fn Vm.intern_str(mut vm: Vm, s: str) -> bloodmoon.mem.Handle {
     vm.strings.intern_str(s)
 }
 
+/// A string's text. If it isn't UTF-8, that is the form of `text_of_bytes`: see `get_raw_bytes`.
 pub fn Vm.get_str(vm: Vm, h: bloodmoon.mem.Handle) -> view str fails { VmError } {
     vm.strings.get_view(h) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale string handle #$index", 0, 0)
     }
+}
+
+pub fn Vm.intern_bytes(mut vm: Vm, move bytes: Vec<u8>) -> bloodmoon.mem.Handle {
+    vm.strings.intern_bytes(move bytes)
+}
+
+pub fn Vm.get_raw_bytes(vm: Vm, h: bloodmoon.mem.Handle) -> Vec<u8> fails { VmError } {
+    if vm.strings.raw_bytes(h) is .Some(b) { return b }
+    std.bytes.of_str(vm.get_str(h)?)
+}
+
+/// A string's length in bytes.
+@inline(always)
+pub fn Vm.str_len(vm: Vm, h: bloodmoon.mem.Handle) -> u64 fails { VmError } {
+    if vm.strings.raw_bytes(h) is .Some(b) { return b.len() }
+    vm.get_str(h)?.len()
+}
+
+/// `value_to_str`, as bytes.
+pub fn Vm.value_to_bytes(mut vm: Vm, v: bloodmoon.runtime.Value) -> Vec<u8> fails { VmError } {
+    if v is .Str(h) { return vm.get_raw_bytes(h)? }
+    bloodmoon.runtime.bytes_of_text(vm.value_to_str(v)?)
+}
+
+priv fn is_raw(vm: Vm, v: bloodmoon.runtime.Value) -> bool {
+    if v is .Str(h) { vm.strings.raw_bytes(h) is .Some(_) } else { false }
+}
+
+/// Whether a string comes before another by their bytes, or is the same with `or_equal`.
+priv fn str_below(vm: Vm, ha: bloodmoon.mem.Handle, hb: bloodmoon.mem.Handle, or_equal: bool) -> bool fails { VmError } {
+    if vm.strings.raw_bytes(ha) is .None && vm.strings.raw_bytes(hb) is .None {
+        return if or_equal { vm.get_str(ha)? <= vm.get_str(hb)? } else { vm.get_str(ha)? < vm.get_str(hb)? }
+    }
+    let a = vm.get_raw_bytes(ha)?
+    let b = vm.get_raw_bytes(hb)?
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    if or_equal { a.len() <= b.len() } else { a.len() < b.len() }
 }
 
 pub fn Vm.add_proto(mut vm: Vm, move p: bloodmoon.isa.Proto) -> u32 {
@@ -490,6 +532,7 @@ pub fn Vm.table_set_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon
     fail vm_err(.RuntimeError, "'__newindex' chain too long; possible loop", 0, 0)
 }
 
+/// The text of `v` as `tostring` gives it. Joining such texts and `intern_str` keep any stray bytes.
 pub fn Vm.value_to_str(mut vm: Vm, v: bloodmoon.runtime.Value) -> str fails { VmError } {
     if vm.get_metamethod(v, TM_TOSTRING)? is .Some(mm) {
         let res = vm.call_value(mm, [v])?
@@ -1269,8 +1312,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     }
     freed += sweep_threads(mut vm)
     let (lost, text_bytes) = vm.strings.sweep()
-    freed += lost.len()
-    if vm.bin_blobs.len() > 0 { for h in lost { let _ = vm.bin_blobs.remove(h) } }
+    freed += lost
     // What is left counts as old.
     for sr in vm.tracer.young_suspects {
         match sr.kind {
@@ -1392,7 +1434,7 @@ priv fn call_bin_mm(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoo
     // C Lua leaves these to the string library, which words them differently.
     if arith_on_strings(tag) && (a is .Str(_) || b is .Str(_)) {
         let name = tm_name(tag)
-        fail vm_err(.TypeError, "attempt to ${name[2..name.len()]} a '${a.type_name()}' with a '${b.type_name()}'", 0, 0)
+        fail vm.lib_error("attempt to ${name[2..name.len()]} a '${a.type_name()}' with a '${b.type_name()}'")
     }
     fail vm_err(.TypeError, operand_message(mut vm, tag, a, b), 0, 0)
 }
@@ -1454,6 +1496,15 @@ priv fn spread_vararg_table(mut vm: Vm, from: bloodmoon.runtime.Value, at: u64, 
         set_slot(mut vm, at + i, v)
     }
     if c == 0 { vm.top = at + n }
+}
+
+/// The error for a variable to close whose value has no `__close`, at instruction `pc`.
+priv fn not_closable(vm: Vm, pid: u32, reg: u64, pc: u64) -> VmError {
+    let name: str = "?"
+    for l in vm.protos[pid.to_u64()].locals {
+        if l.reg.to_u64() == reg && l.start_pc <= pc && pc < l.end_pc { name = l.name.clone() }
+    }
+    vm_err(.TypeError, "variable '$name' got a non-closable value", 0, 0)
 }
 
 /// What C Lua says about operands that an operator can't take, without the variable's name.
@@ -1518,7 +1569,7 @@ priv fn num_below(a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value, or_equ
 pub fn Vm.val_lt(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
     if num_below(a, b, false) is .Some(below) { return below }
     if a is .Str(ha) && b is .Str(hb) {
-        return vm.get_str(ha)? < vm.get_str(hb)?
+        return str_below(vm, ha, hb, false)?
     }
     let res = call_bin_mm(mut vm, TM_LT, a, b)?
     !res.is_falsy()
@@ -1527,7 +1578,7 @@ pub fn Vm.val_lt(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Va
 pub fn Vm.val_le(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
     if num_below(a, b, true) is .Some(below) { return below }
     if a is .Str(ha) && b is .Str(hb) {
-        return vm.get_str(ha)? <= vm.get_str(hb)?
+        return str_below(vm, ha, hb, true)?
     }
     if vm.get_metamethod(a, TM_LE)? is .Some(mm) {
         let res = vm.call_value(mm, [a, b])?
@@ -2337,7 +2388,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let v = vm.stack[base + b]
                     vm.frames[fidx].pc = pc
                     let res: bloodmoon.runtime.Value = match v {
-                        .Str(sh) => .Int(vm.get_str(sh)?.len().to_i64())
+                        .Str(sh) => .Int(vm.str_len(sh)?.to_i64())
                         .Table(th) => {
                             if vm.get_metamethod(v, TM_LEN)? is .Some(mm) {
                                 let r = vm.call_value(mm, [v, v])?
@@ -2386,7 +2437,12 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let abs_a = base + a
                     let v = vm.stack[abs_a]
                     // Promote Table/Closure to Tier 0 Scoped so OP_CLOSE frees it deterministically!
-                    if (inst >> 16) & 0xFF == 0 { make_scoped(mut vm, v) }
+                    if (inst >> 16) & 0xFF == 0 {
+                        make_scoped(mut vm, v)
+                    } else if !v.is_falsy() && (vm.get_metamethod(v, TM_CLOSE)? is .None) {
+                        vm.frames[fidx].pc = pc
+                        fail not_closable(vm, pid, a, pc - 1)
+                    }
                     vm.tbc_slots.push(abs_a)
                 }
 
@@ -2665,7 +2721,11 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let close_var = vm.stack[base + a + 3]
                     vm.stack[base + a + 3] = vm.stack[base + a + 2]
                     vm.stack[base + a + 2] = close_var
-                    if !(close_var is .Nil) {
+                    if !close_var.is_falsy() {
+                        if vm.get_metamethod(close_var, TM_CLOSE)? is .None {
+                            vm.frames[fidx].pc = pc
+                            fail not_closable(vm, pid, a + 2, pc - 1)
+                        }
                         vm.tbc_slots.push(base + a + 2)
                     }
                     pc += bx

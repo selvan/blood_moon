@@ -46,7 +46,8 @@ struct FuncCompiler {
     depth: u32 = 0
     free_reg: u8 = 0
     loops: Vec<LoopCtx> = []
-    vararg_name: Option<str> = .None
+    /// Whether the named vararg is used other than by reading a field, so that it must be a real table.
+    vararg_table: bool = false
     /// Labels of the scopes that are open.
     labels: Vec<LabelInfo> = []
     gotos: Vec<GotoJump> = []
@@ -117,7 +118,45 @@ priv fn FuncCompiler.is_local_reg(fc: FuncCompiler, reg: u8) -> bool {
     false
 }
 
-priv fn FuncCompiler.resolve_local(fc: FuncCompiler, name: str) -> Option<u64> {
+/// The register of `eid`, if that is the named vararg of the function being compiled.
+priv fn vararg_param(fc: FuncCompiler, ast: Ast, eid: u32) -> Option<u8> {
+    let .Var(name) = ast.exprs[eid.to_u64()] else { return .None }
+    let .Some(i) = fc.find_local(name) else { return .None }
+    if fc.locals[i].is_vararg_param { .Some(fc.locals[i].reg) } else { .None }
+}
+
+/// Gives the function a table of its extra arguments, which every use of them then reads.
+priv fn use_vararg_table(mut p: bloodmoon.isa.Proto) {
+    let reg = p.num_params
+    let k: u32 = 1u32 << 15
+    let b: u32 = reg.to_u32() << 16
+    for i in 0..p.code.len() {
+        let inst = p.code[i]
+        let op = bloodmoon.isa.decode_op(inst)
+        if op == .Some(.VarArgPrep) { p.code[i] = inst | k }
+        else if op == .Some(.VarArg) { p.code[i] = inst | k | b }
+        else if op == .Some(.GetVArg) { p.code[i] = bloodmoon.isa.encode_abc(.GetTable, ((inst >> 7) & 0xFF).to_u8(), reg, ((inst >> 24) & 0xFF).to_u8(), false) }
+    }
+}
+
+/// The local that `name` means, about to be used as a value.
+priv fn FuncCompiler.resolve_local(mut fc: FuncCompiler, name: str) -> Option<u64> {
+    let found = fc.find_local(name)
+    if found is .Some(i) && fc.locals[i].is_vararg_param { fc.vararg_table = true }
+    found
+}
+
+/// Whether the variable `name` of a function around this one is constant.
+priv fn const_outside(stack: Vec<FuncCompiler>, level: u64, name: str) -> bool {
+    let i = level
+    while i > 0 {
+        i -= 1
+        if stack[i].find_local(name) is .Some(l) { return stack[i].locals[l].is_const }
+    }
+    false
+}
+
+priv fn FuncCompiler.find_local(fc: FuncCompiler, name: str) -> Option<u64> {
     let i = fc.locals.len()
     while i > 0 {
         i -= 1
@@ -555,11 +594,11 @@ priv fn emit_expr(
         }
         .Field { obj, name } => {
             // Lua 5.5 named vararg `.n` via OP_GETVARG!
-            if ast.exprs[obj.to_u64()] is .Var(vnm) && stack[cur].vararg_name == .Some(vnm.clone()) {
+            if vararg_param(stack[cur], ast, obj) is .Some(vreg) {
                 let kr = stack[cur].alloc_reg()
                 let k = stack[cur].add_str_const(name)
                 emit_load_k(mut stack[cur], kr, k, line)
-                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetVArg, dst, 0, kr, false), line)
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetVArg, dst, vreg, kr, false), line)
                 stack[cur].free_reg -= 1
                 return
             }
@@ -577,10 +616,10 @@ priv fn emit_expr(
         }
         .Index { obj, key } => {
             // Lua 5.5 named vararg indexing `args[i]` via OP_GETVARG!
-            if ast.exprs[obj.to_u64()] is .Var(vnm) && stack[cur].vararg_name == .Some(vnm.clone()) {
+            if vararg_param(stack[cur], ast, obj) is .Some(vreg) {
                 let kr = stack[cur].alloc_reg()
                 emit_expr(mut vm, ast, mut stack, key, kr)?
-                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetVArg, dst, 0, kr, false), line)
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetVArg, dst, vreg, kr, false), line)
                 stack[cur].free_reg -= 1
                 return
             }
@@ -857,6 +896,12 @@ priv fn emit_stmts(
     }
 }
 
+/// Records the name of the variable that the instruction just made closes, for the error if it can't.
+priv fn name_closed(mut fc: FuncCompiler, name: str, reg: u8) {
+    let pc = fc.proto.code.len() - 1
+    fc.proto.locals.push(bloodmoon.isa.LocalVar { name: name.clone(), reg, start_pc: pc, end_pc: pc + 1 })
+}
+
 priv fn close_scope(mut fc: FuncCompiler, line: u32) {
     emit_scope_exit(mut fc, line)
     pop_scope(mut fc)
@@ -905,7 +950,10 @@ priv fn emit_place(
                 }
                 return .Local(stack[cur].locals[l].reg)
             }
-            if resolve_upval(mut stack, cur, nm) is .Some(uv) { return .Upval(uv) }
+            if resolve_upval(mut stack, cur, nm) is .Some(uv) {
+                if const_outside(stack, cur, nm) { fail compile_err("attempt to assign to const variable '$nm'", line) }
+                return .Upval(uv)
+            }
             if stack[cur].const_globals.contains(nm) {
                 fail compile_err("attempt to assign to const global '$nm'", line)
             }
@@ -1037,7 +1085,8 @@ priv fn emit_stmt(
                 })
                 emit_expr(mut vm, ast, mut stack, values[0], reg)?
                 if is_cl {
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, reg, if auto_close[0] { 0 } else { 1 }, 0, false), line)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, reg, if attrs[0] == .Close { 1 } else { 0 }, 0, false), line)
+                    if attrs[0] == .Close { name_closed(mut stack[cur], names[0], reg) }
                 }
                 return
             }
@@ -1060,7 +1109,8 @@ priv fn emit_stmt(
                     is_close: is_cl
                 })
                 if is_cl {
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, if auto_close[i] { 0 } else { 1 }, 0, false), line)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, if attrs[i] == .Close { 1 } else { 0 }, 0, false), line)
+                    if attrs[i] == .Close { name_closed(mut stack[cur], names[i], r) }
                 }
             }
         }
@@ -1241,6 +1291,7 @@ priv fn emit_stmt(
             for _ in 1..vars.len() { let _ = stack[cur].alloc_reg() }
 
             let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.TForPrep, base, 0), line)
+            name_closed(mut stack[cur], "(for state)", base + 2)
             let body_start = stack[cur].proto.code.len()
             // `break` and `goto` out of the loop close the value to close.
             stack[cur].loops.push(LoopCtx { base_reg: base + 2 })
@@ -1338,7 +1389,6 @@ priv fn compile_func(
     fc.proto.source = stack[0].proto.source.clone()
     fc.proto.num_params = params.len().to_u8()
     fc.proto.is_vararg = is_vararg
-    fc.vararg_name = vararg_name.clone()
     for pname in params {
         let r = fc.alloc_reg()
         fc.locals.push(LocalSlot { name: pname.clone(), reg: r, depth: 0, is_const: false, is_close: false })
@@ -1346,11 +1396,16 @@ priv fn compile_func(
     if is_vararg {
         let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.VarArgPrep, params.len().to_u8(), 0, 0, false), line)
     }
+    if vararg_name is .Some(vname) {
+        let r = fc.alloc_reg()
+        fc.locals.push(LocalSlot { name: vname.clone(), reg: r, depth: 0, is_const: true, is_close: false, is_vararg_param: true })
+    }
     stack.push(move fc)
     emit_stmts(mut vm, ast, mut stack, body, false)?
     let finished = stack.pop() catch { _ => fail compile_err("internal compiler stack underflow", line) }
     finish_gotos(mut finished)?
     let _ = finished.proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), line)
+    if finished.vararg_table { use_vararg_table(mut finished.proto) }
     finished.proto.upvals = move finished.upvals
     vm.add_proto(move finished.proto)
 }
@@ -2864,4 +2919,64 @@ test "string.dump and load keep a function's captured variables apart, and loops
     """
     let res = vm.run_proto(compile_chunk(mut vm, src, "dump.lua")?)?
     assert res[0] is .Bool(true)
+}
+
+priv fn run_joined(src: str) -> str fails { CompileError, bloodmoon.vm.VmError } {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let out: str = ""
+    for v in vm.run_proto(compile_chunk(mut vm, src, "t.lua")?)? {
+        if !out.is_empty() { out.push("|") }
+        out.push(vm.value_to_str(v)?)
+    }
+    out
+}
+
+test "strings hold any bytes" {
+    let src = """
+        local function hex(s) return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end)) end
+        local e = string.char(0xc3, 0xa9)
+        local x, y = e:sub(1, 1), e:sub(2)
+        local k = { [x] = "key" }
+        local t = { "b" .. x, "b", y, "a" }
+        table.sort(t)
+        for i = 1, #t do t[i] = hex(t[i]) end
+        return hex("a\\xffb"), #x, x .. y == e, x < y, k[string.char(0xc3)], hex(e:reverse()), table.concat({ x, y }) == e,
+            hex(x:rep(2, "-")), hex(string.format("%3s", x)), table.concat(t, " "), hex(load("return '" .. x .. "'")()), utf8.len(x)
+    """
+    std.testing.assert_eq_str("bytes", run_joined(src)?, "61ff62|1|true|false|key|a9c3|true|c32dc3|2020c3|61 62 62c3 a9|c3|nil|1")
+}
+
+test "a named vararg is a table when it is used as one" {
+    let src = """
+        local function whole(...t) return t end
+        local function set(...t) t[1] = 5; t.n = 1; return ... end
+        local function captured(...t) return function() return t.n, t[2] end end
+        local function shadowed(...t) local t = { n = "in" } return t.n, ... end
+        local w = whole(1, nil, 3)
+        local a, b = set(7, 8)
+        local n, second = captured(3, 4)()
+        local s, first = shadowed(6)
+        local _, why = load("return function(...t) return function() t = 1 end end")
+        return w.n, w[3], a, b, n, second, s, first, why
+    """
+    std.testing.assert_eq_str("vararg", run_joined(src)?, "3|3|5|nil|2|4|in|6|[string \"return function(...t) return function() t = 1...\"]:1: attempt to assign to const variable 't'")
+}
+
+test "a variable to close needs __close" {
+    let src = """
+        local function why(f) return select(2, pcall(f)) end
+        return why(function() local x <close> = 5 end), why(function() local a, y <close> = 1, {} end),
+            why(function() local x <close> = nil; local z <close> = false; return "fine" end),
+            why(function() for _ in next, {}, nil, 5 do end end)
+    """
+    std.testing.assert_eq_str("close", run_joined(src)?, "t.lua:2: variable 'x' got a non-closable value|t.lua:2: variable 'y' got a non-closable value|fine|t.lua:4: variable '(for state)' got a non-closable value")
+}
+
+test "io.write goes on in the same line" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let _ = vm.run_proto(compile_chunk(mut vm, "io.write('a', 1):write('b') print('c') io.write('d')", "w.lua")?)?
+    assert vm.output.len() == 2
+    std.testing.assert_eq_str("first line", vm.output[0], "a1bc")
+    std.testing.assert_eq_str("second line", vm.output[1], "d")
+    assert vm.output_open
 }

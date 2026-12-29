@@ -100,12 +100,6 @@ priv fn next_rand_u64(mut vm: Vm) -> u64 {
     x
 }
 
-priv fn slice_str_bytes(s: str, a: u64, b: u64) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in a..b { out.push_byte(s.byte(i)) }
-    out.to_str() ?? ""
-}
-
 priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
     if cp <= 0x7F {
         b.push_byte(cp.to_u8())
@@ -124,36 +118,41 @@ priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn expand_gsub_repl(repl: str, s: str, mr: MatchResult) -> str {
-    let out: str = ""
+priv fn expand_gsub_repl(repl: Vec<u8>, s: [u8], mr: MatchResult) -> str {
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < repl.len() {
-        let c = repl.byte(i)
-        if c == '%' && i + 1 < repl.len() {
-            let nxt = repl.byte(i + 1)
-            if nxt == '%' {
-                out.push("%")
-            } else if nxt == '0' {
-                out.push(slice_str_bytes(s, mr.start, mr.end))
-            } else if nxt >= '1' && nxt <= '9' {
-                let ci = (nxt - '1').to_u64()
-                if ci < mr.caps.len() {
-                    out.push(slice_str_bytes(s, mr.caps[ci].start, mr.caps[ci].end))
-                }
-            } else {
-                let b = std.bytes.Bytes.new()
-                b.push_byte(nxt)
-                out.push(b.to_str() ?? "")
-            }
-            i += 2
+        let c = repl[i]
+        i += 1
+        if c != '%' || i >= repl.len() {
+            out.push_byte(c)
+            continue
+        }
+        let nxt = repl[i]
+        i += 1
+        if nxt == '0' {
+            out.push_bytes(s[mr.start..mr.end])
+        } else if nxt >= '1' && nxt <= '9' {
+            let ci = (nxt - '1').to_u64()
+            if ci < mr.caps.len() { out.push_bytes(s[mr.caps[ci].start..mr.caps[ci].end]) }
         } else {
-            let b = std.bytes.Bytes.new()
-            b.push_byte(c)
-            out.push(b.to_str() ?? "")
-            i += 1
+            out.push_byte(nxt)
         }
     }
-    out
+    bloodmoon.runtime.text_of_bytes(out.view_of())
+}
+
+/// The UTF-8 character at `i` and its length.
+pub fn decode_utf8(s: [u8], i: u64) -> Option<(i64, u64)> {
+    let n = bloodmoon.runtime.char_len(s, i)
+    let c = s[i].to_i64()
+    match n {
+        0 => .None
+        1 => .Some((c, 1))
+        2 => .Some((((c & 0x1F) << 6) | (s[i + 1] & 0x3F).to_i64(), 2))
+        3 => .Some((((c & 0x0F) << 12) | ((s[i + 1] & 0x3F).to_i64() << 6) | (s[i + 2] & 0x3F).to_i64(), 3))
+        _ => .Some((((c & 0x07) << 18) | ((s[i + 1] & 0x3F).to_i64() << 12) | ((s[i + 2] & 0x3F).to_i64() << 6) | (s[i + 3] & 0x3F).to_i64(), 4))
+    }
 }
 
 pub fn call_extra_native(
@@ -193,129 +192,33 @@ pub fn call_extra_native(
         }
         NAT_STR_FIND => {
             if args.len() < 2 { fail vm_err(.ArityMismatch, "string.find expects (s, pattern)", 0, 0) }
-            let s = vm.value_to_str(args[0])?
-            let pat = vm.value_to_str(args[1])?
-            let slen = s.len().to_i64()
-            let init_1 = if args.len() >= 3 && !(args[2] is .Nil) { args[2].to_int() ?? 1 } else { 1 }
-            let adj = if init_1 < 0 { slen + init_1 + 1 } else { init_1 }
-            let init_0: u64 = if adj <= 1 { 0 } else { (adj - 1).to_u64() }
-            let plain = if args.len() >= 4 { !args[3].is_falsy() } else { false }
-            let .Some(mr) = lua_pattern_find(s, pat, init_0, plain) else { return [.Nil] }
-            let out: Vec<bloodmoon.runtime.Value> = [.Int((mr.start + 1).to_i64()), .Int(mr.end.to_i64())]
-            for cap in mr.caps {
-                if cap.is_pos {
-                    out.push(.Int((cap.start + 1).to_i64()))
-                } else {
-                    out.push(.Str(vm.intern_str(slice_str_bytes(s, cap.start, cap.end))))
-                }
+            if is_raw(vm, args[0]) || is_raw(vm, args[1]) {
+                return str_find(mut vm, vm.value_to_bytes(args[0])?, vm.value_to_bytes(args[1])?, args)?
             }
-            out
+            str_find(mut vm, vm.value_to_str(args[0])?, vm.value_to_str(args[1])?, args)?
         }
         NAT_STR_MATCH => {
             if args.len() < 2 { fail vm_err(.ArityMismatch, "string.match expects (s, pattern)", 0, 0) }
-            let s = vm.value_to_str(args[0])?
-            let pat = vm.value_to_str(args[1])?
-            let slen = s.len().to_i64()
-            let init_1 = if args.len() >= 3 && !(args[2] is .Nil) { args[2].to_int() ?? 1 } else { 1 }
-            let adj = if init_1 < 0 { slen + init_1 + 1 } else { init_1 }
-            let init_0: u64 = if adj <= 1 { 0 } else { (adj - 1).to_u64() }
-            let .Some(mr) = lua_pattern_find(s, pat, init_0, false) else { return [.Nil] }
-            if mr.caps.len() == 0 {
-                return [.Str(vm.intern_str(slice_str_bytes(s, mr.start, mr.end)))]
+            if is_raw(vm, args[0]) || is_raw(vm, args[1]) {
+                return str_match(mut vm, vm.value_to_bytes(args[0])?, vm.value_to_bytes(args[1])?, args)?
             }
-            let out: Vec<bloodmoon.runtime.Value> = []
-            for cap in mr.caps {
-                if cap.is_pos {
-                    out.push(.Int((cap.start + 1).to_i64()))
-                } else {
-                    out.push(.Str(vm.intern_str(slice_str_bytes(s, cap.start, cap.end))))
-                }
-            }
-            out
+            str_match(mut vm, vm.value_to_str(args[0])?, vm.value_to_str(args[1])?, args)?
         }
         NAT_STR_GSUB => {
             if args.len() < 3 { fail vm_err(.ArityMismatch, "string.gsub expects (s, pattern, repl)", 0, 0) }
-            let s = vm.value_to_str(args[0])?
-            let pat = vm.value_to_str(args[1])?
-            let repl = args[2]
-            let max_n: i64 = if args.len() >= 4 && !(args[3] is .Nil) { args[3].to_int() ?? 2147483647 } else { 2147483647 }
-            let out: str = ""
-            let pos: u64 = 0
-            let count: i64 = 0
-            let slen = s.len()
-            while count < max_n && pos <= slen {
-                let .Some(mr) = lua_pattern_find(s, pat, pos, false) else { break }
-                if mr.start > pos { out.push(slice_str_bytes(s, pos, mr.start)) }
-                let rep_str: str = match repl {
-                    .Str(_) | .Int(_) | .Float(_) => {
-                        let rs = vm.value_to_str(repl)?
-                        expand_gsub_repl(rs, s, mr)
-                    }
-                    .Closure(_) | .NativeFn(_) => {
-                        let cargs: Vec<bloodmoon.runtime.Value> = []
-                        if mr.caps.len() == 0 {
-                            cargs.push(.Str(vm.intern_str(slice_str_bytes(s, mr.start, mr.end))))
-                        } else {
-                            for cap in mr.caps {
-                                cargs.push(.Str(vm.intern_str(slice_str_bytes(s, cap.start, cap.end))))
-                            }
-                        }
-                        let rvals = vm.call_value(repl, cargs)?
-                        if rvals.len() > 0 && !rvals[0].is_falsy() {
-                            vm.value_to_str(rvals[0])?
-                        } else {
-                            slice_str_bytes(s, mr.start, mr.end)
-                        }
-                    }
-                    .Table(_) => {
-                        let key_s = if mr.caps.len() > 0 {
-                            slice_str_bytes(s, mr.caps[0].start, mr.caps[0].end)
-                        } else {
-                            slice_str_bytes(s, mr.start, mr.end)
-                        }
-                        let tv = vm.table_get_val(repl, .Str(vm.intern_str(key_s)))?
-                        if !tv.is_falsy() { vm.value_to_str(tv)? } else { slice_str_bytes(s, mr.start, mr.end) }
-                    }
-                    _ => fail vm_err(.TypeError, "invalid replacement value in string.gsub", 0, 0)
-                }
-                out.push(rep_str)
-                count += 1
-                if mr.end > pos {
-                    pos = mr.end
-                } else {
-                    if pos < slen { out.push(slice_str_bytes(s, pos, pos + 1)) }
-                    pos += 1
-                }
-                if pat.len() > 0 && pat.byte(0) == '^' { break }
+            if is_raw(vm, args[0]) || is_raw(vm, args[1]) {
+                return str_gsub(mut vm, vm.value_to_bytes(args[0])?, vm.value_to_bytes(args[1])?, args)?
             }
-            if pos < slen { out.push(slice_str_bytes(s, pos, slen)) }
-            [.Str(vm.intern_str(out)), .Int(count)]
+            str_gsub(mut vm, vm.value_to_str(args[0])?, vm.value_to_str(args[1])?, args)?
         }
         NAT_STR_GMATCH => {
             // Returns a Lua closure-free stateful iterator via coroutine.wrap-style or table?
             // Build an array of all matches and return an iterator + state table + 0 (works with `for ... in string.gmatch(...)`)!
             if args.len() < 2 { fail vm_err(.ArityMismatch, "string.gmatch expects (s, pattern)", 0, 0) }
-            let s = vm.value_to_str(args[0])?
-            let pat = vm.value_to_str(args[1])?
-            let matches = vm.alloc_table_raw(4, 0, .YoungSuspect)
-            let pos: u64 = 0
-            let idx: i64 = 0
-            while pos <= s.len() {
-                let .Some(mr) = lua_pattern_find(s, pat, pos, false) else { break }
-                idx += 1
-                let val_s = if mr.caps.len() > 0 {
-                    slice_str_bytes(s, mr.caps[0].start, mr.caps[0].end)
-                } else {
-                    slice_str_bytes(s, mr.start, mr.end)
-                }
-                vm.table_raw_set(matches, .Int(idx), .Str(vm.intern_str(val_s)))?
-                pos = if mr.end > pos { mr.end } else { pos + 1 }
+            if is_raw(vm, args[0]) || is_raw(vm, args[1]) {
+                return str_gmatch(mut vm, vm.value_to_bytes(args[0])?, vm.value_to_bytes(args[1])?, args)?
             }
-            // Return ipairs-compatible iterator that yields only the matched string!
-            let state = vm.alloc_table_raw(0, 2, .YoungSuspect)
-            vm.table_raw_set_str(state, "m", .Table(matches))?
-            vm.table_raw_set_str(state, "i", .Int(0))?
-            [.NativeFn(NAT_STR_GMATCH_ITER), .Table(state), .Nil]
+            str_gmatch(mut vm, vm.value_to_str(args[0])?, vm.value_to_str(args[1])?, args)?
         }
         NAT_STR_GMATCH_ITER => {
             let .Table(st) = args[0] else { return [.Nil] }
@@ -475,23 +378,28 @@ pub fn call_extra_native(
         }
         NAT_UTF8_LEN => {
             if args.len() == 0 { fail vm_err(.ArityMismatch, "utf8.len expects string", 0, 0) }
-            let s = vm.value_to_str(args[0])?
+            let s = vm.value_to_bytes(args[0])?
             let count: i64 = 0
-            for _ in s.chars() { count += 1 }
+            let at: u64 = 0
+            while at < s.len() {
+                let .Some((_, n)) = decode_utf8(s, at) else { return [.Nil, .Int((at + 1).to_i64())] }
+                at += n
+                count += 1
+            }
             [.Int(count)]
         }
         NAT_UTF8_CODEPOINT => {
             if args.len() == 0 { fail vm_err(.ArityMismatch, "utf8.codepoint expects string", 0, 0) }
-            let s = vm.value_to_str(args[0])?
+            let s = vm.value_to_bytes(args[0])?
             let i_1 = if args.len() >= 2 { args[1].to_int() ?? 1 } else { 1 }
             let j_1 = if args.len() >= 3 { args[2].to_int() ?? i_1 } else { i_1 }
             let out: Vec<bloodmoon.runtime.Value> = []
             let byte_pos: u64 = if i_1 <= 1 { 0 } else { (i_1 - 1).to_u64() }
             let end_b: u64 = if j_1 < 1 { 0 } else { j_1.to_u64() }
             while byte_pos < s.len() && byte_pos < end_b {
-                let dec = std.text.decode_char(s, byte_pos)
-                out.push(.Int(dec.c.to_i64()))
-                byte_pos += dec.len
+                let .Some((c, n)) = decode_utf8(s, byte_pos) else { fail vm_err(.RuntimeError, "invalid UTF-8 code", 0, 0) }
+                out.push(.Int(c))
+                byte_pos += n
             }
             out
         }
@@ -501,19 +409,19 @@ pub fn call_extra_native(
                 let .Some(cp) = a.to_int() else { fail vm_err(.TypeError, "utf8.char expects integer", 0, 0) }
                 push_utf8_cp(mut b, cp.to_u32())
             }
-            [.Str(vm.intern_str(b.to_str() ?? ""))]
+            [.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(b.view_of())))]
         }
         NAT_UTF8_OFFSET => {
             if args.len() < 2 { fail vm_err(.ArityMismatch, "utf8.offset expects (s, n)", 0, 0) }
-            let s = vm.value_to_str(args[0])?
+            let s = vm.value_to_bytes(args[0])?
             let n = args[1].to_int() ?? 1
             let idx: i64 = 0
             let byte_pos: u64 = 0
             while byte_pos < s.len() {
                 idx += 1
                 if idx == n { return [.Int((byte_pos + 1).to_i64())] }
-                let dec = std.text.decode_char(s, byte_pos)
-                byte_pos += dec.len
+                byte_pos += 1
+                while byte_pos < s.len() && (s[byte_pos] & 0xC0) == 0x80 { byte_pos += 1 }
             }
             if n == idx + 1 { return [.Int((s.len() + 1).to_i64())] }
             [.Nil]
@@ -545,4 +453,119 @@ pub fn call_extra_native(
         }
         _ => fail vm_err(.RuntimeError, "unknown extra stdlib id $id", 0, 0)
     }
+}
+
+priv fn str_find(mut vm: Vm, s: [u8], pat: [u8], args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let slen = s.len().to_i64()
+    let init_1 = if args.len() >= 3 && !(args[2] is .Nil) { args[2].to_int() ?? 1 } else { 1 }
+    let adj = if init_1 < 0 { slen + init_1 + 1 } else { init_1 }
+    let init_0: u64 = if adj <= 1 { 0 } else { (adj - 1).to_u64() }
+    let plain = if args.len() >= 4 { !args[3].is_falsy() } else { false }
+    let .Some(mr) = lua_pattern_find(s, pat, init_0, plain) else { return [.Nil] }
+    let out: Vec<bloodmoon.runtime.Value> = [.Int((mr.start + 1).to_i64()), .Int(mr.end.to_i64())]
+    for cap in mr.caps {
+        if cap.is_pos {
+            out.push(.Int((cap.start + 1).to_i64()))
+        } else {
+            out.push(.Str(vm.intern_str(slice_text(s, cap.start, cap.end))))
+        }
+    }
+    out
+}
+
+priv fn str_match(mut vm: Vm, s: [u8], pat: [u8], args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let slen = s.len().to_i64()
+    let init_1 = if args.len() >= 3 && !(args[2] is .Nil) { args[2].to_int() ?? 1 } else { 1 }
+    let adj = if init_1 < 0 { slen + init_1 + 1 } else { init_1 }
+    let init_0: u64 = if adj <= 1 { 0 } else { (adj - 1).to_u64() }
+    let .Some(mr) = lua_pattern_find(s, pat, init_0, false) else { return [.Nil] }
+    if mr.caps.len() == 0 {
+        return [.Str(vm.intern_str(slice_text(s, mr.start, mr.end)))]
+    }
+    let out: Vec<bloodmoon.runtime.Value> = []
+    for cap in mr.caps {
+        if cap.is_pos {
+            out.push(.Int((cap.start + 1).to_i64()))
+        } else {
+            out.push(.Str(vm.intern_str(slice_text(s, cap.start, cap.end))))
+        }
+    }
+    out
+}
+
+priv fn str_gsub(mut vm: Vm, s: [u8], pat: [u8], args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let repl = args[2]
+    let max_n: i64 = if args.len() >= 4 && !(args[3] is .Nil) { args[3].to_int() ?? 2147483647 } else { 2147483647 }
+    let out: str = ""
+    let pos: u64 = 0
+    let count: i64 = 0
+    let slen = s.len()
+    while count < max_n && pos <= slen {
+        let .Some(mr) = lua_pattern_find(s, pat, pos, false) else { break }
+        if mr.start > pos { out.push(slice_text(s, pos, mr.start)) }
+        let rep_str: str = match repl {
+            .Str(_) | .Int(_) | .Float(_) => {
+                expand_gsub_repl(vm.value_to_bytes(repl)?, s, mr)
+            }
+            .Closure(_) | .NativeFn(_) => {
+                let cargs: Vec<bloodmoon.runtime.Value> = []
+                if mr.caps.len() == 0 {
+                    cargs.push(.Str(vm.intern_str(slice_text(s, mr.start, mr.end))))
+                } else {
+                    for cap in mr.caps {
+                        cargs.push(.Str(vm.intern_str(slice_text(s, cap.start, cap.end))))
+                    }
+                }
+                let rvals = vm.call_value(repl, cargs)?
+                if rvals.len() > 0 && !rvals[0].is_falsy() {
+                    vm.value_to_str(rvals[0])?
+                } else {
+                    slice_text(s, mr.start, mr.end)
+                }
+            }
+            .Table(_) => {
+                let key_s = if mr.caps.len() > 0 {
+                    slice_text(s, mr.caps[0].start, mr.caps[0].end)
+                } else {
+                    slice_text(s, mr.start, mr.end)
+                }
+                let tv = vm.table_get_val(repl, .Str(vm.intern_str(key_s)))?
+                if !tv.is_falsy() { vm.value_to_str(tv)? } else { slice_text(s, mr.start, mr.end) }
+            }
+            _ => fail vm_err(.TypeError, "invalid replacement value in string.gsub", 0, 0)
+        }
+        out.push(rep_str)
+        count += 1
+        if mr.end > pos {
+            pos = mr.end
+        } else {
+            if pos < slen { out.push(slice_text(s, pos, pos + 1)) }
+            pos += 1
+        }
+        if pat.len() > 0 && pat[0] == '^' { break }
+    }
+    if pos < slen { out.push(slice_text(s, pos, slen)) }
+    [.Str(vm.intern_str(out)), .Int(count)]
+}
+
+priv fn str_gmatch(mut vm: Vm, s: [u8], pat: [u8], args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let matches = vm.alloc_table_raw(4, 0, .YoungSuspect)
+    let pos: u64 = 0
+    let idx: i64 = 0
+    while pos <= s.len() {
+        let .Some(mr) = lua_pattern_find(s, pat, pos, false) else { break }
+        idx += 1
+        let val_s = if mr.caps.len() > 0 {
+            slice_text(s, mr.caps[0].start, mr.caps[0].end)
+        } else {
+            slice_text(s, mr.start, mr.end)
+        }
+        vm.table_raw_set(matches, .Int(idx), .Str(vm.intern_str(val_s)))?
+        pos = if mr.end > pos { mr.end } else { pos + 1 }
+    }
+    // Return ipairs-compatible iterator that yields only the matched string!
+    let state = vm.alloc_table_raw(0, 2, .YoungSuspect)
+    vm.table_raw_set_str(state, "m", .Table(matches))?
+    vm.table_raw_set_str(state, "i", .Int(0))?
+    [.NativeFn(NAT_STR_GMATCH_ITER), .Table(state), .Nil]
 }

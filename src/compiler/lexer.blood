@@ -101,6 +101,11 @@ priv fn match_open_long_bracket(src: str, pos: u64) -> Option<(u64, u64)> {
     .None
 }
 
+/// The text of a string literal. The source can come from `load`, with stray bytes written as text.
+priv fn string_text(buf: std.bytes.Bytes) -> str {
+    bloodmoon.runtime.text_of_bytes(bloodmoon.runtime.bytes_of_text(buf.view_of()).view_of())
+}
+
 priv fn read_long_bracket(src: str, body_start: u64, eqs: u64, mut line: u32, start_line: u32) -> (str, u64) fails { CompileError } {
     let n = src.len()
     let i = body_start
@@ -118,7 +123,7 @@ priv fn read_long_bracket(src: str, body_start: u64, eqs: u64, mut line: u32, st
                 j += 1
             }
             if matched == eqs && j < n && src.byte(j) == ']' {
-                return (buf.to_str() ?? "", j + 1)
+                return (string_text(buf), j + 1)
             }
         }
         let ch = src.byte(i)
@@ -255,7 +260,7 @@ pub fn tokenize(src: str) -> Vec<Token> fails { CompileError } {
                 }
             }
             if !closed { fail compile_err("unterminated string", start_line) }
-            let s = buf.to_str() ?? ""
+            let s = string_text(buf)
             tokens.push(Token { kind: .Str(s), line: start_line })
             continue
         }

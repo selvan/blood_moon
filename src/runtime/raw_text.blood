@@ -1,0 +1,105 @@
+namespace bloodmoon.runtime
+
+// A Lua string can hold any bytes, and a Blood `str` only UTF-8. So a string that isn't UTF-8 is kept
+// as text in which each stray byte is two characters: MARK, then the one with the byte's number.
+// Text that is UTF-8 stays as it is, except that a MARK of its own is written as four stray bytes.
+// This gives the same bytes the same text, so strings can still be compared by their handles.
+
+const MARK: str = "\u{10FFFF}"
+
+/// The length of the UTF-8 character at `i`, or 0 if there is none.
+pub fn char_len(d: [u8], i: u64) -> u64 {
+    let c = d[i]
+    if c < 0x80 { return 1 }
+    let n: u64 = if c >= 0xC2 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF4 { 4 } else { return 0 }
+    if n > d.len() - i { return 0 }
+    for k in 1..n {
+        if (d[i + k] & 0xC0) != 0x80 { return 0 }
+    }
+    // Too long a form, half of a surrogate pair, or past the last character.
+    let next = d[i + 1]
+    if (c == 0xE0 && next < 0xA0) || (c == 0xED && next > 0x9F) || (c == 0xF0 && next < 0x90) || (c == 0xF4 && next > 0x8F) { return 0 }
+    n
+}
+
+priv fn mark_at(d: [u8], i: u64) -> bool {
+    d.len() - i >= 4 && d[i] == 0xF4 && d[i + 1] == 0x8F && d[i + 2] == 0xBF && d[i + 3] == 0xBF
+}
+
+priv fn push_stray(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(0xF4)
+    out.push_byte(0x8F)
+    out.push_byte(0xBF)
+    out.push_byte(0xBF)
+    out.push_byte(0xC0 | (b >> 6))
+    out.push_byte(0x80 | (b & 0x3F))
+}
+
+/// Whether `s` stands for other bytes than its own.
+@inline(always)
+pub fn has_stray(s: str) -> bool {
+    s.contains(MARK)
+}
+
+/// The text that stands for `data`.
+pub fn text_of_bytes(data: [u8]) -> str {
+    if (try std.text.from_utf8_slice(data)).ok() is .Some(s) {
+        if !has_stray(s) { return s }
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 16)
+    let i: u64 = 0
+    while i < data.len() {
+        let n = char_len(data, i)
+        if n == 0 {
+            push_stray(mut out, data[i])
+            i += 1
+            continue
+        }
+        let own = mark_at(data, i)
+        for k in 0..n {
+            if own { push_stray(mut out, data[i + k]) } else { out.push_byte(data[i + k]) }
+        }
+        i += n
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// The bytes that `text` stands for.
+pub fn bytes_of_text(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if mark_at(text, i) && i + 5 < text.len() && (text[i + 4] == 0xC2 || text[i + 4] == 0xC3) {
+            out.push(((text[i + 4] & 3) << 6) | (text[i + 5] & 0x3F))
+            i += 6
+        } else {
+            out.push(text[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// `text` for people to read, with a replacement character for each stray byte.
+pub fn shown_text(text: str) -> str {
+    if !has_stray(text) { return text.clone() }
+    std.text.from_utf8_lossy(bytes_of_text(text).view_of())
+}
+
+test "any bytes survive as text, and equal bytes give equal text" {
+    let all: Vec<u8> = []
+    for i in 0..256u64 { all.push(i.to_u8()) }
+    let cases: Vec<Vec<u8>> = [
+        move all, [], [0xFF], [0xC3], [0xC3, 0xA9], [0xED, 0xA0, 0x80], [0xF4, 0x8F, 0xBF, 0xBF], [0xF4, 0x8F, 0xBF, 0xBF, 0xC2, 0x80], [0xF4, 0x8F, 0xBF], [0xC0, 0x80],
+    ]
+    for c in cases {
+        let text = text_of_bytes(c.view_of())
+        assert bytes_of_text(text) == c
+        assert text_of_bytes(bytes_of_text(text).view_of()) == text
+    }
+    let half: Vec<u8> = [0xC3]
+    let rest: Vec<u8> = [0xA9]
+    let joined = "${text_of_bytes(half.view_of())}${text_of_bytes(rest.view_of())}"
+    assert text_of_bytes(bytes_of_text(joined).view_of()) == "é"
+    assert text_of_bytes(std.bytes.of_str("é")) == "é"
+}

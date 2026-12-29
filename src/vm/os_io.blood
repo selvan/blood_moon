@@ -45,17 +45,20 @@ pub const NAT_DBG_SETHOOK: u32 = 242
 pub const NAT_DBG_GETHOOK: u32 = 243
 pub const NAT_OS_EXECUTE: u32 = 244
 pub const NAT_IO_POPEN: u32 = 245
+pub const NAT_IO_WRITE: u32 = 246
 
 pub struct OpenFile {
     pub path: str
     pub mode: str
-    pub data: str
+    pub data: Vec<u8>
     pub cursor: u64 = 0
     pub closed: bool = false
 }
 
 pub struct OsIoState {
     pub files: Vec<OpenFile> = []
+    /// Where `io.write` writes.
+    pub stdout: bloodmoon.runtime.Value = .Nil
     pub file_mt: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
     pub env_vars: Map<str, str> = Map.new()
     pub warnings_on: bool = false
@@ -132,19 +135,21 @@ pub fn register_os_io_and_extras(mut vm: Vm, cfg: StdlibConfig) fails { VmError 
 
         let iot = vm.alloc_table_raw(0, 8, .Pinned)
         vm.table_raw_set_str(iot, "open", .NativeFn(NAT_IO_OPEN))?
+        vm.table_raw_set_str(iot, "write", .NativeFn(NAT_IO_WRITE))?
         vm.table_raw_set_str(iot, "type", .NativeFn(NAT_IO_TYPE))?
         vm.table_raw_set_str(iot, "lines", .NativeFn(NAT_IO_LINES))?
         vm.table_raw_set_str(iot, "tmpfile", .NativeFn(NAT_IO_TMPFILE))?
         vm.table_raw_set_str(iot, "popen", .NativeFn(NAT_IO_POPEN))?
         // Standard streams: io.stdin (fid 0), io.stdout (fid 1), io.stderr (fid 2)
         let fid_in = vm.os_io.files.len()
-        vm.os_io.files.push(OpenFile { path: "<stdin>", mode: "r", data: "" })
+        vm.os_io.files.push(OpenFile { path: "<stdin>", mode: "r", data: [] })
         let fid_out = vm.os_io.files.len()
-        vm.os_io.files.push(OpenFile { path: "<stdout>", mode: "w", data: "" })
+        vm.os_io.files.push(OpenFile { path: "<stdout>", mode: "w", data: [] })
         let fid_err = vm.os_io.files.len()
-        vm.os_io.files.push(OpenFile { path: "<stderr>", mode: "w", data: "" })
+        vm.os_io.files.push(OpenFile { path: "<stderr>", mode: "w", data: [] })
         vm.table_raw_set_str(iot, "stdin", .UserData(vm.alloc_userdata("FILE*", fid_in, .Some(fmt), .Pinned)))?
-        vm.table_raw_set_str(iot, "stdout", .UserData(vm.alloc_userdata("FILE*", fid_out, .Some(fmt), .Pinned)))?
+        vm.os_io.stdout = .UserData(vm.alloc_userdata("FILE*", fid_out, .Some(fmt), .Pinned))
+        vm.table_raw_set_str(iot, "stdout", vm.os_io.stdout)?
         vm.table_raw_set_str(iot, "stderr", .UserData(vm.alloc_userdata("FILE*", fid_err, .Some(fmt), .Pinned)))?
         vm.set_global("io", .Table(iot))?
     }
@@ -154,21 +159,8 @@ pub fn Vm.set_env_var(mut vm: Vm, key: str, val: str) {
     vm.os_io.env_vars.insert(key.clone(), val.clone())
 }
 
-pub fn Vm.intern_bytes(mut vm: Vm, move bytes: Vec<u8>) -> bloodmoon.mem.Handle {
-    let tag_id = vm.bin_blobs.len()
-    let placeholder = std.text.from_utf8(bytes.clone()) ?? "<bin#$tag_id:${bytes.len()}>"
-    let h = vm.strings.arena.alloc_with_tier(move placeholder, .Pinned)
-    vm.strings.fresh += bloodmoon.runtime.STRING_COST + bytes.len() * 2
-    vm.bin_blobs.insert(h, move bytes)
-    h
-}
-
-pub fn Vm.get_raw_bytes(vm: Vm, h: bloodmoon.mem.Handle) -> Vec<u8> fails { VmError } {
-    if vm.bin_blobs.lookup(h) is .Some(bv) {
-        return bv
-    }
-    let s = vm.get_str(h)?.to_owned()
-    std.bytes.of_str(s)
+priv fn is_writable(v: bloodmoon.runtime.Value) -> bool {
+    v is .Str(_) || v is .Int(_) || v is .Float(_)
 }
 
 priv fn file_close_by_id(mut vm: Vm, fid: u64) -> bool {
@@ -176,7 +168,7 @@ priv fn file_close_by_id(mut vm: Vm, fid: u64) -> bool {
     if vm.os_io.files[fid].closed { return false }
     if vm.os_io.files[fid].mode.contains("w") || vm.os_io.files[fid].mode.contains("a") {
         let path = vm.os_io.files[fid].path.clone()
-        let content = vm.os_io.files[fid].data.clone()
+        let content = bloodmoon.runtime.text_of_bytes(vm.os_io.files[fid].data.view_of())
         vm.pkg.virtual_files.insert(move path, move content)
     }
     vm.os_io.files[fid].closed = true
@@ -264,18 +256,14 @@ pub fn call_os_io_native(
             [.NativeFn(NAT_UTF8_CODES_ITER), s_val, .Int(0)]
         }
         NAT_UTF8_CODES_ITER => {
-            let s = vm.value_to_str(args[0])?
+            let s = vm.value_to_bytes(args[0])?
             let prev = args[1].to_int() ?? 0
-            let next_pos: u64 = if prev <= 0 {
-                0
-            } else {
-                let p0 = (prev - 1).to_u64()
-                if p0 >= s.len() { return [.Nil] }
-                p0 + std.text.decode_char(s, p0).len
-            }
+            // The next byte that starts a character, after the one at `prev`.
+            let next_pos: u64 = if prev <= 0 { 0 } else { prev.to_u64() }
+            while prev > 0 && next_pos < s.len() && (s[next_pos] & 0xC0) == 0x80 { next_pos += 1 }
             if next_pos >= s.len() { return [.Nil] }
-            let dec = std.text.decode_char(s, next_pos)
-            [.Int((next_pos + 1).to_i64()), .Int(dec.c.to_i64())]
+            let .Some((c, _)) = decode_utf8(s, next_pos) else { fail vm_err(.RuntimeError, "invalid UTF-8 code", 0, 0) }
+            [.Int((next_pos + 1).to_i64()), .Int(c)]
         }
         NAT_DBG_GETUPVALUE => {
             if args.len() < 2 { return [.Nil] }
@@ -451,7 +439,7 @@ pub fn call_os_io_native(
                 existing
             }
             let fid = vm.os_io.files.len()
-            vm.os_io.files.push(OpenFile { path: move path, mode: move mode, data: move data })
+            vm.os_io.files.push(OpenFile { path: move path, mode: move mode, data: bloodmoon.runtime.bytes_of_text(data) })
             let uh = vm.alloc_userdata("FILE*", fid, .Some(vm.os_io.file_mt), .YoungSuspect)
             [.UserData(uh)]
         }
@@ -472,13 +460,22 @@ pub fn call_os_io_native(
                 fail vm_err(.RuntimeError, "attempt to use a closed file", 0, 0)
             }
             for i in 1..args.len() {
-                let s = vm.value_to_str(args[i])?
+                if !is_writable(args[i]) { fail vm_err(.TypeError, "bad argument #$i to 'write' (string expected, got ${args[i].type_name()})", 0, 0) }
                 if vm.os_io.files[fid].path == "<stdout>" || vm.os_io.files[fid].path == "<stderr>" {
-                    vm.output.push(s.clone())
+                    write_output(mut vm, vm.value_to_str(args[i])?)
+                } else {
+                    for b in vm.value_to_bytes(args[i])? { vm.os_io.files[fid].data.push(b) }
                 }
-                vm.os_io.files[fid].data.push(s)
             }
             [args[0]]
+        }
+        NAT_IO_WRITE => {
+            let out = vm.os_io.stdout
+            for i in 0..args.len() {
+                if !is_writable(args[i]) { fail vm_err(.TypeError, "bad argument #${i + 1} to 'io.write' (string expected, got ${args[i].type_name()})", 0, 0) }
+                let _ = call_os_io_native(mut vm, NAT_FILE_WRITE, [out, args[i]])?
+            }
+            [out]
         }
         NAT_FILE_READ => {
             if args.len() == 0 { fail vm_err(.ArityMismatch, "file:read expects file receiver", 0, 0) }
@@ -491,16 +488,18 @@ pub fn call_os_io_native(
             let cur = vm.os_io.files[fid].cursor
             let dlen = vm.os_io.files[fid].data.len()
             if fmt == "a" || fmt == "*a" {
-                let rest = if cur < dlen { vm.os_io.files[fid].data[cur..dlen].clone() } else { "" }
+                let rest: Vec<u8> = []
+                for i in cur..dlen { rest.push(vm.os_io.files[fid].data[i]) }
                 vm.os_io.files[fid].cursor = dlen
-                return [.Str(vm.intern_str(rest))]
+                return [.Str(vm.intern_bytes(move rest))]
             }
             if cur >= dlen { return [.Nil] }
             let end = cur
-            while end < dlen && vm.os_io.files[fid].data.byte(end) != '\n' { end += 1 }
-            let line = vm.os_io.files[fid].data[cur..end].clone()
+            while end < dlen && vm.os_io.files[fid].data[end] != '\n' { end += 1 }
+            let line: Vec<u8> = []
+            for i in cur..end { line.push(vm.os_io.files[fid].data[i]) }
             vm.os_io.files[fid].cursor = if end < dlen { end + 1 } else { dlen }
-            [.Str(vm.intern_str(line))]
+            [.Str(vm.intern_bytes(move line))]
         }
         NAT_FILE_CLOSE => {
             if args.len() == 0 { return [.Bool(false)] }
@@ -573,7 +572,7 @@ pub fn call_os_io_native(
             let fid = vm.get_userdata_id(uh, "FILE*") catch { _ => return [.Bool(false)] }
             if fid < vm.os_io.files.len() && !vm.os_io.files[fid].closed {
                 let path = vm.os_io.files[fid].path.clone()
-                let content = vm.os_io.files[fid].data.clone()
+                let content = bloodmoon.runtime.text_of_bytes(vm.os_io.files[fid].data.view_of())
                 vm.pkg.virtual_files.insert(move path, move content)
                 return [.Bool(true)]
             }
@@ -583,7 +582,7 @@ pub fn call_os_io_native(
             vm.os_io.tmp_counter += 1
             let path = "/tmp/blood_lua_tmp_${vm.os_io.tmp_counter}"
             let fid = vm.os_io.files.len()
-            vm.os_io.files.push(OpenFile { path: move path, mode: "w+", data: "" })
+            vm.os_io.files.push(OpenFile { path: move path, mode: "w+", data: [] })
             let uh = vm.alloc_userdata("FILE*", fid, .Some(vm.os_io.file_mt), .YoungSuspect)
             [.UserData(uh)]
         }
@@ -726,7 +725,7 @@ priv fn lua_string_unpack_bytes(
                 let sb = std.bytes.Bytes.new()
                 for k in p..(p + slen) { sb.push_byte(data[k]) }
                 p += slen
-                out.push(.Str(vm.intern_str(sb.to_str() ?? "")))
+                out.push(.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(sb.view_of()))))
             }
             'z' => {
                 let start = p
@@ -734,7 +733,7 @@ priv fn lua_string_unpack_bytes(
                 let sb = std.bytes.Bytes.new()
                 for k in start..p { sb.push_byte(data[k]) }
                 if p < dlen { p += 1 }
-                out.push(.Str(vm.intern_str(sb.to_str() ?? "")))
+                out.push(.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(sb.view_of()))))
             }
             'c' => {
                 let clen: u64 = 0
@@ -746,7 +745,7 @@ priv fn lua_string_unpack_bytes(
                 let sb = std.bytes.Bytes.new()
                 for k in p..(p + clen) { sb.push_byte(data[k]) }
                 p += clen
-                out.push(.Str(vm.intern_str(sb.to_str() ?? "")))
+                out.push(.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(sb.view_of()))))
             }
             _ => fail vm_err(.RuntimeError, "unsupported string.unpack option", 0, 0)
         }

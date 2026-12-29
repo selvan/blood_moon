@@ -34,6 +34,7 @@ pub struct Proto {
     pub consts: Vec<ConstVal> = []
     pub protos: Vec<u32> = []
     pub upvals: Vec<UpvalDesc> = []
+    /// From source only the variables to close, where that is set up.
     pub locals: Vec<LocalVar> = []
     pub num_params: u8 = 0
     pub is_vararg: bool = false

@@ -62,7 +62,22 @@ pub fn Vm.raise(mut vm: Vm, v: bloodmoon.runtime.Value) -> VmError {
 /// `main.lua:3: message`. For errors of an instruction, or of a native function it calls.
 pub fn Vm.locate(vm: Vm, e: VmError) -> VmError {
     if e.located || e.value is .Some(_) { return e.clone() }
+    let n = vm.frames.len()
+    if n > 0 && calls_native(vm, n - 1) {
+        let out = vm.lib_error(e.msg)
+        out.kind = e.kind
+        return out
+    }
     let out = vm_err(e.kind, "${vm.position(1)}${e.msg}", 0, 0)
+    out.located = true
+    out
+}
+
+/// An error of a library function that the active Lua function called. As in C Lua, it has no
+/// position without line information, where an error of an instruction has `?:?:`.
+pub fn Vm.lib_error(vm: Vm, msg: str) -> VmError {
+    let at = vm.position(1)
+    let out = vm_err(.TypeError, if at.ends_with(":?: ") { msg } else { "$at$msg" }, 0, 0)
     out.located = true
     out
 }

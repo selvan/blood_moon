@@ -155,7 +155,7 @@ pub fn call_package_native(
                         if piece.is_empty() { break }
                         acc.push(piece)
                     }
-                    raw_bytes = std.bytes.of_str(acc)
+                    raw_bytes = bloodmoon.runtime.bytes_of_text(acc)
                     is_bin = bloodmoon.isa.is_binary_chunk(raw_bytes.view_of())
                 }
                 _ => return [.Nil, .Str(vm.intern_str("bad argument #1 to 'load' (string or function expected)"))]
@@ -183,7 +183,7 @@ pub fn call_package_native(
             if !mode.contains("t") {
                 return [.Nil, .Str(vm.intern_str("attempt to load a text chunk (mode is '$mode')"))]
             }
-            let src = std.text.from_utf8(raw_bytes) ?? ""
+            let src = bloodmoon.runtime.text_of_bytes(raw_bytes.view_of())
             let .Some(compiler) = vm.compile_hook else {
                 return [.Nil, .Str(vm.intern_str("compiler hook not attached to VM"))]
             }
@@ -385,17 +385,36 @@ test "load runs loops, methods, varargs and metamethods from C Lua 5.5.0" {
     }
 }
 
-test "load refuses a C Lua chunk that it can't represent" {
+test "load reads a C Lua string that isn't UTF-8, and refuses an unknown string number" {
     // `return "\xff"`, and the same with a string number that the chunk doesn't have.
     let head = "1b4c7561550019930d0a1a0a0488a9ffff04785634120888a9ffffffffffff0800000000002877c0"
     std.testing.assert_eq_str(
         "not UTF-8"
         run_hex_chunk("${head}010000000102040053000000030000004600020146000101010402ff000101000000000000000000", [])?
-        "can't load a string constant that isn't UTF-8"
+        "${bloodmoon.runtime.text_of_bytes([255])} "
     )
     std.testing.assert_eq_str(
         "string number"
         run_hex_chunk("${head}010000000102040053000000030000004600020146000101010400070101000000000000000000", [])?
         "corrupt upstream luac 5.5 chunk"
+    )
+}
+
+test "library errors have no position in a C Lua chunk without lines" {
+    // `return m(function() return {} + "a" end), m(function() return string.len(nil) end), m(function() return nil + 1 end)`
+    // where `m` gives the error message, stripped.
+    let hex = """
+        1b4c7561550019930d0a1a0a0488a9ffff04785634120888a9ffffffffffff0800000000002877c00100000001050d00
+        530000004f000000800000004f810000c400020200010000cf01010044010202800100004f820100c4010200c6000001
+        c60001010001010000040101010005088b000000018100808b01000100020000c4010200c5000000c6000000c7000100
+        02040773656c6563740004067063616c6c00010000000000000000000001010000020700130000005400000083000000
+        220000012e000106480002004700010001040261000000000000000000010100000206000b0000000e00000188000000
+        450002004600000047000100020407737472696e670004046c656e000100000000000000000000010100000205000000
+        08000000150000802f0080064800020047000100000000000000000000000000000000
+    """
+    std.testing.assert_eq_str(
+        "errors"
+        run_hex_chunk(hex, [])?
+        "attempt to add a 'table' with a 'string' string.len expects string ?:?: attempt to perform arithmetic on a nil value "
     )
 }

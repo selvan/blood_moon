@@ -8,6 +8,15 @@ priv fn write_to_buf(text: str, mut out: [u8]) -> u64 {
     n
 }
 
+priv fn all_output(vm: bloodmoon.vm.Vm) -> str {
+    let out: str = ""
+    for i in 0..vm.output.len() {
+        out.push(vm.output[i])
+        if !vm.output_open || i + 1 < vm.output.len() { out.push("\n") }
+    }
+    out
+}
+
 priv fn eval_to_string(src: str, sandbox: bool) -> (bool, str) {
     let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
     let vm = bloodmoon.vm.Vm.new(cfg) catch {
@@ -21,15 +30,13 @@ priv fn eval_to_string(src: str, sandbox: bool) -> (bool, str) {
     let res = vm.run_proto(pid) catch {
         e => {
             let partial: str = ""
-            for line in vm.output { partial.push("$line\n") }
+            partial.push(all_output(vm))
             partial.push("Runtime error: ${vm.error_text(e)}")
             return (false, partial)
         }
     }
     let out: str = ""
-    for line in vm.output {
-        out.push("$line\n")
-    }
+    out.push(all_output(vm))
     if res.len() > 0 {
         for i in 0..res.len() {
             if i > 0 { out.push("\t") }
@@ -52,7 +59,7 @@ pub fn wasm_eval(src: [u8], mut out: [u8], sandbox: u32) -> i32 {
         }
     }
     let (ok, text) = eval_to_string(code, sandbox != 0)
-    let written = write_to_buf(text, mut out)
+    let written = write_to_buf(bloodmoon.runtime.shown_text(text), mut out)
     if ok { written.to_i32() } else { -(written.to_i32()) }
 }
 

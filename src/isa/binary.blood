@@ -62,6 +62,15 @@ priv fn dump_proto_into(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32) {
         write_str(mut b, u.name)
     }
 
+    // Names of the variables to close
+    b.push_u32_le(p.locals.len().to_u32())
+    for l in p.locals {
+        write_str(mut b, l.name)
+        b.push_byte(l.reg)
+        b.push_u64_le(l.start_pc)
+        b.push_u64_le(l.end_pc)
+    }
+
     // Nested protos (recursive)
     b.push_u32_le(p.protos.len().to_u32())
     for child_pid in p.protos {
@@ -94,9 +103,7 @@ struct BinReader {
     data: Vec<u8>
     pos: u64 = 0
     /// The strings that a chunk of C Lua had so far.
-    strings: Vec<Option<str>> = []
-    /// Whether reading stopped at a string constant that isn't UTF-8.
-    not_text: bool = false
+    strings: Vec<str> = []
 }
 
 struct LuacStr {
@@ -195,6 +202,15 @@ priv fn load_proto_from(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<
         p.upvals.push(UpvalDesc { in_stack: ins != 0, idx, kind, name: move uname })
     }
 
+    let .Some(nlocals) = r.read_u32_le() else { return .None }
+    for _ in 0..nlocals.to_u64() {
+        let .Some(lname) = r.read_str() else { return .None }
+        let .Some(reg) = r.read_u8() else { return .None }
+        let .Some(start_pc) = r.read_u64_le() else { return .None }
+        let .Some(end_pc) = r.read_u64_le() else { return .None }
+        p.locals.push(LocalVar { name: move lname, reg, start_pc, end_pc })
+    }
+
     let .Some(plen) = r.read_u32_le() else { return .None }
     for _ in 0..plen.to_u64() {
         let .Some(cpid) = load_proto_from(mut r, mut out_protos) else { return .None }
@@ -258,23 +274,23 @@ priv fn luac_read_align(mut r: BinReader, align: u64) {
 }
 
 /// Reads a string. One that the chunk already had is stored as its number, counted from 1.
-/// `text` is none for no string, and for bytes that aren't UTF-8, which also sets `r.not_text`.
+/// `text` is none for no string.
 priv fn luac_read_str(mut r: BinReader) -> Option<LuacStr> {
     let .Some(sz) = luac_read_varint(mut r) else { return .None }
     if sz == 0 {
         let .Some(idx) = luac_read_varint(mut r) else { return .None }
         if idx == 0 { return .Some(LuacStr {}) }
         if idx > r.strings.len() { return .None }
-        return .Some(LuacStr { text: r.strings[idx - 1].clone() })
+        return .Some(LuacStr { text: .Some(r.strings[idx - 1].clone()) })
     }
     // A zero byte follows the text.
     if sz > r.data.len() - r.pos { return .None }
     let b = std.bytes.Bytes.with_capacity(sz - 1)
     for i in 0..sz - 1 { b.push_byte(r.data[r.pos + i]) }
     r.pos += sz
-    let text = (try b.to_str()).ok()
+    let text = bloodmoon.runtime.text_of_bytes(b.view_of())
     r.strings.push(text.clone())
-    .Some(LuacStr { text: move text })
+    .Some(LuacStr { text: .Some(move text) })
 }
 
 /// An instruction of C Lua in Blood Moon's form, where a bit tells apart what only Blood Moon has.
@@ -326,10 +342,7 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
             }
             0x04 | 0x14 => {
                 let .Some(sv) = luac_read_str(mut r) else { return .None }
-                let .Some(text) = sv.text else {
-                    r.not_text = true
-                    return .None
-                }
+                let .Some(text) = sv.text else { return .None }
                 p.consts.push(.Str(text.clone()))
             }
             _ => return .None
@@ -357,9 +370,15 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
 
     let .Some(nlocals) = luac_read_varint(mut r) else { return .None }
     for _ in 0..nlocals {
-        let .Some(_) = luac_read_str(mut r) else { return .None }
-        let .Some(_) = luac_read_varint(mut r) else { return .None } // first instruction
-        let .Some(_) = luac_read_varint(mut r) else { return .None } // last instruction
+        let .Some(name) = luac_read_str(mut r) else { return .None }
+        let .Some(start_pc) = luac_read_varint(mut r) else { return .None }
+        let .Some(end_pc) = luac_read_varint(mut r) else { return .None }
+        // They come in the order of their start, and a new one gets the register after those in scope.
+        let reg: u64 = 0
+        for l in p.locals {
+            if l.start_pc <= start_pc && start_pc < l.end_pc { reg += 1 }
+        }
+        p.locals.push(LocalVar { name: name.text ?? "?", reg: (reg & 0xFF).to_u8(), start_pc, end_pc })
     }
     let .Some(nnames) = luac_read_varint(mut r) else { return .None }
     if nnames != 0 && nnames != nuvs { return .None }
@@ -438,7 +457,7 @@ priv fn read_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Res
         let r = BinReader { data: move data, pos: 41 }
         return match load_luac55_proto(mut r, mut out_protos) {
             .Some(pid) => .Ok(pid)
-            .None => .Err(if r.not_text { "can't load a string constant that isn't UTF-8" } else { "corrupt upstream luac 5.5 chunk" })
+            .None => .Err("corrupt upstream luac 5.5 chunk")
         }
     }
     if data[5] != DUMP_FORMAT { return .Err("format mismatch: the chunk is from another version of Blood Moon") }
