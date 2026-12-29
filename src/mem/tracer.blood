@@ -29,13 +29,17 @@ pub struct Tracer {
     pub enabled: bool = true
     pub phase: TracerPhase = .Idle
     pub minor_threshold: u64 = 512
-    pub major_threshold: u64 = 8192
+    pub major_threshold: u64 = 32768
     pub step_budget: u64 = 64
     pub young_suspects: Vec<SuspectRef> = []
     pub gray_stack: Vec<SuspectRef> = []
     pub remembered_set: Vec<SuspectRef> = []
     pub remembered_seen: Map<SuspectRef, bool> = Map.new()
     pub sweep_cursor: u64 = 0
+    /// Objects that left the young generation since the last major collection.
+    pub promoted: u64 = 0
+    /// A collection or its finalizers are running. No other may start.
+    pub busy: bool = false
     pub minor_cycles: u64 = 0
     pub major_cycles: u64 = 0
     pub total_reclaimed: u64 = 0
@@ -74,7 +78,7 @@ pub fn Tracer.remember(mut t: Tracer, kind: SuspectKind, h: Handle) {
 }
 
 pub fn Tracer.should_step_minor(t: Tracer) -> bool {
-    t.enabled && t.young_suspects.len() >= t.minor_threshold
+    t.young_suspects.len() >= t.minor_threshold && t.enabled && !t.busy
 }
 
 pub fn Tracer.push_gray(mut t: Tracer, kind: SuspectKind, h: Handle) {

@@ -1038,7 +1038,7 @@ priv fn emit_stmt(
                 })
                 emit_expr(mut vm, ast, mut stack, values[0], reg, line)?
                 if is_cl {
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, reg, 0, 0, false), line)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, reg, if auto_close[0] { 0 } else { 1 }, 0, false), line)
                 }
                 return
             }
@@ -1061,7 +1061,7 @@ priv fn emit_stmt(
                     is_close: is_cl
                 })
                 if is_cl {
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, 0, 0, false), line)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, if auto_close[i] { 0 } else { 1 }, 0, false), line)
                 }
             }
         }
@@ -2642,7 +2642,48 @@ test "the collector keeps what a local table holds" {
         local co = coroutine.wrap(function() local t = { { 6 } }; coroutine.yield(0); return t[1][1] end)
         co()
         churn()
-        return closed, t[1][1], t.x[1], m.q, f(), co()
+        local kept
+        do local a <close> = setmetatable({ 5 }, { __close = function() end }); kept = a end
+        churn()
+        return closed, t[1][1], t.x[1], m.q, f(), co(), kept[1]
     """
-    assert run_ints(src)? == [1, 7, 8, 4, 3, 6]
+    assert run_ints(src)? == [1, 7, 8, 4, 3, 6, 5]
+}
+
+test "__gc runs once, after the collection, and weak tables drop what is gone" {
+    let src = """
+        local log, last, saved = 0, nil, nil
+        local function churn(n) for i = 1, n do keep = { { i } } end end
+        local mt = { __gc = function(o) log = log * 10 + o.n; last = { o.n }; saved = o; churn(2000) end }
+        local function make(n) return setmetatable({ n = n, sub = { n } }, mt) end
+        local a = make(1)
+        churn(20000)
+        a = nil
+        collectgarbage()
+        churn(20000)
+        collectgarbage()
+        local first, l, sub = log, last[1], saved.sub[1]
+        for i = 2, 4 do make(i) end
+        collectgarbage()
+        local weak = setmetatable({}, { __mode = "v" })
+        local function put() weak.a = {}; weak.b = make(5) end
+        put()
+        churn(20000)
+        local safe = type(weak.a)
+        collectgarbage()
+        return first, l, sub, log, weak.a == nil, weak.b == nil, #safe > 0
+    """
+    assert run_ints(src)? == [1, 1, 1, 14325, 1, 1, 1]
+}
+
+test "old garbage and garbage closures are collected without being asked" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        local t = {}
+        for r = 1, 12 do for i = 1, 20000 do t[i] = { i } end end
+        for i = 1, 200000 do local x = i; keep = function() return x end end
+    """
+    let _ = vm.run_proto(compile_chunk(mut vm, src, "garbage")?)?
+    assert vm.tables.live_count < 150000
+    assert vm.closures.live_count < 100000
 }

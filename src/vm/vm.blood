@@ -4,6 +4,8 @@ namespace bloodmoon.vm
 pub const MAX_CALL_DEPTH: u64 = 200000
 pub const MAX_STACK_SLOTS: u64 = 4000000
 pub const ERROR_ROOM: u64 = 200
+/// Promoted objects before the first major collection.
+pub const FIRST_MAJOR: u64 = 32768
 pub const HOST_FN_BASE: u32 = 10000
 pub const WRAP_FN_BASE: u32 = 20000
 
@@ -15,8 +17,6 @@ pub struct Vm {
     pub open_upvals: Vec<OpenUpval> = []
     /// Stack slots to close when their scope ends, newest last.
     pub tbc_slots: Vec<u64> = []
-    /// Values that only native code holds while Lua code runs, kept for the collector.
-    pub held: Vec<bloodmoon.runtime.Value> = []
     pub protos: Vec<bloodmoon.isa.Proto> = []
     pub proto_consts: Vec<Vec<bloodmoon.runtime.Value>> = []
     pub strings: bloodmoon.runtime.StringPool = bloodmoon.runtime.StringPool.new()
@@ -57,6 +57,10 @@ pub struct Vm {
     /// function, `pcall`, or a coroutine. The default is C Lua's. An optimised build needs up to 4 MB
     /// of stack for it. Set it lower for a smaller stack or an unoptimised build.
     pub max_native_depth: u64 = 200
+    /// Values that only native code holds while Lua code runs, kept for the collector.
+    pub held: Vec<bloodmoon.runtime.Value> = []
+    /// Tables whose `__gc` handler hasn't run, oldest first.
+    pub finalizable: Vec<bloodmoon.mem.Handle> = []
 }
 
 pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
@@ -124,11 +128,16 @@ pub fn Vm.sync_proto_consts(mut vm: Vm) {
     }
 }
 
+/// The collection that allocation starts. Old objects have their turn once enough have piled up.
+@cold
+priv fn collect_step(mut vm: Vm) {
+    let _ = vm.tracer_collect_minor()
+    if vm.tracer.promoted >= vm.tracer.major_threshold { let _ = vm.tracer_collect_major() }
+}
+
 pub fn Vm.alloc_table_raw(mut vm: Vm, arr_hint: u64, hash_hint: u64, tier: bloodmoon.mem.SlotTier) -> bloodmoon.mem.Handle {
     let actual_tier: bloodmoon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
-    if actual_tier == .YoungSuspect && vm.tracer.should_step_minor() {
-        let _ = vm.tracer_collect_minor()
-    }
+    if actual_tier == .YoungSuspect && vm.tracer.should_step_minor() { collect_step(mut vm) }
     let t = bloodmoon.runtime.Table.new(arr_hint, hash_hint)
     let h = vm.tables.alloc_with_tier(move t, actual_tier)
     if actual_tier == .YoungSuspect {
@@ -316,6 +325,8 @@ pub fn Vm.table_set_metatable(mut vm: Vm, th: bloodmoon.mem.Handle, mt: Option<b
             vm.tables.slots[idx].state = .Occupied(move tbl)
             if mt is .Some(mth) {
                 vm_write_barrier(mut vm, .Table, th, .Table(mth))
+                let gc = (try vm.get_metamethod(.Table(th), TM_GC)).ok() ?? .None
+                if gc is .Some(_) { vm.finalizable.push(th) }
             }
         }
         .Free(nf) => {
@@ -779,7 +790,18 @@ priv fn val_is_alive_ref(vm: Vm, v: bloodmoon.runtime.Value) -> bool {
     }
 }
 
-priv fn clear_weak_tables(mut vm: Vm) {
+/// Whether marking found nothing that holds `v`.
+priv fn is_garbage(vm: Vm, v: bloodmoon.runtime.Value) -> bool {
+    let (tier, color) = match v {
+        .Table(h) => (vm.tables.tier_of(h), vm.tables.color_of(h))
+        .Closure(h) => (vm.closures.tier_of(h), vm.closures.color_of(h))
+        _ => return false
+    }
+    (tier == .Some(.YoungSuspect) || tier == .Some(.Old)) && color == .Some(.White)
+}
+
+/// Removes dead entries. Before the sweep, `doomed` removes values that are about to be finalized.
+priv fn clear_weak_tables(mut vm: Vm, doomed: bool) {
     for i in 0..vm.tables.slots.len() {
         if !(vm.tables.slots[i].state is .Occupied(_)) { continue }
         let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
@@ -791,7 +813,7 @@ priv fn clear_weak_tables(mut vm: Vm) {
         let changed = false
         if weak_v {
             for ai in 0..copy_t.array.len() {
-                if !(copy_t.array[ai] is .Nil) && !val_is_alive_ref(vm, copy_t.array[ai]) {
+                if !(copy_t.array[ai] is .Nil) && (!val_is_alive_ref(vm, copy_t.array[ai]) || (doomed && is_garbage(vm, copy_t.array[ai]))) {
                     copy_t.array[ai] = .Nil
                     changed = true
                 }
@@ -801,7 +823,7 @@ priv fn clear_weak_tables(mut vm: Vm) {
             let nd = copy_t.nodes[ni]
             if (nd.key is .Nil) || (nd.val is .Nil) { continue }
             let dead_k = weak_k && !val_is_alive_ref(vm, nd.key)
-            let dead_v = weak_v && !val_is_alive_ref(vm, nd.val)
+            let dead_v = weak_v && (!val_is_alive_ref(vm, nd.val) || (doomed && is_garbage(vm, nd.val)))
             if dead_k || dead_v {
                 copy_t.nodes[ni].val = .Nil
                 if copy_t.hash_len > 0 { copy_t.hash_len -= 1 }
@@ -818,7 +840,8 @@ priv fn trace_table_children(mut vm: Vm, th: bloodmoon.mem.Handle, minor_only: b
     let t_opt = (try vm.tables.get_view(th)).ok()
     let .Some(t) = t_opt else { return }
     let mt = t.metatable
-    let (weak_k, weak_v) = table_weak_flags(vm, mt)
+    // Minor collections keep weak entries. Finding every weak table would cost a scan of the heap.
+    let (weak_k, weak_v) = if minor_only { (false, false) } else { table_weak_flags(vm, mt) }
     let arr_copy: Vec<bloodmoon.runtime.Value> = if t.array.len() > 0 && !weak_v { t.array.clone() } else { [] }
     let hash_vals: Vec<bloodmoon.runtime.Value> = []
     let hash_keys: Vec<bloodmoon.runtime.Value> = []
@@ -948,9 +971,63 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     }
 }
 
+/// Takes the unreachable tables with a `__gc` handler, newest first, and keeps them and what they
+/// hold for one more round.
+priv fn take_finalizable(mut vm: Vm, minor_only: bool) -> Vec<bloodmoon.mem.Handle> {
+    let doomed: Vec<bloodmoon.mem.Handle> = []
+    if vm.finalizable.len() == 0 { return doomed }
+    let kept: Vec<bloodmoon.mem.Handle> = []
+    for i in 0..vm.finalizable.len() {
+        let h = vm.finalizable[i]
+        if !vm.tables.is_alive(h) { continue }
+        let dead = is_garbage(vm, .Table(h)) && (!minor_only || vm.tables.tier_of(h) == .Some(.YoungSuspect))
+        if dead { doomed.push(h) } else { kept.push(h) }
+    }
+    vm.finalizable = move kept
+    if doomed.len() > 0 && !minor_only { clear_weak_tables(mut vm, true) }
+    let out: Vec<bloodmoon.mem.Handle> = []
+    for i in 0..doomed.len() {
+        let h = doomed[doomed.len() - 1 - i]
+        // A table that got two metatables is listed twice.
+        if !is_garbage(vm, .Table(h)) { continue }
+        mark_value(mut vm, .Table(h), minor_only)
+        out.push(h)
+    }
+    propagate_gray(mut vm, minor_only)
+    out
+}
+
+/// Runs after the sweep, so that handlers may allocate and may keep their object.
+priv fn run_finalizers(mut vm: Vm, targets: Vec<bloodmoon.mem.Handle>) {
+    if targets.len() == 0 { return }
+    let room = vm.overflow_room
+    vm.overflow_room = ERROR_ROOM
+    let depth = vm.frames.len()
+    let top = vm.top
+    for th in targets {
+        if (try vm.get_metamethod(.Table(th), TM_GC)).ok() is .Some(Some(mm)) {
+            // An error in a handler doesn't reach the program.
+            let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try vm.call_value(mm, [.Table(th)])
+            if res is .Err(e) { let _ = vm.unwind_to_depth(depth, top, .Some(e.clone())) }
+        }
+    }
+    vm.overflow_room = room
+}
+
+/// Runs the `__gc` handlers that are left when the program ends.
+pub fn Vm.finish(mut vm: Vm) {
+    vm.tracer.busy = true
+    let targets: Vec<bloodmoon.mem.Handle> = []
+    while (try vm.finalizable.pop()).ok() is .Some(h) {
+        if vm.tables.is_alive(h) { targets.push(h) }
+    }
+    run_finalizers(mut vm, targets)
+}
+
 /// Tier 1 Minor Sweep: scans only YoungSuspects + roots + remembered set.
 pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
-    if !vm.tracer.enabled { return 0 }
+    if !vm.tracer.enabled || vm.tracer.busy { return 0 }
+    vm.tracer.busy = true
     // Reset colors of young suspects to White
     for sr in vm.tracer.young_suspects {
         match sr.kind {
@@ -962,22 +1039,7 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
     mark_roots(mut vm, true)
     propagate_gray(mut vm, true)
 
-    // Run legacy __gc finalizers on unmarked young tables before freeing them (O(young))
-    let gc_targets: Vec<bloodmoon.mem.Handle> = []
-    for sr in vm.tracer.young_suspects {
-        if sr.kind == .Table && vm.tables.is_alive(sr.handle) {
-            if vm.tables.tier_of(sr.handle) == .Some(.YoungSuspect) && vm.tables.color_of(sr.handle) == .Some(.White) {
-                gc_targets.push(sr.handle)
-            }
-        }
-    }
-    for th in gc_targets {
-        if vm.tables.is_alive(th) {
-            if (try vm.get_metamethod(.Table(th), TM_GC)).ok() is .Some(Some(mm)) {
-                let _ = try vm.call_value(mm, [.Table(th)])
-            }
-        }
-    }
+    let doomed = take_finalizable(mut vm, true)
 
     let freed: u64 = 0
     let young = vm.tracer.young_suspects.clone()
@@ -1023,11 +1085,16 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
     } else if vm.tracer.minor_threshold > 512 {
         vm.tracer.minor_threshold = vm.tracer.minor_threshold / 2
     }
+    vm.tracer.promoted += survived
+    run_finalizers(mut vm, doomed)
+    vm.tracer.busy = false
     freed
 }
 
 /// Tier 1 Major Sweep: reclaims YoungSuspect + Old cycles (never touches Scoped or Pinned).
 pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
+    if vm.tracer.busy { return 0 }
+    vm.tracer.busy = true
     for i in 0..vm.tables.slots.len() {
         if vm.tables.slots[i].tier == .YoungSuspect || vm.tables.slots[i].tier == .Old {
             vm.tables.slots[i].color = .White
@@ -1046,22 +1113,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     mark_roots(mut vm, false)
     propagate_gray(mut vm, false)
 
-    // Run legacy __gc finalizers on unmarked young tables before freeing them (O(young))
-    let gc_targets: Vec<bloodmoon.mem.Handle> = []
-    for sr in vm.tracer.young_suspects {
-        if sr.kind == .Table && vm.tables.is_alive(sr.handle) {
-            if vm.tables.tier_of(sr.handle) == .Some(.YoungSuspect) && vm.tables.color_of(sr.handle) == .Some(.White) {
-                gc_targets.push(sr.handle)
-            }
-        }
-    }
-    for th in gc_targets {
-        if vm.tables.is_alive(th) {
-            if (try vm.get_metamethod(.Table(th), TM_GC)).ok() is .Some(Some(mm)) {
-                let _ = try vm.call_value(mm, [.Table(th)])
-            }
-        }
-    }
+    let doomed = take_finalizable(mut vm, false)
 
     let freed: u64 = 0
     for i in 0..vm.tables.slots.len() {
@@ -1091,11 +1143,26 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
             }
         }
     }
+    // What is left counts as old.
+    for sr in vm.tracer.young_suspects {
+        match sr.kind {
+            .Table => if vm.tables.tier_of(sr.handle) == .Some(.YoungSuspect) { vm.tables.set_tier(sr.handle, .Old) }
+            .Closure => if vm.closures.tier_of(sr.handle) == .Some(.YoungSuspect) { vm.closures.set_tier(sr.handle, .Old) }
+            .Upvalue => if vm.upvalues.tier_of(sr.handle) == .Some(.YoungSuspect) { vm.upvalues.set_tier(sr.handle, .Old) }
+        }
+    }
     vm.tracer.young_suspects.clear()
     vm.tracer.remembered_set.clear()
-    clear_weak_tables(mut vm)
+    vm.tracer.remembered_seen = Map.new()
+    clear_weak_tables(mut vm, false)
     vm.tracer.major_cycles += 1
     vm.tracer.total_reclaimed += freed
+    // The next one comes when the heap has doubled, so its cost stays a fixed part of the work.
+    let live = vm.tables.live_count.to_u64() + vm.closures.live_count.to_u64() + vm.upvalues.live_count.to_u64()
+    vm.tracer.promoted = 0
+    vm.tracer.major_threshold = if live > FIRST_MAJOR { live } else { FIRST_MAJOR }
+    run_finalizers(mut vm, doomed)
+    vm.tracer.busy = false
     freed
 }
 
@@ -2055,7 +2122,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let abs_a = base + a
                     let v = vm.stack[abs_a]
                     // Promote Table/Closure to Tier 0 Scoped so OP_CLOSE frees it deterministically!
-                    make_scoped(mut vm, v)
+                    if (inst >> 16) & 0xFF == 0 { make_scoped(mut vm, v) }
                     vm.tbc_slots.push(abs_a)
                 }
 
@@ -2391,6 +2458,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         let pcl = vm.closures.get_view(parent_cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", pc - 1, pc_line(vm, pid, pc - 1)) }
                         pcl.upvals.clone()
                     }
+                    if vm.tracer.should_step_minor() { collect_step(mut vm) }
                     let child_uvs: Vec<bloodmoon.mem.Handle> = []
                     for d in descs {
                         if d.in_stack {
