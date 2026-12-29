@@ -45,6 +45,7 @@ priv fn PlsParser.expect_member_name(mut p: PlsParser) -> str fails { PlsError }
     match tok.kind {
         .Ident(s) => s
         .Let => "let"
+        .Type => "type"
         _ => fail pls_err("expected member name", tok.line, tok.col)
     }
 }
@@ -483,6 +484,19 @@ priv fn prog_is_var_named(prog: PlsProgram, eid: u32, name: str) -> bool {
     if prog.exprs[eid.to_u64()] is .Var(v) { v == name } else { false }
 }
 
+priv fn parse_macro_call_args(mut p: PlsParser) -> Vec<u32> fails { PlsError } {
+    if !(p.cur_kind() is .LParen) { fail pls_err("expected '('", p.cur_line(), p.cur_col()) }
+    let _ = p.advance()
+    let args: Vec<u32> = []
+    while !(p.cur_kind() is .RParen) && !(p.cur_kind() is .Eof) {
+        args.push(parse_expr(mut p, 0)?)
+        if p.cur_kind() is .Comma { let _ = p.advance() }
+    }
+    if !(p.cur_kind() is .RParen) { fail pls_err("expected ')'", p.cur_line(), p.cur_col()) }
+    let _ = p.advance()
+    args
+}
+
 priv fn parse_postfix(mut p: PlsParser) -> u32 fails { PlsError } {
     let expr = parse_primary(mut p)?
     while true {
@@ -530,6 +544,25 @@ priv fn parse_postfix(mut p: PlsParser) -> u32 fails { PlsError } {
             .Question => {
                 let _ = p.advance()
                 expr = p.prog.add_expr(.TryProp { expr, line })
+            }
+            .Bang => {
+                // `ident!(args...)` = macro call; otherwise postfix `expr!` = non-null assertion
+                if p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].kind is .LParen {
+                    let mname_opt: Option<str> = if p.prog.exprs[expr.to_u64()] is .Var(mn) {
+                        .Some(mn.clone())
+                    } else { .None }
+                    if mname_opt is .Some(mname) {
+                        let _ = p.advance() // '!'
+                        let margs = parse_macro_call_args(mut p)?
+                        expr = p.prog.add_expr(.MacroCall { name: mname, args: move margs, line })
+                    } else {
+                        let _ = p.advance()
+                        expr = p.prog.add_expr(.NonNullAssert { expr, line })
+                    }
+                } else {
+                    let _ = p.advance()
+                    expr = p.prog.add_expr(.NonNullAssert { expr, line })
+                }
             }
             .As => {
                 let _ = p.advance()
@@ -920,6 +953,23 @@ priv fn parse_type_alias(mut p: PlsParser) -> TypeAliasDecl fails { PlsError } {
     TypeAliasDecl { name: move name, variants: move variants, union_variants: move union_variants, line }
 }
 
+priv fn parse_macro_decl(mut p: PlsParser) -> MacroDecl fails { PlsError } {
+    let line = p.cur_line()
+    let _ = p.advance() // 'macro'
+    let name = p.expect_ident()?
+    if !(p.cur_kind() is .LParen) { fail pls_err("expected '(' after macro name", p.cur_line(), p.cur_col()) }
+    let _ = p.advance()
+    let params: Vec<str> = []
+    while !(p.cur_kind() is .RParen) && !(p.cur_kind() is .Eof) {
+        params.push(p.expect_ident()?)
+        if p.cur_kind() is .Comma { let _ = p.advance() }
+    }
+    if !(p.cur_kind() is .RParen) { fail pls_err("expected ')'", p.cur_line(), p.cur_col()) }
+    let _ = p.advance()
+    let body = parse_block(mut p)?
+    MacroDecl { name: move name, params: move params, body: move body, line }
+}
+
 pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
     let p = PlsParser { tokens: tokens.clone() }
     while !(p.cur_kind() is .Eof) {
@@ -992,8 +1042,28 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                 if !(p.cur_kind() is .LBrace) { fail pls_err("expected '{'", p.cur_line(), p.cur_col()) }
                 let _ = p.advance()
                 while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
+                    if p.cur_kind() is .Ident(mname)
+                        && p.pos + 2 < p.tokens.len()
+                        && p.tokens[p.pos + 1].kind is .Bang
+                        && p.tokens[p.pos + 2].kind is .LParen
+                    {
+                        let mline = p.cur_line()
+                        let _ = p.advance() // ident
+                        let _ = p.advance() // '!'
+                        let margs = parse_macro_call_args(mut p)?
+                        p.eat_semi()
+                        p.prog.impl_macro_calls.push(ImplMacroCall {
+                            target: target.clone()
+                            type_params: impl_tparams.clone()
+                            target_args: target_args.clone()
+                            name: mname.clone()
+                            args: move margs
+                            line: mline
+                        })
+                        continue
+                    }
                     if !(p.cur_kind() is .Function) {
-                        fail pls_err("expected 'fn' inside impl block", p.cur_line(), p.cur_col())
+                        fail pls_err("expected 'fn' or macro call inside impl block", p.cur_line(), p.cur_col())
                     }
                     let fd = parse_fn_decl(mut p)?
                     // Attach impl's generic type params to each method
@@ -1027,13 +1097,31 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                 let ed = parse_effect_decl(mut p)?
                 p.prog.effects.push(move ed)
             }
+            .Macro => {
+                let md = parse_macro_decl(mut p)?
+                p.prog.macros.push(move md)
+            }
             .Type => {
                 let td = parse_type_alias(mut p)?
                 p.prog.aliases.push(move td)
             }
             _ => {
-                let sid = parse_stmt(mut p)?
-                p.prog.top_stmts.push(sid)
+                // Top-level declaration macro invocation: `define_box!(IntBox, int)`
+                if p.cur_kind() is .Ident(mname)
+                    && p.pos + 2 < p.tokens.len()
+                    && p.tokens[p.pos + 1].kind is .Bang
+                    && p.tokens[p.pos + 2].kind is .LParen
+                {
+                    let mline = p.cur_line()
+                    let _ = p.advance() // ident
+                    let _ = p.advance() // '!'
+                    let margs = parse_macro_call_args(mut p)?
+                    p.eat_semi()
+                    p.prog.decl_macro_calls.push(MacroCallDecl { name: mname.clone(), args: move margs, line: mline })
+                } else {
+                    let sid = parse_stmt(mut p)?
+                    p.prog.top_stmts.push(sid)
+                }
             }
         }
     }

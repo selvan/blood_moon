@@ -3,6 +3,7 @@ namespace bloodmoon.pls
 pub fn compile_pls_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32, PlsEffectReport) fails { PlsError } {
     let tokens = tokenize(src)?
     let prog = parse_program(tokens)?
+    expand_macros(mut prog)?
     let report = check_program(prog)?
     let dp = analyze_drops(prog)
     let pid = emit_program(mut vm, prog, dp, name)?
@@ -297,4 +298,194 @@ test "pls explicit generic call args, generic enum, generic impl, and opaque T" 
         fn main(): int { return id<int>("nope"); }
     """)?)?
     assert (try check_program(bad_arg)).ok() is .None
+}
+
+test "pls comptime executed macros: derive_eq, impl derive_getters, factorial, comptime.error, and postfix !" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        struct User {
+            id: int
+            name: string
+            active: bool
+        }
+        macro derive_eq(typeName) {
+            const fields = comptime.fieldsOf(typeName)
+            let mut cond = "true"
+            for (let mut i = 0; i < fields.len; i++) {
+                const f = fields[i].name
+                cond = cond + " && a." + f + " === b." + f
+            }
+            return "impl " + typeName + " { fn eq(self, other: " + typeName + "): bool { const a = self; const b = other; return " + cond + " } }"
+        }
+        macro derive_getters(typeName) {
+            const fields = comptime.fieldsOf(typeName)
+            let mut code = ""
+            for (let mut i = 0; i < fields.len; i++) {
+                const f = fields[i].name
+                const t = fields[i].type
+                code = code + "fn get_" + f + "(self): " + t + " { return self." + f + " } "
+            }
+            return code
+        }
+        macro factorial(n) {
+            let mut acc = 1
+            for (let mut i = 2; i <= n; i++) {
+                acc = acc * i
+            }
+            return acc.toString()
+        }
+        derive_eq!(User)
+        impl User {
+            derive_getters!(User)
+        }
+        fn main(): int {
+            const f5: int = factorial!(5)
+            const u1: User = { id: 1, name: "ada", active: true }
+            const u2: User = { id: 1, name: "ada", active: true }
+            if (u1.eq(u2)) {
+                return f5 + u1.get_id()!
+            }
+            return 0
+        }
+        return main()
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_comptime")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(121))
+
+    // comptime.error cleanly aborts compilation
+    let bad_ct = parse_program(tokenize("""
+        macro boom() {
+            comptime.error("bad type")
+            return ""
+        }
+        boom!()
+    """)?)?
+    assert (try expand_macros(mut bad_ct)).ok() is .None
+
+    // Postfix ! on static null rejected at compile time
+    let bad_nn = parse_program(tokenize("""
+        fn main(): int { const x = null; return x! }
+    """)?)?
+    assert (try check_program(bad_nn)).ok() is .None
+}
+
+test "pls runtime method calling with fn.call and reflect.method" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        struct Counter { value: int }
+        impl Counter {
+            fn inc(mut self, by: int): int {
+                self.value += by
+                return self.value
+            }
+            fn dec(mut self, by: int): int {
+                self.value -= by
+                return self.value
+            }
+        }
+        fn dispatch(mut c: Counter, methodName: string, amt: int): int {
+            const f = reflect.method(Counter, methodName)!
+            return f.call(mut c, amt) as int
+        }
+        fn main(): int {
+            let mut c: Counter = { value: 10 }
+            const addFn = Counter.inc
+            addFn.call(mut c, 5)
+            const name = "dec"
+            return dispatch(mut c, name, 3)
+        }
+        return main()
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_runtime_call")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(12))
+
+    // Compile-time check: wrong receiver struct rejected
+    let bad_recv = parse_program(tokenize("""
+        struct Counter { value: int }
+        struct Other { x: int }
+        impl Counter {
+            fn inc(mut self, by: int): int { self.value += by; return self.value }
+        }
+        fn main(): void {
+            let mut o: Other = { x: 1 }
+            const f = Counter.inc
+            f.call(mut o, 5)
+        }
+    """)?)?
+    assert (try check_program(bad_recv)).ok() is .None
+
+    // Compile-time check: unknown literal method name rejected
+    let bad_lit = parse_program(tokenize("""
+        struct Counter { value: int }
+        impl Counter {
+            fn inc(mut self, by: int): int { self.value += by; return self.value }
+        }
+        fn main(): void {
+            const f = reflect.method(Counter, "nope")
+        }
+    """)?)?
+    assert (try check_program(bad_lit)).ok() is .None
+
+    // Compile-time check: immutable receiver passed as mut rejected
+    let bad_mut = parse_program(tokenize("""
+        struct Counter { value: int }
+        impl Counter {
+            fn inc(mut self, by: int): int { self.value += by; return self.value }
+        }
+        fn main(): void {
+            const c: Counter = { value: 1 }
+            const f = Counter.inc
+            f.call(mut c, 5)
+        }
+    """)?)?
+    assert (try check_program(bad_mut)).ok() is .None
+
+    // Compile-time check: wrong param type on known Method<Counter, Counter__inc> rejected
+    let bad_param = parse_program(tokenize("""
+        struct Counter { value: int }
+        impl Counter {
+            fn inc(mut self, by: int): int { self.value += by; return self.value }
+        }
+        fn main(): int {
+            let mut c: Counter = { value: 1 }
+            const f = Counter.inc
+            return f.call(mut c, "wrong")
+        }
+    """)?)?
+    assert (try check_program(bad_param)).ok() is .None
+
+    // Named param + exact return type (no `as int` cast needed!) on known Method ref
+    let named_ok = parse_program(tokenize("""
+        struct Counter { value: int }
+        impl Counter {
+            fn add(mut self, a: int, b: int = 10): int { self.value += a + b; return self.value }
+        }
+        fn main(): int {
+            let mut c: Counter = { value: 1 }
+            const f = Counter.add
+            return f.call(mut c, a: 4)
+        }
+        return main()
+    """)?)?
+    let _ = check_program(named_ok)?
+    let vm2 = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let (pid2, _) = compile_pls_chunk(mut vm2, """
+        struct Counter { value: int }
+        impl Counter {
+            fn add(mut self, a: int, b: int = 10): int { self.value += a + b; return self.value }
+        }
+        fn main(): int {
+            let mut c: Counter = { value: 1 }
+            const f = Counter.add
+            return f.call(mut c, a: 4)
+        }
+        return main()
+    """, "pls_method_named")?
+    let res2 = vm2.run_proto(pid2)?
+    assert res2.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res2[0], .Int(15))
 }

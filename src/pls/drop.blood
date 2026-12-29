@@ -65,6 +65,7 @@ priv fn scan_expr_escapes(prog: PlsProgram, eid: u32, mut escaped: Set<str>, in_
         }
         .Cast { expr, .. } => scan_expr_escapes(prog, expr, mut escaped, in_capture)
         .TryProp { expr, .. } => scan_expr_escapes(prog, expr, mut escaped, in_capture)
+        .NonNullAssert { expr, .. } => scan_expr_escapes(prog, expr, mut escaped, in_capture)
         .TryCatch { expr, catch_body, .. } => {
             scan_expr_escapes(prog, expr, mut escaped, in_capture)
             for s in catch_body { scan_stmt_escapes(prog, s, mut escaped, in_capture) }
@@ -181,6 +182,7 @@ priv fn scan_expr_non_member_use(prog: PlsProgram, eid: u32, mut bad: Set<str>) 
         }
         .Cast { expr, .. } => scan_expr_non_member_use(prog, expr, mut bad)
         .TryProp { expr, .. } => scan_expr_non_member_use(prog, expr, mut bad)
+        .NonNullAssert { expr, .. } => scan_expr_non_member_use(prog, expr, mut bad)
         .TryCatch { expr, catch_body, .. } => {
             scan_expr_non_member_use(prog, expr, mut bad)
             for s in catch_body { scan_stmt_non_member_use(prog, s, mut bad) }

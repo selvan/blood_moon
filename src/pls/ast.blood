@@ -132,6 +132,8 @@ pub enum PlsExpr {
     HandleWith { body: Vec<u32>, arms: Vec<HandlerArm>, line: u32 }
     Arrow { params: Vec<Param>, ret_ty: Option<TypeRef>, body: Vec<u32>, expr_body: Option<u32>, line: u32 }
     Match { expr: u32, arms: Vec<MatchArm>, line: u32 }
+    MacroCall { name: str, args: Vec<u32>, line: u32 }
+    NonNullAssert { expr: u32, line: u32 }
 }
 
 pub enum PlsStmt {
@@ -219,12 +221,37 @@ pub struct TypeAliasDecl {
     pub line: u32 = 1
 }
 
+pub struct MacroDecl {
+    pub name: str
+    pub params: Vec<str> = []
+    pub body: Vec<u32> = []
+    pub line: u32 = 1
+}
+
+pub struct MacroCallDecl {
+    pub name: str
+    pub args: Vec<u32> = []
+    pub line: u32 = 1
+}
+
+pub struct ImplMacroCall {
+    pub target: str
+    pub type_params: Vec<str> = []
+    pub target_args: Vec<str> = []
+    pub name: str
+    pub args: Vec<u32> = []
+    pub line: u32 = 1
+}
+
 pub struct PlsProgram {
     pub imports: Vec<str> = []
     pub structs: Vec<StructDecl> = []
     pub effects: Vec<EffectDecl> = []
     pub aliases: Vec<TypeAliasDecl> = []
     pub funcs: Vec<FnDecl> = []
+    pub macros: Vec<MacroDecl> = []
+    pub decl_macro_calls: Vec<MacroCallDecl> = []
+    pub impl_macro_calls: Vec<ImplMacroCall> = []
     pub top_stmts: Vec<u32> = []
     pub exprs: Vec<PlsExpr> = []
     pub stmts: Vec<PlsStmt> = []

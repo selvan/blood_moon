@@ -37,6 +37,7 @@ pub enum PlsTokenKind {
     Enum
     Match
     Impl
+    Macro
     Type
     Effect
     Perform

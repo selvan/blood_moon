@@ -288,6 +288,21 @@ priv fn is_failing_fn(prog: PlsProgram, name: str) -> bool {
     false
 }
 
+priv fn expr_looks_like_str(prog: PlsProgram, fg: PlsFuncGen, eid: u32) -> bool {
+    match prog.exprs[eid.to_u64()] {
+        .Str(_) => true
+        .Var(nm) => fg.resolve_local_ty(nm) == "string"
+        .Binary { op: .Add, lhs, rhs, .. } => expr_looks_like_str(prog, fg, lhs) || expr_looks_like_str(prog, fg, rhs)
+        .Call { callee, .. } => {
+            if prog.exprs[callee.to_u64()] is .Member { field, .. } && (field == "toString" || field == "name" || field == "type") {
+                true
+            } else { false }
+        }
+        .Member { field, .. } => field == "name" || field == "type" || field == "tag"
+        _ => false
+    }
+}
+
 priv fn emit_pls_expr(
     mut vm: bloodmoon.vm.Vm,
     prog: PlsProgram,
@@ -367,8 +382,20 @@ priv fn emit_pls_expr(
             let r2 = emit_expr_to_reg(mut vm, prog, dp, mut stack, rhs, bline)?
             match op {
                 .Add => {
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, dst, r1, r2, false), bline)
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, r1, r2, 6, false), bline)
+                    if expr_looks_like_str(prog, stack[cur], lhs) || expr_looks_like_str(prog, stack[cur], rhs) {
+                        // Lua 5.5 OP_CONCAT concatenates R[ca..ca+1] into R[ca]
+                        let ca = stack[cur].alloc_reg()
+                        let cb = stack[cur].alloc_reg()
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, ca, r1, 0, false), bline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, cb, r2, 0, false), bline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Concat, ca, 2, 0, false), bline)
+                        if ca != dst {
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, ca, 0, false), bline)
+                        }
+                    } else {
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, dst, r1, r2, false), bline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBin, r1, r2, 6, false), bline)
+                    }
                 }
                 .Sub => {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Sub, dst, r1, r2, false), bline)
@@ -428,6 +455,11 @@ priv fn emit_pls_expr(
                     emit_load_k(mut stack[cur], tr, k_tag, mline)
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k_kind.to_u8(), tr, false), mline)
                     stack[cur].free_reg = saved_free
+                    return
+                }
+                // First-class method value: `Counter.inc` -> global `Counter__inc`
+                if has_pls_fn(prog, "${vname}__${field}") {
+                    emit_get_global(mut stack, "${vname}__${field}", dst, mline)
                     return
                 }
                 if stack[cur].resolve_sroa(vname, field) is .Some(sreg) {
@@ -510,6 +542,24 @@ priv fn emit_pls_expr(
             // Types are checked/erased in v1
             emit_pls_expr(mut vm, prog, dp, mut stack, expr, dst, cline)?
         }
+        .NonNullAssert { expr, line: nline } => {
+            let saved_free = stack[cur].free_reg
+            emit_pls_expr(mut vm, prog, dp, mut stack, expr, dst, nline)?
+            let nil_r = stack[cur].alloc_reg()
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, nil_r, 0, 0, false), nline)
+            // If dst != nil, skip error call
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Eq, dst, nil_r, 0, false), nline)
+            let jok = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), nline)
+            let cbase = stack[cur].alloc_reg()
+            emit_get_global(mut stack, "error", cbase, nline)
+            let msg_r = stack[cur].alloc_reg()
+            let mk = stack[cur].add_str_const("null assertion failed (!)")
+            emit_load_k(mut stack[cur], msg_r, mk, nline)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, cbase, 2, 1, false), nline)
+            stack[cur].proto.patch_jmp(jok, stack[cur].proto.code.len())
+            stack[cur].free_reg = saved_free
+        }
+        .MacroCall { name, line, .. } => fail pls_err("unexpanded macro '$name!' reached codegen", line, 1)
         .TryProp { expr, line: tline } => {
             let saved_free = stack[cur].free_reg
             let ok_r = stack[cur].alloc_reg()
@@ -696,6 +746,68 @@ priv fn emit_pls_expr(
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k_ok.to_u8(), cbase, false), cline)
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k_val.to_u8(), cbase + 1, false), cline)
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k_kind.to_u8(), kind_r, false), cline)
+                stack[cur].free_reg = saved_free
+                return
+            } else if prog.exprs[callee.to_u64()] is .Member { obj: rf_obj, field: rf_field, .. } && rf_field == "method" && args.len() == 2 {
+                if prog.exprs[rf_obj.to_u64()] is .Var(rnm) && rnm == "reflect" {
+                    if prog.exprs[args[0].expr.to_u64()] is .Var(sname) {
+                        let tbl_r = base
+                        let key_r = stack[cur].alloc_reg()
+                        emit_get_global(mut stack, "__pls_mt_$sname", tbl_r, cline)
+                        emit_pls_expr(mut vm, prog, dp, mut stack, args[1].expr, key_r, cline)?
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, dst, tbl_r, key_r, false), cline)
+                        stack[cur].free_reg = saved_free
+                        return
+                    }
+                }
+                emit_pls_expr(mut vm, prog, dp, mut stack, callee, base, cline)?
+            } else if prog.exprs[callee.to_u64()] is .Member { obj: cl_obj, field: cl_field, .. } && cl_field == "call" && args.len() >= 1 {
+                // Explicit-receiver runtime invocation: `fn.call(receiver, a, b)` -> `CALL fn(receiver, a, b)`
+                // If `cl_obj` is a local bound to a known `Struct__method`, reorder named args & inline defaults!
+                let known_mfn = ""
+                if prog.exprs[cl_obj.to_u64()] is .Var(cv) {
+                    let cty = stack[cur].resolve_local_ty(cv)
+                    if cty.starts_with("Method<") && cty.ends_with(">") && cty.contains(",") {
+                        let inner = cty[7..cty.len() - 1].clone()
+                        let parts = std.text.split(inner, ",")
+                        if parts.len() == 2 { known_mfn = parts[1].clone() }
+                    }
+                }
+                emit_pls_expr(mut vm, prog, dp, mut stack, cl_obj, base, cline)?
+                let recv_r = base + 1
+                if recv_r >= stack[cur].free_reg { stack[cur].free_reg = recv_r + 1 }
+                if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                emit_pls_expr(mut vm, prog, dp, mut stack, args[0].expr, recv_r, cline)?
+                let rest_raw: Vec<CallArg> = []
+                for i in 1..args.len() { rest_raw.push(args[i].clone()) }
+                let eff_rest = if !known_mfn.is_empty() {
+                    reorder_pls_args(prog, known_mfn, rest_raw, 1)
+                } else {
+                    rest_raw
+                }
+                for i in 0..eff_rest.len() {
+                    let ar = base + 2 + i.to_u8()
+                    if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
+                    if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                    emit_pls_expr(mut vm, prog, dp, mut stack, eff_rest[i].expr, ar, cline)?
+                }
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, eff_rest.len().to_u8() + 2, 2, false), cline)
+                if base != dst {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, base, 0, false), cline)
+                }
+                stack[cur].free_reg = saved_free
+                return
+            } else if prog.exprs[callee.to_u64()] is .Member { obj: m_obj, field: m_field, .. } && m_field == "toString" && args.len() == 0 {
+                // `expr.toString()` -> Lua 5.5 `tostring(expr)`
+                emit_get_global(mut stack, "tostring", base, cline)
+                let arg_r = base + 1
+                if arg_r >= stack[cur].free_reg { stack[cur].free_reg = arg_r + 1 }
+                if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                emit_pls_expr(mut vm, prog, dp, mut stack, m_obj, arg_r, cline)?
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, 2, 2, false), cline)
+                if base != dst {
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, base, 0, false), cline)
+                }
                 stack[cur].free_reg = saved_free
                 return
             } else if prog.exprs[callee.to_u64()] is .Member { obj: m_obj, field: m_field, .. } && m_field == "await" && args.len() == 0 {
@@ -1213,7 +1325,19 @@ priv fn emit_pls_stmt(
                 // Infer struct type from `Type.staticMethod(...)` call
                 if prog.exprs[lc.to_u64()] is .Member { obj: lo, field: lf, .. } {
                     if prog.exprs[lo.to_u64()] is .Var(vn) && has_pls_fn(prog, "${vn}__${lf}") { vn.clone() } else { "" }
+                } else if prog.exprs[init.to_u64()] is .Member { obj: mi_o, field: mi_f, .. } {
+                if prog.exprs[mi_o.to_u64()] is .Var(svn) && has_pls_fn(prog, "${svn}__${mi_f}") {
+                    "Method<$svn,${svn}__${mi_f}>"
                 } else { "" }
+            } else if expr_looks_like_str(prog, stack[cur], init) {
+                "string"
+            } else { "" }
+            } else if prog.exprs[init.to_u64()] is .Member { obj: mi_o, field: mi_f, .. } {
+                if prog.exprs[mi_o.to_u64()] is .Var(svn) && has_pls_fn(prog, "${svn}__${mi_f}") {
+                    "Method<$svn,${svn}__${mi_f}>"
+                } else { "" }
+            } else if expr_looks_like_str(prog, stack[cur], init) {
+                "string"
             } else { "" }
             stack[cur].locals.push(PlsLocal { name: name.clone(), reg: r, depth: stack[cur].depth, ty_name: tname, is_tbc })
         }
@@ -1435,6 +1559,30 @@ pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, nam
             let _ = stack[0].proto.emit(bloodmoon.isa.encode_abx(.Closure, fr, slot), fd.line)
             emit_set_global(mut stack, fd.name, fr, fd.line)
         }
+    }
+
+    // Emit per-struct method dispatch tables (`__pls_mt_<Struct>`) for structs that have `impl` methods
+    for sd in prog.structs {
+        let prefix = "${sd.name}__"
+        let has_methods = false
+        for fd in prog.funcs {
+            if fd.name.starts_with(prefix) { has_methods = true; break }
+        }
+        if !has_methods { continue }
+        let saved_free = stack[0].free_reg
+        let tbl_r = stack[0].alloc_reg()
+        let _ = stack[0].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, tbl_r, 4, 0, false), sd.line)
+        let fn_r = stack[0].alloc_reg()
+        for fd in prog.funcs {
+            if fd.name.starts_with(prefix) && fd.name.len() > prefix.len() {
+                let mname = fd.name[prefix.len()..fd.name.len()].clone()
+                emit_get_global(mut stack, fd.name, fn_r, sd.line)
+                let mk = stack[0].add_str_const(mname)
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.SetField, tbl_r, mk.to_u8(), fn_r, false), sd.line)
+            }
+        }
+        emit_set_global(mut stack, "__pls_mt_${sd.name}", tbl_r, sd.line)
+        stack[0].free_reg = saved_free
     }
 
     // Emit top-level statements

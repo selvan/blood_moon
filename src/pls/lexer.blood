@@ -39,6 +39,7 @@ priv fn keyword_or_ident(s: str) -> PlsTokenKind {
         "enum" => .Enum
         "match" => .Match
         "impl" => .Impl
+        "macro" => .Macro
         "type" => .Type
         "effect" => .Effect
         "perform" => .Perform

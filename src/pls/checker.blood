@@ -615,9 +615,11 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             }
             if c.fn_sigs.contains_str(name) { return "fn" }
             if c.union_variants.contains_str(name) { return "enum:$name" }
+            if c.struct_fields.contains_str(name) { return "struct:$name" }
             if name == "math" || name == "string" || name == "utf8" || name == "table"
                 || name == "os" || name == "io" || name == "stdio" || name == "env"
-                || name == "fs" || name == "mem" || name == "task" || name == "std" {
+                || name == "fs" || name == "mem" || name == "task" || name == "std"
+                || name == "reflect" {
                 return "stdlib:$name"
             }
             fail pls_err("unknown variable '$name'", 0, 1)
@@ -710,6 +712,13 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 fail pls_err("union '$obj_ty' must be narrowed with `switch` before accessing '.$field'", line, 1)
             }
             if is_array_ty(obj_ty) && field == "len" { return "i64" }
+            if obj_ty.starts_with("struct:") {
+                let sname = obj_ty[7..obj_ty.len()].clone()
+                if c.fn_sigs.contains_str("${sname}__${field}") {
+                    return "Method<$sname,${sname}__${field}>"
+                }
+                fail pls_err("struct '$sname' has no method '$field'", line, 1)
+            }
             if obj_ty.starts_with("enum:") {
                 let ename = obj_ty[5..obj_ty.len()].clone()
                 if (try c.union_variants.get(ename)).ok() is .Some(vs) {
@@ -822,6 +831,14 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
         .TryProp { expr, .. } => {
             check_expr_exp(mut c, prog, expr, true, expected)?
         }
+        .NonNullAssert { expr, line } => {
+            let t = check_expr_exp(mut c, prog, expr, false, expected)?
+            if t == "null" {
+                fail pls_err("non-null assertion `!` on statically null value", line, 1)
+            }
+            t
+        }
+        .MacroCall { name, line, .. } => fail pls_err("unexpanded macro call '$name!'", line, 1)
         .TryCatch { expr, err_var, catch_body, .. } => {
             // Infer the callee's declared error type so `catch (e)` is strictly typed
             let caught_err_ty = "Error"
@@ -990,6 +1007,101 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 let recv_ty = check_expr_exp(mut c, prog, aw_obj, false, "unknown")?
                 if recv_ty.starts_with("Task<") && recv_ty.ends_with(">") && recv_ty.len() > 6 {
                     return recv_ty[5..recv_ty.len() - 1].clone()
+                }
+                return "unknown"
+            }
+
+            // `reflect.method(StructName, methodName)` -> `Method<StructName>`
+            if prog.exprs[callee.to_u64()] is .Member { obj: rf_obj, field: rf_field, .. } && rf_field == "method" {
+                if prog.exprs[rf_obj.to_u64()] is .Var(rnm) && rnm == "reflect" {
+                    if args.len() != 2 {
+                        fail pls_err("`reflect.method` expects 2 arguments (Type, name)", line, 1)
+                    }
+                    let .Var(sname) = prog.exprs[args[0].expr.to_u64()] else {
+                        fail pls_err("first argument to `reflect.method` must be a struct type name", line, 1)
+                    }
+                    if !c.struct_fields.contains_str(sname) {
+                        fail pls_err("`reflect.method`: unknown struct '$sname'", line, 1)
+                    }
+                    let nty = check_expr_exp(mut c, prog, args[1].expr, false, "string")?
+                    if !types_compat("string", nty) {
+                        fail pls_err("`reflect.method` method name must be string, got $nty", line, 1)
+                    }
+                    // If method name is a compile-time string literal, verify it exists and preserve exact FnSig!
+                    if prog.exprs[args[1].expr.to_u64()] is .Str(m_lit) {
+                        if !c.fn_sigs.contains_str("${sname}__${m_lit}") {
+                            fail pls_err("struct '$sname' has no method '$m_lit'", line, 1)
+                        }
+                        return "Method<$sname,${sname}__${m_lit}>"
+                    }
+                    return "Method<$sname>"
+                }
+            }
+
+            // Explicit-receiver runtime invocation: `fn.call(receiver, a, b)` or `fn.call(receiver, name: a)`
+            if prog.exprs[callee.to_u64()] is .Member { obj: cl_obj, field: cl_field, .. } && cl_field == "call" {
+                if args.len() < 1 {
+                    fail pls_err("`.call(...)` expects at least 1 receiver argument", line, 1)
+                }
+                let fn_ty = check_expr_exp(mut c, prog, cl_obj, false, "unknown")?
+                let exp_recv = "unknown"
+                let method_sig_opt: Option<FnSig> = .None
+                if fn_ty.starts_with("Method<") && fn_ty.ends_with(">") && fn_ty.len() > 8 {
+                    let inner = fn_ty[7..fn_ty.len() - 1].clone()
+                    let comma_pos: i64 = -1
+                    for ci in 0..inner.len() {
+                        if inner.byte(ci) == ',' { comma_pos = ci.to_i64(); break }
+                    }
+                    if comma_pos >= 0 {
+                        let cu = comma_pos.to_u64()
+                        exp_recv = inner[0..cu].clone()
+                        let mfn = inner[cu + 1..inner.len()].clone()
+                        method_sig_opt = (try c.fn_sigs.get(mfn)).ok()
+                    } else {
+                        exp_recv = inner
+                    }
+                }
+                let recv_arg = args[0]
+                let recv_ty = check_expr_exp(mut c, prog, recv_arg.expr, false, exp_recv)?
+                if exp_recv != "unknown" && !types_compat(exp_recv, recv_ty) {
+                    fail pls_err("`.call` receiver expects $exp_recv, got $recv_ty", line, 1)
+                }
+                // Check receiver mut/move
+                let mut_roots_c: Vec<str> = []
+                if root_var_name(prog, recv_arg.expr) is .Some(rnm) {
+                    if recv_arg.is_mut {
+                        if c.lookup_var_idx(rnm) is .Some(ridx) && !c.vars[ridx].is_mut {
+                            fail pls_err("cannot pass immutable variable '$rnm' as `mut` in `.call`", line, 1)
+                        }
+                        mut_roots_c.push(rnm.clone())
+                    } else if method_sig_opt is .Some(msig) && msig.params.len() > 0 && msig.params[0].is_mut {
+                        fail pls_err("method '${msig.name}' requires `mut` receiver in `.call`", line, 1)
+                    }
+                    if recv_arg.is_move {
+                        if c.lookup_var_idx(rnm) is .Some(ridx) && !c.vars[ridx].is_copy {
+                            c.vars[ridx].state = .Moved
+                            c.vars[ridx].moved_line = line
+                        }
+                    }
+                }
+                // Slice remaining args (after receiver)
+                let rest: Vec<CallArg> = []
+                for ai in 1..args.len() { rest.push(args[ai].clone()) }
+                if method_sig_opt is .Some(msig) {
+                    let eff_rest = resolve_named_call_args(msig.params, rest, 1, msig.name, line)?
+                    for ei in 0..eff_rest.len() {
+                        let pm = msig.params[ei + 1]
+                        let pty = format_type_ref(pm.ty)
+                        let aty = check_expr_exp(mut c, prog, eff_rest[ei].expr, false, pty)?
+                        let allow_null = pm.is_optional && aty == "null"
+                        if !allow_null && !types_compat(pty, aty) {
+                            fail pls_err("parameter '${pm.name}' of '${msig.name}' expects $pty, got $aty", line, 1)
+                        }
+                    }
+                    return msig.ret_ty_name.clone()
+                }
+                for a in rest {
+                    let _ = check_expr_exp(mut c, prog, a.expr, false, "unknown")?
                 }
                 return "unknown"
             }
