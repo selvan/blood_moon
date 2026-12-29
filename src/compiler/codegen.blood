@@ -2832,6 +2832,27 @@ test "a tail call of a closure that its own frame would free" {
     std.testing.assert_eq_str("deep tail calls", vm.value_to_str(res[1])?, "deep")
 }
 
+test "tonumber reads digits and letters up to its base" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        local out = {}
+        local function put(v) out[#out + 1] = tostring(v) end
+        put(tonumber("ff", 16)) put(tonumber("FF", 16)) put(tonumber("Zz", 36)) put(tonumber(" -7 ", 8))
+        put(tonumber("8", 8)) put(tonumber("", 10)) put(tonumber("1 1", 10)) put(tonumber("0x1", 16))
+        put(tonumber("1.0", 10)) put(tonumber("ffffffffffffffff", 16)) put(tonumber("1e1", 16))
+        for _, args in ipairs({ { 5, 10 }, { "5", 1 }, { "5", 37 }, { "5", {} } }) do
+            put(select(2, pcall(tonumber, args[1], args[2])))
+        end
+        return table.concat(out, "|")
+    """
+    let res = vm.run_proto(compile_chunk(mut vm, src, "tonumber.lua")?)?
+    std.testing.assert_eq_str(
+        "tonumber"
+        vm.value_to_str(res[0])?
+        "255|255|1295|-7|nil|nil|nil|nil|nil|-1|481|bad argument #1 to 'tonumber' (string expected, got number)|bad argument #2 to 'tonumber' (base out of range)|bad argument #2 to 'tonumber' (base out of range)|bad argument #2 to 'tonumber' (number expected, got table)"
+    )
+}
+
 test "string.dump and load keep a function's captured variables apart, and loops running" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """

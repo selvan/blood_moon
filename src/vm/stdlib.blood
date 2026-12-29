@@ -388,6 +388,20 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
         }
         NAT_TONUMBER => {
             let v = arg_or_nil(args, 0)
+            let radix = arg_or_nil(args, 1)
+            if !(radix is .Nil) {
+                let .Some(base) = (vm.to_number(radix)? ?? .Nil).to_int() else {
+                    let why = if radix is .Float(_) { "number has no integer representation" } else { "number expected, got ${radix.type_name()}" }
+                    fail vm_err(.TypeError, "bad argument #2 to 'tonumber' ($why)", 0, 0)
+                }
+                let .Str(sh) = v else {
+                    let got = if args.len() == 0 { "no value" } else { v.type_name() }
+                    fail vm_err(.TypeError, "bad argument #1 to 'tonumber' (string expected, got $got)", 0, 0)
+                }
+                if base < 2 || base > 36 { fail vm_err(.RuntimeError, "bad argument #2 to 'tonumber' (base out of range)", 0, 0) }
+                return [match parse_in_base(vm.get_str(sh)?, base.to_u64()) { .Some(n) => .Int(n), .None => .Nil }]
+            }
+            if args.len() == 0 { fail vm_err(.ArityMismatch, "bad argument #1 to 'tonumber' (value expected)", 0, 0) }
             match v {
                 .Int(_) | .Float(_) => [v]
                 .Str(_) => [vm.to_number(v)? ?? .Nil]
