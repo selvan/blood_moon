@@ -246,6 +246,15 @@ pub struct ImplMacroCall {
 pub struct ImportDecl {
     pub path: str
     pub alias: str
+    pub show: Vec<str> = []
+    pub hide: Vec<str> = []
+    pub line: u32 = 1
+}
+
+pub struct ExportDecl {
+    pub path: str
+    pub show: Vec<str> = []
+    pub hide: Vec<str> = []
     pub line: u32 = 1
 }
 
@@ -265,6 +274,7 @@ pub struct ExternModuleDecl {
 pub struct PlsProgram {
     pub imports: Vec<str> = []
     pub import_decls: Vec<ImportDecl> = []
+    pub export_decls: Vec<ExportDecl> = []
     pub extern_fns: Vec<FnDecl> = []
     pub extern_consts: Vec<ExternConstDecl> = []
     pub extern_modules: Vec<ExternModuleDecl> = []

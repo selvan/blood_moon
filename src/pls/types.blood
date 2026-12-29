@@ -53,6 +53,22 @@ pub fn has_str(xs: Vec<str>, s: str) -> bool {
     false
 }
 
+/// Dart-style module-scoped privacy: names starting with `_` (excluding bare `_` and dunder `__*`).
+pub fn is_private_name(name: str) -> bool {
+    name.len() > 1 && name.starts_with("_") && !name.starts_with("__")
+}
+
+/// Public/private interface summary extracted from a PulseScript module for cross-module checking.
+pub struct PlsModuleInfo {
+    pub path: str
+    pub public_fns: Vec<FnSig> = []
+    pub public_consts: Vec<(str, str)> = []
+    pub public_structs: Vec<StructDecl> = []
+    pub public_enums: Vec<TypeAliasDecl> = []
+    pub private_names: Vec<str> = []
+    pub private_members: Vec<(str, str)> = []
+}
+
 /// Validates declared PulseScript `needs { ... }` against Blood Moon's runtime `StdlibConfig`.
 pub fn check_pls_policy(report: PlsEffectReport, cfg: bloodmoon.vm.StdlibConfig) -> Vec<bloodmoon.isa.CapViolation> {
     let out: Vec<bloodmoon.isa.CapViolation> = []

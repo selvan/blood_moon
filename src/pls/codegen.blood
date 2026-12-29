@@ -1523,8 +1523,35 @@ priv fn emit_pls_stmt(
 }
 
 pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, name: str) -> u32 fails { PlsError } {
+    emit_program_mode(mut vm, prog, dp, name, false)?
+}
+
+pub fn emit_module(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, name: str) -> u32 fails { PlsError } {
+    emit_program_mode(mut vm, prog, dp, name, true)?
+}
+
+priv fn emit_program_mode(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, name: str, is_module: bool) -> u32 fails { PlsError } {
     let chunk_fg = PlsFuncGen.new(name, true, false)
     let stack: Vec<PlsFuncGen> = [move chunk_fg]
+
+    // In module mode, allocate a local export table `_M` and pre-bind module-local function slots
+    let mod_tbl_reg: u8 = 0
+    if is_module {
+        mod_tbl_reg = stack[0].alloc_reg()
+        let _ = stack[0].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, mod_tbl_reg, 4, 0, false), 1)
+        for fd in prog.funcs {
+            if !fd.name.contains("__") {
+                let r = stack[0].alloc_reg()
+                stack[0].locals.push(PlsLocal { name: fd.name.clone(), reg: r, depth: 0, ty_name: "" })
+            }
+        }
+        for sid in prog.top_stmts {
+            if prog.stmts[sid.to_u64()] is .Let { name, .. } && name != "_" {
+                let r = stack[0].alloc_reg()
+                stack[0].locals.push(PlsLocal { name: name.clone(), reg: r, depth: 0, ty_name: "" })
+            }
+        }
+    }
 
     // Emit `alias = require("path")` for Lua module imports (skip built-in effect packages)
     for imp in prog.import_decls {
@@ -1571,9 +1598,19 @@ pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, nam
             let fpid = vm.add_proto(move done_fg.proto)
             let slot = stack[0].proto.protos.len().to_u32()
             stack[0].proto.protos.push(fpid)
-            let fr = stack[0].alloc_reg()
-            let _ = stack[0].proto.emit(bloodmoon.isa.encode_abx(.Closure, fr, slot), fd.line)
-            emit_set_global(mut stack, fd.name, fr, fd.line)
+            if is_module && !fd.name.contains("__") {
+                if stack[0].resolve_local(fd.name) is .Some(fn_local_r) {
+                    let _ = stack[0].proto.emit(bloodmoon.isa.encode_abx(.Closure, fn_local_r, slot), fd.line)
+                    if !is_private_name(fd.name) {
+                        let fk = stack[0].add_str_const(fd.name)
+                        let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.SetField, mod_tbl_reg, fk.to_u8(), fn_local_r, false), fd.line)
+                    }
+                }
+            } else {
+                let fr = stack[0].alloc_reg()
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abx(.Closure, fr, slot), fd.line)
+                emit_set_global(mut stack, fd.name, fr, fd.line)
+            }
         }
     }
 
@@ -1602,10 +1639,80 @@ pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPlan, nam
     }
 
     // Emit top-level statements
-    for sid in prog.top_stmts {
-        emit_pls_stmt(mut vm, prog, dp, mut stack, sid)?
+    if is_module {
+        for sid in prog.top_stmts {
+            if prog.stmts[sid.to_u64()] is .Let { name, init, line, .. } && name != "_" {
+                if stack[0].resolve_local(name) is .Some(vr) {
+                    emit_pls_expr(mut vm, prog, dp, mut stack, init, vr, line)?
+                    if !is_private_name(name) {
+                        let vk = stack[0].add_str_const(name)
+                        let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.SetField, mod_tbl_reg, vk.to_u8(), vr, false), line)
+                    }
+                    continue
+                }
+            }
+            emit_pls_stmt(mut vm, prog, dp, mut stack, sid)?
+        }
+        // Emit `export "mod" [show ... | hide ...]` re-exports into `_M`
+        for exp in prog.export_decls {
+            let saved_free = stack[0].free_reg
+            let re_r = stack[0].alloc_reg()
+            let arg_r = stack[0].alloc_reg()
+            emit_get_global(mut stack, "require", re_r, exp.line)
+            let pk = stack[0].add_str_const(exp.path)
+            emit_load_k(mut stack[0], arg_r, pk, exp.line)
+            let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Call, re_r, 2, 2, false), exp.line)
+            if exp.show.len() > 0 {
+                let vr = stack[0].alloc_reg()
+                for sym in exp.show {
+                    let sk = stack[0].add_str_const(sym)
+                    let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.GetField, vr, re_r, sk.to_u8(), false), exp.line)
+                    let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.SetField, mod_tbl_reg, sk.to_u8(), vr, false), exp.line)
+                }
+            } else {
+                // Iterate `_re` using `next(_re, k)` and copy non-hidden keys into `_M`
+                let k_r = stack[0].alloc_reg()
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, k_r, 0, 0, false), exp.line)
+                let loop_pc = stack[0].proto.code.len()
+                let nf_r = stack[0].alloc_reg()
+                let nt_r = stack[0].alloc_reg()
+                let nk_r = stack[0].alloc_reg()
+                emit_get_global(mut stack, "next", nf_r, exp.line)
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Move, nt_r, re_r, 0, false), exp.line)
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Move, nk_r, k_r, 0, false), exp.line)
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Call, nf_r, 3, 3, false), exp.line)
+                // nf_r = next key, nt_r = value; stop if nf_r == nil
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Test, nf_r, 0, 0, false), exp.line)
+                let exit_jmp = stack[0].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), exp.line)
+                let skip_jmps: Vec<u64> = []
+                for hsym in exp.hide {
+                    let hk = stack[0].add_str_const(hsym)
+                    let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.EqK, nf_r, hk.to_u8(), 0, true), exp.line)
+                    skip_jmps.push(stack[0].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), exp.line))
+                }
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.SetTable, mod_tbl_reg, nf_r, nt_r, false), exp.line)
+                for sj in skip_jmps {
+                    let here = stack[0].proto.code.len()
+                    let off = (here.to_i64() - (sj.to_i64() + 1)).to_i32()
+                    stack[0].proto.code[sj] = bloodmoon.isa.encode_sj(.Jmp, off)
+                }
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Move, k_r, nf_r, 0, false), exp.line)
+                let back_pc = stack[0].proto.code.len()
+                let back_off = (loop_pc.to_i64() - (back_pc.to_i64() + 1)).to_i32()
+                let _ = stack[0].proto.emit(bloodmoon.isa.encode_sj(.Jmp, back_off), exp.line)
+                let exit_pc = stack[0].proto.code.len()
+                let exit_off = (exit_pc.to_i64() - (exit_jmp.to_i64() + 1)).to_i32()
+                stack[0].proto.code[exit_jmp] = bloodmoon.isa.encode_sj(.Jmp, exit_off)
+            }
+            stack[0].free_reg = saved_free
+        }
+        let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Return1, mod_tbl_reg, 0, 0, false), 1)
+    } else {
+        for sid in prog.top_stmts {
+            emit_pls_stmt(mut vm, prog, dp, mut stack, sid)?
+        }
+        let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), 1)
     }
-    let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), 1)
     let root_fg = (try stack.pop()).ok()
     if root_fg is .Some(rf) {
         rf.proto.upvals = rf.upvals

@@ -11,6 +11,7 @@ struct Checker {
     extern_mod_consts: Map<str, str> = Map.new()
     extern_mod_aliases: Map<str, str> = Map.new()
     untyped_imports: Vec<str> = []
+    imported_private_members: Vec<(str, str)> = []
     vars: Vec<VarBinding> = []
     depth: u32 = 0
     loop_depth: u32 = 0
@@ -731,12 +732,19 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             if obj_ty == "any" { return "any" }
             if obj_ty.starts_with("externmod:") {
                 let alias = obj_ty[10..obj_ty.len()].clone()
+                if is_private_name(field) {
+                    fail pls_err("cannot access private member '$field' of module '$alias'", line, 1)
+                }
                 let qname = "${alias}.${field}"
                 if (try c.extern_mod_consts.get(qname)).ok() is .Some(cty) { return cty }
                 if c.fn_sigs.contains_str(qname) { return "unknown" }
-                fail pls_err("extern module '$alias' has no member '$field'", line, 1)
+                fail pls_err("module '$alias' has no member '$field'", line, 1)
             }
             if obj_ty != "unknown" && is_known_struct_or_variant(c, obj_ty) {
+                let (sbase, _) = split_generic_name(obj_ty)
+                if is_private_name(field) && has_private_member(c, sbase, field) {
+                    fail pls_err("cannot access private member '$field' of '$sbase'", line, 1)
+                }
                 if find_struct_field(c, obj_ty, field) is .Some(fty) {
                     return fty
                 }
@@ -1218,6 +1226,9 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 } else {
                     let recv_ty = check_expr_exp(mut c, prog, m_obj, false, "unknown")?
                     let (rbase, _) = split_generic_name(recv_ty)
+                    if is_private_name(m_field) && has_private_member(c, rbase, m_field) {
+                        fail pls_err("cannot access private member '$m_field' of '$rbase'", line, 1)
+                    }
                     let mangled = "${rbase}__${m_field}"
                     if c.fn_sigs.contains_str(mangled) {
                         sig_opt = (try c.fn_sigs.get(mangled)).ok()
@@ -1225,7 +1236,10 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                         method_recv_var = root_var_name(prog, m_obj)
                     } else if recv_ty.starts_with("externmod:") {
                         let em_alias = recv_ty[10..recv_ty.len()].clone()
-                        fail pls_err("extern module '$em_alias' has no function '$m_field'", line, 1)
+                        if is_private_name(m_field) {
+                            fail pls_err("cannot access private member '$m_field' of module '$em_alias'", line, 1)
+                        }
+                        fail pls_err("module '$em_alias' has no function '$m_field'", line, 1)
                     } else if find_promoted_method(c, recv_ty, m_field) is .Some((_, psig)) {
                         // Go-style promoted method from embedded struct
                         sig_opt = .Some(psig)
@@ -1689,7 +1703,112 @@ priv fn block_always_returns(prog: PlsProgram, stmts: Vec<u32>) -> bool {
     false
 }
 
+priv fn has_private_member(c: Checker, owner: str, member: str) -> bool {
+    for (o, m) in c.imported_private_members {
+        if o == owner && m == member { return true }
+    }
+    false
+}
+
+priv fn is_symbol_visible(name: str, show_list: Vec<str>, hide_list: Vec<str>) -> bool {
+    if is_private_name(name) { return false }
+    if show_list.len() > 0 && !has_str(show_list, name) { return false }
+    if has_str(hide_list, name) { return false }
+    true
+}
+
+/// Extracts the public/private interface of a PulseScript module (including re-exports).
+pub fn extract_module_info(prog: PlsProgram, path: str) -> PlsModuleInfo {
+    let empty: Map<str, PlsModuleInfo> = Map.new()
+    extract_module_info_with_deps(prog, path, empty)
+}
+
+pub fn extract_module_info_with_deps(prog: PlsProgram, path: str, deps: Map<str, PlsModuleInfo>) -> PlsModuleInfo {
+    let info = PlsModuleInfo { path: path.clone() }
+    for sd in prog.structs {
+        if is_private_name(sd.name) {
+            info.private_names.push(sd.name.clone())
+        } else {
+            info.public_structs.push(sd.clone())
+            for f in sd.fields {
+                if is_private_name(f.name) {
+                    info.private_members.push((sd.name.clone(), f.name.clone()))
+                }
+            }
+        }
+    }
+    for td in prog.aliases {
+        if is_private_name(td.name) {
+            info.private_names.push(td.name.clone())
+        } else {
+            info.public_enums.push(td.clone())
+        }
+    }
+    for fd in prog.funcs {
+        if is_private_name(fd.name) {
+            info.private_names.push(fd.name.clone())
+            continue
+        }
+        // Check mangled impl methods `Struct__method`
+        let sep_idx: i64 = -1
+        for i in 0..fd.name.len() {
+            if i + 1 < fd.name.len() && fd.name.byte(i) == '_' && fd.name.byte(i + 1) == '_' {
+                sep_idx = i.to_i64()
+                break
+            }
+        }
+        if sep_idx >= 0 {
+            let sname = fd.name[0..sep_idx.to_u64()].clone()
+            let mname = fd.name[sep_idx.to_u64() + 2..fd.name.len()].clone()
+            if is_private_name(mname) {
+                info.private_members.push((sname, mname))
+                continue
+            }
+        }
+        info.public_fns.push(FnSig {
+            name: fd.name.clone()
+            type_params: fd.type_params.clone()
+            params: fd.params.clone()
+            ret_ty_name: format_type_ref(fd.ret_ty)
+            needs: fd.needs.clone()
+            fails: fd.fails.clone()
+        })
+    }
+    for sid in prog.top_stmts {
+        if prog.stmts[sid.to_u64()] is .Let { name, ty, .. } {
+            if name == "_" { continue }
+            if is_private_name(name) {
+                info.private_names.push(name.clone())
+            } else {
+                let tname = if ty is .Some(tr) { format_type_ref(tr) } else { "unknown" }
+                info.public_consts.push((name.clone(), tname))
+            }
+        }
+    }
+    // Include re-exported symbols from `export "mod" [show ... | hide ...]`
+    for exp in prog.export_decls {
+        if (try deps.get(exp.path)).ok() is .Some(dinfo) {
+            for sig in dinfo.public_fns {
+                if !sig.name.contains("__") && is_symbol_visible(sig.name, exp.show, exp.hide) {
+                    info.public_fns.push(sig.clone())
+                }
+            }
+            for (cname, cty) in dinfo.public_consts {
+                if is_symbol_visible(cname, exp.show, exp.hide) {
+                    info.public_consts.push((cname.clone(), cty.clone()))
+                }
+            }
+        }
+    }
+    info
+}
+
 pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
+    let empty: Map<str, PlsModuleInfo> = Map.new()
+    check_program_with_modules(prog, empty)?
+}
+
+pub fn check_program_with_modules(prog: PlsProgram, modules: Map<str, PlsModuleInfo>) -> PlsEffectReport fails { PlsError } {
     let c = Checker {}
     c.seed_builtins()
     c.seed_imports(prog.imports)
@@ -1708,10 +1827,72 @@ pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
     for cd in prog.extern_consts {
         c.extern_consts.insert(cd.name.clone(), format_type_ref(cd.ty))
     }
+    // Pre-register top-level `const`/`let` bindings so module functions can reference them
+    for sid in prog.top_stmts {
+        if prog.stmts[sid.to_u64()] is .Let { name, ty, .. } && name != "_" {
+            let tname = if ty is .Some(tr) { format_type_ref(tr) } else { "unknown" }
+            c.extern_consts.insert(name.clone(), tname)
+        }
+    }
 
-    // Bind `import` declarations to either a typed `extern module` or untyped `any`
+    // Validate `export` declarations cannot re-export private `_` symbols
+    for exp in prog.export_decls {
+        for s in exp.show {
+            if is_private_name(s) {
+                fail pls_err("cannot export private member '$s' from module '${exp.path}'", exp.line, 1)
+            }
+        }
+    }
+
+    // Bind `import` declarations to a `.pls` module, typed `extern module`, or untyped `any`
     for imp in prog.import_decls {
+        for s in imp.show {
+            if is_private_name(s) {
+                fail pls_err("cannot import private member '$s' from module '${imp.path}'", imp.line, 1)
+            }
+        }
         if imp.path == "stdio" || imp.path == "fs" || imp.path == "env" {
+            continue
+        }
+        if (try modules.get(imp.path)).ok() is .Some(minfo) {
+            c.extern_mod_aliases.insert(imp.alias.clone(), imp.path.clone())
+            for sd in minfo.public_structs {
+                c.struct_fields.insert(sd.name.clone(), sd.fields.clone())
+                if sd.type_params.len() > 0 {
+                    c.struct_tparams.insert(sd.name.clone(), sd.type_params.clone())
+                }
+            }
+            for td in minfo.public_enums {
+                if td.union_variants.len() > 0 {
+                    c.union_variants.insert(td.name.clone(), td.union_variants.clone())
+                    if td.type_params.len() > 0 {
+                        c.union_tparams.insert(td.name.clone(), td.type_params.clone())
+                    }
+                }
+            }
+            for sig in minfo.public_fns {
+                if sig.name.contains("__") {
+                    c.fn_sigs.insert(sig.name.clone(), sig.clone())
+                } else if is_symbol_visible(sig.name, imp.show, imp.hide) {
+                    let qn = "${imp.alias}.${sig.name}"
+                    c.fn_sigs.insert(qn.clone(), FnSig {
+                        name: qn
+                        type_params: sig.type_params.clone()
+                        params: sig.params.clone()
+                        ret_ty_name: sig.ret_ty_name.clone()
+                        needs: sig.needs.clone()
+                        fails: sig.fails.clone()
+                    })
+                }
+            }
+            for (cname, cty) in minfo.public_consts {
+                if is_symbol_visible(cname, imp.show, imp.hide) {
+                    c.extern_mod_consts.insert("${imp.alias}.${cname}", cty.clone())
+                }
+            }
+            for pm in minfo.private_members {
+                c.imported_private_members.push(pm.clone())
+            }
             continue
         }
         let found_mod: Option<ExternModuleDecl> = .None
@@ -1724,6 +1905,7 @@ pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
         if found_mod is .Some(em) {
             c.extern_mod_aliases.insert(imp.alias.clone(), em.path.clone())
             for fd in em.funcs {
+                if !is_symbol_visible(fd.name, imp.show, imp.hide) { continue }
                 let qn = "${imp.alias}.${fd.name}"
                 c.fn_sigs.insert(qn.clone(), FnSig {
                     name: qn
@@ -1735,6 +1917,7 @@ pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
                 })
             }
             for cd in em.consts {
+                if !is_symbol_visible(cd.name, imp.show, imp.hide) { continue }
                 c.extern_mod_consts.insert("${imp.alias}.${cd.name}", format_type_ref(cd.ty))
             }
         } else {

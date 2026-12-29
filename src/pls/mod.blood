@@ -1,14 +1,73 @@
 namespace bloodmoon.pls
 
-pub fn compile_pls_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32, PlsEffectReport) fails { PlsError } {
-    bloodmoon.compiler.attach_compile_hook(mut vm)
+priv fn pls_or_lua_compile_hook(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> Result<u32, str> {
+    if name.ends_with(".pls") {
+        try {
+            let (pid, _, _) = compile_pls_module(mut vm, src, name)?
+            .Ok(pid)
+        } catch {
+            e => .Err(e.display())
+        }
+    } else {
+        try {
+            .Ok(bloodmoon.compiler.compile_chunk(mut vm, src, name)?)
+        } catch {
+            bloodmoon.compiler.CompileError { msg, line } => .Err("$name:$line: $msg")
+        }
+    }
+}
+
+pub fn compile_pls_module(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32, PlsEffectReport, PlsModuleInfo) fails { PlsError } {
+    vm.compile_hook = .Some(pls_or_lua_compile_hook)
     let tokens = tokenize(src)?
     let prog = parse_program(tokens)?
     expand_macros(mut prog)?
+    let info = extract_module_info(prog, name)
     let report = check_program(prog)?
+    let dp = analyze_drops(prog)
+    let pid = emit_module(mut vm, prog, dp, name)?
+    (pid, report, info)
+}
+
+pub fn compile_pls_chunk_with_modules(
+    mut vm: bloodmoon.vm.Vm,
+    src: str,
+    name: str,
+    mod_sources: Map<str, str>
+) -> (u32, PlsEffectReport) fails { PlsError } {
+    vm.compile_hook = .Some(pls_or_lua_compile_hook)
+    let tokens = tokenize(src)?
+    let prog = parse_program(tokens)?
+    expand_macros(mut prog)?
+    let mod_infos: Map<str, PlsModuleInfo> = Map.new()
+    // First pass: extract direct module interfaces from mod_sources
+    for imp in prog.import_decls {
+        if (try mod_sources.get(imp.path)).ok() is .Some(msrc) {
+            let mt = tokenize(msrc)?
+            let mp = parse_program(mt)?
+            expand_macros(mut mp)?
+            let deps: Map<str, PlsModuleInfo> = Map.new()
+            for exp in mp.export_decls {
+                if (try mod_sources.get(exp.path)).ok() is .Some(dsrc) {
+                    let dt = tokenize(dsrc)?
+                    let dp_prog = parse_program(dt)?
+                    expand_macros(mut dp_prog)?
+                    deps.insert(exp.path.clone(), extract_module_info(dp_prog, exp.path))
+                }
+            }
+            let minfo = extract_module_info_with_deps(mp, imp.path, deps)
+            mod_infos.insert(imp.path.clone(), move minfo)
+        }
+    }
+    let report = check_program_with_modules(prog, mod_infos)?
     let dp = analyze_drops(prog)
     let pid = emit_program(mut vm, prog, dp, name)?
     (pid, report)
+}
+
+pub fn compile_pls_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> (u32, PlsEffectReport) fails { PlsError } {
+    let empty: Map<str, str> = Map.new()
+    compile_pls_chunk_with_modules(mut vm, src, name, empty)?
 }
 
 test "pls e2e compiles and runs arithmetic, structs, and typed errors" {
@@ -560,4 +619,160 @@ test "pls Lua interop: untyped import, aliased import, direct require, extern mo
     let r5 = vm.run_proto(pid5)?
     assert r5.len() == 1
     assert bloodmoon.runtime.value_raw_eq(r5[0], .Int(27))
+}
+
+test "pls modules enforce Dart-like _ privacy at compile time and runtime" {
+    assert is_private_name("_secret")
+    assert is_private_name("_x")
+    assert !is_private_name("_")
+    assert !is_private_name("__index")
+    assert !is_private_name("publicFn")
+
+    let mod_a_src = """
+        const _SECRET: int = 1
+        const PUBLIC_BASE: int = 10
+        struct Vault {
+            open_v: int
+            _hidden_v: int
+        }
+        fn _helper(x: int): int {
+            return x * 2 + _SECRET
+        }
+        fn compute(x: int): int {
+            return _helper(x)
+        }
+        fn makeVault(v: int): Vault {
+            return { open_v: v, _hidden_v: v * 10 }
+        }
+    """
+    let mod_b_src = """
+        fn _helper(x: int): int {
+            return x + 100
+        }
+        fn run(x: int): int {
+            return _helper(x)
+        }
+    """
+
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    vm.add_module_source("mod_a.pls", mod_a_src)
+    vm.add_module_source("mod_b.pls", mod_b_src)
+    let mods: Map<str, PlsModuleInfo> = Map.new()
+    mods.insert("mod_a", extract_module_info(parse_program(tokenize(mod_a_src)?)?, "mod_a"))
+    mods.insert("mod_b", extract_module_info(parse_program(tokenize(mod_b_src)?)?, "mod_b"))
+
+    let msrcs: Map<str, str> = Map.new()
+    msrcs.insert("mod_a", mod_a_src)
+    msrcs.insert("mod_b", mod_b_src)
+
+    // 1. Public calls & two modules with colliding `_helper` names both succeed
+    let (pid1, _) = compile_pls_chunk_with_modules(mut vm, """
+        import a = "mod_a"
+        import b = "mod_b"
+        const v = a.makeVault(5)
+        return a.compute(20) + b.run(0) + a.PUBLIC_BASE + v.open_v
+    """, "pls_mod_ok", msrcs)?
+    let r1 = vm.run_proto(pid1)?
+    assert r1.len() == 1
+    // 41 + 100 + 10 + 5 = 156
+    assert bloodmoon.runtime.value_raw_eq(r1[0], .Int(156))
+
+    // 2. Runtime export table excludes `_` symbols
+    let lpid = bloodmoon.compiler.compile_chunk(mut vm, "local a = require('mod_a'); return a._helper == nil and a._SECRET == nil and type(a.compute) == 'function'", "pls_mod_rt")?
+    let lr = vm.run_proto(lpid)?
+    assert lr.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(lr[0], .Bool(true))
+
+    // 3. Cross-module private fn call rejected
+    let p_fn = parse_program(tokenize("""
+        import a = "mod_a"
+        return a._helper(10)
+    """)?)?
+    assert (try check_program_with_modules(p_fn, mods)).ok() is .None
+
+    // 4. Cross-module private const access rejected
+    let p_const = parse_program(tokenize("""
+        import a = "mod_a"
+        return a._SECRET
+    """)?)?
+    assert (try check_program_with_modules(p_const, mods)).ok() is .None
+
+    // 5. Cross-module private struct field access rejected
+    let p_field = parse_program(tokenize("""
+        import a = "mod_a"
+        const v = a.makeVault(5)
+        return v._hidden_v
+    """)?)?
+    assert (try check_program_with_modules(p_field, mods)).ok() is .None
+}
+
+test "pls Dart-style show, hide, and export re-exports" {
+    let base_src = """
+        const _PRIV: int = 99
+        fn add(a: int, b: int): int { return a + b }
+        fn sub(a: int, b: int): int { return a - b }
+        fn mul(a: int, b: int): int { return a * b }
+    """
+    let barrel_src = """
+        export "base" show add, mul
+        fn square(x: int): int { return x * x }
+    """
+    let barrel_all_src = """
+        export "base" hide sub
+    """
+
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    vm.add_module_source("base.pls", base_src)
+    vm.add_module_source("barrel.pls", barrel_src)
+    vm.add_module_source("barrel_all.pls", barrel_all_src)
+
+    let msrcs: Map<str, str> = Map.new()
+    msrcs.insert("base", base_src.clone())
+    msrcs.insert("barrel", barrel_src)
+    msrcs.insert("barrel_all", barrel_all_src)
+
+    // 1. Selective import with `show` + re-export barrel with `show`
+    let (pid1, _) = compile_pls_chunk_with_modules(mut vm, """
+        import b = "base" show add
+        import bar = "barrel"
+        import ba = "barrel_all"
+        return b.add(10, 2) + bar.mul(3, 4) + bar.square(3) + ba.add(5, 2)
+    """, "pls_show_export", msrcs)?
+    let r1 = vm.run_proto(pid1)?
+    assert r1.len() == 1
+    // 12 + 12 + 9 + 7 = 40
+    assert bloodmoon.runtime.value_raw_eq(r1[0], .Int(40))
+
+    // 2. Runtime barrel table excludes hidden/non-shown symbols
+    let lpid = bloodmoon.compiler.compile_chunk(mut vm, "local bar = require('barrel'); local ba = require('barrel_all'); return bar.sub == nil and ba.sub == nil and type(bar.add) == 'function' and type(ba.mul) == 'function'", "pls_export_rt")?
+    let lr = vm.run_proto(lpid)?
+    assert lr.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(lr[0], .Bool(true))
+
+    // 3. Using a symbol NOT in `show` or excluded by `hide` fails at compile time
+    let mods: Map<str, PlsModuleInfo> = Map.new()
+    mods.insert("base", extract_module_info(parse_program(tokenize(base_src)?)?, "base"))
+    let p_not_shown = parse_program(tokenize("""
+        import b = "base" show add
+        return b.sub(5, 2)
+    """)?)?
+    assert (try check_program_with_modules(p_not_shown, mods)).ok() is .None
+
+    let p_hidden = parse_program(tokenize("""
+        import b = "base" hide sub
+        return b.sub(5, 2)
+    """)?)?
+    assert (try check_program_with_modules(p_hidden, mods)).ok() is .None
+
+    // 4. Cannot `show` or `export` a private `_` symbol
+    let p_show_priv = parse_program(tokenize("""
+        import b = "base" show _PRIV
+        return 1
+    """)?)?
+    assert (try check_program_with_modules(p_show_priv, mods)).ok() is .None
+
+    let p_exp_priv = parse_program(tokenize("""
+        export "base" show _PRIV
+    """)?)?
+    assert (try check_program_with_modules(p_exp_priv, mods)).ok() is .None
 }

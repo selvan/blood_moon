@@ -875,6 +875,29 @@ priv fn default_import_alias(path: str) -> str {
     if start < path.len() { path[start..path.len()].clone() } else { path.clone() }
 }
 
+priv fn parse_show_hide(mut p: PlsParser) -> (Vec<str>, Vec<str>) fails { PlsError } {
+    let show_list: Vec<str> = []
+    let hide_list: Vec<str> = []
+    while true {
+        if p.cur_kind() is .Ident(kw) && (kw == "show" || kw == "hide") {
+            let is_show = kw == "show"
+            let _ = p.advance()
+            while true {
+                let nm = p.expect_ident()?
+                if is_show { show_list.push(nm) } else { hide_list.push(nm) }
+                if p.cur_kind() is .Comma {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+    (show_list, hide_list)
+}
+
 priv fn parse_struct_decl(mut p: PlsParser) -> StructDecl fails { PlsError } {
     let line = p.cur_line()
     let _ = p.advance() // 'struct'
@@ -1005,8 +1028,9 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                 match tok.kind {
                     .Str(pkg) => {
                         let alias = default_import_alias(pkg)
+                        let (show, hide) = parse_show_hide(mut p)?
                         p.prog.imports.push(pkg.clone())
-                        p.prog.import_decls.push(ImportDecl { path: move pkg, alias: move alias, line })
+                        p.prog.import_decls.push(ImportDecl { path: move pkg, alias: move alias, show: move show, hide: move hide, line })
                     }
                     .Ident(alias) => {
                         if !(p.cur_kind() is .Eq) {
@@ -1016,8 +1040,9 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                         let ptok = p.advance()
                         match ptok.kind {
                             .Str(pkg) => {
+                                let (show, hide) = parse_show_hide(mut p)?
                                 p.prog.imports.push(pkg.clone())
-                                p.prog.import_decls.push(ImportDecl { path: move pkg, alias: move alias, line })
+                                p.prog.import_decls.push(ImportDecl { path: move pkg, alias: move alias, show: move show, hide: move hide, line })
                             }
                             _ => fail pls_err("expected module string literal after '='", ptok.line, ptok.col)
                         }
@@ -1194,8 +1219,22 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                 p.prog.aliases.push(move td)
             }
             _ => {
-                // Top-level declaration macro invocation: `define_box!(IntBox, int)`
-                if p.cur_kind() is .Ident(mname)
+                // Contextual `export "mod" [show a, b | hide c]` re-export declaration
+                if p.cur_kind() is .Ident(ek) && ek == "export"
+                    && p.pos + 1 < p.tokens.len()
+                    && p.tokens[p.pos + 1].kind is .Str(_)
+                {
+                    let eline = p.cur_line()
+                    let _ = p.advance() // 'export'
+                    let ptok = p.advance()
+                    let epath = match ptok.kind {
+                        .Str(s) => move s
+                        _ => ""
+                    }
+                    let (show, hide) = parse_show_hide(mut p)?
+                    p.eat_semi()
+                    p.prog.export_decls.push(ExportDecl { path: move epath, show: move show, hide: move hide, line: eline })
+                } else if p.cur_kind() is .Ident(mname)
                     && p.pos + 2 < p.tokens.len()
                     && p.tokens[p.pos + 1].kind is .Bang
                     && p.tokens[p.pos + 2].kind is .LParen

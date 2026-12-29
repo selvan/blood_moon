@@ -117,6 +117,22 @@ priv fn load_sibling_pls_decls(path: str) -> str needs { std.sys.Fs } {
     out
 }
 
+priv fn load_sibling_pls_modules(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let dir = std.path.parent(path) catch { _ => "." }
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
+    let out: Map<str, str> = Map.new()
+    for ent in entries {
+        if ent.name.ends_with(".pls") && !ent.name.ends_with(".d.pls") && !path.ends_with(ent.name) {
+            let full = std.path.join(dir, ent.name)
+            if (try std.sys.Fs.read_text(full)).ok() is .Some(msrc) {
+                let mod_name = ent.name[0..ent.name.len() - 4].clone()
+                out.insert(mod_name, msrc)
+            }
+        }
+    }
+    out
+}
+
 pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let src = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {
@@ -138,11 +154,11 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
         seed_host_env(mut vm)
     }
     if cfg.io || cfg.package {
-        // Load sibling `.lua` modules in script directory so `require` / `dofile` work on disk!
+        // Load sibling `.lua` and `.pls` modules in script directory so `require` / `import` work on disk!
         let dir = std.path.parent(path) catch { _ => "." }
         let entries = std.sys.Fs.list(dir) catch { _ => [] }
         for ent in entries {
-            if ent.name.ends_with(".lua") {
+            if ent.name.ends_with(".lua") || (ent.name.ends_with(".pls") && !ent.name.ends_with(".d.pls") && !path.ends_with(ent.name)) {
                 let full = std.path.join(dir, ent.name)
                 if (try std.sys.Fs.read_text(full)).ok() is .Some(msrc) {
                     vm.add_module_source(ent.name.clone(), msrc)
@@ -153,7 +169,8 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
     let pid = if path.ends_with(".pls") {
         let decls = load_sibling_pls_decls(path)
         let full_src = if decls.is_empty() { src.clone() } else { "$decls\n$src" }
-        let (p, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, full_src, path) catch {
+        let mod_sources = load_sibling_pls_modules(path)
+        let (p, eff_rep) = bloodmoon.pls.compile_pls_chunk_with_modules(mut vm, full_src, path, mod_sources) catch {
             e => {
                 std.sys.Stdio.eprintln("PulseScript compile error ($path): ${e.display()}")
                 return 1
@@ -206,7 +223,8 @@ pub fn compile_to_luac_file(in_path: str, out_path: str) -> u8 needs { std.sys.F
     let root_pid = if in_path.ends_with(".pls") {
         let decls = load_sibling_pls_decls(in_path)
         let full_src = if decls.is_empty() { src.clone() } else { "$decls\n$src" }
-        let (p, _) = bloodmoon.pls.compile_pls_chunk(mut vm, full_src, in_path) catch {
+        let mod_sources = load_sibling_pls_modules(in_path)
+        let (p, _) = bloodmoon.pls.compile_pls_chunk_with_modules(mut vm, full_src, in_path, mod_sources) catch {
             e => {
                 std.sys.Stdio.eprintln("PulseScript compile error ($in_path): ${e.display()}")
                 return 1

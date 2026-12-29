@@ -214,7 +214,11 @@ pub fn call_package_native(
             // 3. Search virtual module sources using package.path
             let path_val = vm.table_raw_get(vm.pkg.pkg_tbl, .Str(vm.intern_str("path")))?
             let path_str = if path_val is .Str(sh) { vm.get_str(sh)?.to_owned() } else { "./?.lua;./?/init.lua" }
-            if search_virtual_path(vm, modname, path_str) is .Some(found_path) {
+            let found_opt = search_virtual_path(vm, modname, path_str)
+            if found_opt is .None {
+                found_opt = search_virtual_path(vm, modname, "./?.pls;./?/init.pls")
+            }
+            if found_opt is .Some(found_path) {
                 let src = vm.pkg.virtual_files.lookup(found_path) ?? ""
                 let .Some(compiler) = vm.compile_hook else {
                     fail vm_err(.RuntimeError, "cannot require '$modname': compiler hook not attached", 0, 0)
