@@ -197,14 +197,14 @@ priv fn load_proto_from(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<
 }
 
 /// Deserializes a Lua 5.5 binary chunk into `out_protos`, returning the root proto ID.
-/// Reads an unsigned LEB128 varint (used by upstream C luac 5.5 chunks).
+/// Reads an unsigned MSB-first varint (used by upstream C luac 5.5 chunks; 0x80 = continuation bit).
 pub fn read_leb128(data: [u8], mut pos: u64) -> Option<u64> {
     let acc: u64 = 0
     while pos < data.len() {
         let b = data[pos]
         pos += 1
         acc = (acc << 7) | (b & 0x7F).to_u64()
-        if (b & 0x80) != 0 { return .Some(acc) }
+        if (b & 0x80) == 0 { return .Some(acc) }
     }
     .None
 }
@@ -228,9 +228,23 @@ priv fn luac_read_varint(mut r: BinReader) -> Option<u64> {
         let b = r.data[r.pos]
         r.pos += 1
         acc = (acc << 7) | (b & 0x7F).to_u64()
-        if (b & 0x80) != 0 { return .Some(acc) }
+        if (b & 0x80) == 0 { return .Some(acc) }
     }
     .None
+}
+
+priv fn luac_read_zigzag(mut r: BinReader) -> Option<i64> {
+    let .Some(enc) = luac_read_varint(mut r) else { return .None }
+    if (enc & 1) == 0 {
+        .Some((enc >> 1).to_i64())
+    } else {
+        .Some((~(enc >> 1)).to_i64())
+    }
+}
+
+priv fn luac_read_align(mut r: BinReader, align: u64) {
+    let rem = r.pos % align
+    if rem != 0 { r.pos += align - rem }
 }
 
 priv fn luac_read_str(mut r: BinReader) -> Option<str> {
@@ -243,23 +257,24 @@ priv fn luac_read_str(mut r: BinReader) -> Option<str> {
         b.push_byte(r.data[r.pos])
         r.pos += 1
     }
+    if r.pos < r.data.len() && r.data[r.pos] == 0 { r.pos += 1 }
     .Some(b.to_str() ?? "")
 }
 
 priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<u32> {
-    let .Some(src_name) = luac_read_str(mut r) else { return .None }
-    let _ = luac_read_varint(mut r)?
-    let _ = luac_read_varint(mut r)?
+    let _ = luac_read_varint(mut r)? // linedefined
+    let _ = luac_read_varint(mut r)? // lastlinedefined
     let .Some(num_params) = r.read_u8() else { return .None }
     let .Some(is_va) = r.read_u8() else { return .None }
     let .Some(max_stk) = r.read_u8() else { return .None }
 
-    let p = Proto.new(if src_name.is_empty() { "<luac55>" } else { src_name })
+    let p = Proto.new("<luac55>")
     p.num_params = num_params
     p.is_vararg = is_va != 0
     p.max_stack = max_stk
 
     let .Some(ncode) = luac_read_varint(mut r) else { return .None }
+    luac_read_align(mut r, 4)
     for _ in 0..ncode {
         let .Some(inst) = r.read_u32_le() else { return .None }
         p.code.push(inst)
@@ -274,8 +289,8 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
             0x01 => p.consts.push(.Bool(false))
             0x11 => p.consts.push(.Bool(true))
             0x03 => {
-                let .Some(nv) = r.read_u64_le() else { return .None }
-                p.consts.push(.Int(nv.to_i64()))
+                let .Some(nv) = luac_read_zigzag(mut r) else { return .None }
+                p.consts.push(.Int(nv))
             }
             0x13 => {
                 let .Some(bits) = r.read_u64_le() else { return .None }
@@ -301,6 +316,25 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
     for _ in 0..nprotos {
         let .Some(cpid) = load_luac55_proto(mut r, mut out_protos) else { return .None }
         p.protos.push(cpid)
+    }
+
+    // Source name (2 varints when stripped: 0, 0; otherwise non-zero length string)
+    if r.pos < r.data.len() {
+        let .Some(src_sz) = luac_read_varint(mut r) else { return .None }
+        if src_sz == 0 {
+            let _ = luac_read_varint(mut r) // trailing 0 marker for stripped source
+        } else {
+            let len = src_sz - 1
+            if r.pos + len <= r.data.len() {
+                let sb = std.bytes.Bytes.with_capacity(len)
+                for _ in 0..len {
+                    sb.push_byte(r.data[r.pos])
+                    r.pos += 1
+                }
+                let nm = sb.to_str() ?? ""
+                if !nm.is_empty() { p.name = move nm }
+            }
+        }
     }
 
     if r.pos < r.data.len() {
@@ -341,8 +375,8 @@ pub fn load_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Resu
         return .Err("version mismatch: expected Lua 5.5 (0x55)")
     }
     if is_upstream_luac55(data.view_of()) {
-        if data.len() < 32 { return .Err("truncated upstream luac 5.5 header") }
-        let r = BinReader { data: move data, pos: 32 }
+        if data.len() < 41 { return .Err("truncated upstream luac 5.5 header") }
+        let r = BinReader { data: move data, pos: 41 }
         return match load_luac55_proto(mut r, mut out_protos) {
             .Some(pid) => .Ok(pid)
             .None => .Err("corrupt upstream luac 5.5 chunk")
@@ -501,4 +535,31 @@ test "Lua 5.5 binary chunk dump and load round-trip" {
     }
     assert loaded[root_pid.to_u64()].name == "bin_test"
     assert loaded[root_pid.to_u64()].code.len() == 2
+}
+
+test "dump_luac55_chunk round-trips through load_binary_chunk" {
+    let p = Proto.new("luac55_rt")
+    p.num_params = 1
+    p.max_stack = 4
+    let k0 = p.add_const(.Str("pulse"))
+    let _ = p.emit(encode_abx(.LoadK, 0, k0), 1)
+    let _ = p.emit(encode_abc(.Return1, 0, 0, 0, false), 2)
+    p.upvals.push(UpvalDesc { in_stack: true, idx: 0, kind: 0, name: "_ENV" })
+    let orig: Vec<Proto> = [move p]
+    let bytes = dump_luac55_chunk(orig, 0)
+    assert is_upstream_luac55(bytes.view_of())
+
+    let loaded: Vec<Proto> = []
+    let rpid = match load_binary_chunk(move bytes, mut loaded) {
+        .Ok(id) => id
+        .Err(_) => { assert false; return }
+    }
+    assert loaded[rpid.to_u64()].num_params == 1
+    assert loaded[rpid.to_u64()].max_stack == 4
+    assert loaded[rpid.to_u64()].code.len() == 2
+    assert loaded[rpid.to_u64()].consts.len() == 1
+    assert loaded[rpid.to_u64()].upvals.len() == 1
+    assert loaded[rpid.to_u64()].upvals[0].in_stack
+    assert loaded[rpid.to_u64()].upvals[0].idx == 0
+    assert loaded[rpid.to_u64()].upvals[0].kind == 0
 }

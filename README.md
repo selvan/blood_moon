@@ -344,3 +344,34 @@ bloodmoon/
 Blood Moon achieves **~1.6x–4.5x of official PUC-Rio C Lua 5.5.0 (`-O2`)** across table allocation, loops, and recursion while maintaining 100% memory safety and zero-GC scoped arenas.
 
 Read the full benchmark methodology, optimization breakdown, and C Lua 5.5.0 / LuaJIT comparisons in **[PERFORMANCE.md](PERFORMANCE.md)**.
+
+---
+
+## PulseScript (`.pls`)
+
+**PulseScript** is a memory-safe, TypeScript-inspired scripting language bundled with Blood Moon that compiles strictly to **standard Lua 5.5 opcodes (`0..84`)** — running on both the **Blood Moon VM** (native + zero-import Wasm) and unmodified **PUC-Rio C Lua 5.5** (`./bloodmoon compile app.pls app.luac`).
+
+### Highlights
+- **Strict Static Types & Generics:** `int`, `float`, `uint`, `bool`, `string`, `Array<T>`, `struct`, `impl<T>`, generic `enum<T>`, explicit call-site `<T>`, and opaque `T` checks.
+- **Explicit Safety & Effects:** immutable by default (`const`/`let` vs `let mut`), flow-sensitive `move` ownership, lightweight aliasing checks, Blood-style `needs { ... }` capabilities & `fails { ... }` errors-as-values (`fail` / `?` / typed `try ... catch`), and definite return checking.
+- **Modern Ergonomics:** `fn` keyword, optional semicolons, Go-style struct embedding, Dart-style named/optional params (`title?: string`, `b: int = 10`), `?.` / `??` / postfix `!`, Kotlin-style `.let` / `.also`, Elixir-style `enum` + `match` with guards & exhaustiveness, and runtime `fn.call(mut receiver, ...)` with `Method<Struct, Fn>` checks.
+- **Compile-Time Executed Macros (`macro`):** run pure PulseScript inside a sandboxed comptime sub-VM with `comptime.fieldsOf`, `comptime.variantsOf`, `comptime.hasStruct`, `comptime.hasEnum`, and `comptime.error` — supported at top level (`derive_eq!(User)`), inside `impl` bodies (`impl User { derive_getters!(User) }`), statements, and expressions (`factorial!(5)` → literal `120`).
+- **Compiler-Level Zero-GC & Speed:** deterministic Tier 0 `Tbc`/`Close` escape analysis (`src/pls/drop.blood`), **scalar replacement (SROA)** onto Lua stack registers, numeric `FORPREP`/`FORLOOP`, and compiler-instrumented `spawn<io|compute>` / `yield` / `await` over standard Lua 5.5 `coroutine.*`.
+
+### Quick Commands
+```bash
+# Run, inspect, disassemble, or compile PulseScript to C Lua 5.5 .luac
+./bloodmoon run examples/hello.pls
+./bloodmoon caps examples/hello.pls
+./bloodmoon disasm examples/hello.pls
+./bloodmoon compile examples/hello.pls hello.luac
+./bloodmoon -e --lang pls 'fn add(a: int, b: int): int { return a + b } return add(20, 22)'
+```
+
+### PulseScript vs. Lua 5.5 on Blood Moon (`--opt 3`, median of 7 runs)
+| Benchmark | Lua 5.5 (`.lua`) | PulseScript (`.pls`) | Ratio (`pls / lua`) |
+| :--- | ---: | ---: | ---: |
+| **20k tables alloc + rw** (SROA: 0 heap allocs) | 5.63 ms | **3.60 ms** | **0.64x** (1.56x faster) |
+| **500k integer loop** | 8.39 ms | **5.44 ms** | **0.65x** (1.54x faster) |
+| **`fib(25)` recursion** | 17.83 ms | **16.63 ms** | **0.93x** (1.07x faster) |
+| **Shared compute** | 20.40 ms | **17.75 ms** | **0.87x** (1.15x faster) |
