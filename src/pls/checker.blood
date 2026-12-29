@@ -270,10 +270,130 @@ priv fn Checker.seed_builtins(mut c: Checker) {
         needs: ["std.sys.Env"]
         fails: []
     })
+    // Shorthand Lua-style capabilities (no `import` required)
+    c.fn_sigs.insert("io.println", FnSig {
+        name: "io.println"
+        params: []
+        ret_ty_name: "void"
+        needs: ["io"]
+        fails: []
+    })
+    c.fn_sigs.insert("io.readText", FnSig {
+        name: "io.readText"
+        params: [Param { name: "path", ty: TypeRef.simple("string") }]
+        ret_ty_name: "string"
+        needs: ["io"]
+        fails: ["IoError"]
+    })
+    c.fn_sigs.insert("stdio.println", FnSig {
+        name: "stdio.println"
+        params: []
+        ret_ty_name: "void"
+        needs: ["stdio"]
+        fails: []
+    })
+    c.fn_sigs.insert("env.get", FnSig {
+        name: "env.get"
+        params: [Param { name: "key", ty: TypeRef.simple("string") }]
+        ret_ty_name: "string"
+        needs: ["env"]
+        fails: []
+    })
+    c.seed_lua_stdlib()
+}
+
+priv fn add_std_fn(mut c: Checker, name: str, params: Vec<Param>, ret_ty: str, needs: Vec<str>, fails_list: Vec<str>) {
+    c.fn_sigs.insert(name.clone(), FnSig {
+        name: name.clone()
+        params: params.clone()
+        ret_ty_name: ret_ty.clone()
+        needs: needs.clone()
+        fails: fails_list.clone()
+    })
+}
+
+priv fn Checker.seed_lua_stdlib(mut c: Checker) {
+    let f64_p = TypeRef.simple("f64")
+    let i64_p = TypeRef.simple("i64")
+    let str_p = TypeRef.simple("string")
+
+    // --- math.* (pure, zero `needs`) ---
+    add_std_fn(mut c, "math.abs", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.sqrt", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.floor", [Param { name: "x", ty: f64_p.clone() }], "i64", [], [])
+    add_std_fn(mut c, "math.ceil", [Param { name: "x", ty: f64_p.clone() }], "i64", [], [])
+    add_std_fn(mut c, "math.sin", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.cos", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.tan", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.asin", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.acos", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.atan", [Param { name: "y", ty: f64_p.clone() }, Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.exp", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.log", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.deg", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.rad", [Param { name: "x", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.fmod", [Param { name: "x", ty: f64_p.clone() }, Param { name: "y", ty: f64_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "math.ult", [Param { name: "m", ty: i64_p.clone() }, Param { name: "n", ty: i64_p.clone() }], "bool", [], [])
+    add_std_fn(mut c, "math.min", [], "f64", [], [])
+    add_std_fn(mut c, "math.max", [], "f64", [], [])
+    add_std_fn(mut c, "math.random", [], "f64", ["os"], [])
+    add_std_fn(mut c, "math.randomseed", [Param { name: "s", ty: i64_p.clone() }], "void", ["os"], [])
+
+    // --- string.* (pure, zero `needs`) ---
+    add_std_fn(mut c, "string.len", [Param { name: "s", ty: str_p.clone() }], "i64", [], [])
+    add_std_fn(mut c, "string.upper", [Param { name: "s", ty: str_p.clone() }], "string", [], [])
+    add_std_fn(mut c, "string.lower", [Param { name: "s", ty: str_p.clone() }], "string", [], [])
+    add_std_fn(mut c, "string.reverse", [Param { name: "s", ty: str_p.clone() }], "string", [], [])
+    add_std_fn(mut c, "string.rep", [Param { name: "s", ty: str_p.clone() }, Param { name: "n", ty: i64_p.clone() }], "string", [], [])
+    add_std_fn(mut c, "string.sub", [Param { name: "s", ty: str_p.clone() }, Param { name: "i", ty: i64_p.clone() }, Param { name: "j", ty: i64_p.clone() }], "string", [], [])
+    add_std_fn(mut c, "string.byte", [Param { name: "s", ty: str_p.clone() }, Param { name: "i", ty: i64_p.clone() }], "i64", [], [])
+    add_std_fn(mut c, "string.char", [], "string", [], [])
+    add_std_fn(mut c, "string.format", [], "string", [], [])
+    add_std_fn(mut c, "string.find", [Param { name: "s", ty: str_p.clone() }, Param { name: "pat", ty: str_p.clone() }], "unknown", [], [])
+    add_std_fn(mut c, "string.match", [Param { name: "s", ty: str_p.clone() }, Param { name: "pat", ty: str_p.clone() }], "string", [], [])
+    add_std_fn(mut c, "string.gsub", [Param { name: "s", ty: str_p.clone() }, Param { name: "pat", ty: str_p.clone() }, Param { name: "repl", ty: str_p.clone() }], "string", [], [])
+    add_std_fn(mut c, "string.pack", [], "string", [], [])
+    add_std_fn(mut c, "string.packsize", [Param { name: "fmt", ty: str_p.clone() }], "i64", [], [])
+
+    // --- utf8.* (pure, zero `needs`) ---
+    add_std_fn(mut c, "utf8.len", [Param { name: "s", ty: str_p.clone() }], "i64", [], [])
+    add_std_fn(mut c, "utf8.char", [], "string", [], [])
+    add_std_fn(mut c, "utf8.codepoint", [Param { name: "s", ty: str_p.clone() }, Param { name: "i", ty: i64_p.clone() }], "i64", [], [])
+    add_std_fn(mut c, "utf8.offset", [Param { name: "s", ty: str_p.clone() }, Param { name: "n", ty: i64_p.clone() }], "i64", [], [])
+
+    // --- table.* (pure helpers) ---
+    add_std_fn(mut c, "table.concat", [Param { name: "list", ty: TypeRef.simple("Array") }, Param { name: "sep", ty: str_p.clone() }], "string", [], [])
+    add_std_fn(mut c, "table.insert", [Param { name: "list", ty: TypeRef.simple("Array") }, Param { name: "val", ty: TypeRef.simple("unknown") }], "void", [], [])
+    add_std_fn(mut c, "table.remove", [Param { name: "list", ty: TypeRef.simple("Array") }, Param { name: "pos", ty: i64_p.clone() }], "unknown", [], [])
+    add_std_fn(mut c, "table.sort", [Param { name: "list", ty: TypeRef.simple("Array") }], "void", [], [])
+    add_std_fn(mut c, "table.create", [Param { name: "nseq", ty: i64_p.clone() }, Param { name: "nrec", ty: i64_p.clone() }], "Array", [], [])
+
+    // --- os.* (requires `needs { os }`) ---
+    add_std_fn(mut c, "os.time", [], "i64", ["os"], [])
+    add_std_fn(mut c, "os.clock", [], "f64", ["os"], [])
+    add_std_fn(mut c, "os.date", [Param { name: "fmt", ty: str_p.clone() }], "string", ["os"], [])
+    add_std_fn(mut c, "os.getenv", [Param { name: "name", ty: str_p.clone() }], "string", ["os"], [])
+    add_std_fn(mut c, "os.execute", [Param { name: "cmd", ty: str_p.clone() }], "bool", ["os"], [])
+    add_std_fn(mut c, "os.remove", [Param { name: "path", ty: str_p.clone() }], "bool", ["os"], [])
+    add_std_fn(mut c, "os.rename", [Param { name: "old", ty: str_p.clone() }, Param { name: "newp", ty: str_p.clone() }], "bool", ["os"], [])
+    add_std_fn(mut c, "os.exit", [Param { name: "code", ty: i64_p.clone() }], "never", ["os"], [])
+
+    // --- base helpers (pure) ---
+    add_std_fn(mut c, "tostring", [Param { name: "v", ty: TypeRef.simple("unknown") }], "string", [], [])
+    add_std_fn(mut c, "tonumber", [Param { name: "s", ty: str_p.clone() }], "f64", [], [])
+    add_std_fn(mut c, "type", [Param { name: "v", ty: TypeRef.simple("unknown") }], "string", [], [])
+    add_std_fn(mut c, "assert", [Param { name: "v", ty: TypeRef.simple("bool") }, Param { name: "msg", ty: str_p.clone() }], "void", [], [])
+
+    // --- mem.* (requires `needs { mem }`) ---
+    add_std_fn(mut c, "mem.collect", [], "i64", ["mem"], [])
+    add_std_fn(mut c, "mem.stats", [], "object", ["mem"], [])
 }
 
 priv fn is_variadic_builtin(name: str) -> bool {
-    name == "print" || name == "std.sys.Stdio.println" || name == "stdio.println"
+    name == "print" || name == "std.sys.Stdio.println" || name == "stdio.println" || name == "io.println"
+        || name == "math.min" || name == "math.max" || name == "math.random"
+        || name == "string.char" || name == "string.format" || name == "string.pack"
+        || name == "utf8.char" || name == "os.time"
 }
 
 priv fn Checker.seed_imports(mut c: Checker, imports: Vec<str>) {
@@ -390,6 +510,11 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 return c.vars[idx].ty_name.clone()
             }
             if c.fn_sigs.contains_str(name) { return "fn" }
+            if name == "math" || name == "string" || name == "utf8" || name == "table"
+                || name == "os" || name == "io" || name == "stdio" || name == "env"
+                || name == "fs" || name == "mem" || name == "task" || name == "std" {
+                return "stdlib:$name"
+            }
             fail pls_err("unknown variable '$name'", 0, 1)
         }
         .Unary { op, expr, line } => {
@@ -480,6 +605,10 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 fail pls_err("union '$obj_ty' must be narrowed with `switch` before accessing '.$field'", line, 1)
             }
             if is_array_ty(obj_ty) && field == "len" { return "i64" }
+            if obj_ty == "stdlib:math" {
+                if field == "pi" || field == "huge" { return "f64" }
+                if field == "maxinteger" || field == "mininteger" { return "i64" }
+            }
             "unknown"
         }
         .Index { obj, key, line } => {
@@ -1377,4 +1506,58 @@ test "pls Go-style package imports enforce typed effects" {
         }
     """)?)?
     assert (try check_program(bad_eff)).ok() is .None
+}
+
+test "pls shorthand needs { io } / { stdio } / { env } works without import" {
+    let ok = parse_program(tokenize("""
+        function load(path: string): string needs { io } fails { IoError } {
+            return io.readText(path)?;
+        }
+        function main(): void needs { io, env } {
+            const home = env.get("HOME");
+            const raw = try load(home) catch (e) {
+                io.println("err");
+                return;
+            };
+            io.println(raw);
+        }
+    """)?)?
+    let rep = check_program(ok)?
+    assert has_str(rep.needs, "io")
+    assert has_str(rep.needs, "env")
+    assert has_str(rep.fails, "IoError")
+
+    // Missing `needs { io }` rejected
+    let bad = parse_program(tokenize("""
+        function main(): void { io.println("nope"); }
+    """)?)?
+    assert (try check_program(bad)).ok() is .None
+}
+
+test "pls Lua 5.5 standard library bindings and capability gating" {
+    let ok = parse_program(tokenize("""
+        function compute(): f64 {
+            const r = math.sqrt(16.0) + math.abs(-2.5);
+            const s = string.upper(string.sub("hello world", 1, 5));
+            const n = utf8.len(s) + string.len(s);
+            return r + (n as f64);
+        }
+        function now(): i64 needs { os } {
+            return os.time();
+        }
+        function main(): void needs { io, os } {
+            io.println(compute(), now());
+        }
+    """)?)?
+    let rep = check_program(ok)?
+    assert has_str(rep.needs, "io")
+    assert has_str(rep.needs, "os")
+
+    // Calling os.time() without `needs { os }` rejected
+    let bad_os = parse_program(tokenize("function f(): i64 { return os.time(); }")?)?
+    assert (try check_program(bad_os)).ok() is .None
+
+    // Wrong arg type to math.sqrt rejected
+    let bad_arg = parse_program(tokenize("function f(): f64 { return math.sqrt('bad'); }")?)?
+    assert (try check_program(bad_arg)).ok() is .None
 }

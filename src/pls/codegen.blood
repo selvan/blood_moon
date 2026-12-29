@@ -460,7 +460,7 @@ priv fn emit_pls_expr(
             let saved_free = stack[cur].free_reg
             let base = stack[cur].alloc_reg()
             let dotted = emit_pls_dotted(prog, callee)
-            if dotted is .Some(dn) && (dn == "std.sys.Stdio.println" || dn == "stdio.println") {
+            if dotted is .Some(dn) && (dn == "std.sys.Stdio.println" || dn == "stdio.println" || dn == "io.println") {
                 emit_get_global(mut stack, "print", base, cline)
             } else if prog.exprs[callee.to_u64()] is .Member { obj: m_obj, field: m_field, .. } {
                 // Static `Type.method(args...)`

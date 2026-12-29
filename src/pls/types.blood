@@ -56,15 +56,17 @@ pub fn has_str(xs: Vec<str>, s: str) -> bool {
 pub fn check_pls_policy(report: PlsEffectReport, cfg: bloodmoon.vm.StdlibConfig) -> Vec<bloodmoon.isa.CapViolation> {
     let out: Vec<bloodmoon.isa.CapViolation> = []
     for cap in report.needs {
-        if (cap == "std.sys.Stdio" || cap == "Stdio" || cap == "stdio.Out") && !cfg.console {
+        if (cap == "std.sys.Stdio" || cap == "Stdio" || cap == "stdio.Out" || cap == "stdio") && !cfg.console {
             out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "console capability disabled", line: 0 })
-        } else if (cap == "std.sys.Fs" || cap == "Fs" || cap == "fs.Fs") && !cfg.io {
+        } else if (cap == "std.sys.Fs" || cap == "Fs" || cap == "fs.Fs" || cap == "io") && !cfg.io {
             out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "io/fs capability disabled", line: 0 })
-        } else if (cap == "std.sys.Env" || cap == "Env" || cap == "env.Env") && !cfg.os {
+        } else if (cap == "std.sys.Env" || cap == "Env" || cap == "env.Env" || cap == "env" || cap == "os") && !cfg.os {
             out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "os/env capability disabled", line: 0 })
         } else if (cap == "task.Compute" || cap == "Compute") && !cfg.task_compute {
             out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "task_compute capability disabled", line: 0 })
-        } else if (cap == "mem.Arena" || cap == "Arena") && !cfg.mem {
+        } else if (cap == "task") && !cfg.task {
+            out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "task capability disabled", line: 0 })
+        } else if (cap == "mem.Arena" || cap == "Arena" || cap == "mem") && !cfg.mem {
             out.push(bloodmoon.isa.CapViolation { symbol: cap.clone(), reason: "mem capability disabled", line: 0 })
         }
     }
