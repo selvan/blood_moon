@@ -19,15 +19,23 @@ struct LoopCtx {
     has_close: bool = false
 }
 
-struct PendingGoto {
+/// A `goto`. It is two instructions, so that it can close captured locals before it jumps.
+struct GotoJump {
     name: str
-    jmp_pc: u64
-    local_count: u64
+    pc: u64
     line: u32
+    /// The scope it sits in, or the innermost one around it that is still open.
+    depth: u32
+    /// How many of the locals in scope at the `goto` are still open.
+    level: u64
+    close_reg: Option<u8> = .None
+    target: Option<LabelInfo> = .None
 }
 
 struct LabelInfo {
+    name: str
     pc: u64
+    depth: u32
     local_count: u64
 }
 
@@ -39,8 +47,9 @@ struct FuncCompiler {
     free_reg: u8 = 0
     loops: Vec<LoopCtx> = []
     vararg_name: Option<str> = .None
-    labels: Map<str, LabelInfo> = Map.new()
-    pending_gotos: Vec<PendingGoto> = []
+    /// Labels of the scopes that are open.
+    labels: Vec<LabelInfo> = []
+    gotos: Vec<GotoJump> = []
     strict_globals: bool = false
     declared_globals: Set<str> = Set.new()
     const_globals: Set<str> = Set.new()
@@ -752,13 +761,101 @@ priv fn emit_scope_exit(mut fc: FuncCompiler, line: u32) {
     }
 }
 
-/// Forgets the locals of the current scope and frees their registers.
+/// Forgets the newest local. Every `goto` that leaves its scope must close it if a closure holds it.
+priv fn drop_local(mut fc: FuncCompiler) {
+    let loc = fc.locals.pop() catch { _ => return }
+    let idx = fc.locals.len()
+    for i in 0..fc.gotos.len() {
+        if fc.gotos[i].level <= idx { continue }
+        fc.gotos[i].level = idx
+        let leaves = if fc.gotos[i].target is .Some(label) { label.local_count <= idx } else { true }
+        if leaves && (loc.captured || loc.is_close) { fc.gotos[i].close_reg = .Some(loc.reg) }
+    }
+}
+
+/// Forgets the locals and labels of the current scope and frees its registers.
 priv fn pop_scope(mut fc: FuncCompiler) {
     while fc.locals.len() > 0 && fc.locals[fc.locals.len() - 1].depth == fc.depth {
-        let loc = fc.locals.pop() catch { _ => break }
-        fc.free_reg = loc.reg
+        fc.free_reg = fc.locals[fc.locals.len() - 1].reg
+        drop_local(mut fc)
+    }
+    while fc.labels.len() > 0 && fc.labels[fc.labels.len() - 1].depth == fc.depth {
+        fc.labels.truncate(fc.labels.len() - 1)
     }
     fc.depth -= 1
+    for i in 0..fc.gotos.len() {
+        if fc.gotos[i].depth > fc.depth { fc.gotos[i].depth = fc.depth }
+    }
+}
+
+/// Defines a label and points the jumps at it that wait in its scope. At the end of a block the
+/// block's locals already count as gone, so a `goto` may skip their declarations.
+priv fn define_label(mut fc: FuncCompiler, name: str, ends_block: bool, line: u32) fails { CompileError } {
+    for l in fc.labels {
+        if l.name == name { fail compile_err("label '$name' already defined", line) }
+    }
+    let count = fc.locals.len()
+    if ends_block {
+        while count > 0 && fc.locals[count - 1].depth == fc.depth { count -= 1 }
+    }
+    let label = LabelInfo { name: name.clone(), pc: fc.proto.code.len(), depth: fc.depth, local_count: count }
+    for i in 0..fc.gotos.len() {
+        if !(fc.gotos[i].target is .None) || fc.gotos[i].depth != fc.depth || fc.gotos[i].name != name { continue }
+        if fc.gotos[i].level < count {
+            fail compile_err("goto '$name' jumps into the scope of a local variable", fc.gotos[i].line)
+        }
+        fc.gotos[i].target = .Some(label.clone())
+    }
+    fc.labels.push(move label)
+}
+
+priv fn emit_goto(mut fc: FuncCompiler, name: str, line: u32) {
+    let pc = fc.proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+    let _ = fc.proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+    let target: Option<LabelInfo> = .None
+    for l in fc.labels {
+        if l.name == name { target = .Some(l.clone()) }
+    }
+    fc.gotos.push(GotoJump { name: name.clone(), pc, line, depth: fc.depth, level: fc.locals.len(), target: move target })
+}
+
+/// Writes the jumps, once it is known which of them leave the scope of a captured local.
+priv fn finish_gotos(mut fc: FuncCompiler) fails { CompileError } {
+    while fc.locals.len() > 0 { drop_local(mut fc) }
+    for i in 0..fc.gotos.len() {
+        let pc = fc.gotos[i].pc
+        let to: u64 = 0
+        if fc.gotos[i].target is .Some(label) {
+            to = label.pc
+        } else {
+            fail compile_err("no visible label '${fc.gotos[i].name}' for goto", fc.gotos[i].line)
+        }
+        if fc.gotos[i].close_reg is .Some(r) {
+            fc.proto.code[pc] = bloodmoon.isa.encode_abc(.Close, r, 0, 0, false)
+            fc.proto.patch_jmp(pc + 1, to)
+        } else {
+            fc.proto.patch_jmp(pc, to)
+        }
+    }
+}
+
+/// Emits the statements of a block. `until_follows` is for `repeat`, whose test still sees the locals.
+priv fn emit_stmts(
+    mut vm: bloodmoon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    stmts: Vec<u32>,
+    until_follows: bool
+) fails { CompileError } {
+    let last = stmts.len()
+    while last > 0 && ast.stmts[stmts[last - 1].to_u64()] is .Label { .. } { last -= 1 }
+    for i in 0..stmts.len() {
+        if ast.stmts[stmts[i].to_u64()] is .Label { name, line } {
+            define_label(mut stack[stack.len() - 1], name, i >= last && !until_follows, line)?
+        } else {
+            emit_stmt(mut vm, ast, mut stack, stmts[i])?
+        }
+    }
 }
 
 priv fn close_scope(mut fc: FuncCompiler, line: u32) {
@@ -776,9 +873,7 @@ priv fn emit_block(
     let cur = stack.len() - 1
     let saved = stack[cur].free_reg
     stack[cur].depth += 1
-    for sid in stmts {
-        emit_stmt(mut vm, ast, mut stack, sid)?
-    }
+    emit_stmts(mut vm, ast, mut stack, stmts, false)?
     close_scope(mut stack[cur], line)
     stack[cur].free_reg = saved
 }
@@ -993,16 +1088,8 @@ priv fn emit_stmt(
             let _ = is_const
             stack[cur].strict_globals = true
         }
-        .Label { name, .. } => {
-            let target_pc = stack[cur].proto.code.len()
-            let lcnt = stack[cur].locals.len()
-            stack[cur].labels.insert(name.clone(), LabelInfo { pc: target_pc, local_count: lcnt })
-        }
-        .Goto { name, line } => {
-            let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
-            let lcnt = stack[cur].locals.len()
-            stack[cur].pending_gotos.push(PendingGoto { name: name.clone(), jmp_pc: jp, local_count: lcnt, line })
-        }
+        .Label { name, line } => define_label(mut stack[cur], name, false, line)?
+        .Goto { name, line } => emit_goto(mut stack[cur], name, line)
         .Assign { targets, values, line } => {
             let saved = stack[cur].free_reg
             if targets.len() == 1 && values.len() == 1 {
@@ -1085,7 +1172,7 @@ priv fn emit_stmt(
             stack[cur].loops.push(LoopCtx { base_reg })
 
             stack[cur].depth += 1
-            for s in body { emit_stmt(mut vm, ast, mut stack, s)? }
+            emit_stmts(mut vm, ast, mut stack, body, true)?
             let again_jmps = emit_cond_jump(mut vm, ast, mut stack, cond, false, line)?
             // Both ways out of the test leave the scope, so each needs its own clean-up.
             if stack[cur].locals.len() > 0 && stack[cur].locals[stack[cur].locals.len() - 1].depth == stack[cur].depth {
@@ -1132,7 +1219,7 @@ priv fn emit_stmt(
                 is_close: false
                 is_counter: true
             })
-            for s in body { emit_stmt(mut vm, ast, mut stack, s)? }
+            emit_stmts(mut vm, ast, mut stack, body, false)?
             close_scope(mut stack[cur], line)
 
             let loop_pc = stack[cur].proto.code.len()
@@ -1157,7 +1244,10 @@ priv fn emit_stmt(
 
             let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.TForPrep, base, 0), line)
             let body_start = stack[cur].proto.code.len()
-            stack[cur].loops.push(LoopCtx { base_reg: var_base })
+            // `break` and `goto` out of the loop close its fourth value.
+            stack[cur].loops.push(LoopCtx { base_reg: base + 3 })
+            stack[cur].depth += 1
+            stack[cur].locals.push(LocalSlot { name: "(for state)", reg: base + 3, depth: stack[cur].depth, is_const: true, is_close: true })
             stack[cur].depth += 1
             for i in 0..vars.len() {
                 stack[cur].locals.push(LocalSlot {
@@ -1168,7 +1258,7 @@ priv fn emit_stmt(
                     is_close: false
                 })
             }
-            for s in body { emit_stmt(mut vm, ast, mut stack, s)? }
+            emit_stmts(mut vm, ast, mut stack, body, false)?
             close_scope(mut stack[cur], line)
 
             let call_pc = stack[cur].proto.code.len()
@@ -1177,6 +1267,7 @@ priv fn emit_stmt(
             let loop_pc = stack[cur].proto.code.len()
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.TForLoop, base, (loop_pc + 1 - body_start).to_u32()), line)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Close, base, 0, 0, false), line)
+            pop_scope(mut stack[cur])
 
             let end_pc = stack[cur].proto.code.len()
             let lctx = stack[cur].loops.pop() catch { _ => LoopCtx {} }
@@ -1256,19 +1347,9 @@ priv fn compile_func(
         let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.VarArgPrep, params.len().to_u8(), 0, 0, false), line)
     }
     stack.push(move fc)
-    for sid in body {
-        emit_stmt(mut vm, ast, mut stack, sid)?
-    }
+    emit_stmts(mut vm, ast, mut stack, body, false)?
     let finished = stack.pop() catch { _ => fail compile_err("internal compiler stack underflow", line) }
-    for pg in finished.pending_gotos {
-        let .Some(linfo) = finished.labels.lookup(pg.name) else {
-            fail compile_err("no visible label '${pg.name}' for goto", pg.line)
-        }
-        if linfo.pc > pg.jmp_pc && linfo.local_count > pg.local_count {
-            fail compile_err("goto '${pg.name}' jumps into the scope of a local variable", pg.line)
-        }
-        finished.proto.patch_jmp(pg.jmp_pc, linfo.pc)
-    }
+    finish_gotos(mut finished)?
     let _ = finished.proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), line)
     finished.proto.upvals = move finished.upvals
     vm.add_proto(move finished.proto)
@@ -1294,19 +1375,9 @@ pub fn compile_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> u32 fails 
     }
     let (ast, root_stmts) = parse_source(src)?
     let stack: Vec<FuncCompiler> = [FuncCompiler.new(name, true)]
-    for sid in root_stmts {
-        emit_stmt(mut vm, ast, mut stack, sid)?
-    }
+    emit_stmts(mut vm, ast, mut stack, root_stmts, false)?
     let finished = stack.pop() catch { _ => fail compile_err("internal compiler error", 1) }
-    for pg in finished.pending_gotos {
-        let .Some(linfo) = finished.labels.lookup(pg.name) else {
-            fail compile_err("no visible label '${pg.name}' for goto", pg.line)
-        }
-        if linfo.pc > pg.jmp_pc && linfo.local_count > pg.local_count {
-            fail compile_err("goto '${pg.name}' jumps into the scope of a local variable", pg.line)
-        }
-        finished.proto.patch_jmp(pg.jmp_pc, linfo.pc)
-    }
+    finish_gotos(mut finished)?
     let _ = finished.proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), 1)
     finished.proto.upvals = move finished.upvals
     vm.add_proto(move finished.proto)
@@ -2417,4 +2488,30 @@ test "captured locals keep their own values" {
         return fs[1](), fs[2](), fs[3](), fs[1](), p, fq()
     """
     assert run_ints(src)? == [112, 223, 334, 113, 11, 2]
+}
+
+test "labels belong to their block, and goto closes what it leaves" {
+    let src = """
+        local a, b = 0, 0
+        for i = 1, 4 do if i % 2 == 0 then goto continue end; a = a + i; ::continue:: end
+        for i = 1, 4 do if i % 2 == 1 then goto continue end; b = b + i; ::continue:: end
+        local fs, i = {}, 1
+        ::top::
+        do local x = i; fs[i] = function() x = x + 1; return x end; i = i + 1; if i <= 3 then goto top end end
+        local closed = 0
+        local function tbc() return setmetatable({}, { __close = function() closed = closed + 1 end }) end
+        local function iter() return function(_, k) k = (k or 0) + 1; if k < 5 then return k end end, nil, nil, tbc() end
+        for k in iter() do if k == 2 then goto out end end
+        ::out::
+        local c1 = closed
+        for k in iter() do if k == 2 then break end end
+        local c2 = closed
+        do local c <close> = tbc(); goto done end
+        ::done::
+        local function bad(s) return load(s) == nil end
+        return a, b, fs[1](), fs[2](), fs[3](), fs[1](), c1, c2, closed,
+            bad("goto a do ::a:: end"), bad("::a:: ::a::"), bad("do ::a:: end goto a"),
+            bad("do goto a local x ::a:: x = 1 end"), bad("do goto a local x ::a:: end"), bad("repeat goto a local x ::a:: until x")
+    """
+    assert run_ints(src)? == [4, 6, 2, 3, 4, 3, 1, 2, 3, 1, 1, 1, 1, 0, 1]
 }
