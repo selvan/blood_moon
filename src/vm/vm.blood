@@ -8,7 +8,10 @@ pub struct Vm {
     pub stack: Vec<bloodmoon.runtime.Value> = []
     pub top: u64 = 0
     pub frames: Vec<CallFrame> = []
-    pub open_upvals: Vec<bloodmoon.mem.Handle> = []
+    /// In stack order, so the newest frame's entries are last.
+    pub open_upvals: Vec<OpenUpval> = []
+    /// Stack slots to close when their scope ends, newest last.
+    pub tbc_slots: Vec<u64> = []
     pub protos: Vec<bloodmoon.isa.Proto> = []
     pub proto_consts: Vec<Vec<bloodmoon.runtime.Value>> = []
     pub strings: bloodmoon.runtime.StringPool = bloodmoon.runtime.StringPool.new()
@@ -450,17 +453,36 @@ priv fn ensure_stack(mut vm: Vm, needed: u64) {
     }
 }
 
-priv fn get_reg(vm: Vm, base: u64, r: u8) -> bloodmoon.runtime.Value {
-    let idx = base + r.to_u64()
+priv fn get_slot(vm: Vm, idx: u64) -> bloodmoon.runtime.Value {
     if idx < vm.stack.len() { vm.stack[idx] } else { .Nil }
 }
 
-priv fn set_reg(mut vm: Vm, base: u64, r: u8, v: bloodmoon.runtime.Value) {
-    let idx = base + r.to_u64()
-    if idx >= vm.stack.len() {
-        ensure_stack(mut vm, idx + 1)
-    }
+priv fn set_slot(mut vm: Vm, idx: u64, v: bloodmoon.runtime.Value) {
+    if idx >= vm.stack.len() { ensure_stack(mut vm, idx + 1) }
     vm.stack[idx] = v
+}
+
+/// The arguments or results in slots `from .. from + n`.
+priv fn copy_slots(vm: Vm, from: u64, n: u64) -> Vec<bloodmoon.runtime.Value> {
+    let out: Vec<bloodmoon.runtime.Value> = Vec.with_capacity(n)
+    for i in 0..n { out.push(get_slot(vm, from + i)) }
+    out
+}
+
+/// Stores a call's results from slot `at` on. `c` is the instruction's result count plus one, or
+/// 0 for all of them, which also moves `vm.top` to their end.
+priv fn put_results(mut vm: Vm, at: u64, c: u8, vals: Vec<bloodmoon.runtime.Value>) {
+    let n: u64 = if c == 0 { vals.len() } else { (c - 1).to_u64() }
+    ensure_stack(mut vm, at + n)
+    for i in 0..n {
+        vm.stack[at + i] = if i < vals.len() { vals[i] } else { .Nil }
+    }
+    vm.top = if c == 0 { at + n } else { frame_limit(vm) }
+}
+
+/// The first slot above the active frame's registers.
+priv fn frame_limit(vm: Vm) -> u64 {
+    if vm.frames.len() > 0 { vm.frames[vm.frames.len() - 1].limit } else { 0 }
 }
 
 priv fn const_to_value(mut vm: Vm, proto_id: u32, idx: u32) -> bloodmoon.runtime.Value {
@@ -475,17 +497,15 @@ priv fn pc_line(vm: Vm, pid: u32, pc: u64) -> u32 {
 // --- Open Upvalues & TBC (<close>) ---
 
 priv fn capture_upval(mut vm: Vm, stack_idx: u64) -> bloodmoon.mem.Handle {
-    let owner = vm.active_thread
-    for uh in vm.open_upvals {
-        if vm.upvalues.is_alive(uh) {
-            let uv = vm.upvalues.get_view(uh) catch { _ => continue }
-            if uv.state is .Open { owner: uo, pos } && uo == owner && pos == stack_idx {
-                return uh
-            }
-        }
+    let at = vm.open_upvals.len()
+    while at > 0 && vm.open_upvals[at - 1].pos >= stack_idx {
+        let open = vm.open_upvals[at - 1]
+        if open.pos == stack_idx && vm.upvalues.is_alive(open.upval) { return open.upval }
+        at -= 1
     }
+    let owner = vm.active_thread
     let h = vm.alloc_upvalue_raw(.Open { owner, pos: stack_idx }, .YoungSuspect)
-    vm.open_upvals.push(h)
+    let _ = try vm.open_upvals.insert_copy(at, OpenUpval { pos: stack_idx, upval: h })
     h
 }
 
@@ -515,73 +535,94 @@ priv fn write_open_upval(mut vm: Vm, owner: bloodmoon.mem.Handle, pos: u64, val:
     }
 }
 
-priv fn close_upvals_from(mut vm: Vm, from_idx: u64) {
-    let remaining: Vec<bloodmoon.mem.Handle> = []
-    for uh in vm.open_upvals {
-        if !vm.upvalues.is_alive(uh) { continue }
-        let uv_opt = (try vm.upvalues.get_view(uh)).ok()
-        let .Some(uv) = uv_opt else { continue }
-        if uv.state is .Open { owner, pos } && owner == vm.active_thread && pos >= from_idx {
-            let val: bloodmoon.runtime.Value = if pos < vm.stack.len() { vm.stack[pos] } else { .Nil }
-            let _ = try vm.upvalues.replace(uh, bloodmoon.runtime.Upvalue { state: .Closed(val) })
-            vm_write_barrier(mut vm, .Upvalue, uh, val)
-        } else {
-            remaining.push(uh)
-        }
-    }
-    vm.open_upvals = move remaining
+/// Moves the captured variables from slot `from` up out of the stack.
+@inline(always)
+priv fn close_upvals_from(mut vm: Vm, from: u64) {
+    let n = vm.open_upvals.len()
+    if n > 0 && vm.open_upvals[n - 1].pos >= from { close_open_upvals(mut vm, from) }
 }
 
-priv fn close_tbc_from(mut vm: Vm, frame_idx: u64, from_abs: u64) fails { VmError } {
-    if frame_idx >= vm.frames.len() { return }
-    let to_close: Vec<u64> = []
-    let keep: Vec<u64> = []
-    for slot in vm.frames[frame_idx].tbc_slots {
-        if slot >= from_abs { to_close.push(slot) } else { keep.push(slot) }
+priv fn close_open_upvals(mut vm: Vm, from: u64) {
+    while vm.open_upvals.len() > 0 {
+        let open = vm.open_upvals[vm.open_upvals.len() - 1]
+        if open.pos < from { return }
+        vm.open_upvals.truncate(vm.open_upvals.len() - 1)
+        if !vm.upvalues.is_alive(open.upval) { continue }
+        let val = get_slot(vm, open.pos)
+        let _ = try vm.upvalues.replace(open.upval, bloodmoon.runtime.Upvalue { state: .Closed(val) })
+        vm_write_barrier(mut vm, .Upvalue, open.upval, val)
     }
-    vm.frames[frame_idx].tbc_slots = move keep
-    // Close in reverse LIFO order
-    let i = to_close.len()
-    while i > 0 {
+}
+
+/// Runs the pending `__close` handlers for slots from `from` up, newest first, and frees what only
+/// those slots held. If a handler fails, the older slots stay pending for the unwinding.
+@inline(always)
+priv fn close_tbc_from(mut vm: Vm, from: u64) fails { VmError } {
+    let n = vm.tbc_slots.len()
+    if n > 0 && vm.tbc_slots[n - 1] >= from { close_tbc_slots(mut vm, from)? }
+}
+
+/// Whether a `__close` handler is waiting for a slot from `from` up.
+priv fn has_close_handler(mut vm: Vm, from: u64) -> bool fails { VmError } {
+    let i = vm.tbc_slots.len()
+    while i > 0 && vm.tbc_slots[i - 1] >= from {
         i -= 1
-        let abs_slot = to_close[i]
-        let val: bloodmoon.runtime.Value = if abs_slot < vm.stack.len() { vm.stack[abs_slot] } else { .Nil }
-        if !(val is .Nil) && !(val is .Bool(false)) {
-            if vm.get_metamethod(val, TM_CLOSE)? is .Some(mm) {
-                let _ = vm.call_value(mm, [val, .Nil])?
+        if vm.get_metamethod(get_slot(vm, vm.tbc_slots[i]), TM_CLOSE)? is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn close_tbc_slots(mut vm: Vm, from: u64) fails { VmError } {
+    while vm.tbc_slots.len() > 0 {
+        let slot = vm.tbc_slots[vm.tbc_slots.len() - 1]
+        if slot < from { return }
+        vm.tbc_slots.truncate(vm.tbc_slots.len() - 1)
+        let val = get_slot(vm, slot)
+        if val.is_falsy() { continue }
+        if vm.get_metamethod(val, TM_CLOSE)? is .Some(mm) {
+            let _ = vm.call_value(mm, [val, .Nil])?
+        }
+        match val {
+            .Table(th) => {
+                if vm.tables.tier_of(th) == .Some(.Scoped) {
+                    let _ = vm.tables.free(th)
+                }
             }
-            // Tier 0 Zero-GC deterministic release for Scoped tables/closures!
-            match val {
-                .Table(th) => {
-                    if vm.tables.tier_of(th) == .Some(.Scoped) {
-                        let _ = vm.tables.free(th)
-                    }
+            .Closure(ch) => {
+                if vm.closures.tier_of(ch) == .Some(.Scoped) {
+                    let _ = vm.closures.free(ch)
                 }
-                .Closure(ch) => {
-                    if vm.closures.tier_of(ch) == .Some(.Scoped) {
-                        let _ = vm.closures.free(ch)
-                    }
-                }
-                .UserData(uh) => {
-                    if vm.userdata.tier_of(uh) == .Some(.Scoped) {
-                        let _ = vm.userdata.free(uh)
-                    }
-                }
-                _ => {}
             }
+            .UserData(uh) => {
+                if vm.userdata.tier_of(uh) == .Some(.Scoped) {
+                    let _ = vm.userdata.free(uh)
+                }
+            }
+            _ => {}
         }
     }
 }
 
-pub fn Vm.unwind_to_depth(mut vm: Vm, target_depth: u64, target_top: u64) {
+/// Drops the frames above `target_depth` after an error, closing what they hold. If a `__close`
+/// handler fails, its error replaces the one before.
+pub fn Vm.unwind_to_depth(mut vm: Vm, target_depth: u64, target_top: u64) -> Option<VmError> {
+    let last: Option<VmError> = .None
     while vm.frames.len() > target_depth {
-        let fidx = vm.frames.len() - 1
-        let base = vm.frames[fidx].base
+        let depth = vm.frames.len()
+        let base = vm.frames[depth - 1].base
         close_upvals_from(mut vm, base)
-        let _ = try close_tbc_from(mut vm, fidx, base)
-        let _ = try vm.frames.pop()
+        // Each failure takes at least one slot off the list.
+        while true {
+            let res: Result<(), VmError> = try close_tbc_from(mut vm, base)
+            match res {
+                .Ok(_) => break
+                .Err(e) => last = .Some(vm.unwind_to_depth(depth, target_top) ?? e)
+            }
+        }
+        vm.frames.truncate(depth - 1)
     }
     vm.top = target_top
+    last
 }
 
 // --- Tier 1 Incremental Generational Suspect Tracer ---
@@ -738,10 +779,17 @@ priv fn propagate_gray(mut vm: Vm, minor_only: bool) {
     }
 }
 
+/// How much of a stack may hold values in use. While a call's open results wait, `top` can be below
+/// the active frame's registers.
+priv fn live_slots(stack: Vec<bloodmoon.runtime.Value>, top: u64, frames: Vec<CallFrame>) -> u64 {
+    let end = top
+    if frames.len() > 0 && frames[frames.len() - 1].limit > end { end = frames[frames.len() - 1].limit }
+    if end < stack.len() { end } else { stack.len() }
+}
+
 priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     // 1. Register stack roots (0..top)
-    let limit = if vm.top < vm.stack.len() { vm.top } else { vm.stack.len() }
-    for i in 0..limit {
+    for i in 0..live_slots(vm.stack, vm.top, vm.frames) {
         mark_value(mut vm, vm.stack[i], minor_only)
     }
     // 2. Active CallFrame closures
@@ -750,21 +798,20 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     for ch in f_closures { mark_value(mut vm, .Closure(ch), minor_only) }
     // 3. Open upvalues
     let open_u = vm.open_upvals.clone()
-    for uh in open_u { mark_upval(mut vm, uh, minor_only) }
+    for open in open_u { mark_upval(mut vm, open.upval, minor_only) }
     // 4. Suspended/active coroutine thread stacks & entry closures
     for i in 0..vm.threads.slots.len() {
         if vm.threads.slots[i].state is .Occupied(th) {
             let entry_cl = th.entry_closure
             let th_stk = th.stack.clone()
-            let th_top = th.top
+            let tlim = live_slots(th.stack, th.top, th.frames)
             let th_uvs = th.open_upvals.clone()
             let th_fcls: Vec<bloodmoon.mem.Handle> = []
             for f in th.frames { th_fcls.push(f.closure) }
             mark_value(mut vm, .Closure(entry_cl), minor_only)
-            let tlim = if th_top < th_stk.len() { th_top } else { th_stk.len() }
             for j in 0..tlim { mark_value(mut vm, th_stk[j], minor_only) }
             for ch in th_fcls { mark_value(mut vm, .Closure(ch), minor_only) }
-            for uh in th_uvs { mark_upval(mut vm, uh, minor_only) }
+            for open in th_uvs { mark_upval(mut vm, open.upval, minor_only) }
         }
     }
     // 5. Pinned _ENV table children (and live Scoped tables during major sweep)
@@ -1101,166 +1148,63 @@ priv fn push_closure_frame(
     ret_a: u8,
     ret_c: u8
 ) fails { VmError } {
-    if vm.frames.len() >= MAX_CALL_DEPTH {
-        fail vm_err(.StackOverflow, "Lua call stack overflow", 0, 0)
-    }
-    let cl = vm.closures.get_view(cl_h) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure handle #$index", 0, 0)
-    }
-    let pid = cl.proto_id
-    let nparams = vm.protos[pid.to_u64()].num_params.to_u64()
-    let max_stk = vm.protos[pid.to_u64()].max_stack.to_u64()
-    let min_base: u64 = if vm.frames.len() > 0 {
-        let pf = vm.frames[vm.frames.len() - 1]
-        let p_max = vm.protos[pf.proto_id.to_u64()].max_stack.to_u64()
-        pf.base + p_max + 8
-    } else {
-        0
-    }
-    let reg_base = if vm.top > min_base { vm.top } else { min_base }
-    let num_varargs: u64 = if args.len() > nparams { args.len() - nparams } else { 0 }
-    let va_slot_base = reg_base + max_stk + 8
-    ensure_stack(mut vm, va_slot_base + num_varargs + 8)
-    for i in 0..max_stk {
-        vm.stack[reg_base + i] = .Nil
-    }
-    for i in 0..nparams {
-        if i < args.len() { vm.stack[reg_base + i] = args[i] }
-    }
-    for i in 0..num_varargs {
-        vm.stack[va_slot_base + i] = args[nparams + i]
-    }
+    // Above everything in use, which is where the frame would put its own data anyway.
+    let limit = frame_limit(vm)
     let saved_top = vm.top
-    vm.top = va_slot_base + num_varargs
-    let fr = CallFrame.new(cl_h, pid, reg_base, -1, va_slot_base, num_varargs)
-    fr.ret_a = ret_a
-    fr.ret_c = ret_c
-    fr.saved_top = saved_top
-    vm.frames.push(move fr)
+    let src = if vm.top > limit { vm.top } else { limit }
+    ensure_stack(mut vm, src + args.len())
+    for i in 0..args.len() { vm.stack[src + i] = args[i] }
+    vm.top = src + args.len()
+    push_frame(mut vm, cl_h, src, args.len(), ret_a, ret_c)?
+    vm.frames[vm.frames.len() - 1].saved_top = saved_top
 }
 
-/// Zero-allocation closure call copying args directly from `vm.stack[src_start .. src_start + nargs]`.
-priv fn push_closure_frame_from_stack(
+@cold
+priv fn stale_closure(h: bloodmoon.mem.Handle) -> VmError {
+    vm_err(.StaleHandle, "stale closure handle #${h.index}", 0, 0)
+}
+
+/// Starts a Lua function on the `nargs` arguments at slot `src`, without allocating.
+@inline(always)
+priv fn push_frame(
     mut vm: Vm,
     cl_h: bloodmoon.mem.Handle,
-    src_start: u64,
+    src: u64,
     nargs: u64,
     ret_a: u8,
     ret_c: u8
 ) fails { VmError } {
-    if vm.frames.len() >= MAX_CALL_DEPTH {
+    let depth = vm.frames.len()
+    if depth >= MAX_CALL_DEPTH {
         fail vm_err(.StackOverflow, "Lua call stack overflow", 0, 0)
     }
-    let cl = vm.closures.get_view(cl_h) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure handle #$index", 0, 0)
-    }
+    let cl = vm.closures.get_view(cl_h) catch { _ => fail stale_closure(cl_h) }
     let pid = cl.proto_id
     let nparams = vm.protos[pid.to_u64()].num_params.to_u64()
     let max_stk = vm.protos[pid.to_u64()].max_stack.to_u64()
-    let min_base: u64 = if vm.frames.len() > 0 {
-        let pf = vm.frames[vm.frames.len() - 1]
-        let p_max = vm.protos[pf.proto_id.to_u64()].max_stack.to_u64()
-        pf.base + p_max + 8
-    } else {
-        0
-    }
-    let reg_base = if vm.top > min_base { vm.top } else { min_base }
+    let start = if depth > 0 { vm.frames[depth - 1].limit } else { 0 }
+    if vm.top > start { start = vm.top }
     let num_varargs: u64 = if nargs > nparams { nargs - nparams } else { 0 }
-    let va_slot_base = reg_base + max_stk + 8
-    ensure_stack(mut vm, va_slot_base + num_varargs + 8)
-    let copy_n = if nargs < nparams { nargs } else { nparams }
-    for i in 0..copy_n {
-        vm.stack[reg_base + i] = vm.stack[src_start + i]
-    }
-    for i in copy_n..max_stk {
-        vm.stack[reg_base + i] = .Nil
-    }
-    for i in 0..num_varargs {
-        let sidx = src_start + nparams + i
-        vm.stack[va_slot_base + i] = if sidx < vm.stack.len() { vm.stack[sidx] } else { .Nil }
-    }
-    let saved_top = vm.top
-    vm.top = va_slot_base + num_varargs
-    let fr = CallFrame.new(cl_h, pid, reg_base, -1, va_slot_base, num_varargs)
-    fr.ret_a = ret_a
-    fr.ret_c = ret_c
-    fr.saved_top = saved_top
-    vm.frames.push(move fr)
+    let base = start + num_varargs
+    let limit = base + max_stk + 8
+    if vm.stack.len() < limit { ensure_stack(mut vm, limit) }
+    for i in 0..num_varargs { vm.stack[start + i] = vm.stack[src + nparams + i] }
+    let given = if nargs < nparams { nargs } else { nparams }
+    for i in 0..given { vm.stack[base + i] = vm.stack[src + i] }
+    for i in given..max_stk { vm.stack[base + i] = .Nil }
+    vm.frames.push(CallFrame { closure: cl_h, proto_id: pid, ret_a, ret_c, base, limit, num_varargs, saved_top: vm.top })
+    vm.top = limit
 }
 
-/// Zero-allocation fast path for OP_RETURN1 when returning to a parent Lua frame.
-priv fn finish_frame_one(mut vm: Vm, stop_depth: u64, val: bloodmoon.runtime.Value) -> Option<Vec<bloodmoon.runtime.Value>> {
-    let finished = vm.frames.pop() catch { _ => return .Some([val]) }
-    if vm.frames.len() <= stop_depth {
-        vm.top = finished.saved_top
-        return .Some([val])
-    }
-    let parent_idx = vm.frames.len() - 1
-    let parent_base = vm.frames[parent_idx].base
-    let a = finished.ret_a
-    let c = finished.ret_c
-    if c == 0 {
-        set_reg(mut vm, parent_base, a, val)
-        vm.top = parent_base + a.to_u64() + 1
-    } else {
-        let want = (c - 1).to_u64()
-        if want >= 1 {
-            set_reg(mut vm, parent_base, a, val)
-            for i in 1..want {
-                set_reg(mut vm, parent_base, (a.to_u64() + i).to_u8(), .Nil)
-            }
-        }
-        vm.top = finished.saved_top
-    }
-    .None
-}
-
-/// Zero-allocation fast path for OP_RETURN0 when returning to a parent Lua frame.
-priv fn finish_frame_zero(mut vm: Vm, stop_depth: u64) -> Option<Vec<bloodmoon.runtime.Value>> {
-    let finished = vm.frames.pop() catch { _ => return .Some([]) }
-    if vm.frames.len() <= stop_depth {
-        vm.top = finished.saved_top
-        return .Some([])
-    }
-    let parent_idx = vm.frames.len() - 1
-    let parent_base = vm.frames[parent_idx].base
-    let a = finished.ret_a
-    let c = finished.ret_c
-    if c == 0 {
-        vm.top = parent_base + a.to_u64()
-    } else {
-        let want = (c - 1).to_u64()
-        for i in 0..want {
-            set_reg(mut vm, parent_base, (a.to_u64() + i).to_u8(), .Nil)
-        }
-        vm.top = finished.saved_top
-    }
-    .None
-}
-
+/// Ends the active frame. At `stop_depth` native code called it and gets the results.
 priv fn finish_frame(mut vm: Vm, stop_depth: u64, move out: Vec<bloodmoon.runtime.Value>) -> Option<Vec<bloodmoon.runtime.Value>> {
     let finished = vm.frames.pop() catch { _ => return .Some(out) }
     if vm.frames.len() <= stop_depth {
         vm.top = finished.saved_top
         return .Some(out)
     }
-    let parent_idx = vm.frames.len() - 1
-    let parent_base = vm.frames[parent_idx].base
-    let a = finished.ret_a
-    let c = finished.ret_c
-    if c == 0 {
-        for i in 0..out.len() {
-            set_reg(mut vm, parent_base, (a.to_u64() + i).to_u8(), out[i])
-        }
-        vm.top = parent_base + a.to_u64() + out.len()
-    } else {
-        let want = (c - 1).to_u64()
-        for i in 0..want {
-            let v: bloodmoon.runtime.Value = if i < out.len() { out[i] } else { .Nil }
-            set_reg(mut vm, parent_base, (a.to_u64() + i).to_u8(), v)
-        }
-        vm.top = finished.saved_top
-    }
+    let at = vm.frames[vm.frames.len() - 1].base + finished.ret_a.to_u64()
+    put_results(mut vm, at, finished.ret_c, out)
     .None
 }
 
@@ -1301,6 +1245,7 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str)
     let th_top = th.top
     let th_frames = th.frames.clone()
     let th_uvs = th.open_upvals.clone()
+    let th_tbc = th.tbc_slots.clone()
 
     let caller_th = vm.active_thread
     let caller_entry = {
@@ -1316,6 +1261,7 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str)
         top: vm.top
         frames: vm.frames.clone()
         open_upvals: vm.open_upvals.clone()
+        tbc_slots: vm.tbc_slots.clone()
         status: .Normal
         entry_closure: caller_entry
         started: true
@@ -1326,9 +1272,10 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str)
     vm.top = th_top
     vm.frames = move th_frames
     vm.open_upvals = move th_uvs
+    vm.tbc_slots = move th_tbc
     vm.active_thread = th_h
 
-    vm.unwind_to_depth(0, 0)
+    let close_err = vm.unwind_to_depth(0, 0)
 
     let restored_caller = vm.threads.get_view(caller_th) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale caller thread #$index", 0, 0)
@@ -1337,10 +1284,12 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str)
     let rc_top = restored_caller.top
     let rc_frames = restored_caller.frames.clone()
     let rc_uvs = restored_caller.open_upvals.clone()
+    let rc_tbc = restored_caller.tbc_slots.clone()
     vm.stack = move rc_stack
     vm.top = rc_top
     vm.frames = move rc_frames
     vm.open_upvals = move rc_uvs
+    vm.tbc_slots = move rc_tbc
     vm.active_thread = caller_th
     let active_caller = Thread { entry_closure: caller_entry, status: .Running, started: true }
     let _ = try vm.threads.replace(caller_th, move active_caller)
@@ -1353,6 +1302,7 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, str)
     vm.threads.replace(th_h, move dead_th) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
+    if close_err is .Some(e) { return (false, e.display()) }
     (true, "")
 }
 
@@ -1372,6 +1322,7 @@ pub fn Vm.coroutine_resume(
     let co_top = th_snap.top
     let co_frames = th_snap.frames.clone()
     let co_uvs = th_snap.open_upvals.clone()
+    let co_tbc = th_snap.tbc_slots.clone()
     let co_entry = th_snap.entry_closure
     let co_started = th_snap.started
     let co_ya = th_snap.yield_a
@@ -1391,6 +1342,7 @@ pub fn Vm.coroutine_resume(
         top: vm.top
         frames: vm.frames.clone()
         open_upvals: vm.open_upvals.clone()
+        tbc_slots: vm.tbc_slots.clone()
         status: .Normal
         entry_closure: caller_entry
         started: true
@@ -1408,6 +1360,7 @@ pub fn Vm.coroutine_resume(
     vm.top = co_top
     vm.frames = move co_frames
     vm.open_upvals = move co_uvs
+    vm.tbc_slots = move co_tbc
     vm.active_thread = th_h
     vm.yield_signal = .None
 
@@ -1416,18 +1369,7 @@ pub fn Vm.coroutine_resume(
             push_closure_frame(mut vm, co_entry, args, 0, 0)?
         } else if vm.frames.len() > 0 {
             let fbase = vm.frames[vm.frames.len() - 1].base
-            if co_yc == 0 {
-                for i in 0..args.len() {
-                    set_reg(mut vm, fbase, (co_ya.to_u64() + i).to_u8(), args[i])
-                }
-                vm.top = fbase + co_ya.to_u64() + args.len()
-            } else {
-                let want = (co_yc - 1).to_u64()
-                for i in 0..want {
-                    let v: bloodmoon.runtime.Value = if i < args.len() { args[i] } else { .Nil }
-                    set_reg(mut vm, fbase, (co_ya.to_u64() + i).to_u8(), v)
-                }
-            }
+            put_results(mut vm, fbase + co_ya.to_u64(), co_yc, args)
         }
         execute_loop(mut vm, 0)?
     }
@@ -1446,6 +1388,7 @@ pub fn Vm.coroutine_resume(
             top: vm.top
             frames: vm.frames.clone()
             open_upvals: vm.open_upvals.clone()
+            tbc_slots: vm.tbc_slots.clone()
             status: .Suspended
             entry_closure: co_entry
             started: true
@@ -1457,13 +1400,13 @@ pub fn Vm.coroutine_resume(
     } else {
         match run_res {
             .Ok(rvals) => {
-                vm.unwind_to_depth(0, 0)
+                let _ = vm.unwind_to_depth(0, 0)
                 let dead_th = Thread { entry_closure: co_entry, status: .Dead, started: true }
                 let _ = try vm.threads.replace(th_h, move dead_th)
                 out_vals = move rvals
             }
-            .Err(err) => {
-                vm.unwind_to_depth(0, 0)
+            .Err(first) => {
+                let err = vm.unwind_to_depth(0, 0) ?? first
                 let dead_th = Thread { entry_closure: co_entry, status: .Dead, started: true }
                 let _ = try vm.threads.replace(th_h, move dead_th)
                 ok_flag = false
@@ -1480,10 +1423,12 @@ pub fn Vm.coroutine_resume(
     let rc_top = restored_caller.top
     let rc_frames = restored_caller.frames.clone()
     let rc_uvs = restored_caller.open_upvals.clone()
+    let rc_tbc = restored_caller.tbc_slots.clone()
     vm.stack = move rc_stack
     vm.top = rc_top
     vm.frames = move rc_frames
     vm.open_upvals = move rc_uvs
+    vm.tbc_slots = move rc_tbc
     vm.active_thread = caller_th
     let active_caller = Thread { entry_closure: caller_entry, status: .Running, started: true }
     let _ = try vm.threads.replace(caller_th, move active_caller)
@@ -1510,23 +1455,23 @@ pub fn Vm.call_value(mut vm: Vm, callee: bloodmoon.runtime.Value, args: Vec<bloo
     }
 }
 
+/// How many arguments a call instruction passes from slot `first` on. `b` 0 means up to `vm.top`.
+@inline(always)
+priv fn arg_count(vm: Vm, first: u64, b: u8) -> u64 {
+    if b > 0 { return (b - 1).to_u64() }
+    if vm.top > first { vm.top - first } else { 0 }
+}
+
+/// Starts or runs the call at register `a`. True if it was a coroutine yield.
 priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool fails { VmError } {
-    let callee = get_reg(vm, base, a)
-    let nargs: u64 = if b == 0 {
-        let func_abs = base + a.to_u64()
-        if vm.top > func_abs + 1 { vm.top - (func_abs + 1) } else { 0 }
-    } else {
-        (b - 1).to_u64()
-    }
-    // Fast path: direct zero-alloc Lua Closure call!
+    let func = base + a.to_u64()
+    let callee = get_slot(vm, func)
+    let nargs = arg_count(vm, func + 1, b)
     if callee is .Closure(cl_h) {
-        push_closure_frame_from_stack(mut vm, cl_h, base + a.to_u64() + 1, nargs, a, c)?
+        push_frame(mut vm, cl_h, func + 1, nargs, a, c)?
         return false
     }
-    let args: Vec<bloodmoon.runtime.Value> = []
-    for i in 0..nargs {
-        args.push(get_reg(vm, base, (a.to_u64() + 1 + i).to_u8()))
-    }
+    let args = copy_slots(vm, func + 1, nargs)
     // Special case 1: coroutine.yield(...) suspends active thread without popping Lua frames!
     if callee is .NativeFn(id) && id == NAT_CO_YIELD {
         if vm.active_thread == vm.main_thread {
@@ -1538,18 +1483,7 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
         return true
     }
     let res = vm.call_value(callee, args)?
-    if c == 0 {
-        for i in 0..res.len() {
-            set_reg(mut vm, base, (a.to_u64() + i).to_u8(), res[i])
-        }
-        vm.top = base + a.to_u64() + res.len()
-    } else {
-        let want = (c - 1).to_u64()
-        for i in 0..want {
-            let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
-            set_reg(mut vm, base, (a.to_u64() + i).to_u8(), v)
-        }
-    }
+    put_results(mut vm, func, c, res)
     false
 }
 
@@ -1572,7 +1506,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
             if pc >= code_len {
                 vm.frames[fidx].pc = pc
                 close_upvals_from(mut vm, base)
-                close_tbc_from(mut vm, fidx, base)?
+                close_tbc_from(mut vm, base)?
                 if finish_frame(mut vm, stop_depth, []) is .Some(ret) {
                     return ret
                 }
@@ -1652,7 +1586,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     for i in 0..=b {
-                        set_reg(mut vm, base, (a + i).to_u8(), .Nil)
+                        set_slot(mut vm, base + a + i, .Nil)
                     }
                 }
 
@@ -2061,7 +1995,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let abs_a = base + a
                     vm.frames[fidx].pc = pc
                     close_upvals_from(mut vm, abs_a)
-                    close_tbc_from(mut vm, fidx, abs_a)?
+                    close_tbc_from(mut vm, abs_a)?
                 }
                 55 => { // Tbc
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -2073,7 +2007,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         .Closure(ch) => vm.closures.set_tier(ch, .Scoped)
                         _ => {}
                     }
-                    vm.frames[fidx].tbc_slots.push(abs_a)
+                    vm.tbc_slots.push(abs_a)
                 }
 
                 // --- Jumps & Comparisons (56..67) ---
@@ -2209,57 +2143,19 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                 69 => { // TailCall
                     let a = bloodmoon.isa.decode_a(inst)
                     let b = bloodmoon.isa.decode_b(inst)
-                    let k = ((inst >> 15) & 1) != 0
                     vm.frames[fidx].pc = pc
-                    let callee = vm.stack[base + a.to_u64()]
-                    let nargs: u64 = if b == 0 {
-                        let func_abs = base + a.to_u64()
-                        if vm.top > func_abs + 1 { vm.top - (func_abs + 1) } else { 0 }
-                    } else {
-                        (b - 1).to_u64()
-                    }
-                    let args: Vec<bloodmoon.runtime.Value> = []
-                    for i in 0..nargs {
-                        args.push(get_reg(vm, base, (a.to_u64() + 1 + i).to_u8()))
-                    }
-                    if vm.open_upvals.len() > 0 {
+                    let func = base + a.to_u64()
+                    if vm.stack[func] is .Closure(cl_h) && !has_close_handler(mut vm, base)? {
+                        let args = copy_slots(vm, func + 1, arg_count(vm, func + 1, b))
                         close_upvals_from(mut vm, base)
-                    }
-                    if k || vm.frames[fidx].tbc_slots.len() > 0 {
-                        close_tbc_from(mut vm, fidx, base)?
-                    }
-                    let popped = vm.frames.pop() catch { _ => return [] }
-                    vm.top = popped.saved_top
-                    if callee is .NativeFn(id) && id == NAT_CO_YIELD {
-                        if vm.active_thread == vm.main_thread {
-                            fail vm_err(.RuntimeError, "attempt to yield from outside a coroutine", 0, 0)
-                        }
-                        vm.yield_a = popped.ret_a
-                        vm.yield_c = popped.ret_c
-                        vm.yield_signal = .Some(move args)
+                        close_tbc_from(mut vm, base)?
+                        let popped = vm.frames.pop() catch { _ => return [] }
+                        vm.top = popped.saved_top
+                        push_closure_frame(mut vm, cl_h, args, popped.ret_a, popped.ret_c)?
+                    } else if exec_call_in_frame(mut vm, base, a, b, 0)? {
                         return []
                     }
-                    if callee is .Closure(cl_h) {
-                        push_closure_frame(mut vm, cl_h, args, popped.ret_a, popped.ret_c)?
-                        break
-                    }
-                    let tres = vm.call_value(callee, args)?
-                    if vm.frames.len() <= stop_depth {
-                        return tres
-                    }
-                    let parent_base = vm.frames[vm.frames.len() - 1].base
-                    if popped.ret_c == 0 {
-                        for i in 0..tres.len() {
-                            set_reg(mut vm, parent_base, (popped.ret_a.to_u64() + i).to_u8(), tres[i])
-                        }
-                        vm.top = parent_base + popped.ret_a.to_u64() + tres.len()
-                    } else {
-                        let want = (popped.ret_c - 1).to_u64()
-                        for i in 0..want {
-                            let v: bloodmoon.runtime.Value = if i < tres.len() { tres[i] } else { .Nil }
-                            set_reg(mut vm, parent_base, (popped.ret_a.to_u64() + i).to_u8(), v)
-                        }
-                    }
+                    // Otherwise the `Return` that follows passes the results on.
                     break
                 }
                 70 => { // Return
@@ -2271,23 +2167,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     }
                     let a = bloodmoon.isa.decode_a(inst)
                     let b = bloodmoon.isa.decode_b(inst)
-                    let k = ((inst >> 15) & 1) != 0
-                    let nres: u64 = if b == 0 {
-                        let start = base + a.to_u64()
-                        if vm.top > start { vm.top - start } else { 0 }
-                    } else {
-                        (b - 1).to_u64()
-                    }
-                    let out: Vec<bloodmoon.runtime.Value> = []
-                    for i in 0..nres {
-                        out.push(get_reg(vm, base, (a.to_u64() + i).to_u8()))
-                    }
-                    if vm.open_upvals.len() > 0 {
-                        close_upvals_from(mut vm, base)
-                    }
-                    if k || vm.frames[fidx].tbc_slots.len() > 0 {
-                        close_tbc_from(mut vm, fidx, base)?
-                    }
+                    let out = copy_slots(vm, base + a.to_u64(), arg_count(vm, base + a.to_u64(), b))
+                    close_upvals_from(mut vm, base)
+                    close_tbc_from(mut vm, base)?
                     if finish_frame(mut vm, stop_depth, move out) is .Some(ret) {
                         return ret
                     }
@@ -2300,13 +2182,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
                         vm.in_hook = false
                     }
-                    if vm.open_upvals.len() > 0 {
-                        close_upvals_from(mut vm, base)
-                    }
-                    if vm.frames[fidx].tbc_slots.len() > 0 {
-                        close_tbc_from(mut vm, fidx, base)?
-                    }
-                    if finish_frame_zero(mut vm, stop_depth) is .Some(ret) {
+                    close_upvals_from(mut vm, base)
+                    close_tbc_from(mut vm, base)?
+                    if finish_frame(mut vm, stop_depth, []) is .Some(ret) {
                         return ret
                     }
                     break
@@ -2320,13 +2198,9 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     }
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let v = vm.stack[base + a]
-                    if vm.open_upvals.len() > 0 {
-                        close_upvals_from(mut vm, base)
-                    }
-                    if vm.frames[fidx].tbc_slots.len() > 0 {
-                        close_tbc_from(mut vm, fidx, base)?
-                    }
-                    if finish_frame_one(mut vm, stop_depth, v) is .Some(ret) {
+                    close_upvals_from(mut vm, base)
+                    close_tbc_from(mut vm, base)?
+                    if finish_frame(mut vm, stop_depth, [v]) is .Some(ret) {
                         return ret
                     }
                     break
@@ -2405,7 +2279,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let bx = (inst >> 15).to_u64()
                     let close_var = vm.stack[base + a + 3]
                     if !(close_var is .Nil) {
-                        vm.frames[fidx].tbc_slots.push(base + a + 3)
+                        vm.tbc_slots.push(base + a + 3)
                     }
                     pc += bx
                 }
@@ -2419,7 +2293,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let res = vm.call_value(iter_fn, [state, ctrl])?
                     for i in 0..c {
                         let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
-                        set_reg(mut vm, base, (a + 4 + i).to_u8(), v)
+                        set_slot(mut vm, base + a + 4 + i, v)
                     }
                 }
                 77 => { // TForLoop
@@ -2454,7 +2328,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                         fail vm_err(.TypeError, "SETLIST expects table", pc - 1, pc_line(vm, pid, pc - 1))
                     }
                     for i in 1..=n {
-                        let v = get_reg(vm, base, (a + i).to_u8())
+                        let v = get_slot(vm, base + a + i)
                         vm.table_raw_set(th, .Int((last + i).to_i64()), v)?
                     }
                 }
@@ -2482,18 +2356,18 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                 80 => { // VarArg
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
-                    let va_base = vm.frames[fidx].vararg_base
+                    let va_base = vm.frames[fidx].vararg_base()
                     let nva = vm.frames[fidx].num_varargs
                     if c == 0 {
                         for i in 0..nva {
-                            set_reg(mut vm, base, (a + i).to_u8(), vm.stack[va_base + i])
+                            set_slot(mut vm, base + a + i, vm.stack[va_base + i])
                         }
                         vm.top = base + a + nva
                     } else {
                         let want = c - 1
                         for i in 0..want {
                             let v: bloodmoon.runtime.Value = if i < nva { vm.stack[va_base + i] } else { .Nil }
-                            set_reg(mut vm, base, (a + i).to_u8(), v)
+                            set_slot(mut vm, base + a + i, v)
                         }
                     }
                 }
@@ -2501,7 +2375,7 @@ priv fn execute_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let key = vm.stack[base + c]
-                    let va_base = vm.frames[fidx].vararg_base
+                    let va_base = vm.frames[fidx].vararg_base()
                     let nva = vm.frames[fidx].num_varargs
                     if key is .Str(sh) && vm.get_str(sh)? == "n" {
                         vm.stack[base + a] = .Int(nva.to_i64())

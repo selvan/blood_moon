@@ -2342,3 +2342,68 @@ test "a local table or function outlives its scope whenever something keeps it" 
     """
     assert run_ints(src)? == [1, 2, 3, 4, 5, 1, 4]
 }
+
+test "calls keep the caller's registers and varargs" {
+    let src = """
+        local t = {}
+        for i = 1, 300 do t[i] = i end
+        local function none() end
+        local function five() local a, b, c, d, e = 1, 2, 3, 4, 5; return a end
+        local function all(...) return ... end
+        local function va(...) five(none()); all(table.unpack(t)); return ... end
+        local x, y, z = va(7, 8, 9)
+        local list = { all(table.unpack(t)) }
+        local n = select("#", table.unpack(t))
+        local function alloc()
+            five(none())
+            local a, b, c, d, e = {}, {}, {}, {}, { 6 }
+            for i = 1, 3000 do local u = { {} }; a.x = u end
+            return e[1], #a.x
+        end
+        local p, q = alloc()
+        return x, y, z, #list, list[300], n, p, q
+    """
+    assert run_ints(src)? == [7, 8, 9, 300, 300, 300, 6, 1]
+}
+
+test "every pending __close runs, and after the call in a return" {
+    let src = """
+        local log = 0
+        local function tbc(n, err)
+            return setmetatable({}, { __close = function() log = log * 10 + n; if err then error("e" .. n, 0) end end })
+        end
+        local function f() log = log * 10 + 9; return 5 end
+        local r = (function() local a <close> = tbc(1); return f() end)()
+        local ok, msg = pcall(function()
+            local a <close> = tbc(2)
+            local b <close> = tbc(3, true)
+            local c <close> = tbc(4)
+            error("x", 0)
+        end)
+        local function count(n) if n == 0 then return 7 end; local t = { n }; return count(n - 1) end
+        return r, log, ok, msg == "e3", count(1000)
+    """
+    assert run_ints(src)? == [5, 91432, 0, 1, 7]
+}
+
+test "captured locals keep their own values" {
+    let src = """
+        local fs = {}
+        for i = 1, 3 do
+            local x, y, z = i, i * 10, i * 100
+            local h = function() return z end
+            local k = function() x = x + 1; return x end
+            local m = function() return y end
+            fs[i] = function() return h() + k() + m() end
+        end
+        local function outer()
+            local p, q = 1, 2
+            local fq = function() return q end
+            do local r = 3; local fr = function() r = r + 1; return r + p end; p = fr() + fr() end
+            return p, fq
+        end
+        local p, fq = outer()
+        return fs[1](), fs[2](), fs[3](), fs[1](), p, fq()
+    """
+    assert run_ints(src)? == [112, 223, 334, 113, 11, 2]
+}

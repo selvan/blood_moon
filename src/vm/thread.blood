@@ -21,7 +21,8 @@ pub struct Thread {
     pub stack: Vec<bloodmoon.runtime.Value> = []
     pub top: u64 = 0
     pub frames: Vec<CallFrame> = []
-    pub open_upvals: Vec<bloodmoon.mem.Handle> = []
+    pub open_upvals: Vec<OpenUpval> = []
+    pub tbc_slots: Vec<u64> = []
     pub status: ThreadStatus = .Suspended
     pub entry_closure: bloodmoon.mem.Handle
     pub started: bool = false

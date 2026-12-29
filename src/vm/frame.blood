@@ -1,33 +1,29 @@
 namespace bloodmoon.vm
 
+/// One active Lua function. Its extra arguments (`...`) sit below its registers, so a call or
+/// `...` that spills many values past the registers can't overwrite them.
+@derive(Copy)
 pub struct CallFrame {
     pub closure: bloodmoon.mem.Handle
     pub proto_id: u32
-    pub base: u64
-    pub pc: u64 = 0
-    pub num_results: i32 = 0
-    pub vararg_base: u64 = 0
-    pub num_varargs: u64 = 0
-    pub tbc_slots: Vec<u64> = []
     pub ret_a: u8 = 0
     pub ret_c: u8 = 0
+    pub base: u64
+    /// End of the registers. A callee starts here or later.
+    pub limit: u64
+    pub pc: u64 = 0
+    pub num_varargs: u64 = 0
+    /// `vm.top` of the native code that called this frame.
     pub saved_top: u64 = 0
 }
 
-pub fn CallFrame.new(
-    closure: bloodmoon.mem.Handle,
-    proto_id: u32,
-    base: u64,
-    num_results: i32,
-    vararg_base: u64,
-    num_varargs: u64
-) -> CallFrame {
-    CallFrame {
-        closure
-        proto_id
-        base
-        num_results
-        vararg_base
-        num_varargs
-    }
+pub fn CallFrame.vararg_base(f: CallFrame) -> u64 {
+    f.base - f.num_varargs
+}
+
+/// A captured variable that still lives in stack slot `pos`.
+@derive(Copy)
+pub struct OpenUpval {
+    pub pos: u64
+    pub upval: bloodmoon.mem.Handle
 }

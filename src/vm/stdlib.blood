@@ -407,8 +407,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
                 out
             } catch {
                 VmError { msg, .. } => {
-                    vm.unwind_to_depth(saved_depth, saved_top)
-                    let eh = vm.intern_str(msg)
+                    let eh = if vm.unwind_to_depth(saved_depth, saved_top) is .Some(e) { vm.intern_str(e.msg) } else { vm.intern_str(msg) }
                     [.Bool(false), .Str(eh)]
                 }
             }
@@ -430,8 +429,7 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
                 out
             } catch {
                 VmError { msg, .. } => {
-                    vm.unwind_to_depth(saved_depth, saved_top)
-                    let eh = vm.intern_str(msg)
+                    let eh = if vm.unwind_to_depth(saved_depth, saved_top) is .Some(e) { vm.intern_str(e.msg) } else { vm.intern_str(msg) }
                     let hres = (try vm.call_value(handler, [.Str(eh)])).ok() ?? [.Str(eh)]
                     let err_val: bloodmoon.runtime.Value = if hres.len() > 0 { hres[0] } else { .Str(eh) }
                     [.Bool(false), err_val]
