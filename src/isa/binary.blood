@@ -333,30 +333,46 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
                 }
                 let nm = sb.to_str() ?? ""
                 if !nm.is_empty() { p.name = move nm }
+                if r.pos < r.data.len() && r.data[r.pos] == 0 { r.pos += 1 }
             }
         }
     }
 
+    // Line info (delta-encoded signed bytes; 0x80 = ABSLINEINFO)
     if r.pos < r.data.len() {
-        if luac_read_varint(mut r) is .Some(nli) { r.pos += nli }
-        if luac_read_varint(mut r) is .Some(nali) {
-            for _ in 0..nali {
-                let _ = luac_read_varint(mut r)
-                let _ = luac_read_varint(mut r)
-            }
+        let .Some(nli) = luac_read_varint(mut r) else { return .None }
+        let line_deltas: Vec<u8> = []
+        for _ in 0..nli {
+            let .Some(db) = r.read_u8() else { return .None }
+            line_deltas.push(db)
         }
-        if luac_read_varint(mut r) is .Some(nloc) {
-            for _ in 0..nloc {
-                let _ = luac_read_str(mut r)
-                let _ = luac_read_varint(mut r)
-                let _ = luac_read_varint(mut r)
-            }
-        }
-        if luac_read_varint(mut r) is .Some(nun) {
-            for ui in 0..nun {
-                if luac_read_str(mut r) is .Some(unm) && ui < p.upvals.len() {
-                    p.upvals[ui].name = move unm
+        let abs_pcs: Vec<u64> = []
+        let abs_lines: Vec<u32> = []
+        if r.pos < r.data.len() {
+            if luac_read_varint(mut r) is .Some(nali) {
+                for _ in 0..nali {
+                    let .Some(apc) = luac_read_varint(mut r) else { return .None }
+                    let .Some(aln) = luac_read_varint(mut r) else { return .None }
+                    abs_pcs.push(apc)
+                    abs_lines.push(aln.to_u32())
                 }
+            }
+        }
+        if nli == p.code.len() {
+            let cur_line: i64 = 0
+            let ai: u64 = 0
+            for pc in 0..nli {
+                let b = line_deltas[pc]
+                if b == 0x80 {
+                    if ai < abs_lines.len() {
+                        cur_line = abs_lines[ai].to_i64()
+                        ai += 1
+                    }
+                } else {
+                    let d: i64 = if b >= 0x80 { b.to_i64() - 256 } else { b.to_i64() }
+                    cur_line += d
+                }
+                p.lines[pc] = if cur_line > 0 { cur_line.to_u32() } else { 0 }
             }
         }
     }
@@ -426,10 +442,24 @@ priv fn luac_align(mut b: std.bytes.Bytes, align: u64) {
     }
 }
 
-priv fn dump_luac55_proto(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32, is_root: bool) {
+priv fn dump_luac55_proto(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32, is_root: bool, strip: bool, root_src: str) {
     let p = protos[pid.to_u64()]
-    luac_write_varint(mut b, 0) // linedefined
-    luac_write_varint(mut b, 0) // lastlinedefined
+    let line_def: u64 = 0
+    let last_line_def: u64 = 0
+    if !strip && !is_root && p.lines.len() > 0 {
+        let min_l: u32 = 0
+        let max_l: u32 = 0
+        for ln in p.lines {
+            if ln > 0 {
+                if min_l == 0 || ln < min_l { min_l = ln }
+                if ln > max_l { max_l = ln }
+            }
+        }
+        line_def = min_l.to_u64()
+        last_line_def = max_l.to_u64()
+    }
+    luac_write_varint(mut b, line_def) // linedefined
+    luac_write_varint(mut b, last_line_def) // lastlinedefined
     b.push_byte(p.num_params)
     // flag: PF_VAHID (1) for root chunk / vararg functions, 0 otherwise
     b.push_byte(if is_root || p.is_vararg { 1 } else { 0 })
@@ -472,20 +502,64 @@ priv fn dump_luac55_proto(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32, 
     // Nested protos
     luac_write_varint(mut b, p.protos.len())
     for child_pid in p.protos {
-        dump_luac55_proto(mut b, protos, child_pid, false)
+        dump_luac55_proto(mut b, protos, child_pid, false, strip, root_src)
     }
 
-    // Stripped source name (NULL -> 0, 0) and empty debug tables
-    luac_write_varint(mut b, 0)
-    luac_write_varint(mut b, 0)
-    luac_write_varint(mut b, 0) // sizelineinfo
-    luac_write_varint(mut b, 0) // sizeabslineinfo
+    if strip {
+        // Stripped source name (NULL -> 0, 0) and empty debug tables
+        luac_write_varint(mut b, 0)
+        luac_write_varint(mut b, 0)
+        luac_write_varint(mut b, 0) // sizelineinfo
+        luac_write_varint(mut b, 0) // sizeabslineinfo
+        luac_write_varint(mut b, 0) // sizelocvars
+        luac_write_varint(mut b, 0) // sizeupvalues debug names
+        return
+    }
+
+    // Source name (prefix with '@' so Lua 5.5 prints `file.pls:line: ...` on both root and nested frames)
+    if !root_src.is_empty() {
+        luac_write_str(mut b, root_src)
+    } else {
+        luac_write_varint(mut b, 0)
+        luac_write_varint(mut b, 0)
+    }
+
+    // Delta-encoded lineinfo + abslineinfo (matches Lua 5.5.0 dumpDebug)
+    let ncode = p.code.len()
+    luac_write_varint(mut b, ncode)
+    let abs_pcs: Vec<u64> = []
+    let abs_lines: Vec<u32> = []
+    let prev_line: i64 = line_def.to_i64()
+    for pc in 0..ncode {
+        let ln: i64 = if pc < p.lines.len() { p.lines[pc].to_i64() } else { prev_line }
+        let delta = ln - prev_line
+        if delta >= -127 && delta <= 127 {
+            let db: u8 = if delta < 0 { (delta + 256).to_u8() } else { delta.to_u8() }
+            b.push_byte(db)
+            prev_line = ln
+        } else {
+            b.push_byte(0x80) // ABSLINEINFO (-128)
+            abs_pcs.push(pc)
+            abs_lines.push(if ln > 0 { ln.to_u32() } else { 0 })
+            prev_line = ln
+        }
+    }
+    luac_write_varint(mut b, abs_pcs.len())
+    for i in 0..abs_pcs.len() {
+        luac_write_varint(mut b, abs_pcs[i])
+        luac_write_varint(mut b, abs_lines[i].to_u64())
+    }
     luac_write_varint(mut b, 0) // sizelocvars
     luac_write_varint(mut b, 0) // sizeupvalues debug names
 }
 
 /// Serializes `protos[root_pid]` into an upstream PUC-Rio C Lua 5.5.0 binary chunk (`.luac`).
 pub fn dump_luac55_chunk(protos: Vec<Proto>, root_pid: u32) -> Vec<u8> {
+    dump_luac55_chunk_opts(protos, root_pid, false)
+}
+
+/// Serializes `protos[root_pid]` into a C Lua 5.5.0 `.luac` chunk, optionally stripping debug info.
+pub fn dump_luac55_chunk_opts(protos: Vec<Proto>, root_pid: u32, strip: bool) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     // Signature + version + format
     b.push_byte(LUA_SIGNATURE_0)
@@ -515,7 +589,15 @@ pub fn dump_luac55_chunk(protos: Vec<Proto>, root_pid: u32) -> Vec<u8> {
     b.push_u64_le(std.f64.to_bits(-370.5))
     // Root sizeupvalues
     b.push_byte(protos[root_pid.to_u64()].upvals.len().to_u8())
-    dump_luac55_proto(mut b, protos, root_pid, true)
+    let root_name = protos[root_pid.to_u64()].name.clone()
+    let root_src = if strip || root_name.is_empty() {
+        ""
+    } else if root_name.starts_with("@") || root_name.starts_with("=") {
+        root_name
+    } else {
+        "@${root_name}"
+    }
+    dump_luac55_proto(mut b, protos, root_pid, true, strip, root_src)
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -557,6 +639,9 @@ test "dump_luac55_chunk round-trips through load_binary_chunk" {
     assert loaded[rpid.to_u64()].num_params == 1
     assert loaded[rpid.to_u64()].max_stack == 4
     assert loaded[rpid.to_u64()].code.len() == 2
+    assert loaded[rpid.to_u64()].lines.len() == 2
+    assert loaded[rpid.to_u64()].lines[0] == 1
+    assert loaded[rpid.to_u64()].lines[1] == 2
     assert loaded[rpid.to_u64()].consts.len() == 1
     assert loaded[rpid.to_u64()].upvals.len() == 1
     assert loaded[rpid.to_u64()].upvals[0].in_stack

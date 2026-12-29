@@ -378,6 +378,20 @@ priv fn emit_pls_expr(
                 return
             }
             let saved_free = stack[cur].free_reg
+            // Fast path: `x + imm` / `x - imm` -> `ADDI` + `MMBINI` (avoids `LOADI`)
+            if op == .Add || op == .Sub {
+                if prog.exprs[rhs.to_u64()] is .Int(iv) {
+                    let eff_imm: i64 = if op == .Add { iv } else { -iv }
+                    if eff_imm >= -127 && eff_imm <= 127 && !expr_looks_like_str(prog, stack[cur], lhs) {
+                        let r1 = emit_expr_to_reg(mut vm, prog, dp, mut stack, lhs, bline)?
+                        let sc = bloodmoon.isa.int_to_s8(eff_imm.to_i32())
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.AddI, dst, r1, sc, false), bline)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.MmBinI, r1, sc, 6, false), bline)
+                        stack[cur].free_reg = saved_free
+                        return
+                    }
+                }
+            }
             let r1 = emit_expr_to_reg(mut vm, prog, dp, mut stack, lhs, bline)?
             let r2 = emit_expr_to_reg(mut vm, prog, dp, mut stack, rhs, bline)?
             match op {
@@ -1403,6 +1417,23 @@ priv fn emit_pls_cond_jmp_false(
     let saved_free = stack[cur].free_reg
     if prog.exprs[cond.to_u64()] is .Binary { op, lhs, rhs, line: bline } {
         if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
+            // Fast path: `x < imm` / `x <= imm` / `x == imm` / etc. -> `*I` opcodes (avoids `LOADI`)
+            if prog.exprs[rhs.to_u64()] is .Int(iv) && iv >= -127 && iv <= 127 {
+                let r1 = emit_expr_to_reg(mut vm, prog, dp, mut stack, lhs, bline)?
+                let sb = bloodmoon.isa.int_to_s8(iv.to_i32())
+                match op {
+                    .Eq => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.EqI, r1, sb, 0, false), bline) }
+                    .Ne => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.EqI, r1, sb, 0, true), bline) }
+                    .Lt => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LtI, r1, sb, 0, false), bline) }
+                    .Le => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LeI, r1, sb, 0, false), bline) }
+                    .Gt => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GtI, r1, sb, 0, false), bline) }
+                    .Ge => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GeI, r1, sb, 0, false), bline) }
+                    _ => {}
+                }
+                let jp = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), bline)
+                stack[cur].free_reg = saved_free
+                return jp
+            }
             let r1 = emit_expr_to_reg(mut vm, prog, dp, mut stack, lhs, bline)?
             let r2 = emit_expr_to_reg(mut vm, prog, dp, mut stack, rhs, bline)?
             // In Lua 5.5, cmp skips JMP when (cmp_result != k).
@@ -1858,17 +1889,19 @@ priv fn emit_program_mode(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPla
     let chunk_fg = PlsFuncGen.new(name, true, false)
     let stack: Vec<PlsFuncGen> = [move chunk_fg]
 
-    // In module mode, allocate a local export table `_M` and pre-bind module-local function slots
+    // Pre-bind non-`__` top-level functions as chunk-local slots so recursive/sibling calls use GETUPVAL (not GETTABUP)
     let mod_tbl_reg: u8 = 0
     if is_module {
         mod_tbl_reg = stack[0].alloc_reg()
         let _ = stack[0].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, mod_tbl_reg, 4, 0, false), 1)
-        for fd in prog.funcs {
-            if !fd.name.contains("__") {
-                let r = stack[0].alloc_reg()
-                stack[0].locals.push(PlsLocal { name: fd.name.clone(), reg: r, depth: 0, ty_name: "" })
-            }
+    }
+    for fd in prog.funcs {
+        if !fd.name.contains("__") {
+            let r = stack[0].alloc_reg()
+            stack[0].locals.push(PlsLocal { name: fd.name.clone(), reg: r, depth: 0, ty_name: "" })
         }
+    }
+    if is_module {
         for sid in prog.top_stmts {
             if prog.stmts[sid.to_u64()] is .Let { name, .. } && name != "_" {
                 let r = stack[0].alloc_reg()
@@ -1922,12 +1955,16 @@ priv fn emit_program_mode(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, dp: DropPla
             let fpid = vm.add_proto(move done_fg.proto)
             let slot = stack[0].proto.protos.len().to_u32()
             stack[0].proto.protos.push(fpid)
-            if is_module && !fd.name.contains("__") {
+            if !fd.name.contains("__") {
                 if stack[0].resolve_local(fd.name) is .Some(fn_local_r) {
                     let _ = stack[0].proto.emit(bloodmoon.isa.encode_abx(.Closure, fn_local_r, slot), fd.line)
-                    if !is_private_name(fd.name) {
-                        let fk = stack[0].add_str_const(fd.name)
-                        let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.SetField, mod_tbl_reg, fk.to_u8(), fn_local_r, false), fd.line)
+                    if is_module {
+                        if !is_private_name(fd.name) {
+                            let fk = stack[0].add_str_const(fd.name)
+                            let _ = stack[0].proto.emit(bloodmoon.isa.encode_abc(.SetField, mod_tbl_reg, fk.to_u8(), fn_local_r, false), fd.line)
+                        }
+                    } else {
+                        emit_set_global(mut stack, fd.name, fn_local_r, fd.line)
                     }
                 }
             } else {

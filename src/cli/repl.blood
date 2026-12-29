@@ -204,6 +204,10 @@ pub fn run_script_file_cfg(path: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 need
 }
 
 pub fn compile_to_luac_file(in_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    compile_to_luac_file_opts(in_path, out_path, false)?
+}
+
+pub fn compile_to_luac_file_opts(in_path: str, out_path: str, strip: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let src = std.sys.Fs.read_text(in_path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Failed to read file: $in_path")
@@ -239,7 +243,7 @@ pub fn compile_to_luac_file(in_path: str, out_path: str) -> u8 needs { std.sys.F
             }
         }
     }
-    let bytes = bloodmoon.isa.dump_luac55_chunk(vm.protos.clone(), root_pid)
+    let bytes = bloodmoon.isa.dump_luac55_chunk_opts(vm.protos.clone(), root_pid, strip)
     std.sys.Fs.write(out_path, bytes) catch {
         _ => {
             std.sys.Stdio.eprintln("Failed to write output: $out_path")
