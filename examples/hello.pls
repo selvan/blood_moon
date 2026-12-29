@@ -9,20 +9,20 @@ effect Logger {
     log(msg: string): void;
 }
 
-function addVec(a: Vec2, b: Vec2): Vec2 {
+fn addVec(a: Vec2, b: Vec2): Vec2 {
     return { x: a.x + b.x, y: a.y + b.y };
 }
 
 type DivError = | { kind: "DivZero" };
 
-function safeDiv(a: i64, b: i64): i64 fails { DivError } {
+fn safeDiv(a: i64, b: i64): i64 fails { DivError } {
     if (b === 0) {
         fail { kind: "DivZero" };
     }
     return a / b;
 }
 
-function compute(n: i64): i64 needs { Logger } fails { DivError } {
+fn compute(n: i64): i64 needs { Logger } fails { DivError } {
     perform Logger.log("computing");
     const v1: Vec2 = { x: n, y: 2 };
     const v2: Vec2 = { x: 3, y: 4 };
@@ -31,7 +31,7 @@ function compute(n: i64): i64 needs { Logger } fails { DivError } {
     return q;
 }
 
-function main(): void needs { std.sys.Stdio } {
+fn main(): void needs { std.sys.Stdio } {
     let mut total: i64 = 0;
 
     handle {

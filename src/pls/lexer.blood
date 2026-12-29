@@ -22,7 +22,7 @@ priv fn keyword_or_ident(s: str) -> PlsTokenKind {
         "let" => .Let
         "mut" => .Mut
         "move" => .Move
-        "function" => .Function
+        "fn" => .Function
         "return" => .Return
         "if" => .If
         "else" => .Else
@@ -354,7 +354,7 @@ pub fn tokenize(src: str) -> Vec<PlsToken> fails { PlsError } {
 }
 
 test "pls lexer tokenizes PulseScript syntax" {
-    let toks = tokenize("function f(mut x: i64): i64 needs { std.sys.Stdio } fails { IoError } { return x; }")?
+    let toks = tokenize("fn f(mut x: i64): i64 needs { std.sys.Stdio } fails { IoError } { return x; }")?
     assert toks.len() > 15
     assert toks[0].kind is .Function
 }

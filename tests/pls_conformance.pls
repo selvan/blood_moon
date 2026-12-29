@@ -8,27 +8,27 @@ struct OwnedBuf {
     size: i64;
 }
 
-function inc(mut c: Counter): void {
+fn inc(mut c: Counter): void {
     c.val += 1;
 }
 
-function consumeBuf(move b: OwnedBuf): i64 {
+fn consumeBuf(move b: OwnedBuf): i64 {
     return b.size;
 }
 
-function fallible(x: i64): i64 fails { BadInput } {
+fn fallible(x: i64): i64 fails { BadInput } {
     if (x < 0) {
         fail "BadInput";
     }
     return x * 2;
 }
 
-function callerProp(x: i64): i64 fails { BadInput } {
+fn callerProp(x: i64): i64 fails { BadInput } {
     const v = fallible(x)?;
     return v + 1;
 }
 
-function testAll(): i64 needs { std.sys.Stdio } {
+fn testAll(): i64 needs { std.sys.Stdio } {
     // 1. mut semantics
     let mut c: Counter = { val: 10 };
     inc(mut c);

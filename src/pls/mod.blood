@@ -13,14 +13,14 @@ test "pls e2e compiles and runs arithmetic, structs, and typed errors" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """
         struct Vec2 { x: i64; y: i64; }
-        function dot(a: Vec2, b: Vec2): i64 {
+        fn dot(a: Vec2, b: Vec2): i64 {
             return a.x * b.x + a.y * b.y;
         }
-        function safeDiv(a: i64, b: i64): i64 fails { DivZero } {
+        fn safeDiv(a: i64, b: i64): i64 fails { DivZero } {
             if (b === 0) { fail "DivZero"; }
             return a / b;
         }
-        function run(): i64 needs { std.sys.Stdio } {
+        fn run(): i64 needs { std.sys.Stdio } {
             const v1: Vec2 = { x: 3, y: 4 };
             const v2: Vec2 = { x: 5, y: 6 };
             const d = dot(v1, v2);
@@ -42,7 +42,7 @@ test "pls deterministic Tier 0 auto-close frees loop temps with tracer OFF" {
     vm.tracer.enabled = false
     let baseline = vm.tables.live_count
     let src = """
-        function run(): i64 {
+        fn run(): i64 {
             let mut sum: i64 = 0;
             for (let mut i: i64 = 1; i <= 2000; i++) {
                 const t = { x: i, y: i + 1 };
@@ -66,14 +66,14 @@ test "pls optional chaining ?. with null-coalescing ??" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """
         struct User { name: string; }
-        function getName(u: User): string {
+        fn getName(u: User): string {
             return u?.name ?? "anon";
         }
-        function getMissing(): string {
+        fn getMissing(): string {
             const b = null;
             return b?.name ?? "anon";
         }
-        function testSome(): string {
+        fn testSome(): string {
             const a: User = { name: "ada" };
             return getName(a);
         }
@@ -88,7 +88,7 @@ test "pls optional chaining ?. with null-coalescing ??" {
 test "pls Kotlin-style .let and .also scope functions" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """
-        function run(): int needs { std.sys.Stdio } {
+        fn run(): int needs { std.sys.Stdio } {
             const x: int = 10;
             const doubled = x.let((v) => v * 2);
             const same = doubled.also((v) => {
@@ -111,7 +111,7 @@ test "pls Go-style struct embedding promotes fields and methods" {
     let src = """
         struct Health { hp: int; }
         impl Health {
-            function damage(mut self, amt: int): void {
+            fn damage(mut self, amt: int): void {
                 self.hp -= amt;
             }
         }
@@ -119,7 +119,7 @@ test "pls Go-style struct embedding promotes fields and methods" {
             name: string;
             Health;
         }
-        function main(): int {
+        fn main(): int {
             let mut p: Player = { name: "ada", Health: { hp: 100 } };
             p.damage(25);
             return p.hp;
@@ -135,7 +135,7 @@ test "pls Go-style struct embedding promotes fields and methods" {
 test "pls compiler-instrumented spawn/yield/await via coroutine.*" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """
-        function main(): int {
+        fn main(): int {
             const h1 = spawn((n: int): int => {
                 yield(1);
                 return n * 2;
@@ -154,10 +154,10 @@ test "pls compiler-instrumented spawn/yield/await via coroutine.*" {
 test "pls Dart-style named and optional parameters" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """
-        function calc(a: int, b: int = 10, c: int = 100): int {
+        fn calc(a: int, b: int = 10, c: int = 100): int {
             return a * 1000 + b * 10 + c;
         }
-        function main(): int {
+        fn main(): int {
             const r1 = calc(1);                  // 1000 + 100 + 100 = 1200
             const r2 = calc(2, c: 5);            // 2000 + 100 + 5   = 2105
             const r3 = calc(c: 3, a: 4, b: 2);   // 4000 + 20 + 3    = 4023
@@ -174,7 +174,7 @@ test "pls Dart-style named and optional parameters" {
 test "pls optional param ? marker enforces required params" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """
-        function greet(name: string, title?: string): string {
+        fn greet(name: string, title?: string): string {
             return title ?? name;
         }
         return greet("ada");
@@ -186,10 +186,10 @@ test "pls optional param ? marker enforces required params" {
 
     // Missing required param `name` must fail compile-time checking
     let bad = parse_program(tokenize("""
-        function greet(name: string, title?: string): string {
+        fn greet(name: string, title?: string): string {
             return title ?? name;
         }
-        function main(): string { return greet(title: "Dr."); }
+        fn main(): string { return greet(title: "Dr."); }
     """)?)?
     assert (try check_program(bad)).ok() is .None
 }
@@ -202,7 +202,7 @@ test "pls Elixir-style enum and match with guards and exhaustiveness" {
             Running(pct: int),
             Failed(msg: string),
         }
-        function describe(s: Status): string {
+        fn describe(s: Status): string {
             return match s {
                 Status.Idle => "idle",
                 Status.Running(pct) if pct >= 50 => "almost done",
@@ -210,7 +210,7 @@ test "pls Elixir-style enum and match with guards and exhaustiveness" {
                 Status.Failed(msg) => msg,
             };
         }
-        function main(): string {
+        fn main(): string {
             const a = describe(Status.Idle);
             const b = describe(Status.Running(75));
             const c = describe(Status.Running(20));
@@ -227,7 +227,7 @@ test "pls Elixir-style enum and match with guards and exhaustiveness" {
     // Non-exhaustive match (missing Failed) must fail compile-time checking
     let bad = parse_program(tokenize("""
         enum Status { Idle, Failed(msg: string) }
-        function f(s: Status): string {
+        fn f(s: Status): string {
             return match s { Status.Idle => "idle" };
         }
     """)?)?
@@ -237,7 +237,7 @@ test "pls Elixir-style enum and match with guards and exhaustiveness" {
 test "pls spawn<io> default and spawn<compute> decorator tags" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """
-        function main(): int needs { task.Compute } {
+        fn main(): int needs { task.Compute } {
             const h_io = spawn<io>((x: int): int => x + 1, 10);
             const h_def = spawn((x: int): int => x + 2, 20);
             const h_cpu = spawn<compute>((x: int): int => x * 2, 30);
@@ -253,7 +253,7 @@ test "pls spawn<io> default and spawn<compute> decorator tags" {
 
     // spawn<compute> without `needs { task.Compute }` must fail
     let bad = parse_program(tokenize("""
-        function f(): int {
+        fn f(): int {
             const h = spawn<compute>((x: int): int => x, 1);
             return h.await();
         }
@@ -266,14 +266,14 @@ test "pls explicit generic call args, generic enum, generic impl, and opaque T" 
     let src = """
         struct Box<T> { value: T; }
         impl<T> Box<T> {
-            function get(self): T { return self.value; }
+            fn get(self): T { return self.value; }
         }
         enum Opt<T> {
             Some(value: T),
             None,
         }
-        function id<T>(x: T): T { return x; }
-        function main(): int {
+        fn id<T>(x: T): T { return x; }
+        fn main(): int {
             const n: int = id<int>(42);
             const b: Box<int> = { value: n };
             return b.get();
@@ -287,14 +287,14 @@ test "pls explicit generic call args, generic enum, generic impl, and opaque T" 
 
     // Opaque T rejects `x + 1` inside generic function body
     let bad_op = parse_program(tokenize("""
-        function bad<T>(x: T): T { return x + 1; }
+        fn bad<T>(x: T): T { return x + 1; }
     """)?)?
     assert (try check_program(bad_op)).ok() is .None
 
     // Explicit type arg mismatch rejected
     let bad_arg = parse_program(tokenize("""
-        function id<T>(x: T): T { return x; }
-        function main(): int { return id<int>("nope"); }
+        fn id<T>(x: T): T { return x; }
+        fn main(): int { return id<int>("nope"); }
     """)?)?
     assert (try check_program(bad_arg)).ok() is .None
 }

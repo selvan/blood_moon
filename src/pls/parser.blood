@@ -623,7 +623,7 @@ priv fn parse_stmt(mut p: PlsParser) -> u32 fails { PlsError } {
         .Let => parse_let_stmt(mut p, false)?
         .Return => {
             let _ = p.advance()
-            let val: Option<u32> = if (p.cur_kind() is .Semi) || (p.cur_kind() is .RBrace) || (p.cur_kind() is .Eof) {
+            let val: Option<u32> = if (p.cur_kind() is .Semi) || (p.cur_kind() is .RBrace) || (p.cur_kind() is .Eof) || (p.cur_line() > tok.line) {
                 .None
             } else {
                 .Some(parse_expr(mut p, 0)?)
@@ -791,7 +791,7 @@ priv fn parse_type_params(mut p: PlsParser) -> Vec<str> fails { PlsError } {
 
 priv fn parse_fn_decl(mut p: PlsParser) -> FnDecl fails { PlsError } {
     let line = p.cur_line()
-    let _ = p.advance() // 'function'
+    let _ = p.advance() // 'fn'
     let name = p.expect_ident()?
     let type_params = parse_type_params(mut p)?
     let params = parse_params(mut p)?
@@ -993,7 +993,7 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                 let _ = p.advance()
                 while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
                     if !(p.cur_kind() is .Function) {
-                        fail pls_err("expected 'function' inside impl block", p.cur_line(), p.cur_col())
+                        fail pls_err("expected 'fn' inside impl block", p.cur_line(), p.cur_col())
                     }
                     let fd = parse_fn_decl(mut p)?
                     // Attach impl's generic type params to each method
@@ -1043,7 +1043,7 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
 test "pls parser parses functions with needs/fails" {
     let src = """
         struct Vec2 { x: f64; y: f64; }
-        function load(path: string): string needs { std.sys.Fs } fails { std.sys.IoError } {
+        fn load(path: string): string needs { std.sys.Fs } fails { std.sys.IoError } {
             const raw = std.sys.Fs.readText(path)?;
             return raw;
         }

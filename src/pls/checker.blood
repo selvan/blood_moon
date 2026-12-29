@@ -1620,23 +1620,23 @@ pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
 
 test "pls checker catches immutable mutation, use-after-move, overlapping mut, and missing needs/fails" {
     // 1. Immutable mutation rejected
-    let p1 = parse_program(tokenize("function f(): void { const x = 1; x = 2; }")?)?
+    let p1 = parse_program(tokenize("fn f(): void { const x = 1; x = 2; }")?)?
     assert (try check_program(p1)).ok() is .None
 
     // 2. Use after move rejected on non-Copy struct
-    let p2 = parse_program(tokenize("struct Buf { n: i64; } function take(move b: Buf): i64 { return b.n; } function f(): i64 { const b: Buf = { n: 1 }; const a = take(move b); return b.n; }")?)?
+    let p2 = parse_program(tokenize("struct Buf { n: i64; } fn take(move b: Buf): i64 { return b.n; } fn f(): i64 { const b: Buf = { n: 1 }; const a = take(move b); return b.n; }")?)?
     assert (try check_program(p2)).ok() is .None
 
     // 3. Overlapping mut borrow rejected
-    let p3 = parse_program(tokenize("struct C { v: i64; } function swap(mut a: C, mut b: C): void {} function f(): void { let mut x: C = { v: 1 }; swap(mut x, mut x); }")?)?
+    let p3 = parse_program(tokenize("struct C { v: i64; } fn swap(mut a: C, mut b: C): void {} fn f(): void { let mut x: C = { v: 1 }; swap(mut x, mut x); }")?)?
     assert (try check_program(p3)).ok() is .None
 
     // 4. Calling needs { std.sys.Fs } from pure function rejected
-    let p4 = parse_program(tokenize("function bad(): string { return std.sys.Fs.readText('a')?; }")?)?
+    let p4 = parse_program(tokenize("fn bad(): string { return std.sys.Fs.readText('a')?; }")?)?
     assert (try check_program(p4)).ok() is .None
 
     // 5. Valid program passes
-    let p5 = parse_program(tokenize("function ok(path: string): string needs { std.sys.Fs } fails { std.sys.IoError } { return std.sys.Fs.readText(path)?; }")?)?
+    let p5 = parse_program(tokenize("fn ok(path: string): string needs { std.sys.Fs } fails { std.sys.IoError } { return std.sys.Fs.readText(path)?; }")?)?
     let rep = check_program(p5)?
     assert rep.needs.len() == 1
     assert rep.fails.len() == 1
@@ -1644,47 +1644,47 @@ test "pls checker catches immutable mutation, use-after-move, overlapping mut, a
 
 test "pls checker enforces full static typing" {
     // 1. Wrong function arity
-    let t1 = parse_program(tokenize("function add(a: i64, b: i64): i64 { return a + b; } function f(): i64 { return add(1); }")?)?
+    let t1 = parse_program(tokenize("fn add(a: i64, b: i64): i64 { return a + b; } fn f(): i64 { return add(1); }")?)?
     assert (try check_program(t1)).ok() is .None
 
     // 2. Wrong argument type
-    let t2 = parse_program(tokenize("function inc(a: i64): i64 { return a + 1; } function f(): i64 { return inc('nope'); }")?)?
+    let t2 = parse_program(tokenize("fn inc(a: i64): i64 { return a + 1; } fn f(): i64 { return inc('nope'); }")?)?
     assert (try check_program(t2)).ok() is .None
 
     // 3. Wrong return type
-    let t3 = parse_program(tokenize("function f(): i64 { return 'hello'; }")?)?
+    let t3 = parse_program(tokenize("fn f(): i64 { return 'hello'; }")?)?
     assert (try check_program(t3)).ok() is .None
 
     // 4. Unknown struct field
-    let t4 = parse_program(tokenize("struct Vec2 { x: i64; y: i64; } function f(): i64 { const v: Vec2 = { x: 1, y: 2 }; return v.z; }")?)?
+    let t4 = parse_program(tokenize("struct Vec2 { x: i64; y: i64; } fn f(): i64 { const v: Vec2 = { x: 1, y: 2 }; return v.z; }")?)?
     assert (try check_program(t4)).ok() is .None
 
     // 5. Missing struct field in literal
-    let t5 = parse_program(tokenize("struct Vec2 { x: i64; y: i64; } function f(): Vec2 { return { x: 1 }; }")?)?
+    let t5 = parse_program(tokenize("struct Vec2 { x: i64; y: i64; } fn f(): Vec2 { return { x: 1 }; }")?)?
     assert (try check_program(t5)).ok() is .None
 
     // 6. Mixed array literal
-    let t6 = parse_program(tokenize("function f(): void { const a = [1, 'two']; }")?)?
+    let t6 = parse_program(tokenize("fn f(): void { const a = [1, 'two']; }")?)?
     assert (try check_program(t6)).ok() is .None
 
     // 7. Non-bool if condition
-    let t7 = parse_program(tokenize("function f(): void { if (1) {} }")?)?
+    let t7 = parse_program(tokenize("fn f(): void { if (1) {} }")?)?
     assert (try check_program(t7)).ok() is .None
 
     // 8. Wrong effect op arg type
-    let t8 = parse_program(tokenize("effect Log { msg(s: string): void; } function f(): void needs { Log } { perform Log.msg(123); }")?)?
+    let t8 = parse_program(tokenize("effect Log { msg(s: string): void; } fn f(): void needs { Log } { perform Log.msg(123); }")?)?
     assert (try check_program(t8)).ok() is .None
 
     // 9. Returning value from void function
-    let t9 = parse_program(tokenize("function f(): void { return 42; }")?)?
+    let t9 = parse_program(tokenize("fn f(): void { return 42; }")?)?
     assert (try check_program(t9)).ok() is .None
 
     // 10. Valid strictly typed program passes
     let ok = parse_program(tokenize("""
         struct Vec2 { x: i64; y: i64; }
         effect Log { msg(s: string): void; }
-        function dot(a: Vec2, b: Vec2): i64 { return a.x * b.x + a.y * b.y; }
-        function main(): i64 needs { Log } {
+        fn dot(a: Vec2, b: Vec2): i64 { return a.x * b.x + a.y * b.y; }
+        fn main(): i64 needs { Log } {
             perform Log.msg("hi");
             const arr = [1, 2, 3];
             return dot({ x: arr[0], y: arr[1] }, { x: 4, y: 5 });
@@ -1696,22 +1696,22 @@ test "pls checker enforces full static typing" {
 test "pls checker enforces generic instantiation and exhaustive union narrowing" {
     // 1. Generic function inference passes when return type matches
     let g1 = parse_program(tokenize("""
-        function id<T>(x: T): T { return x; }
-        function main(): i64 { return id(42); }
+        fn id<T>(x: T): T { return x; }
+        fn main(): i64 { return id(42); }
     """)?)?
     let _ = check_program(g1)?
 
     // 2. Generic function inference catches return mismatch
     let g2 = parse_program(tokenize("""
-        function id<T>(x: T): T { return x; }
-        function main(): string { return id(42); }
+        fn id<T>(x: T): T { return x; }
+        fn main(): string { return id(42); }
     """)?)?
     assert (try check_program(g2)).ok() is .None
 
     // 3. Generic struct instantiation validates field type
     let g3 = parse_program(tokenize("""
         struct Box<T> { value: T; }
-        function main(): i64 {
+        fn main(): i64 {
             const b: Box<i64> = { value: 99 };
             return b.value;
         }
@@ -1720,7 +1720,7 @@ test "pls checker enforces generic instantiation and exhaustive union narrowing"
 
     let g4 = parse_program(tokenize("""
         struct Box<T> { value: T; }
-        function main(): i64 {
+        fn main(): i64 {
             const b: Box<i64> = { value: "wrong" };
             return b.value;
         }
@@ -1730,7 +1730,7 @@ test "pls checker enforces generic instantiation and exhaustive union narrowing"
     // 4. Exhaustive discriminated union switch with narrowing passes
     let u1 = parse_program(tokenize("""
         type MathErr = | { kind: "Zero" } | { kind: "Overflow"; code: i64 };
-        function handleErr(e: MathErr): i64 {
+        fn handleErr(e: MathErr): i64 {
             switch (e.kind) {
                 case "Zero": return 0;
                 case "Overflow": return e.code;
@@ -1743,7 +1743,7 @@ test "pls checker enforces generic instantiation and exhaustive union narrowing"
     // 5. Missing union variant fails exhaustiveness check
     let u2 = parse_program(tokenize("""
         type MathErr = | { kind: "Zero" } | { kind: "Overflow"; code: i64 };
-        function handleErr(e: MathErr): i64 {
+        fn handleErr(e: MathErr): i64 {
             switch (e.kind) {
                 case "Zero": return 0;
             }
@@ -1755,7 +1755,7 @@ test "pls checker enforces generic instantiation and exhaustive union narrowing"
     // 6. Accessing variant field on wrong branch fails narrowing check
     let u3 = parse_program(tokenize("""
         type MathErr = | { kind: "Zero" } | { kind: "Overflow"; code: i64 };
-        function handleErr(e: MathErr): i64 {
+        fn handleErr(e: MathErr): i64 {
             switch (e.kind) {
                 case "Zero": return e.code;
                 case "Overflow": return e.code;
@@ -1770,12 +1770,12 @@ test "pls checker enforces typed fail/catch and definite return" {
     // 1. Typed fail with matching union error + typed catch(e) narrowing passes
     let e1 = parse_program(tokenize("""
         type DivErr = | { kind: "Zero" } | { kind: "Neg"; v: i64 };
-        function div(a: i64, b: i64): i64 fails { DivErr } {
+        fn div(a: i64, b: i64): i64 fails { DivErr } {
             if (b === 0) { fail { kind: "Zero" }; }
             if (b < 0) { fail { kind: "Neg", v: b }; }
             return a / b;
         }
-        function main(): i64 {
+        fn main(): i64 {
             return try div(10, 2) catch (e) {
                 switch (e.kind) {
                     case "Zero": return -1;
@@ -1790,7 +1790,7 @@ test "pls checker enforces typed fail/catch and definite return" {
     // 2. Typed fail with wrong error value rejected
     let e2 = parse_program(tokenize("""
         type DivErr = | { kind: "Zero" };
-        function div(a: i64, b: i64): i64 fails { DivErr } {
+        fn div(a: i64, b: i64): i64 fails { DivErr } {
             fail "wrong";
             return a;
         }
@@ -1799,7 +1799,7 @@ test "pls checker enforces typed fail/catch and definite return" {
 
     // 3. Missing return path in non-void function rejected
     let r1 = parse_program(tokenize("""
-        function maybe(b: bool): i64 {
+        fn maybe(b: bool): i64 {
             if (b) { return 1; }
         }
     """)?)?
@@ -1807,7 +1807,7 @@ test "pls checker enforces typed fail/catch and definite return" {
 
     // 4. All paths return passes
     let r2 = parse_program(tokenize("""
-        function always(b: bool): i64 {
+        fn always(b: bool): i64 {
             if (b) { return 1; } else { return 2; }
         }
     """)?)?
@@ -1819,11 +1819,11 @@ test "pls impl methods enforce mut self and move self" {
     let ok = parse_program(tokenize("""
         struct Counter { value: i64; }
         impl Counter {
-            function make(start: i64): Counter { return { value: start }; }
-            function get(self): i64 { return self.value; }
-            function inc(mut self, by: i64): void { self.value += by; }
+            fn make(start: i64): Counter { return { value: start }; }
+            fn get(self): i64 { return self.value; }
+            fn inc(mut self, by: i64): void { self.value += by; }
         }
-        function main(): i64 {
+        fn main(): i64 {
             let mut c: Counter = Counter.make(10);
             c.inc(5);
             return c.get();
@@ -1835,9 +1835,9 @@ test "pls impl methods enforce mut self and move self" {
     let bad = parse_program(tokenize("""
         struct Counter { value: i64; }
         impl Counter {
-            function inc(mut self, by: i64): void { self.value += by; }
+            fn inc(mut self, by: i64): void { self.value += by; }
         }
-        function main(): void {
+        fn main(): void {
             const c: Counter = { value: 10 };
             c.inc(5);
         }
@@ -1850,10 +1850,10 @@ test "pls Go-style package imports enforce typed effects" {
     let ok = parse_program(tokenize("""
         import "fs";
         import "stdio";
-        function load(path: string): string needs { fs.Fs } fails { fs.IoError } {
+        fn load(path: string): string needs { fs.Fs } fails { fs.IoError } {
             return fs.readText(path)?;
         }
-        function main(): void needs { stdio.Out, fs.Fs } {
+        fn main(): void needs { stdio.Out, fs.Fs } {
             const raw = try load("app.toml") catch (e) {
                 stdio.println("err");
                 return;
@@ -1869,7 +1869,7 @@ test "pls Go-style package imports enforce typed effects" {
     // 2. Calling fs.readText without needs { fs.Fs } fails
     let bad_eff = parse_program(tokenize("""
         import "fs";
-        function load(path: string): string fails { fs.IoError } {
+        fn load(path: string): string fails { fs.IoError } {
             return fs.readText(path)?;
         }
     """)?)?
@@ -1878,10 +1878,10 @@ test "pls Go-style package imports enforce typed effects" {
 
 test "pls shorthand needs { io } / { stdio } / { env } works without import" {
     let ok = parse_program(tokenize("""
-        function load(path: string): string needs { io } fails { IoError } {
+        fn load(path: string): string needs { io } fails { IoError } {
             return io.readText(path)?;
         }
-        function main(): void needs { io, env } {
+        fn main(): void needs { io, env } {
             const home = env.get("HOME");
             const raw = try load(home) catch (e) {
                 io.println("err");
@@ -1897,7 +1897,7 @@ test "pls shorthand needs { io } / { stdio } / { env } works without import" {
 
     // Missing `needs { io }` rejected
     let bad = parse_program(tokenize("""
-        function main(): void { io.println("nope"); }
+        fn main(): void { io.println("nope"); }
     """)?)?
     assert (try check_program(bad)).ok() is .None
 }
@@ -1905,8 +1905,8 @@ test "pls shorthand needs { io } / { stdio } / { env } works without import" {
 test "pls int/float/uint aliases match i64/f64/u64" {
     let ok = parse_program(tokenize("""
         struct Vec2 { x: float; y: float; }
-        function add(a: int, b: i64): int { return a + b; }
-        function main(): float {
+        fn add(a: int, b: i64): int { return a + b; }
+        fn main(): float {
             const n: int = add(20, 22);
             const v: Vec2 = { x: n, y: 1.5 };
             return v.x + v.y;
@@ -1915,23 +1915,23 @@ test "pls int/float/uint aliases match i64/f64/u64" {
     let _ = check_program(ok)?
 
     let bad = parse_program(tokenize("""
-        function f(): int { return "nope"; }
+        fn f(): int { return "nope"; }
     """)?)?
     assert (try check_program(bad)).ok() is .None
 }
 
 test "pls Lua 5.5 standard library bindings and capability gating" {
     let ok = parse_program(tokenize("""
-        function compute(): f64 {
+        fn compute(): f64 {
             const r = math.sqrt(16.0) + math.abs(-2.5);
             const s = string.upper(string.sub("hello world", 1, 5));
             const n = utf8.len(s) + string.len(s);
             return r + (n as f64);
         }
-        function now(): i64 needs { os } {
+        fn now(): i64 needs { os } {
             return os.time();
         }
-        function main(): void needs { io, os } {
+        fn main(): void needs { io, os } {
             io.println(compute(), now());
         }
     """)?)?
@@ -1940,10 +1940,10 @@ test "pls Lua 5.5 standard library bindings and capability gating" {
     assert has_str(rep.needs, "os")
 
     // Calling os.time() without `needs { os }` rejected
-    let bad_os = parse_program(tokenize("function f(): i64 { return os.time(); }")?)?
+    let bad_os = parse_program(tokenize("fn f(): i64 { return os.time(); }")?)?
     assert (try check_program(bad_os)).ok() is .None
 
     // Wrong arg type to math.sqrt rejected
-    let bad_arg = parse_program(tokenize("function f(): f64 { return math.sqrt('bad'); }")?)?
+    let bad_arg = parse_program(tokenize("fn f(): f64 { return math.sqrt('bad'); }")?)?
     assert (try check_program(bad_arg)).ok() is .None
 }
