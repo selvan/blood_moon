@@ -200,6 +200,7 @@ pub struct TypeAliasDecl {
 }
 
 pub struct PlsProgram {
+    pub imports: Vec<str> = []
     pub structs: Vec<StructDecl> = []
     pub effects: Vec<EffectDecl> = []
     pub aliases: Vec<TypeAliasDecl> = []

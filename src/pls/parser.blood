@@ -776,6 +776,15 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
     let p = PlsParser { tokens: tokens.clone() }
     while !(p.cur_kind() is .Eof) {
         match p.cur_kind() {
+            .Import => {
+                let _ = p.advance() // 'import'
+                let tok = p.advance()
+                match tok.kind {
+                    .Str(pkg) => p.prog.imports.push(move pkg)
+                    _ => fail pls_err("expected package string literal after 'import'", tok.line, tok.col)
+                }
+                p.eat_semi()
+            }
             .Function => {
                 let fd = parse_fn_decl(mut p)?
                 p.prog.funcs.push(move fd)

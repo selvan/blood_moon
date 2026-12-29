@@ -34,6 +34,7 @@ priv fn keyword_or_ident(s: str) -> PlsTokenKind {
         "for" => .For
         "while" => .While
         "in" => .In
+        "import" => .Import
         "struct" => .Struct
         "impl" => .Impl
         "type" => .Type

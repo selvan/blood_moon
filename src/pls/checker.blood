@@ -273,7 +273,37 @@ priv fn Checker.seed_builtins(mut c: Checker) {
 }
 
 priv fn is_variadic_builtin(name: str) -> bool {
-    name == "print" || name == "std.sys.Stdio.println"
+    name == "print" || name == "std.sys.Stdio.println" || name == "stdio.println"
+}
+
+priv fn Checker.seed_imports(mut c: Checker, imports: Vec<str>) {
+    for pkg in imports {
+        if pkg == "stdio" {
+            c.fn_sigs.insert("stdio.println", FnSig {
+                name: "stdio.println"
+                params: []
+                ret_ty_name: "void"
+                needs: ["stdio.Out"]
+                fails: []
+            })
+        } else if pkg == "fs" {
+            c.fn_sigs.insert("fs.readText", FnSig {
+                name: "fs.readText"
+                params: [Param { name: "path", ty: TypeRef.simple("string") }]
+                ret_ty_name: "string"
+                needs: ["fs.Fs"]
+                fails: ["fs.IoError"]
+            })
+        } else if pkg == "env" {
+            c.fn_sigs.insert("env.get", FnSig {
+                name: "env.get"
+                params: [Param { name: "key", ty: TypeRef.simple("string") }]
+                ret_ty_name: "string"
+                needs: ["env.Env"]
+                fails: []
+            })
+        }
+    }
 }
 
 priv fn callee_dotted_name(prog: PlsProgram, expr_id: u32) -> Option<str> {
@@ -1025,6 +1055,7 @@ priv fn block_always_returns(prog: PlsProgram, stmts: Vec<u32>) -> bool {
 pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
     let c = Checker {}
     c.seed_builtins()
+    c.seed_imports(prog.imports)
 
     for sd in prog.structs {
         c.struct_fields.insert(sd.name.clone(), sd.fields.clone())
@@ -1315,4 +1346,35 @@ test "pls impl methods enforce mut self and move self" {
         }
     """)?)?
     assert (try check_program(bad)).ok() is .None
+}
+
+test "pls Go-style package imports enforce typed effects" {
+    // 1. Valid import "fs" + "stdio" with matching needs/fails passes
+    let ok = parse_program(tokenize("""
+        import "fs";
+        import "stdio";
+        function load(path: string): string needs { fs.Fs } fails { fs.IoError } {
+            return fs.readText(path)?;
+        }
+        function main(): void needs { stdio.Out, fs.Fs } {
+            const raw = try load("app.toml") catch (e) {
+                stdio.println("err");
+                return;
+            };
+            stdio.println(raw);
+        }
+    """)?)?
+    let rep = check_program(ok)?
+    assert has_str(rep.needs, "fs.Fs")
+    assert has_str(rep.needs, "stdio.Out")
+    assert has_str(rep.fails, "fs.IoError")
+
+    // 2. Calling fs.readText without needs { fs.Fs } fails
+    let bad_eff = parse_program(tokenize("""
+        import "fs";
+        function load(path: string): string fails { fs.IoError } {
+            return fs.readText(path)?;
+        }
+    """)?)?
+    assert (try check_program(bad_eff)).ok() is .None
 }
