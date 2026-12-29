@@ -319,6 +319,7 @@ pub fn tokenize(src: str) -> Vec<PlsToken> fails { PlsError } {
             }
             '?' => {
                 if next_c == '?' { tokens.push(PlsToken { kind: .QuestionQuestion, line, col: tcol }); i += 2; col += 2 }
+                else if next_c == '.' { tokens.push(PlsToken { kind: .QuestionDot, line, col: tcol }); i += 2; col += 2 }
                 else { tokens.push(PlsToken { kind: .Question, line, col: tcol }); i += 1; col += 1 }
             }
             '!' => {

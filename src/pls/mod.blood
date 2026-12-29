@@ -61,3 +61,26 @@ test "pls deterministic Tier 0 auto-close frees loop temps with tracer OFF" {
     assert vm.tracer.minor_cycles == 0
     assert vm.tracer.major_cycles == 0
 }
+
+test "pls optional chaining ?. with null-coalescing ??" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        struct User { name: string; }
+        function getName(u: User): string {
+            return u?.name ?? "anon";
+        }
+        function getMissing(): string {
+            const b = null;
+            return b?.name ?? "anon";
+        }
+        function testSome(): string {
+            const a: User = { name: "ada" };
+            return getName(a);
+        }
+        return getMissing();
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_opt_chain")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert vm.value_to_str(res[0])? == "anon"
+}

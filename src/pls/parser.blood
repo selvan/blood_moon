@@ -373,6 +373,11 @@ priv fn parse_postfix(mut p: PlsParser) -> u32 fails { PlsError } {
                 let field = p.expect_ident()?
                 expr = p.prog.add_expr(.Member { obj: expr, field: move field, line })
             }
+            .QuestionDot => {
+                let _ = p.advance()
+                let field = p.expect_ident()?
+                expr = p.prog.add_expr(.OptMember { obj: expr, field: move field, line })
+            }
             .LBracket => {
                 let _ = p.advance()
                 let key = parse_expr(mut p, 0)?

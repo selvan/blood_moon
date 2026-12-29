@@ -298,6 +298,22 @@ priv fn emit_pls_expr(
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, dst, ro, k.to_u8(), false), mline)
             stack[cur].free_reg = saved_free
         }
+        .OptMember { obj, field, line: mline } => {
+            let saved_free = stack[cur].free_reg
+            let ro = emit_expr_to_reg(mut vm, prog, dp, mut stack, obj, mline)?
+            let nil_r = stack[cur].alloc_reg()
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, nil_r, 0, 0, false), mline)
+            // If ro == nil, skip JMP to LoadNil; otherwise fall through to GetField
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Eq, ro, nil_r, 0, true), mline)
+            let jnil = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), mline)
+            let k = stack[cur].add_str_const(field)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, dst, ro, k.to_u8(), false), mline)
+            let jend = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), mline)
+            stack[cur].proto.patch_jmp(jnil, stack[cur].proto.code.len())
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, dst, 0, 0, false), mline)
+            stack[cur].proto.patch_jmp(jend, stack[cur].proto.code.len())
+            stack[cur].free_reg = saved_free
+        }
         .Index { obj, key, line: iline } => {
             let saved_free = stack[cur].free_reg
             let ro = stack[cur].alloc_reg()

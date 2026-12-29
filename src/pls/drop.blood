@@ -15,6 +15,7 @@ priv fn mark_root_escaped(prog: PlsProgram, eid: u32, mut escaped: Set<str>) {
     match prog.exprs[eid.to_u64()] {
         .Var(nm) => { let _ = escaped.insert(nm.clone()) }
         .Member { obj, .. } => mark_root_escaped(prog, obj, mut escaped)
+        .OptMember { obj, .. } => mark_root_escaped(prog, obj, mut escaped)
         .Index { obj, .. } => mark_root_escaped(prog, obj, mut escaped)
         .Cast { expr, .. } => mark_root_escaped(prog, expr, mut escaped)
         .TryProp { expr, .. } => mark_root_escaped(prog, expr, mut escaped)
@@ -39,6 +40,7 @@ priv fn scan_expr_escapes(prog: PlsProgram, eid: u32, mut escaped: Set<str>, in_
             scan_expr_escapes(prog, rhs, mut escaped, in_capture)
         }
         .Member { obj, .. } => scan_expr_escapes(prog, obj, mut escaped, in_capture)
+        .OptMember { obj, .. } => scan_expr_escapes(prog, obj, mut escaped, in_capture)
         .Index { obj, key, .. } => {
             scan_expr_escapes(prog, obj, mut escaped, in_capture)
             scan_expr_escapes(prog, key, mut escaped, in_capture)

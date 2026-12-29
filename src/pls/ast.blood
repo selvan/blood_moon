@@ -103,6 +103,7 @@ pub enum PlsExpr {
     Unary { op: PlsUnOp, expr: u32, line: u32 }
     Binary { op: PlsBinOp, lhs: u32, rhs: u32, line: u32 }
     Member { obj: u32, field: str, line: u32 }
+    OptMember { obj: u32, field: str, line: u32 }
     Index { obj: u32, key: u32, line: u32 }
     Call { callee: u32, args: Vec<CallArg>, line: u32 }
     ObjLit { fields: Vec<ObjField>, line: u32 }

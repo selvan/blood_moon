@@ -233,6 +233,7 @@ priv fn root_var_name(prog: PlsProgram, expr_id: u32) -> Option<str> {
     match prog.exprs[expr_id.to_u64()] {
         .Var(s) => .Some(s.clone())
         .Member { obj, .. } => root_var_name(prog, obj)
+        .OptMember { obj, .. } => root_var_name(prog, obj)
         .Index { obj, .. } => root_var_name(prog, obj)
         _ => .None
     }
@@ -619,6 +620,18 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 if field == "pi" || field == "huge" { return "f64" }
                 if field == "maxinteger" || field == "mininteger" { return "i64" }
             }
+            "unknown"
+        }
+        .OptMember { obj, field, line } => {
+            let obj_ty = check_expr_exp(mut c, prog, obj, false, "unknown")?
+            if obj_ty == "null" { return "null" }
+            if obj_ty != "unknown" && is_known_struct_or_variant(c, obj_ty) {
+                if find_struct_field(c, obj_ty, field) is .Some(fty) {
+                    return fty
+                }
+                fail pls_err("type '$obj_ty' has no field '$field'", line, 1)
+            }
+            if is_array_ty(obj_ty) && field == "len" { return "int" }
             "unknown"
         }
         .Index { obj, key, line } => {
