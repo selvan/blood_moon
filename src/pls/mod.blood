@@ -260,3 +260,41 @@ test "pls spawn<io> default and spawn<compute> decorator tags" {
     """)?)?
     assert (try check_program(bad)).ok() is .None
 }
+
+test "pls explicit generic call args, generic enum, generic impl, and opaque T" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        struct Box<T> { value: T; }
+        impl<T> Box<T> {
+            function get(self): T { return self.value; }
+        }
+        enum Opt<T> {
+            Some(value: T),
+            None,
+        }
+        function id<T>(x: T): T { return x; }
+        function main(): int {
+            const n: int = id<int>(42);
+            const b: Box<int> = { value: n };
+            return b.get();
+        }
+        return main();
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_generics_full")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(42))
+
+    // Opaque T rejects `x + 1` inside generic function body
+    let bad_op = parse_program(tokenize("""
+        function bad<T>(x: T): T { return x + 1; }
+    """)?)?
+    assert (try check_program(bad_op)).ok() is .None
+
+    // Explicit type arg mismatch rejected
+    let bad_arg = parse_program(tokenize("""
+        function id<T>(x: T): T { return x; }
+        function main(): int { return id<int>("nope"); }
+    """)?)?
+    assert (try check_program(bad_arg)).ok() is .None
+}

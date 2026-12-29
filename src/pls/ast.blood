@@ -213,6 +213,7 @@ pub struct EffectDecl {
 
 pub struct TypeAliasDecl {
     pub name: str
+    pub type_params: Vec<str> = []
     pub variants: Vec<str> = []
     pub union_variants: Vec<UnionVariant> = []
     pub line: u32 = 1

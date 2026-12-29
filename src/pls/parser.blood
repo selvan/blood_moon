@@ -458,6 +458,27 @@ priv fn parse_primary(mut p: PlsParser) -> u32 fails { PlsError } {
     }
 }
 
+priv fn looks_like_call_type_args(p: PlsParser) -> bool {
+    if !(p.cur_kind() is .Lt) { return false }
+    let i = p.pos + 1
+    let depth: i32 = 1
+    while i < p.tokens.len() {
+        match p.tokens[i].kind {
+            .Lt => depth += 1
+            .Gt => {
+                depth -= 1
+                if depth == 0 {
+                    return i + 1 < p.tokens.len() && p.tokens[i + 1].kind is .LParen
+                }
+            }
+            .Ident(_) | .Comma | .Void | .Never | .Null => {}
+            _ => return false
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn prog_is_var_named(prog: PlsProgram, eid: u32, name: str) -> bool {
     if prog.exprs[eid.to_u64()] is .Var(v) { v == name } else { false }
 }
@@ -489,14 +510,19 @@ priv fn parse_postfix(mut p: PlsParser) -> u32 fails { PlsError } {
                 expr = p.prog.add_expr(.Call { callee: expr, args: move args, line })
             }
             .Lt => {
-                // Decorator tag on `spawn<io>(...)` / `spawn<compute>(...)`
-                if prog_is_var_named(p.prog, expr, "spawn") {
-                    let _ = p.advance()
-                    let tag = p.expect_ident()?
-                    if !(p.cur_kind() is .Gt) { fail pls_err("expected '>' after spawn tag", p.cur_line(), p.cur_col()) }
+                // Decorator/generic type args on calls: `spawn<io>(...)` or `id<int>(42)`
+                if p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].kind is .Ident(_) && looks_like_call_type_args(p) {
+                    let _ = p.advance() // '<'
+                    let targs: Vec<str> = []
+                    while !(p.cur_kind() is .Gt) && !(p.cur_kind() is .Eof) {
+                        let tr = parse_type_ref(mut p)?
+                        targs.push(tr.name)
+                        if p.cur_kind() is .Comma { let _ = p.advance() }
+                    }
+                    if !(p.cur_kind() is .Gt) { fail pls_err("expected '>' after type arguments", p.cur_line(), p.cur_col()) }
                     let _ = p.advance()
                     let args = parse_call_args(mut p)?
-                    expr = p.prog.add_expr(.Call { callee: expr, args: move args, type_args: [move tag], line })
+                    expr = p.prog.add_expr(.Call { callee: expr, args: move args, type_args: move targs, line })
                 } else {
                     break
                 }
@@ -919,6 +945,7 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                 let line = p.cur_line()
                 let _ = p.advance() // 'enum'
                 let ename = p.expect_ident()?
+                let etparams = parse_type_params(mut p)?
                 if !(p.cur_kind() is .LBrace) { fail pls_err("expected '{'", p.cur_line(), p.cur_col()) }
                 let _ = p.advance()
                 let vnames: Vec<str> = []
@@ -953,12 +980,15 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                 }
                 if !(p.cur_kind() is .RBrace) { fail pls_err("expected '}'", p.cur_line(), p.cur_col()) }
                 let _ = p.advance()
-                p.prog.aliases.push(TypeAliasDecl { name: move ename, variants: move vnames, union_variants: move uvs, line })
+                p.prog.aliases.push(TypeAliasDecl { name: move ename, type_params: move etparams, variants: move vnames, union_variants: move uvs, line })
             }
             .Impl => {
                 let line = p.cur_line()
                 let _ = p.advance() // 'impl'
+                let impl_tparams = parse_type_params(mut p)?
                 let target = p.expect_ident()?
+                // Optional type args on target: `impl<T> Box<T>`
+                let target_args = parse_type_params(mut p)?
                 if !(p.cur_kind() is .LBrace) { fail pls_err("expected '{'", p.cur_line(), p.cur_col()) }
                 let _ = p.advance()
                 while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
@@ -966,10 +996,23 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                         fail pls_err("expected 'function' inside impl block", p.cur_line(), p.cur_col())
                     }
                     let fd = parse_fn_decl(mut p)?
-                    // Fill `self` param type with the impl target struct name
+                    // Attach impl's generic type params to each method
+                    for tp in impl_tparams {
+                        if fd.type_params.len() == 0 {
+                            fd.type_params.push(tp.clone())
+                        }
+                    }
+                    // Fill `self` param type with the impl target struct (with type args if generic)
+                    let self_tr = if target_args.len() > 0 {
+                        let sargs: Vec<TypeRef> = []
+                        for ta in target_args { sargs.push(TypeRef.simple(ta.clone())) }
+                        TypeRef { name: target.clone(), args: move sargs }
+                    } else {
+                        TypeRef.simple(target.clone())
+                    }
                     for pi in 0..fd.params.len() {
                         if fd.params[pi].name == "self" {
-                            fd.params[pi].ty = TypeRef.simple(target.clone())
+                            fd.params[pi].ty = self_tr.clone()
                         }
                     }
                     // Mangle method name to `Target__method` so it's a normal top-level function

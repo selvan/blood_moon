@@ -199,6 +199,10 @@ priv fn scan_expr_non_member_use(prog: PlsProgram, eid: u32, mut bad: Set<str>) 
             else { for s in body { scan_stmt_non_member_use(prog, s, mut bad) } }
         }
         .Call { callee, args, .. } => {
+            // A receiver of `obj.method(...)` needs the real table (don't SROA it away!)
+            if prog.exprs[callee.to_u64()] is .Member { obj: recv, .. } {
+                mark_root_escaped(prog, recv, mut bad)
+            }
             scan_expr_non_member_use(prog, callee, mut bad)
             for a in args { scan_expr_non_member_use(prog, a.expr, mut bad) }
         }

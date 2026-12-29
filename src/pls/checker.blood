@@ -5,6 +5,7 @@ struct Checker {
     struct_fields: Map<str, Vec<StructField>> = Map.new()
     struct_tparams: Map<str, Vec<str>> = Map.new()
     union_variants: Map<str, Vec<UnionVariant>> = Map.new()
+    union_tparams: Map<str, Vec<str>> = Map.new()
     effect_ops: Map<str, Vec<EffectOp>> = Map.new()
     vars: Vec<VarBinding> = []
     depth: u32 = 0
@@ -1122,8 +1123,27 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             }
 
             // Check each argument for type (with generic type parameter inference), mut, move, and aliasing
+            // Seed generic substitution map from explicit call-site type args (`id<int>(42)`)
             let gen_subst: Map<str, str> = Map.new()
             let tparams_list: Vec<str> = if sig_opt is .Some(sig) { sig.type_params.clone() } else { [] }
+            if type_args.len() > 0 && tparams_list.len() > 0 {
+                if type_args.len() != tparams_list.len() {
+                    fail pls_err("expected ${tparams_list.len()} type arg(s), got ${type_args.len()}", line, 1)
+                }
+                for ti in 0..tparams_list.len() {
+                    gen_subst.insert(tparams_list[ti].clone(), canon_prim_ty(type_args[ti]))
+                }
+            }
+            // For generic `impl<T> Box<T>` instance methods, infer `T` from receiver type
+            if is_instance_method && tparams_list.len() > 0 && prog.exprs[callee.to_u64()] is .Member { obj: r_obj, .. } {
+                let rty = check_expr_exp(mut c, prog, r_obj, false, "unknown")?
+                let (_, rargs) = split_generic_name(rty)
+                if rargs.len() == tparams_list.len() {
+                    for ti in 0..tparams_list.len() {
+                        gen_subst.insert(tparams_list[ti].clone(), canon_prim_ty(rargs[ti]))
+                    }
+                }
+            }
             for i in 0..eff_args.len() {
                 let arg = eff_args[i]
                 let pidx = i + param_offset
@@ -1205,7 +1225,12 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
         }
         .Match { expr, arms, line } => {
             let scrut_ty = check_expr_exp(mut c, prog, expr, false, "unknown")?
-            let is_union = c.union_variants.contains_str(scrut_ty)
+            let (scrut_base, scrut_targs) = split_generic_name(scrut_ty)
+            let is_union = c.union_variants.contains_str(scrut_base)
+            let match_subst: Map<str, str> = Map.new()
+            if (try c.union_tparams.get(scrut_base)).ok() is .Some(etps) && etps.len() == scrut_targs.len() {
+                for ti in 0..etps.len() { match_subst.insert(etps[ti].clone(), scrut_targs[ti].clone()) }
+            }
             let covered: Vec<str> = []
             let has_wild = false
             let result_ty = "unknown"
@@ -1223,7 +1248,7 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                         }
                     }
                     .Variant { enum_name, tag, bindings } => {
-                        let uname = if !enum_name.is_empty() { enum_name.clone() } else { scrut_ty.clone() }
+                        let uname = if !enum_name.is_empty() { enum_name.clone() } else { scrut_base.clone() }
                         if c.union_variants.contains_str(uname) {
                             if (try c.union_variants.get(uname)).ok() is .Some(vs) {
                                 let found: Option<UnionVariant> = .None
@@ -1238,7 +1263,8 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                                 }
                                 for bi in 0..bindings.len() {
                                     if bindings[bi] != "_" {
-                                        c.push_var(bindings[bi], format_type_ref(uv.fields[bi].ty), false, true)
+                                        let bty = subst_type_str(format_type_ref(uv.fields[bi].ty), match_subst)
+                                        c.push_var(bindings[bi], bty, false, true)
                                     }
                                 }
                                 if arm.guard is .None {
@@ -1270,10 +1296,10 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 c.depth = saved
             }
             if is_union && !has_wild {
-                if (try c.union_variants.get(scrut_ty)).ok() is .Some(vs) {
+                if (try c.union_variants.get(scrut_base)).ok() is .Some(vs) {
                     for v in vs {
                         if !has_str(covered, v.tag) {
-                            fail pls_err("non-exhaustive match on '$scrut_ty': missing variant '${v.tag}'", line, 1)
+                            fail pls_err("non-exhaustive match on '$scrut_base': missing variant '${v.tag}'", line, 1)
                         }
                     }
                 }
@@ -1527,6 +1553,9 @@ pub fn check_program(prog: PlsProgram) -> PlsEffectReport fails { PlsError } {
     for td in prog.aliases {
         if td.union_variants.len() > 0 {
             c.union_variants.insert(td.name.clone(), td.union_variants.clone())
+            if td.type_params.len() > 0 {
+                c.union_tparams.insert(td.name.clone(), td.type_params.clone())
+            }
         }
     }
     for ed in prog.effects {
