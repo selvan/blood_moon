@@ -649,11 +649,46 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                 (try c.fn_sigs.get(nm)).ok()
             } else { .None }
 
+            // Resolve `Struct.staticMethod(...)` and `instance.method(...)` from `impl` blocks
+            let is_instance_method = false
+            let method_recv_var: Option<str> = .None
+            if sig_opt is .None && prog.exprs[callee.to_u64()] is .Member { obj: m_obj, field: m_field, .. } {
+                if prog.exprs[m_obj.to_u64()] is .Var(vname) && c.fn_sigs.contains_str("${vname}__${m_field}") {
+                    sig_opt = (try c.fn_sigs.get("${vname}__${m_field}")).ok()
+                } else {
+                    let recv_ty = check_expr_exp(mut c, prog, m_obj, false, "unknown")?
+                    let (rbase, _) = split_generic_name(recv_ty)
+                    let mangled = "${rbase}__${m_field}"
+                    if c.fn_sigs.contains_str(mangled) {
+                        sig_opt = (try c.fn_sigs.get(mangled)).ok()
+                        is_instance_method = true
+                        method_recv_var = root_var_name(prog, m_obj)
+                    }
+                }
+            }
+
+            let param_offset: u64 = if is_instance_method { 1 } else { 0 }
+
+            // Check `self` mutability / move ownership on instance method calls
+            if is_instance_method && sig_opt is .Some(sig) && sig.params.len() > 0 {
+                let sp = sig.params[0].clone()
+                if method_recv_var is .Some(rnm) && c.lookup_var_idx(rnm) is .Some(ridx) {
+                    if sp.is_mut && !c.vars[ridx].is_mut {
+                        fail pls_err("method '${sig.name}' requires `mut self`, but '$rnm' is immutable", line, 1)
+                    }
+                    if sp.is_move && !c.vars[ridx].is_copy {
+                        c.vars[ridx].state = .Moved
+                        c.vars[ridx].moved_line = line
+                    }
+                }
+            }
+
             // Check arity, effects, and errors for known callee
             if sig_opt is .Some(sig) {
-                if !is_variadic_builtin(sig.name) && args.len() != sig.params.len() {
+                let expected_args = if sig.params.len() >= param_offset { sig.params.len() - param_offset } else { 0 }
+                if !is_variadic_builtin(sig.name) && args.len() != expected_args {
                     fail pls_err(
-                        "function '${sig.name}' expects ${sig.params.len()} arg(s), got ${args.len()}",
+                        "function '${sig.name}' expects $expected_args arg(s), got ${args.len()}",
                         line,
                         1
                     )
@@ -678,8 +713,9 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
             let tparams_list: Vec<str> = if sig_opt is .Some(sig) { sig.type_params.clone() } else { [] }
             for i in 0..args.len() {
                 let arg = args[i]
-                let param_opt: Option<Param> = if sig_opt is .Some(sig) && i < sig.params.len() {
-                    .Some(sig.params[i].clone())
+                let pidx = i + param_offset
+                let param_opt: Option<Param> = if sig_opt is .Some(sig) && pidx < sig.params.len() {
+                    .Some(sig.params[pidx].clone())
                 } else { .None }
 
                 let raw_exp_aty = if param_opt is .Some(pm) { format_type_ref(pm.ty) } else { "unknown" }
@@ -1248,4 +1284,35 @@ test "pls checker enforces typed fail/catch and definite return" {
         }
     """)?)?
     let _ = check_program(r2)?
+}
+
+test "pls impl methods enforce mut self and move self" {
+    // 1. Valid static + read + mut self call passes
+    let ok = parse_program(tokenize("""
+        struct Counter { value: i64; }
+        impl Counter {
+            function make(start: i64): Counter { return { value: start }; }
+            function get(self): i64 { return self.value; }
+            function inc(mut self, by: i64): void { self.value += by; }
+        }
+        function main(): i64 {
+            let mut c: Counter = Counter.make(10);
+            c.inc(5);
+            return c.get();
+        }
+    """)?)?
+    let _ = check_program(ok)?
+
+    // 2. Calling mut self method on immutable variable rejected
+    let bad = parse_program(tokenize("""
+        struct Counter { value: i64; }
+        impl Counter {
+            function inc(mut self, by: i64): void { self.value += by; }
+        }
+        function main(): void {
+            const c: Counter = { value: 10 };
+            c.inc(5);
+        }
+    """)?)?
+    assert (try check_program(bad)).ok() is .None
 }

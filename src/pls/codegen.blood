@@ -4,6 +4,7 @@ struct PlsLocal {
     name: str
     reg: u8
     depth: u32
+    ty_name: str = ""
 }
 
 struct PlsLoopCtx {
@@ -56,6 +57,22 @@ priv fn PlsFuncGen.resolve_local(fg: PlsFuncGen, name: str) -> Option<u8> {
         if fg.locals[i].name == name { return .Some(fg.locals[i].reg) }
     }
     .None
+}
+
+priv fn PlsFuncGen.resolve_local_ty(fg: PlsFuncGen, name: str) -> str {
+    let i = fg.locals.len()
+    while i > 0 {
+        i -= 1
+        if fg.locals[i].name == name { return fg.locals[i].ty_name.clone() }
+    }
+    ""
+}
+
+priv fn has_pls_fn(prog: PlsProgram, name: str) -> bool {
+    for fd in prog.funcs {
+        if fd.name == name { return true }
+    }
+    false
 }
 
 priv fn PlsFuncGen.add_upval(mut fg: PlsFuncGen, in_stack: bool, idx: u8, name: str) -> u8 {
@@ -412,6 +429,47 @@ priv fn emit_pls_expr(
             let dotted = emit_pls_dotted(prog, callee)
             if dotted is .Some(dn) && dn == "std.sys.Stdio.println" {
                 emit_get_global(mut stack, "print", base, cline)
+            } else if prog.exprs[callee.to_u64()] is .Member { obj: m_obj, field: m_field, .. } {
+                // Static `Type.method(args...)`
+                if prog.exprs[m_obj.to_u64()] is .Var(vname) && has_pls_fn(prog, "${vname}__${m_field}") {
+                    emit_get_global(mut stack, "${vname}__${m_field}", base, cline)
+                    for i in 0..args.len() {
+                        let ar = base + 1 + i.to_u8()
+                        if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
+                        if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                        emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, cline)?
+                    }
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 1, 2, false), cline)
+                    if base != dst {
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, base, 0, false), cline)
+                    }
+                    stack[cur].free_reg = saved_free
+                    return
+                }
+                // Instance `obj.method(args...)`
+                if prog.exprs[m_obj.to_u64()] is .Var(vname) {
+                    let vty = stack[cur].resolve_local_ty(vname)
+                    if !vty.is_empty() && has_pls_fn(prog, "${vty}__${m_field}") {
+                        emit_get_global(mut stack, "${vty}__${m_field}", base, cline)
+                        let r0 = base + 1
+                        if r0 >= stack[cur].free_reg { stack[cur].free_reg = r0 + 1 }
+                        if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                        emit_pls_expr(mut vm, prog, mut stack, m_obj, r0, cline)?
+                        for i in 0..args.len() {
+                            let ar = base + 2 + i.to_u8()
+                            if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
+                            if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                            emit_pls_expr(mut vm, prog, mut stack, args[i].expr, ar, cline)?
+                        }
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 2, 2, false), cline)
+                        if base != dst {
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, base, 0, false), cline)
+                        }
+                        stack[cur].free_reg = saved_free
+                        return
+                    }
+                }
+                emit_pls_expr(mut vm, prog, mut stack, callee, base, cline)?
             } else {
                 emit_pls_expr(mut vm, prog, mut stack, callee, base, cline)?
             }
@@ -649,10 +707,18 @@ priv fn emit_pls_stmt(
 ) fails { PlsError } {
     let cur = stack.len() - 1
     match prog.stmts[sid.to_u64()] {
-        .Let { name, init, line, .. } => {
+        .Let { name, ty, init, line, .. } => {
             let r = stack[cur].alloc_reg()
             emit_pls_expr(mut vm, prog, mut stack, init, r, line)?
-            stack[cur].locals.push(PlsLocal { name: name.clone(), reg: r, depth: stack[cur].depth })
+            let tname = if ty is .Some(tr) {
+                tr.name.clone()
+            } else if prog.exprs[init.to_u64()] is .Call { callee: lc, .. } {
+                // Infer struct type from `Type.staticMethod(...)` call
+                if prog.exprs[lc.to_u64()] is .Member { obj: lo, field: lf, .. } {
+                    if prog.exprs[lo.to_u64()] is .Var(vn) && has_pls_fn(prog, "${vn}__${lf}") { vn.clone() } else { "" }
+                } else { "" }
+            } else { "" }
+            stack[cur].locals.push(PlsLocal { name: name.clone(), reg: r, depth: stack[cur].depth, ty_name: tname })
         }
         .Assign { target, op, value, line } => {
             emit_pls_assign(mut vm, prog, mut stack, target, op, value, line)?
@@ -845,7 +911,7 @@ pub fn emit_program(mut vm: bloodmoon.vm.Vm, prog: PlsProgram, name: str) -> u32
         stack[fcur].upvals.push(bloodmoon.isa.UpvalDesc { in_stack: false, idx: 0, kind: 0, name: "_ENV" })
         for p in fd.params {
             let r = stack[fcur].alloc_reg()
-            stack[fcur].locals.push(PlsLocal { name: p.name.clone(), reg: r, depth: 0 })
+            stack[fcur].locals.push(PlsLocal { name: p.name.clone(), reg: r, depth: 0, ty_name: p.ty.name.clone() })
         }
         for sid in fd.body {
             emit_pls_stmt(mut vm, prog, mut stack, sid)?

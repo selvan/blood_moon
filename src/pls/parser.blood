@@ -784,6 +784,31 @@ pub fn parse_program(tokens: Vec<PlsToken>) -> PlsProgram fails { PlsError } {
                 let sd = parse_struct_decl(mut p)?
                 p.prog.structs.push(move sd)
             }
+            .Impl => {
+                let line = p.cur_line()
+                let _ = p.advance() // 'impl'
+                let target = p.expect_ident()?
+                if !(p.cur_kind() is .LBrace) { fail pls_err("expected '{'", p.cur_line(), p.cur_col()) }
+                let _ = p.advance()
+                while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
+                    if !(p.cur_kind() is .Function) {
+                        fail pls_err("expected 'function' inside impl block", p.cur_line(), p.cur_col())
+                    }
+                    let fd = parse_fn_decl(mut p)?
+                    // Fill `self` param type with the impl target struct name
+                    for pi in 0..fd.params.len() {
+                        if fd.params[pi].name == "self" {
+                            fd.params[pi].ty = TypeRef.simple(target.clone())
+                        }
+                    }
+                    // Mangle method name to `Target__method` so it's a normal top-level function
+                    fd.name = "${target}__${fd.name}"
+                    p.prog.funcs.push(move fd)
+                }
+                if !(p.cur_kind() is .RBrace) { fail pls_err("expected '}'", p.cur_line(), p.cur_col()) }
+                let _ = p.advance()
+                let _ = line
+            }
             .Effect => {
                 let ed = parse_effect_decl(mut p)?
                 p.prog.effects.push(move ed)

@@ -180,6 +180,12 @@ pub struct StructDecl {
     pub line: u32 = 1
 }
 
+pub struct ImplDecl {
+    pub target: str
+    pub methods: Vec<FnDecl> = []
+    pub line: u32 = 1
+}
+
 pub struct EffectDecl {
     pub name: str
     pub ops: Vec<EffectOp>

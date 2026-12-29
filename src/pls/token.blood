@@ -33,6 +33,7 @@ pub enum PlsTokenKind {
     While
     In
     Struct
+    Impl
     Type
     Effect
     Perform
