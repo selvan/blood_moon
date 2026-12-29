@@ -699,10 +699,15 @@ priv fn parse_struct_decl(mut p: PlsParser) -> StructDecl fails { PlsError } {
     let fields: Vec<StructField> = []
     while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
         let fname = p.expect_ident()?
-        if !(p.cur_kind() is .Colon) { fail pls_err("expected ':'", p.cur_line(), p.cur_col()) }
-        let _ = p.advance()
-        let fty = parse_type_ref(mut p)?
-        fields.push(StructField { name: move fname, ty: move fty })
+        if p.cur_kind() is .Colon {
+            let _ = p.advance()
+            let fty = parse_type_ref(mut p)?
+            fields.push(StructField { name: move fname, ty: move fty, embedded: false })
+        } else {
+            // Go-style embedded struct field: `struct Player { name: string; Health; }`
+            let fty = TypeRef.simple(fname.clone())
+            fields.push(StructField { name: move fname, ty: move fty, embedded: true })
+        }
         if (p.cur_kind() is .Semi) || (p.cur_kind() is .Comma) { let _ = p.advance() }
     }
     if !(p.cur_kind() is .RBrace) { fail pls_err("expected '}'", p.cur_line(), p.cur_col()) }

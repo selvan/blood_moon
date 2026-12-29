@@ -52,6 +52,7 @@ pub fn TypeRef.simple(name: str) -> TypeRef {
 pub struct StructField {
     pub name: str
     pub ty: TypeRef
+    pub embedded: bool = false
 }
 
 pub struct Param {

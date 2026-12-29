@@ -150,6 +150,29 @@ priv fn find_struct_field(c: Checker, struct_name: str, field: str) -> Option<st
     for f in fields {
         if f.name == field { return .Some(format_type_ref(f.ty)) }
     }
+    // Go-style promoted field lookup through embedded structs
+    for f in fields {
+        if f.embedded {
+            if find_struct_field(c, format_type_ref(f.ty), field) is .Some(pf) {
+                return .Some(pf)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_promoted_method(c: Checker, struct_name: str, method: str) -> Option<(str, FnSig)> {
+    let .Some(fields) = resolve_struct_fields(c, struct_name) else { return .None }
+    for f in fields {
+        if f.embedded {
+            let emb_ty = format_type_ref(f.ty)
+            let (ebase, _) = split_generic_name(emb_ty)
+            let mangled = "${ebase}__${method}"
+            if (try c.fn_sigs.get(mangled)).ok() is .Some(sig) {
+                return .Some((f.name.clone(), sig))
+            }
+        }
+    }
     .None
 }
 
@@ -881,6 +904,11 @@ priv fn check_expr_exp(mut c: Checker, prog: PlsProgram, expr_id: u32, expect_pr
                     let mangled = "${rbase}__${m_field}"
                     if c.fn_sigs.contains_str(mangled) {
                         sig_opt = (try c.fn_sigs.get(mangled)).ok()
+                        is_instance_method = true
+                        method_recv_var = root_var_name(prog, m_obj)
+                    } else if find_promoted_method(c, recv_ty, m_field) is .Some((_, psig)) {
+                        // Go-style promoted method from embedded struct
+                        sig_opt = .Some(psig)
                         is_instance_method = true
                         method_recv_var = root_var_name(prog, m_obj)
                     }

@@ -86,6 +86,46 @@ priv fn has_pls_fn(prog: PlsProgram, name: str) -> bool {
     false
 }
 
+priv fn find_struct_field_direct(prog: PlsProgram, sname: str, field: str) -> bool {
+    for sd in prog.structs {
+        if sd.name == sname {
+            for f in sd.fields {
+                if f.name == field { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn find_embedded_for_field(prog: PlsProgram, sname: str, field: str) -> Option<str> {
+    for sd in prog.structs {
+        if sd.name == sname {
+            for f in sd.fields {
+                if f.embedded && find_struct_field_direct(prog, f.ty.name, field) {
+                    return .Some(f.name.clone())
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn find_embedded_for_method(prog: PlsProgram, sname: str, method: str) -> Option<(str, str)> {
+    for sd in prog.structs {
+        if sd.name == sname {
+            for f in sd.fields {
+                if f.embedded && has_pls_fn(prog, "${f.ty.name}__${method}") {
+                    return .Some((f.name.clone(), "${f.ty.name}__${method}"))
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
 priv fn PlsFuncGen.add_upval(mut fg: PlsFuncGen, in_stack: bool, idx: u8, name: str) -> u8 {
     for i in 0..fg.upvals.len() {
         if fg.upvals[i].in_stack == in_stack && fg.upvals[i].idx == idx {
@@ -294,6 +334,21 @@ priv fn emit_pls_expr(
         .Member { obj, field, line: mline } => {
             let saved_free = stack[cur].free_reg
             let ro = emit_expr_to_reg(mut vm, prog, dp, mut stack, obj, mline)?
+            // Check if `field` is promoted from an embedded struct (Go-style)
+            if prog.exprs[obj.to_u64()] is .Var(vname) {
+                let vty = stack[cur].resolve_local_ty(vname)
+                if !vty.is_empty() && !find_struct_field_direct(prog, vty, field) {
+                    if find_embedded_for_field(prog, vty, field) is .Some(emb_name) {
+                        let tmp = stack[cur].alloc_reg()
+                        let ek = stack[cur].add_str_const(emb_name)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, tmp, ro, ek.to_u8(), false), mline)
+                        let fk = stack[cur].add_str_const(field)
+                        let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, dst, tmp, fk.to_u8(), false), mline)
+                        stack[cur].free_reg = saved_free
+                        return
+                    }
+                }
+            }
             let k = stack[cur].add_str_const(field)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, dst, ro, k.to_u8(), false), mline)
             stack[cur].free_reg = saved_free
@@ -523,7 +578,7 @@ priv fn emit_pls_expr(
                     stack[cur].free_reg = saved_free
                     return
                 }
-                // Instance `obj.method(args...)`
+                // Instance `obj.method(args...)` (direct or promoted from embedded struct)
                 if prog.exprs[m_obj.to_u64()] is .Var(vname) {
                     let vty = stack[cur].resolve_local_ty(vname)
                     if !vty.is_empty() && has_pls_fn(prog, "${vty}__${m_field}") {
@@ -544,6 +599,29 @@ priv fn emit_pls_expr(
                         }
                         stack[cur].free_reg = saved_free
                         return
+                    }
+                    if !vty.is_empty() {
+                        if find_embedded_for_method(prog, vty, m_field) is .Some((emb_name, mangled_fn)) {
+                            emit_get_global(mut stack, mangled_fn, base, cline)
+                            let r0 = base + 1
+                            if r0 >= stack[cur].free_reg { stack[cur].free_reg = r0 + 1 }
+                            if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                            let ro = emit_expr_to_reg(mut vm, prog, dp, mut stack, m_obj, cline)?
+                            let ek = stack[cur].add_str_const(emb_name)
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, r0, ro, ek.to_u8(), false), cline)
+                            for i in 0..args.len() {
+                                let ar = base + 2 + i.to_u8()
+                                if ar >= stack[cur].free_reg { stack[cur].free_reg = ar + 1 }
+                                if stack[cur].free_reg > stack[cur].proto.max_stack { stack[cur].proto.max_stack = stack[cur].free_reg }
+                                emit_pls_expr(mut vm, prog, dp, mut stack, args[i].expr, ar, cline)?
+                            }
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, base, args.len().to_u8() + 2, 2, false), cline)
+                            if base != dst {
+                                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, base, 0, false), cline)
+                            }
+                            stack[cur].free_reg = saved_free
+                            return
+                        }
                     }
                 }
                 emit_pls_expr(mut vm, prog, dp, mut stack, callee, base, cline)?

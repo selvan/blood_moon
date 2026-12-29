@@ -105,3 +105,29 @@ test "pls Kotlin-style .let and .also scope functions" {
     assert vm.output.len() == 1
     assert vm.output[0] == "20"
 }
+
+test "pls Go-style struct embedding promotes fields and methods" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        struct Health { hp: int; }
+        impl Health {
+            function damage(mut self, amt: int): void {
+                self.hp -= amt;
+            }
+        }
+        struct Player {
+            name: string;
+            Health;
+        }
+        function main(): int {
+            let mut p: Player = { name: "ada", Health: { hp: 100 } };
+            p.damage(25);
+            return p.hp;
+        }
+        return main();
+    """
+    let (pid, _) = compile_pls_chunk(mut vm, src, "pls_embed")?
+    let res = vm.run_proto(pid)?
+    assert res.len() == 1
+    assert bloodmoon.runtime.value_raw_eq(res[0], .Int(75))
+}
