@@ -1,0 +1,287 @@
+namespace bloodmoon.vm
+
+// Common library functions in their usual form, straight on the stack. All else, errors above all, is for
+// `call_native`: these change nothing before they know that they can finish.
+
+/// How many texts `Vm.quick_texts` holds, and where those of `math.type` are.
+priv const QUICK_TEXTS: u64 = 10
+priv const TEXT_INTEGER: u64 = 8
+priv const TEXT_FLOAT: u64 = 9
+
+/// Whether `quick_results` knows the function.
+priv fn has_quick_form(id: u32) -> bool {
+    match id {
+        NAT_TYPE | NAT_TONUMBER | NAT_ASSERT | NAT_SELECT | NAT_IPAIRS | NAT_NEXT | NAT_RAWGET | NAT_RAWSET
+        | NAT_RAWEQUAL | NAT_RAWLEN | NAT_STR_LEN | NAT_SETMETATABLE | NAT_GETMETATABLE | NAT_MATH_ABS | NAT_MATH_FLOOR
+        | NAT_MATH_CEIL | NAT_MATH_SQRT | NAT_MATH_SIN | NAT_MATH_COS | NAT_MATH_MIN | NAT_MATH_MAX
+        | NAT_MATH_TOINT | NAT_MATH_TYPE | NAT_MATH_RANDOM | NAT_STR_BYTE | NAT_STR_SUB | NAT_TBL_INSERT
+        | NAT_TBL_REMOVE | NAT_TBL_UNPACK => true
+        _ => false
+    }
+}
+
+/// Text `i` of `Vm.quick_texts`: the types in the order of `type_text`, then those of `math.type`.
+priv fn quick_text_name(i: u64) -> str {
+    match i {
+        0 => "nil"
+        1 => "boolean"
+        2 => "number"
+        3 => "string"
+        4 => "table"
+        5 => "function"
+        6 => "thread"
+        7 => "userdata"
+        TEXT_INTEGER => "integer"
+        _ => "float"
+    }
+}
+
+priv fn type_text(v: bloodmoon.runtime.Value) -> u64 {
+    match v {
+        .Nil => 0
+        .Bool(_) => 1
+        .Int(_) | .Float(_) => 2
+        .Str(_) => 3
+        .Table(_) => 4
+        .Closure(_) | .NativeFn(_) => 5
+        .Thread(_) => 6
+        .UserData(_) => 7
+    }
+}
+
+/// Calls the native function `id` in slot `func`, if this is a case for this file. `c` is that of the call
+/// instruction.
+@inline(never)
+priv fn quick_call(mut vm: Vm, id: u32, func: u64, nargs: u64, c: u8) -> bool fails { VmError } {
+    if !has_quick_form(id) { return false }
+    // The last slot an argument or one of up to three results is in.
+    if func + nargs + 3 >= vm.stack.len() { return false }
+    let .Some(n) = quick_results(mut vm, id, func, nargs)? else { return false }
+    if c == 0 {
+        vm.top = func + n
+    } else {
+        for i in n..(c - 1).to_u64() { set_slot(mut vm, func + i, .Nil) }
+        vm.top = frame_limit(vm)
+    }
+    true
+}
+
+/// Puts the results from slot `func` on and returns how many there are.
+priv fn quick_results(mut vm: Vm, id: u32, func: u64, nargs: u64) -> Option<u64> fails { VmError } {
+    if nargs == 0 {
+        if id != NAT_MATH_RANDOM { return .None }
+        vm.stack[func] = .Float((next_random(mut vm) >> 11).to_f64() / 9007199254740992.0)
+        return .Some(1)
+    }
+    let x = vm.stack[func + 1]
+    let y: bloodmoon.runtime.Value = if nargs > 1 { vm.stack[func + 2] } else { .Nil }
+    let out: bloodmoon.runtime.Value = match id {
+        NAT_TYPE => .Str(vm.quick_texts[type_text(x)])
+        NAT_TONUMBER => {
+            if nargs > 1 || !(x is .Str(_) || x is .Int(_) || x is .Float(_)) { return .None }
+            vm.to_number(x)? ?? .Nil
+        }
+        NAT_ASSERT => {
+            if x.is_falsy() { return .None }
+            for i in 0..nargs { vm.stack[func + i] = vm.stack[func + 1 + i] }
+            return .Some(nargs)
+        }
+        NAT_SELECT => {
+            if x is .Str(h) {
+                if vm.get_str(h)? != "#" { return .None }
+                .Int(nargs.to_i64() - 1)
+            } else if x is .Int(i) && i > 0 {
+                let from = i.to_u64()
+                if from >= nargs { return .Some(0) }
+                for k in from..nargs { vm.stack[func + k - from] = vm.stack[func + 1 + k] }
+                return .Some(nargs - from)
+            } else {
+                return .None
+            }
+        }
+        NAT_IPAIRS => {
+            vm.stack[func] = .NativeFn(NAT_IPAIRS_ITER)
+            vm.stack[func + 1] = x
+            vm.stack[func + 2] = .Int(0)
+            return .Some(3)
+        }
+        NAT_NEXT => {
+            let .Table(th) = x else { return .None }
+            let (key, val) = vm.table_next(th, y)?
+            if key is .Nil {
+                // The call checks the key.
+                if !(y is .Nil) { return .None }
+                .Nil
+            } else {
+                vm.stack[func] = key
+                vm.stack[func + 1] = val
+                return .Some(2)
+            }
+        }
+        NAT_RAWGET => {
+            let .Table(th) = x else { return .None }
+            if nargs < 2 { return .None }
+            vm.table_raw_get(th, y)?
+        }
+        NAT_RAWSET => {
+            let .Table(th) = x else { return .None }
+            if nargs < 3 || !(y is .Int(_) || y is .Str(_)) { return .None }
+            vm.table_raw_set(th, y, vm.stack[func + 3])?
+            x
+        }
+        NAT_RAWEQUAL => {
+            if nargs < 2 { return .None }
+            .Bool(bloodmoon.runtime.value_raw_eq(x, y))
+        }
+        NAT_RAWLEN | NAT_STR_LEN => {
+            if x is .Str(sh) {
+                .Int(vm.str_len(sh)?.to_i64())
+            } else if x is .Table(th) && id == NAT_RAWLEN {
+                .Int(vm.table_raw_len(th)?)
+            } else {
+                return .None
+            }
+        }
+        NAT_SETMETATABLE => {
+            let .Table(mt) = y else { return .None }
+            let .Some(th) = quick_table(vm, x)? else { return .None }
+            vm.table_set_metatable(th, .Some(mt))?
+            x
+        }
+        NAT_GETMETATABLE => {
+            if quick_table(vm, x)? is .None { return .None }
+            .Nil
+        }
+        NAT_MATH_ABS => match x {
+            .Int(n) if n != std.i64.MIN => .Int(if n < 0 { -n } else { n })
+            .Float(f) => .Float(std.f64.abs(f))
+            _ => return .None
+        }
+        NAT_MATH_FLOOR => match x {
+            .Int(_) => x
+            .Float(f) => whole(std.f64.floor(f))
+            _ => return .None
+        }
+        NAT_MATH_CEIL => match x {
+            .Int(_) => x
+            .Float(f) => whole(std.f64.ceil(f))
+            _ => return .None
+        }
+        NAT_MATH_SQRT | NAT_MATH_SIN | NAT_MATH_COS => {
+            if !(x is .Int(_) || x is .Float(_)) { return .None }
+            let f = x.to_float() ?? 0.0
+            .Float(if id == NAT_MATH_SQRT { std.f64.sqrt(f) } else if id == NAT_MATH_SIN { std.f64.sin(f) } else { std.f64.cos(f) })
+        }
+        NAT_MATH_MIN | NAT_MATH_MAX => {
+            if nargs != 2 { return .None }
+            let less = if x is .Int(a) && y is .Int(b) {
+                if id == NAT_MATH_MIN { b < a } else { a < b }
+            } else if x is .Float(a) && y is .Float(b) {
+                if id == NAT_MATH_MIN { b < a } else { a < b }
+            } else {
+                return .None
+            }
+            if less { y } else { x }
+        }
+        NAT_MATH_TOINT => {
+            if !(x is .Int(_)) { return .None }
+            x
+        }
+        NAT_MATH_TYPE => match x {
+            .Int(_) => .Str(vm.quick_texts[TEXT_INTEGER])
+            .Float(_) => .Str(vm.quick_texts[TEXT_FLOAT])
+            _ => .Nil
+        }
+        NAT_MATH_RANDOM => {
+            let .Int(first) = x else { return .None }
+            let lo: i64 = 1
+            let hi = first
+            if nargs > 1 {
+                let .Int(last) = y else { return .None }
+                if nargs > 2 { return .None }
+                lo = first
+                hi = last
+            }
+            // `random(0)` has a meaning of its own.
+            if lo > hi { return .None }
+            let r = next_random(mut vm)
+            .Int(int_between(mut vm, lo, hi, r))
+        }
+        NAT_STR_BYTE => {
+            let .Str(sh) = x else { return .None }
+            let at: i64 = 1
+            if y is .Int(i) { at = i } else if nargs > 1 { return .None }
+            let len = vm.str_len(sh)?
+            if nargs > 2 || at < 1 || at.to_u64() > len { return .None }
+            if vm.strings.raw_bytes(sh) is .Some(raw) {
+                .Int(raw[at.to_u64() - 1].to_i64())
+            } else {
+                .Int(vm.get_str(sh)?.byte(at.to_u64() - 1).to_i64())
+            }
+        }
+        NAT_STR_SUB => {
+            let .Str(sh) = x else { return .None }
+            let .Int(from) = y else { return .None }
+            let len = vm.str_len(sh)?.to_i64()
+            let to = len
+            if nargs == 3 {
+                let .Int(j) = vm.stack[func + 3] else { return .None }
+                to = j
+            }
+            if nargs > 3 || from < -len || to < -len { return .None }
+            if from < 0 { from += len + 1 }
+            if to < 0 { to += len + 1 }
+            if from < 1 { from = 1 }
+            if to > len { to = len }
+            if from > to { return .None }
+            if from == 1 && to == len {
+                x
+            } else {
+                // This makes a string, and the arguments are still in their slots.
+                safe_point(mut vm)
+                sub_string(mut vm, sh, (from - 1).to_u64(), to.to_u64())?
+            }
+        }
+        NAT_TBL_INSERT => {
+            if nargs != 2 { return .None }
+            let .Some(th) = quick_table(vm, x)? else { return .None }
+            let len = vm.table_raw_len(th)?
+            if len == std.i64.MAX { return .None }
+            vm.table_raw_set(th, .Int(len + 1), y)?
+            return .Some(0)
+        }
+        NAT_TBL_REMOVE => {
+            if nargs != 1 { return .None }
+            let .Some(th) = quick_table(vm, x)? else { return .None }
+            let len = vm.table_raw_len(th)?
+            if len == 0 { return .None }
+            let last = vm.table_raw_get(th, .Int(len))?
+            vm.table_raw_set(th, .Int(len), .Nil)?
+            last
+        }
+        NAT_TBL_UNPACK => {
+            if nargs != 1 { return .None }
+            let .Some(th) = quick_table(vm, x)? else { return .None }
+            let len = vm.table_raw_len(th)?
+            if len > 50 { return .None }
+            for i in 1..=len { set_slot(mut vm, func + i.to_u64() - 1, vm.table_raw_get(th, .Int(i))?) }
+            return .Some(len.to_u64())
+        }
+        _ => return .None
+    }
+    vm.stack[func] = out
+    .Some(1)
+}
+
+/// `v`, if that is a table without a metatable.
+@inline(always)
+priv fn quick_table(vm: Vm, v: bloodmoon.runtime.Value) -> Option<bloodmoon.mem.Handle> fails { VmError } {
+    plain_table(vm, v)?
+}
+
+/// The next element for a loop over `ipairs`, or nil at the end.
+priv fn quick_ipairs(vm: Vm, state: bloodmoon.runtime.Value, i: i64) -> Option<bloodmoon.runtime.Value> fails { VmError } {
+    if i == std.i64.MAX { return .None }
+    let .Some(th) = quick_table(vm, state)? else { return .None }
+    .Some(vm.table_raw_get(th, .Int(i + 1))?)
+}

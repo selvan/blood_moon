@@ -94,6 +94,10 @@ pub struct Vm {
     pub gc_generational: bool = true
     pub gc_params: Map<str, i64> = Map.new()
     pub tm_handles: Vec<bloodmoon.mem.Handle> = []
+    /// The names of types, for `quick_call`.
+    pub quick_texts: Vec<bloodmoon.mem.Handle> = []
+    /// An empty list with room for the arguments of the next native call.
+    pub spare_args: Vec<bloodmoon.runtime.Value> = []
     pub native_depth: u64 = 0
     /// Extra calls allowed while an error is handled, so that handlers can run after an overflow.
     pub overflow_room: u64 = 0
@@ -114,6 +118,7 @@ pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
     for ti in 0..26u8 {
         vm.tm_handles.push(vm.intern_str(tm_name(ti)))
     }
+    for i in 0..QUICK_TEXTS { vm.quick_texts.push(vm.intern_str(quick_text_name(i))) }
     let dummy_cl = bloodmoon.mem.Handle { index: 0, gen: 0 }
     let main_th = Thread { entry_closure: dummy_cl, status: .Running, started: true }
     let mth = add_thread(mut vm, move main_th)
@@ -1335,6 +1340,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
             mark_value(mut vm, held, false)
         }
         for i in 0..vm.tm_handles.len() { vm.strings.arena.set_color(vm.tm_handles[i], .Black) }
+        for i in 0..vm.quick_texts.len() { vm.strings.arena.set_color(vm.quick_texts[i], .Black) }
         for i in 0..vm.proto_consts.len() {
             for j in 0..vm.proto_consts[i].len() {
                 if vm.proto_consts[i][j] is .Str(h) { vm.strings.arena.set_color(h, .Black) }
@@ -2473,7 +2479,9 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
         if extra > 0 { vm.frames[vm.frames.len() - 1].extra = extra }
         return false
     }
-    let args = copy_slots(vm, func + 1, nargs)
+    if callee is .NativeFn(id) && vm.hook.func is .Nil && quick_call(mut vm, id, func, nargs, c)? { return false }
+    let args = std.mem.take(mut vm.spare_args)
+    for i in 0..nargs { args.push(get_slot(vm, func + 1 + i)) }
     // Special case 1: coroutine.yield(...) suspends active thread without popping Lua frames!
     if callee is .NativeFn(id) && id == NAT_CO_YIELD {
         if vm.hook.on_call && !vm.in_hook {
@@ -2491,6 +2499,10 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
     let res = vm.call_value(callee, args)?
     safe_point_after(mut vm, res)
     put_results(mut vm, func, c, res)
+    if nargs <= 16 {
+        args.clear()
+        vm.spare_args = move args
+    }
     false
 }
 
@@ -3283,6 +3295,12 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                             for i in 2..c { set_slot(mut vm, base + a + 3 + i, .Nil) }
                             continue
                         }
+                    }
+                    if iter_fn is .NativeFn(id) && id == NAT_IPAIRS_ITER && ctrl is .Int(i) && !has_hook && quick_ipairs(vm, state, i)? is .Some(val) {
+                        vm.stack[base + a + 3] = if val is .Nil { .Nil } else { .Int(i + 1) }
+                        if c > 1 { set_slot(mut vm, base + a + 4, val) }
+                        for k in 2..c { set_slot(mut vm, base + a + 3 + k, .Nil) }
+                        continue
                     }
                     let res = vm.call_value(iter_fn, [state, ctrl])?
                     safe_point_after(mut vm, res)
