@@ -28,6 +28,8 @@ pub struct Vm {
     pub tbc_slots: Vec<u64> = []
     pub protos: Vec<bloodmoon.isa.Proto> = []
     pub proto_consts: Vec<Vec<bloodmoon.runtime.Value>> = []
+    /// Whether a function has `MMBIN...` after its arithmetic, as C Lua's compiler makes it. Ours doesn't.
+    pub proto_mm: Vec<bool> = []
     /// By function, once a full collection needed it.
     pub live_regs: Map<u32, bloodmoon.isa.LiveRegs> = Map.new()
     /// Whether the last entry of `output` has no line break yet.
@@ -195,9 +197,18 @@ pub fn Vm.add_proto(mut vm: Vm, move p: bloodmoon.isa.Proto) -> u32 {
         }
         cvals.push(cv)
     }
+    vm.proto_mm.push(has_mm_ops(p))
     vm.proto_consts.push(move cvals)
     vm.protos.push(move p)
     id
+}
+
+priv fn has_mm_ops(p: bloodmoon.isa.Proto) -> bool {
+    for inst in p.code {
+        let op = inst & 0x7F
+        if op >= 46 && op <= 48 { return true }
+    }
+    false
 }
 
 pub fn Vm.sync_proto_consts(mut vm: Vm) {
@@ -216,6 +227,7 @@ pub fn Vm.sync_proto_consts(mut vm: Vm) {
             }
             cvals.push(cv)
         }
+        vm.proto_mm.push(has_mm_ops(vm.protos[pi]))
         vm.proto_consts.push(move cvals)
     }
 }
@@ -1669,6 +1681,73 @@ priv fn clip_for_limit(limit: f64, step: i64) -> Option<i64> {
     .Some(f.to_i64())
 }
 
+/// `a op b` for two numbers and the operators that programs use most. `op` is a constant where this is
+/// called, so that only its own case is left there.
+@overflow(wrap)
+@inline(always)
+priv fn quick_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> Option<bloodmoon.runtime.Value> {
+    if a is .Int(x) && b is .Int(y) {
+        return .Some(match op {
+            TM_ADD => .Int(x + y)
+            TM_SUB => .Int(x - y)
+            TM_MUL => .Int(x * y)
+            _ => .Float(x.to_f64() / y.to_f64())
+        })
+    }
+    let fa = match a {
+        .Float(x) => x
+        .Int(x) => x.to_f64()
+        _ => return .None
+    }
+    let fb = match b {
+        .Float(y) => y
+        .Int(y) => y.to_f64()
+        _ => return .None
+    }
+    .Some(.Float(match op {
+        TM_ADD => fa + fb
+        TM_SUB => fa - fb
+        TM_MUL => fa * fb
+        _ => fa / fb
+    }))
+}
+
+/// The same for the other operators, unless that needs a conversion or could fail.
+@inline(always)
+priv fn quick_arith_rest(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> Option<bloodmoon.runtime.Value> {
+    if a is .Int(x) && b is .Int(y) {
+        return match op {
+            TM_MOD if y != 0 => .Some(.Int(bloodmoon.runtime.lua_imod(x, y)))
+            TM_IDIV if y != 0 => .Some(.Int(bloodmoon.runtime.lua_idiv(x, y)))
+            TM_POW => .Some(.Float(power(x.to_f64(), y.to_f64())))
+            TM_BAND => .Some(.Int(x & y))
+            TM_BOR => .Some(.Int(x | y))
+            TM_BXOR => .Some(.Int(x ^ y))
+            TM_SHL => .Some(.Int(bloodmoon.runtime.lua_shl(x, y)))
+            TM_SHR => .Some(.Int(bloodmoon.runtime.lua_shr(x, y)))
+            _ => .None
+        }
+    }
+    let .Float(x) = a else { return .None }
+    let y = match b {
+        .Float(f) => f
+        .Int(n) => n.to_f64()
+        _ => return .None
+    }
+    match op {
+        TM_MOD => .Some(.Float(bloodmoon.runtime.lua_fmod(x, y)))
+        TM_IDIV => .Some(.Float(std.f64.floor(x / y)))
+        TM_POW => .Some(.Float(power(x, y)))
+        _ => .None
+    }
+}
+
+/// As C Lua does it: squares are common.
+@inline(always)
+priv fn power(x: f64, y: f64) -> f64 {
+    if y == 2.0 { x * x } else { std.f64.pow(x, y) }
+}
+
 @overflow(wrap)
 priv fn try_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> Option<bloodmoon.runtime.Value> fails { VmError } {
     // Integer fast path for +, -, *, %, //
@@ -1686,7 +1765,7 @@ priv fn try_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value
                 return .Some(.Int(bloodmoon.runtime.lua_idiv(x, y)))
             }
             TM_DIV => return .Some(.Float(x.to_f64() / y.to_f64()))
-            TM_POW => return .Some(.Float(std.f64.pow(x.to_f64(), y.to_f64())))
+            TM_POW => return .Some(.Float(power(x.to_f64(), y.to_f64())))
             _ => {}
         }
     }
@@ -1713,7 +1792,7 @@ priv fn try_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value
         TM_DIV => .Some(.Float(fa / fb))
         TM_IDIV => .Some(.Float(std.f64.floor(fa / fb)))
         TM_MOD => .Some(.Float(bloodmoon.runtime.lua_fmod(fa, fb)))
-        TM_POW => .Some(.Float(std.f64.pow(fa, fb)))
+        TM_POW => .Some(.Float(power(fa, fb)))
         _ => .None
     }
 }
@@ -1782,6 +1861,55 @@ priv fn const_arith_mm(
     let source_tag = bloodmoon.isa.decode_c(next)
     if bloodmoon.isa.decode_k(next) { return call_bin_mm(mut vm, source_tag, k, operand)? }
     call_bin_mm(mut vm, source_tag, operand, k)?
+}
+
+/// Where to go on after a test with the jump at `pc`: behind that if it is to be skipped, or else at once
+/// where it leads. Hooks see the jump as an instruction of its own.
+@inline(always)
+priv fn after_test(vm: Vm, pid: u64, pc: u64, code_len: u64, skip: bool, has_hook: bool) -> u64 {
+    if skip { return pc + 1 }
+    if has_hook || pc >= code_len { return pc }
+    let next = vm.protos[pid].code[pc]
+    if next & 0x7F != 56 { return pc }
+    ((pc + 1).to_i64() + bloodmoon.isa.decode_sj(next).to_i64()).to_u64()
+}
+
+/// The arithmetic instruction `inst` before `pc` for what `quick_arith` leaves. It reads its operands anew:
+/// if the main loop passed them on, it would keep them in memory even when they are plain numbers.
+@inline(never)
+priv fn slow_arith(mut vm: Vm, fidx: u64, pc: u64, inst: u32, tag: u8) fails { VmError } {
+    vm.frames[fidx].pc = pc
+    let base = vm.frames[fidx].base
+    let pid = vm.frames[fidx].proto_id.to_u64()
+    let op = inst & 0x7F
+    let lhs = vm.stack[base + bloodmoon.isa.decode_b(inst).to_u64()]
+    let c = bloodmoon.isa.decode_c(inst).to_u64()
+    let rhs: bloodmoon.runtime.Value = if op == 21 { .Int(bloodmoon.isa.decode_sc(inst).to_i64()) } else if op < 32 { vm.proto_consts[pid][c] } else { vm.stack[base + c] }
+    let res = match try_arith(tag, lhs, rhs)? {
+        .Some(r) => r
+        .None => if op < 32 { const_arith_mm(mut vm, pid, pc, lhs, tag, lhs, rhs)? } else { call_bin_mm(mut vm, tag, lhs, rhs)? }
+    }
+    vm.stack[base + bloodmoon.isa.decode_a(inst).to_u64()] = res
+}
+
+/// The same for the comparisons, `EQ` to `GEI`.
+@inline(never)
+priv fn slow_compare(mut vm: Vm, fidx: u64, pc: u64, inst: u32) -> bool fails { VmError } {
+    vm.frames[fidx].pc = pc
+    let base = vm.frames[fidx].base
+    let b = bloodmoon.isa.decode_b(inst).to_u64()
+    let lhs = vm.stack[base + bloodmoon.isa.decode_a(inst).to_u64()]
+    match inst & 0x7F {
+        57 => vm.val_eq(lhs, vm.stack[base + b])?
+        58 => vm.val_lt(lhs, vm.stack[base + b])?
+        59 => vm.val_le(lhs, vm.stack[base + b])?
+        60 => vm.val_eq(lhs, vm.proto_consts[vm.frames[fidx].proto_id.to_u64()][b])?
+        61 => vm.val_eq(lhs, .Int(bloodmoon.isa.decode_sb(inst).to_i64()))?
+        62 => vm.val_lt(lhs, compare_operand(inst))?
+        63 => vm.val_le(lhs, compare_operand(inst))?
+        64 => vm.val_lt(compare_operand(inst), lhs)?
+        _ => vm.val_le(compare_operand(inst), lhs)?
+    }
 }
 
 /// The constant of a comparison such as `x < 1`. C Lua sets C if the source has a float.
@@ -2529,6 +2657,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
         let base = vm.frames[fidx].base
         let pc = vm.frames[fidx].pc
         let code_len = vm.protos[pid_u].code.len()
+        let has_mm = vm.proto_mm[pid_u]
         let has_hook = !(vm.hook.func is .Nil) && !vm.in_hook
         if has_hook { enter_hooked(mut vm, fidx)? }
 
@@ -2761,61 +2890,85 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let lhs = vm.stack[base + b]
                     if lhs is .Int(n) {
                         vm.stack[base + a] = .Int(n + sc.to_i64())
-                    } else if try_arith(TM_ADD, lhs, .Int(sc.to_i64()))? is .Some(res) {
-                        vm.stack[base + a] = res
+                    } else if lhs is .Float(x) {
+                        vm.stack[base + a] = .Float(x + sc.to_f64())
                     } else {
-                        vm.frames[fidx].pc = pc
-                        let res = const_arith_mm(mut vm, pid_u, pc, lhs, TM_ADD, lhs, .Int(sc.to_i64()))?
-                        vm.stack[base + a] = res
+                        slow_arith(mut vm, fidx, pc, inst, TM_ADD)?
                     }
-                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
-                        pc += 1
-                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 { pc += 1 }
                 }
-                22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 => { // AddK..BXorK
+                22 => { // AddK
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let lhs = vm.stack[base + b]
                     let rhs = vm.proto_consts[pid_u][c]
-                    let done = false
-                    if lhs is .Int(x) && rhs is .Int(y) {
-                        match op_raw {
-                            22 => { vm.stack[base + a] = .Int(x + y); done = true }
-                            23 => { vm.stack[base + a] = .Int(x - y); done = true }
-                            24 => { vm.stack[base + a] = .Int(x * y); done = true }
-                            25 => {
-                                if y != 0 {
-                                    vm.stack[base + a] = .Int(bloodmoon.runtime.lua_imod(x, y))
-                                    done = true
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !done {
-                        let tag: u8 = match op_raw {
-                            22 => TM_ADD
-                            23 => TM_SUB
-                            24 => TM_MUL
-                            25 => TM_MOD
-                            26 => TM_POW
-                            27 => TM_DIV
-                            28 => TM_IDIV
-                            29 => TM_BAND
-                            30 => TM_BOR
-                            _ => TM_BXOR
-                        }
-                        vm.frames[fidx].pc = pc
-                        let res = match try_arith(tag, lhs, rhs)? {
-                            .Some(r) => r
-                            .None => const_arith_mm(mut vm, pid_u, pc, lhs, tag, lhs, rhs)?
-                        }
+                    if quick_arith(TM_ADD, lhs, rhs) is .Some(res) {
                         vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, TM_ADD)?
                     }
-                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 48 {
-                        pc += 1
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 48 { pc += 1 }
+                }
+                23 => { // SubK
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.proto_consts[pid_u][c]
+                    if quick_arith(TM_SUB, lhs, rhs) is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, TM_SUB)?
                     }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 48 { pc += 1 }
+                }
+                24 => { // MulK
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.proto_consts[pid_u][c]
+                    if quick_arith(TM_MUL, lhs, rhs) is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, TM_MUL)?
+                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 48 { pc += 1 }
+                }
+                27 => { // DivK
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.proto_consts[pid_u][c]
+                    if quick_arith(TM_DIV, lhs, rhs) is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, TM_DIV)?
+                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 48 { pc += 1 }
+                }
+                25 | 26 | 28 | 29 | 30 | 31 => { // ModK, PowK, IDivK, BAndK..BXorK
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.proto_consts[pid_u][c]
+                    let tag: u8 = match op_raw {
+                        25 => TM_MOD
+                        26 => TM_POW
+                        28 => TM_IDIV
+                        29 => TM_BAND
+                        30 => TM_BOR
+                        _ => TM_BXOR
+                    }
+                    if quick_arith_rest(tag, lhs, rhs) is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, tag)?
+                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 48 { pc += 1 }
                 }
                 32 => { // ShlI
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -2828,9 +2981,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         .None => const_arith_mm(mut vm, pid_u, pc, rhs, TM_SHL, .Int(sc.to_i64()), rhs)?
                     }
                     vm.stack[base + a] = res
-                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
-                        pc += 1
-                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 { pc += 1 }
                 }
                 33 => { // ShrI
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -2843,52 +2994,84 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         .None => const_arith_mm(mut vm, pid_u, pc, lhs, TM_SHR, lhs, .Int(sc.to_i64()))?
                     }
                     vm.stack[base + a] = res
-                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 {
-                        pc += 1
-                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 47 { pc += 1 }
                 }
 
                 // --- Register ALU (34..45) ---
-                34 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 => {
+                34 => { // Add
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let lhs = vm.stack[base + b]
                     let rhs = vm.stack[base + c]
-                    let done = false
-                    if lhs is .Int(x) && rhs is .Int(y) {
-                        match op_raw {
-                            34 => { vm.stack[base + a] = .Int(x + y); done = true }
-                            35 => { vm.stack[base + a] = .Int(x - y); done = true }
-                            36 => { vm.stack[base + a] = .Int(x * y); done = true }
-                            _ => {}
-                        }
-                    }
-                    if !done {
-                        let tag: u8 = match op_raw {
-                            34 => TM_ADD
-                            35 => TM_SUB
-                            36 => TM_MUL
-                            37 => TM_MOD
-                            38 => TM_POW
-                            39 => TM_DIV
-                            40 => TM_IDIV
-                            41 => TM_BAND
-                            42 => TM_BOR
-                            43 => TM_BXOR
-                            44 => TM_SHL
-                            _ => TM_SHR
-                        }
-                        vm.frames[fidx].pc = pc
-                        let res = match try_arith(tag, lhs, rhs)? {
-                            .Some(r) => r
-                            .None => call_bin_mm(mut vm, tag, lhs, rhs)?
-                        }
+                    if quick_arith(TM_ADD, lhs, rhs) is .Some(res) {
                         vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, TM_ADD)?
                     }
-                    if pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 46 {
-                        pc += 1
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 46 { pc += 1 }
+                }
+                35 => { // Sub
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.stack[base + c]
+                    if quick_arith(TM_SUB, lhs, rhs) is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, TM_SUB)?
                     }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 46 { pc += 1 }
+                }
+                36 => { // Mul
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.stack[base + c]
+                    if quick_arith(TM_MUL, lhs, rhs) is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, TM_MUL)?
+                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 46 { pc += 1 }
+                }
+                39 => { // Div
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.stack[base + c]
+                    if quick_arith(TM_DIV, lhs, rhs) is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, TM_DIV)?
+                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 46 { pc += 1 }
+                }
+                37 | 38 | 40 | 41 | 42 | 43 | 44 | 45 => { // Mod, Pow, IDiv, BAnd..Shr
+                    let a = ((inst >> 7) & 0xFF).to_u64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let lhs = vm.stack[base + b]
+                    let rhs = vm.stack[base + c]
+                    let tag: u8 = match op_raw {
+                        37 => TM_MOD
+                        38 => TM_POW
+                        40 => TM_IDIV
+                        41 => TM_BAND
+                        42 => TM_BOR
+                        43 => TM_BXOR
+                        44 => TM_SHL
+                        _ => TM_SHR
+                    }
+                    if quick_arith_rest(tag, lhs, rhs) is .Some(res) {
+                        vm.stack[base + a] = res
+                    } else {
+                        slow_arith(mut vm, fidx, pc, inst, tag)?
+                    }
+                    if has_mm && pc < code_len && (vm.protos[pid_u].code[pc] & 0x7F) == 46 { pc += 1 }
                 }
 
                 // --- Standalone Metamethod Fallbacks (46..48) ---
@@ -3015,9 +3198,10 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
-                    vm.frames[fidx].pc = pc
-                    let eq = vm.val_eq(vm.stack[base + a], vm.stack[base + b])?
-                    if eq != k { pc += 1 }
+                    let va = vm.stack[base + a]
+                    let vb = vm.stack[base + b]
+                    let eq = if va is .Int(x) && vb is .Int(y) { x == y } else if va is .Float(x) && vb is .Float(y) { x == y } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, eq != k, has_hook)
                 }
                 58 => { // Lt
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3025,11 +3209,8 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
                     let vb = vm.stack[base + b]
-                    let lt = if va is .Int(x) && vb is .Int(y) { x < y } else {
-                        vm.frames[fidx].pc = pc
-                        vm.val_lt(va, vb)?
-                    }
-                    if lt != k { pc += 1 }
+                    let lt = if va is .Int(x) && vb is .Int(y) { x < y } else if va is .Float(x) && vb is .Float(y) { x < y } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, lt != k, has_hook)
                 }
                 59 => { // Le
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3037,77 +3218,63 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
                     let vb = vm.stack[base + b]
-                    let le = if va is .Int(x) && vb is .Int(y) { x <= y } else {
-                        vm.frames[fidx].pc = pc
-                        vm.val_le(va, vb)?
-                    }
-                    if le != k { pc += 1 }
+                    let le = if va is .Int(x) && vb is .Int(y) { x <= y } else if va is .Float(x) && vb is .Float(y) { x <= y } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, le != k, has_hook)
                 }
                 60 => { // EqK
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
-                    vm.frames[fidx].pc = pc
-                    let eq = vm.val_eq(vm.stack[base + a], vm.proto_consts[pid_u][b])?
-                    if eq != k { pc += 1 }
+                    let va = vm.stack[base + a]
+                    let vb = vm.proto_consts[pid_u][b]
+                    let eq = if va is .Int(x) && vb is .Int(y) { x == y } else if va is .Float(x) && vb is .Float(y) { x == y } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, eq != k, has_hook)
                 }
                 61 => { // EqI
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let sb = bloodmoon.isa.decode_sb(inst).to_i64()
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
-                    let eq = if va is .Int(x) { x == sb } else { vm.val_eq(va, .Int(sb))? }
-                    if eq != k { pc += 1 }
+                    let eq = if va is .Int(x) { x == sb } else if va is .Float(x) { x == sb.to_f64() } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, eq != k, has_hook)
                 }
                 62 => { // LtI
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let sb = bloodmoon.isa.decode_sb(inst).to_i64()
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
-                    let res = if va is .Int(x) { x < sb } else {
-                        vm.frames[fidx].pc = pc
-                        vm.val_lt(va, compare_operand(inst))?
-                    }
-                    if res != k { pc += 1 }
+                    let res = if va is .Int(x) { x < sb } else if va is .Float(x) { x < sb.to_f64() } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, res != k, has_hook)
                 }
                 63 => { // LeI
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let sb = bloodmoon.isa.decode_sb(inst).to_i64()
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
-                    let res = if va is .Int(x) { x <= sb } else {
-                        vm.frames[fidx].pc = pc
-                        vm.val_le(va, compare_operand(inst))?
-                    }
-                    if res != k { pc += 1 }
+                    let res = if va is .Int(x) { x <= sb } else if va is .Float(x) { x <= sb.to_f64() } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, res != k, has_hook)
                 }
                 64 => { // GtI
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let sb = bloodmoon.isa.decode_sb(inst).to_i64()
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
-                    let res = if va is .Int(x) { sb < x } else {
-                        vm.frames[fidx].pc = pc
-                        vm.val_lt(compare_operand(inst), va)?
-                    }
-                    if res != k { pc += 1 }
+                    let res = if va is .Int(x) { sb < x } else if va is .Float(x) { sb.to_f64() < x } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, res != k, has_hook)
                 }
                 65 => { // GeI
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let sb = bloodmoon.isa.decode_sb(inst).to_i64()
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
-                    let res = if va is .Int(x) { sb <= x } else {
-                        vm.frames[fidx].pc = pc
-                        vm.val_le(compare_operand(inst), va)?
-                    }
-                    if res != k { pc += 1 }
+                    let res = if va is .Int(x) { sb <= x } else if va is .Float(x) { sb.to_f64() <= x } else { slow_compare(mut vm, fidx, pc, inst)? }
+                    pc = after_test(vm, pid_u, pc, code_len, res != k, has_hook)
                 }
                 66 => { // Test
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
                     let truthy = !vm.stack[base + a].is_falsy()
-                    if truthy != k { pc += 1 }
+                    pc = after_test(vm, pid_u, pc, code_len, truthy != k, has_hook)
                 }
                 67 => { // TestSet
                     let a = ((inst >> 7) & 0xFF).to_u64()

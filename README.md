@@ -462,6 +462,7 @@ bloodmoon/
 │   ├── lift/                  # Tests of `check`, with C Lua 5.5
 │   ├── lint/                  # Tests of `lint`, with C Lua 5.5
 │   ├── builtin_calls.lua      # Built-in functions with all sorts of arguments, called in every way
+│   ├── operators.lua          # Every operator with all sorts of operands, as variables and constants
 │   └── lua55_conformance.lua  # 175-check Lua 5.5 conformance suite
 ├── examples/
 │   ├── host_calls/            # A Blood program whose Lua code calls C, at once and in the background
