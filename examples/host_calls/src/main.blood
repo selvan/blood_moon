@@ -1,0 +1,149 @@
+namespace game
+
+// A program that runs Lua and lets it call C. The VM can't reach C itself: it hands each call to this
+// loop, which decides what to do.
+
+shareable extern service Engine {
+    fn wave(t: f64) -> f64 = "engine_wave"
+    fn draw(what: [u8], x: i64, y: i64) = "engine_draw"
+    fn load(name: [u8], mut out: [u8]) -> i64 = "engine_load"
+}
+
+/// A file to load, for the host call `call`.
+struct Wanted {
+    call: u64
+    name: str
+}
+
+struct Loaded {
+    call: u64
+    data: Vec<u8>
+}
+
+const FRAME_NS: u64 = 8_333_333 // 120 frames a second
+
+/// Loads files on a thread of its own until `wanted` is closed.
+fn load_files(wanted: std.sync.Channel<Wanted>, loaded: std.sync.Channel<Loaded>) needs { Engine } {
+    while (try wanted.recv()).ok() is .Some(w) {
+        let data: Vec<u8> = []
+        for _ in 0..256 { data.push(0) }
+        let n = Engine.load(std.bytes.of_str(w.name).view_of(), mut data[0..])
+        data.truncate(n.to_u64())
+        let _ = loaded.send(Loaded { call: w.call, data: move data })
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Engine } {
+        let args = std.os.args()
+        let path = if args.len() > 0 { args[0].clone() } else { "game.lua" }
+        let src = std.sys.Fs.read_text(path) catch { _ => {
+            std.sys.Stdio.eprintln("can't read $path")
+            return 1
+        } }
+        try {
+            run_game(src)?
+            0
+        } catch {
+            bloodmoon.vm.VmError { msg, .. } => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+            bloodmoon.compiler.CompileError { msg, line } => {
+                std.sys.Stdio.eprintln("$path:$line: $msg")
+                1
+            }
+        }
+    }
+}
+
+fn run_game(src: str) needs { std.sys.Stdio, std.tasks.Tasks, Engine } fails { bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())?
+    for name in ["wave", "draw", "load"] { vm.register_host_call("engine", name)? }
+
+    // The script returns functions. Each becomes a job of its own.
+    let pid = bloodmoon.compiler.compile_chunk(mut vm, src, "game.lua")?
+    let jobs: Vec<u64> = []
+    for f in vm.run_proto(pid)? { jobs.push(vm.start_job(f, [])?) }
+    run_frames(mut vm)?
+    check_results(mut vm, jobs)?
+}
+
+/// 120 frames a second until all jobs have ended.
+fn run_frames(mut vm: bloodmoon.vm.Vm) needs { std.sys.Stdio, std.tasks.Tasks, Engine } fails { bloodmoon.vm.VmError } {
+    let wanted: std.sync.Channel<Wanted> = std.sync.Channel.new(0)
+    let loaded: std.sync.Channel<Loaded> = std.sync.Channel.new(0)
+    let ended: Result<(), bloodmoon.vm.VmError> = .Ok(())
+    scope {
+        // Two files can load at the same time.
+        let one = fork { load_files(wanted, loaded) }
+        let two = fork { load_files(wanted, loaded) }
+        let frame: u64 = 0
+        while vm.open_jobs() > 0 && ended is .Ok(_) {
+            frame += 1
+            let _ = try std.sys.Stdio.write_out("frame $frame\n")
+            ended = try run_frame(mut vm, wanted, loaded)
+            let lines = std.mem.take(mut vm.output)
+            for line in lines { let _ = try std.sys.Stdio.write_out("  $line\n") }
+            let _ = try std.tasks.sleep(std.time.nanos(FRAME_NS))
+        }
+        std.sync.Channel.close(wanted)
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+    }
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move loaded)
+    ended?
+}
+
+/// Runs all jobs until each ends, yields or waits for a file.
+fn run_frame(
+    mut vm: bloodmoon.vm.Vm,
+    wanted: std.sync.Channel<Wanted>,
+    loaded: std.sync.Channel<Loaded>
+) needs { Engine } fails { bloodmoon.vm.VmError } {
+    // The answers that came since the last frame.
+    while loaded.try_recv().ok() is .Some(l) {
+        let _ = vm.answer(l.call, [.Str(vm.intern_bytes(l.data.clone()))])
+    }
+    let answered = true
+    while answered {
+        answered = false
+        for call in vm.run_jobs()? {
+            // `load` is slow: a thread does it, and Lua goes on in a later frame.
+            if call.name == "engine.load" && (try vm.arg<str>(call.args, 0)).ok() is .Some(name) && !name.is_empty() {
+                let _ = wanted.send(Wanted { call: call.id, name: name.clone() })
+                continue
+            }
+            // The others are quick: Lua goes on in this frame.
+            answered = true
+            match try quick_call(mut vm, call) {
+                .Ok(vals) => { let _ = vm.answer(call.id, vals) }
+                .Err(e) => { let _ = vm.answer_error(call.id, e.msg) }
+            }
+        }
+    }
+}
+
+/// What C returns, or an error for Lua, for example one for a wrong argument.
+fn quick_call(mut vm: bloodmoon.vm.Vm, call: bloodmoon.vm.HostCall) -> Vec<bloodmoon.runtime.Value> needs { Engine } fails { bloodmoon.vm.VmError } {
+    match call.name {
+        "engine.wave" => [.Float(Engine.wave(vm.arg<f64>(call.args, 0)?))]
+        "engine.draw" => {
+            let what = std.bytes.of_str(vm.arg<str>(call.args, 0)?)
+            Engine.draw(what.view_of(), vm.arg<i64>(call.args, 1)?, vm.arg<i64>(call.args, 2)?)
+            []
+        }
+        _ => fail bloodmoon.vm.vm_err(.RuntimeError, "no file name", 0, 0)
+    }
+}
+
+fn check_results(mut vm: bloodmoon.vm.Vm, jobs: Vec<u64>) fails { bloodmoon.vm.VmError } {
+    for job in jobs {
+        let result = vm.job_result(job)
+        match move result {
+            .Some(.Failed { err }) => fail err
+            _ => {}
+        }
+    }
+}

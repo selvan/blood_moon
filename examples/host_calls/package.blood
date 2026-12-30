@@ -1,0 +1,9 @@
+Package {
+    name: "game"
+    entry: "game.main"
+    deps: [Dep { name: "bloodmoon", source: .Path { path: "../.." }, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["engine_*"]
+        common: Link { c_sources: ["src/engine.c"] }
+    }
+}

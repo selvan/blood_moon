@@ -35,7 +35,7 @@
 ### Build & Run (Native)
 
 ```bash
-# Type-check & run all 93 Blood unit/e2e tests
+# Type-check & run all 130 Blood unit/e2e tests
 blood check
 blood test
 
@@ -134,7 +134,9 @@ end)
 | `s:spawn(fn, ...)` / `s:spawn({ kind = "io" }, fn, ...)` | Cooperative stackful coroutine on the parent VM | Zero VM spawn overhead; shares parent heap and `mem` arenas |
 | `s:spawn({ kind = "compute" }, fn, ...)` | Fresh sandboxed worker `Vm` (`StdlibConfig.sandbox()`) | Complete memory isolation; worker heap is dropped wholesale on completion (zero cross-thread GC coordination) |
 | `h:await()` / `h:cancel()` | Await result or cancel a spawned task | Guaranteed cleanup when `task.scope` exits (LIFO cancellation on error or early return) |
-| `task.race(h1, h2, ...)` | Returns first completed handle | Remaining tasks can be cancelled deterministically |
+| `task.race({f1, f2, ...})` | Returns the results of the first function that ends | The others are closed, and their `<close>` variables with them |
+
+Cooperative tasks start when something in their scope awaits, or at the end of the scope. A task that waits for a [host call](#3-calling-c-now-or-later) lets the others go on.
 
 ---
 
@@ -182,13 +184,54 @@ pub fn run_embedded() fails { bloodmoon.vm.VmError, bloodmoon.compiler.CompileEr
 
 Built-in trait implementations cover `i64`, `f64`, `bool`, `str`, `Option<T>` (`None` ↔ `nil`), and raw `Value` (`vm.to_lua(x)?`, `vm.from_lua<T>(v)?`, `vm.arg<T>(args, idx)?`, `vm.ret(x)`). You can implement `ToLua` / `FromLua` for your own Blood structs to marshal custom host types directly across the Lua boundary.
 
+### 3. Calling C, now or later
+
+A function added with `register_fn` runs inside the VM, and the VM has no access to the machine, so it can't call C. A **host call** can: Lua waits, your program does the work and gives the answer, at once or many frames later.
+
+```lua
+engine.draw("player", x, y)            -- answered at once
+local map = engine.load("map")         -- answered some frames later
+```
+
+```blood
+vm.register_host_call("engine", "draw")?
+vm.register_host_call("engine", "load")?
+let job = vm.start_job(main_fn, [])?   // or start_main_job for a whole script
+
+// In each frame:
+for call in vm.run_jobs()? {
+    match call.name {
+        "engine.draw" => {
+            Engine.draw(vm.arg<i64>(call.args, 1)?, vm.arg<i64>(call.args, 2)?) // your C function
+            let _ = vm.answer(call.id, [])
+        }
+        _ => start_loading(call)       // for example on a thread. Call `vm.answer` when it is done
+    }
+}
+```
+
+- `run_jobs` runs each job until it ends, waits or yields, and returns the new calls. It never waits itself. After an answer, call it again to let Lua go on, in the same frame if you like.
+- `answer_error` raises an error in Lua, which `pcall` catches. `job_result` tells how a job ended, and `cancel_job` ends it early.
+- Only the job that called waits. In a `task.scope`, only the task does. Host calls also work inside `pcall`, metamethods, iterators and the script's own coroutines.
+- They raise an error where Lua can't wait: outside a job, and in a `table.sort` comparison, a `string.gsub` function, a `__gc` method or a debug hook.
+- Lua itself stays on one thread. A host call that is answered at once takes about 0.4 µs.
+
+[`examples/host_calls`](examples/host_calls) is a complete program with a C file of its own. It loads two files on threads while a player keeps moving at 120 frames a second:
+
+```bash
+blood build game.main -o game
+./game examples/host_calls/game.lua
+```
+
+There is no `lua.h` API: modules written in C for C Lua can't be loaded.
+
 ---
 
 ## Lua 5.5 Conformance Test Suite
 
 Blood Moon ships with two layers of automated verification:
 
-1. **Blood Unit & End-to-End Suite (`blood test` — 122 tests)**:
+1. **Blood Unit & End-to-End Suite (`blood test` — 130 tests)**:
    Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, static capability auditing, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
 2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 173 checks)**:
    Exercises end-to-end Lua 5.5 semantics across the entire language and standard library:
@@ -409,7 +452,7 @@ bloodmoon/
 │   ├── mem/                   # Generational arena & Tier 1 suspect tracer
 │   ├── runtime/               # Value, Table, Closure, StringPool, UserData
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
-│   ├── vm/                    # Dispatch loop, coroutines, task, stdlib, convert
+│   ├── vm/                    # Dispatch loop, coroutines, host calls, task, stdlib, convert
 │   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, suspicious code
 │   ├── lint/                  # Suggests and makes changes to Lua source that create less garbage
 │   ├── cli/                   # REPL & script runner
@@ -420,6 +463,7 @@ bloodmoon/
 │   ├── lint/                  # Tests of `lint`, with C Lua 5.5
 │   └── lua55_conformance.lua  # 173-check Lua 5.5 conformance suite
 ├── examples/
+│   ├── host_calls/            # A Blood program whose Lua code calls C, at once and in the background
 │   └── showcase.lua           # Feature showcase
 └── web/
     └── index.html             # Browser Wasm demo
