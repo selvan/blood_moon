@@ -1,0 +1,289 @@
+namespace bloodmoon.vm
+
+// The table library. Like C Lua's, it also works on what acts as a table through metamethods.
+
+pub const NAT_TBL_INSERT: u32 = 70
+pub const NAT_TBL_REMOVE: u32 = 71
+pub const NAT_TBL_CONCAT: u32 = 72
+pub const NAT_TBL_PACK: u32 = 73
+pub const NAT_TBL_UNPACK: u32 = 74
+pub const NAT_TBL_SORT: u32 = 75
+pub const NAT_TBL_MOVE: u32 = 76
+pub const NAT_TBL_CREATE: u32 = 77
+
+/// The most values that `table.unpack` returns. C Lua's stack has room for a million.
+const MAX_UNPACK: u64 = 999999
+/// `table.create` only prepares for this many, as it can be asked for more than there is memory.
+const MAX_CREATE: i64 = 1048576
+/// How many keys C Lua allows a table.
+const MAX_RECORDS: i64 = 1073741824
+const MAX_C_INT: i64 = 2147483647
+
+pub fn register_table_lib(mut vm: Vm) fails { VmError } {
+    let t = vm.alloc_table_raw(0, 12, .Pinned)
+    let fns: Vec<(str, u32)> = [
+        ("insert", NAT_TBL_INSERT), ("remove", NAT_TBL_REMOVE), ("concat", NAT_TBL_CONCAT), ("pack", NAT_TBL_PACK),
+        ("unpack", NAT_TBL_UNPACK), ("sort", NAT_TBL_SORT), ("move", NAT_TBL_MOVE), ("create", NAT_TBL_CREATE),
+    ]
+    for (name, id) in fns { vm.table_raw_set_str(t, name, .NativeFn(id))? }
+    vm.set_global("table", .Table(t))?
+}
+
+/// `to - from`, which can be more than an `i64` holds.
+@overflow(wrap)
+priv fn distance(from: i64, to: i64) -> u64 {
+    to.to_u64() - from.to_u64()
+}
+
+@overflow(wrap)
+priv fn plus_one(n: i64) -> i64 { n + 1 }
+
+/// A table without a metatable.
+@inline(always)
+priv fn plain_table(vm: Vm, v: bloodmoon.runtime.Value) -> Option<bloodmoon.mem.Handle> fails { VmError } {
+    if v is .Table(th) && (vm.table_get_metatable(th)? is .None) { return .Some(th) }
+    .None
+}
+
+/// `t[i]`
+@inline(always)
+priv fn get_at(mut vm: Vm, t: bloodmoon.runtime.Value, i: i64) -> bloodmoon.runtime.Value fails { VmError } {
+    if plain_table(vm, t)? is .Some(th) { return vm.table_raw_get(th, .Int(i))? }
+    vm.table_get_val(t, .Int(i))?
+}
+
+/// `t[i] = v`
+@inline(always)
+priv fn set_at(mut vm: Vm, t: bloodmoon.runtime.Value, i: i64, v: bloodmoon.runtime.Value) fails { VmError } {
+    if plain_table(vm, t)? is .Some(th) {
+        vm.table_raw_set(th, .Int(i), v)?
+        return
+    }
+    vm.table_set_val(t, .Int(i), v)?
+}
+
+/// Refuses argument `i` unless it is a table or has the metamethods `tags`.
+priv fn check_table(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, tags: Vec<u8>) fails { VmError } {
+    let v = arg_or_nil(args, i)
+    if v is .Table(_) { return }
+    for tag in tags {
+        if vm.get_metamethod(v, tag)? is .None { fail wrong_type(mut vm, args, i, "table") }
+    }
+}
+
+/// `#v`, which has to be an integer.
+priv fn length_of(mut vm: Vm, v: bloodmoon.runtime.Value) -> i64 fails { VmError } {
+    if plain_table(vm, v)? is .Some(th) { return vm.table_raw_len(th)? }
+    if v is .Str(sh) { return vm.str_len(sh)?.to_i64() }
+    if vm.get_metamethod(v, TM_LEN)? is .Some(mm) {
+        let r = vm.call_value(mm, [v])?
+        if r.len() > 0 && r[0].to_int() is .Some(n) { return n }
+        fail vm_err(.TypeError, "object length is not an integer", 0, 0)
+    }
+    if v is .Table(th) { return vm.table_raw_len(th)? }
+    fail run_err(.Nameless, "attempt to get length of a ${vm.shown_type(v)} value")
+}
+
+/// Whether `a` goes before `b` in `table.sort`.
+priv fn sorts_before(
+    mut vm: Vm,
+    a: bloodmoon.runtime.Value,
+    b: bloodmoon.runtime.Value,
+    less: Option<bloodmoon.runtime.Value>
+) -> bool fails { VmError } {
+    if less is .Some(f) {
+        let r = vm.call_value(f, [a, b])?
+        return r.len() > 0 && !r[0].is_falsy()
+    }
+    vm.val_lt(a, b)?
+}
+
+priv fn bad_order() -> VmError {
+    vm_err(.RuntimeError, "invalid order function for sorting", 0, 0)
+}
+
+priv fn swap_held(mut vm: Vm, i: u64, j: u64) {
+    let v = vm.held[i]
+    vm.held[i] = vm.held[j]
+    vm.held[j] = v
+}
+
+/// Quicksort of `vm.held[from..=to]`. The same steps as C Lua's, so equal values end up in the same
+/// order. Only its random pivot for lopsided long parts isn't random here.
+priv fn sort_held(mut vm: Vm, from: u64, to: u64, less: Option<bloodmoon.runtime.Value>) fails { VmError } {
+    let lo = from
+    let up = to
+    let spread: u64 = 0
+    while lo < up {
+        if sorts_before(mut vm, vm.held[up], vm.held[lo], less)? { swap_held(mut vm, lo, up) }
+        if up - lo == 1 { return }
+        let p = lo + (up - lo) / 2
+        if up - lo >= 100 && spread > 0 {
+            let quarter = (up - lo) / 4
+            p = spread % (quarter * 2) + lo + quarter
+        }
+        if sorts_before(mut vm, vm.held[p], vm.held[lo], less)? {
+            swap_held(mut vm, p, lo)
+        } else if sorts_before(mut vm, vm.held[up], vm.held[p], less)? {
+            swap_held(mut vm, p, up)
+        }
+        if up - lo == 2 { return }
+        let pivot = vm.held[p]
+        swap_held(mut vm, p, up - 1)
+        let i = lo
+        let j = up - 1
+        while true {
+            i += 1
+            while sorts_before(mut vm, vm.held[i], pivot, less)? {
+                if i == up - 1 { fail bad_order() }
+                i += 1
+            }
+            j -= 1
+            while sorts_before(mut vm, pivot, vm.held[j], less)? {
+                if j < i { fail bad_order() }
+                j -= 1
+            }
+            if j < i { break }
+            swap_held(mut vm, i, j)
+        }
+        swap_held(mut vm, up - 1, i)
+        // The shorter part first, so that the calls don't nest deeply.
+        let short: u64 = 0
+        if i - lo < up - i {
+            sort_held(mut vm, lo, i - 1, less)?
+            short = i - lo
+            lo = i + 1
+        } else {
+            sort_held(mut vm, i + 1, up, less)?
+            short = up - i
+            up = i - 1
+        }
+        let size = if up > lo { up - lo } else { 0 }
+        if size / 128 > short { spread = (spread + size) * 7919 % 1000003 + 1 }
+    }
+}
+
+pub fn call_table_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let t = arg_or_nil(args, 0)
+    match id {
+        NAT_TBL_INSERT => {
+            check_table(mut vm, args, 0, [TM_INDEX, TM_NEWINDEX, TM_LEN])?
+            let end = plus_one(length_of(mut vm, t)?)
+            if args.len() == 2 {
+                set_at(mut vm, t, end, args[1])?
+                return []
+            }
+            if args.len() != 3 { fail vm_err(.ArityMismatch, "wrong number of arguments to 'insert'", 0, 0) }
+            let pos = int_arg(mut vm, args, 1)?
+            if distance(1, pos) >= end.to_u64() { fail bad_arg(1, "position out of bounds") }
+            let i = end
+            while i > pos {
+                let v = get_at(mut vm, t, i - 1)?
+                set_at(mut vm, t, i, v)?
+                i -= 1
+            }
+            set_at(mut vm, t, pos, args[2])?
+            []
+        }
+        NAT_TBL_REMOVE => {
+            check_table(mut vm, args, 0, [TM_INDEX, TM_NEWINDEX, TM_LEN])?
+            let n = length_of(mut vm, t)?
+            let pos = int_arg_or(mut vm, args, 1, n)?
+            if pos != n && distance(1, pos) > n.to_u64() { fail bad_arg(1, "position out of bounds") }
+            let removed = get_at(mut vm, t, pos)?
+            while pos < n {
+                let v = get_at(mut vm, t, pos + 1)?
+                set_at(mut vm, t, pos, v)?
+                pos += 1
+            }
+            set_at(mut vm, t, pos, .Nil)?
+            [removed]
+        }
+        NAT_TBL_CONCAT => {
+            check_table(mut vm, args, 0, [TM_INDEX, TM_LEN])?
+            let n = length_of(mut vm, t)?
+            let sep = text_arg_or(mut vm, args, 1, "")?
+            let cur = int_arg_or(mut vm, args, 2, 1)?
+            let last = int_arg_or(mut vm, args, 3, n)?
+            let out: str = ""
+            while cur <= last {
+                let v = get_at(mut vm, t, cur)?
+                if !(v is .Str(_) || v is .Int(_) || v is .Float(_)) {
+                    fail vm_err(.TypeError, "invalid value (${vm.shown_type(v)}) at index $cur in table for 'concat'", 0, 0)
+                }
+                out.push(vm.value_to_str(v)?)
+                // Not one further: `last` can be the largest integer.
+                if cur == last { break }
+                out.push(sep)
+                cur += 1
+            }
+            [.Str(vm.intern_str(out))]
+        }
+        NAT_TBL_PACK => {
+            let th = vm.alloc_table_raw(args.len(), 1, .YoungSuspect)
+            for i in 0..args.len() { vm.table_raw_set(th, .Int((i + 1).to_i64()), args[i])? }
+            vm.table_raw_set_str(th, "n", .Int(args.len().to_i64()))?
+            [.Table(th)]
+        }
+        NAT_TBL_UNPACK => {
+            let cur = int_arg_or(mut vm, args, 1, 1)?
+            let last = if arg_or_nil(args, 2) is .Nil { length_of(mut vm, t)? } else { int_arg(mut vm, args, 2)? }
+            let out: Vec<bloodmoon.runtime.Value> = []
+            if cur > last { return out }
+            if distance(cur, last) >= MAX_UNPACK { fail vm_err(.RuntimeError, "too many results to unpack", 0, 0) }
+            while true {
+                out.push(get_at(mut vm, t, cur)?)
+                if cur == last { break }
+                cur += 1
+            }
+            out
+        }
+        NAT_TBL_SORT => {
+            check_table(mut vm, args, 0, [TM_INDEX, TM_NEWINDEX, TM_LEN])?
+            let n = length_of(mut vm, t)?
+            if n < 2 { return [] }
+            if n >= MAX_C_INT { fail bad_arg(0, "array too big") }
+            let less: Option<bloodmoon.runtime.Value> = if arg_or_nil(args, 1) is .Nil { .None } else { .Some(function_arg(mut vm, args, 1)?) }
+            // Sorted here, where the collector sees the values, and then put back.
+            let held = vm.held.len()
+            for i in 1..=n { vm.held.push(get_at(mut vm, t, i)?) }
+            sort_held(mut vm, held, held + n.to_u64() - 1, less)?
+            for i in 1..=n { set_at(mut vm, t, i, vm.held[held + i.to_u64() - 1])? }
+            vm.held.truncate(held)
+            []
+        }
+        NAT_TBL_MOVE => {
+            let f = int_arg(mut vm, args, 1)?
+            let e = int_arg(mut vm, args, 2)?
+            let to = int_arg(mut vm, args, 3)?
+            let second = !(arg_or_nil(args, 4) is .Nil)
+            let dst = if second { args[4] } else { t }
+            check_table(mut vm, args, 0, [TM_INDEX])?
+            check_table(mut vm, args, if second { 4 } else { 0 }, [TM_NEWINDEX])?
+            if e >= f {
+                if f <= 0 && e >= std.i64.MAX + f { fail bad_arg(2, "too many elements to move") }
+                let count = e - f + 1
+                if to > std.i64.MAX - count + 1 { fail bad_arg(3, "destination wrap around") }
+                // Backwards if a value would be overwritten before its turn.
+                let backwards = to > f && to <= e && (!second || vm.val_eq(t, dst)?)
+                for k in 0..count {
+                    let at = if backwards { count - 1 - k } else { k }
+                    let v = get_at(mut vm, t, f + at)?
+                    set_at(mut vm, dst, to + at, v)?
+                }
+            }
+            [dst]
+        }
+        NAT_TBL_CREATE => {
+            let nseq = int_arg(mut vm, args, 0)?
+            let nrec = int_arg_or(mut vm, args, 1, 0)?
+            if nseq < 0 || nseq > MAX_C_INT { fail bad_arg(0, "out of range") }
+            if nrec < 0 || nrec > MAX_C_INT { fail bad_arg(1, "out of range") }
+            if nrec > MAX_RECORDS { fail vm_err(.RuntimeError, "table overflow", 0, 0) }
+            let arr_h = if nseq < MAX_CREATE { nseq } else { MAX_CREATE }
+            let hash_h = if nrec < MAX_CREATE { nrec } else { MAX_CREATE }
+            [.Table(vm.alloc_table_raw(arr_h.to_u64(), hash_h.to_u64(), .YoungSuspect))]
+        }
+        _ => fail vm_err(.RuntimeError, "unknown table function id $id", 0, 0)
+    }
+}

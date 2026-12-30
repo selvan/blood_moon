@@ -787,10 +787,11 @@ priv fn Matcher.at(mut m: Matcher, s: [u8], i0: u64, pat: [u8], p0: u64) -> Opti
             m.failed = true
             return .None
         }
-        let next = bloodmoon.vm.class_end(pat, p)
-        if c == '[' && pat[next - 1] != ']' {
-            m.failed = true
-            return .None
+        let next = bloodmoon.vm.class_end(pat, p) catch {
+            _ => {
+                m.failed = true
+                return .None
+            }
         }
         let how = if next < pat.len() { pat[next] } else { 0 }
         let fits = i < s.len() && bloodmoon.vm.single_match(s[i], pat, p, next)

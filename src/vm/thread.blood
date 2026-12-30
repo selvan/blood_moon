@@ -40,6 +40,7 @@ pub struct Thread {
     pub pcalls: Vec<PendingPcall> = []
     /// Why it died, until `coroutine.close` has closed its `<close>` variables.
     pub err: Option<bloodmoon.runtime.Value> = .None
+    pub hook: Hook = Hook {}
 }
 
 pub fn Thread.new(entry_closure: bloodmoon.mem.Handle) -> Thread {

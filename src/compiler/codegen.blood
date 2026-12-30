@@ -54,6 +54,7 @@ struct GotoJump {
 }
 
 struct LabelInfo {
+    line: u32
     name: str
     pc: u64
     depth: u32
@@ -85,19 +86,36 @@ priv fn FuncCompiler.new(name: str, is_chunk: bool) -> FuncCompiler {
     fc
 }
 
+/// The fields of an instruction hold up to 255, sometimes for a register's number plus one.
+const MAX_REGISTERS: u8 = 254
+const MAX_UPVALUES: u8 = 255
+const MAX_LOCALS: u8 = 200
+
+priv fn too_many(fc: FuncCompiler, what: str, limit: u8) -> CompileError {
+    let first = fc.proto.first_line
+    let place = if first > 0 { "function at line $first" } else { "main function" }
+    compile_err("too many $what (limit is $limit) in $place", last_line(fc, if first > 0 { first } else { 1 }))
+}
+
 /// Makes `n` registers in use.
 priv fn FuncCompiler.set_free(mut fc: FuncCompiler, n: u8) {
     fc.free_reg = n
     if n > fc.proto.max_stack { fc.proto.max_stack = n }
 }
 
-priv fn FuncCompiler.alloc_reg(mut fc: FuncCompiler) -> u8 {
+priv fn FuncCompiler.alloc_reg(mut fc: FuncCompiler) -> u8 fails { CompileError } {
+    if fc.free_reg >= MAX_REGISTERS { fail too_many(fc, "registers", MAX_REGISTERS) }
     let r = fc.free_reg
     fc.free_reg += 1
     if fc.free_reg > fc.proto.max_stack {
         fc.proto.max_stack = fc.free_reg
     }
     r
+}
+
+/// Whether `reg` is the last register in use, and no variable's.
+priv fn FuncCompiler.is_newest(fc: FuncCompiler, reg: u8) -> bool {
+    reg + 1 == fc.free_reg && !fc.is_local_reg(reg)
 }
 
 priv fn FuncCompiler.add_const(mut fc: FuncCompiler, move c: bloodmoon.isa.ConstVal) -> u32 {
@@ -206,7 +224,8 @@ priv fn FuncCompiler.has_global(fc: FuncCompiler, name: str) -> bool {
 }
 
 /// Puts a local variable in scope from here on.
-priv fn FuncCompiler.declare(mut fc: FuncCompiler, move slot: LocalSlot) {
+priv fn FuncCompiler.declare(mut fc: FuncCompiler, move slot: LocalSlot) fails { CompileError } {
+    if fc.locals.len() >= MAX_LOCALS.to_u64() { fail too_many(fc, "local variables", MAX_LOCALS) }
     let own = move slot
     own.info = fc.add_info(own.name, own.reg)
     fc.locals.push(move own)
@@ -245,7 +264,7 @@ priv fn check_global(stack: Vec<FuncCompiler>, name: str, line: u32) -> bool fai
 priv fn find_env(mut stack: Vec<FuncCompiler>, name: str, line: u32) -> EnvPlace fails { CompileError } {
     let cur = stack.len() - 1
     if stack[cur].resolve_local("_ENV") is .Some(l) { return .Local(stack[cur].locals[l].reg) }
-    if resolve_upval(mut stack, cur, "_ENV") is .Some(uv) { return .Upval(uv) }
+    if resolve_upval(mut stack, cur, "_ENV")? is .Some(uv) { return .Upval(uv) }
     fail compile_err("_ENV is global when accessing variable '$name'", line)
 }
 
@@ -263,11 +282,11 @@ priv fn emit_get_global(mut stack: Vec<FuncCompiler>, name: str, dst: u8, line: 
         return
     }
     let saved = stack[cur].free_reg
-    let kr = stack[cur].alloc_reg()
+    let kr = stack[cur].alloc_reg()?
     let er = match env {
         .Local(r) => r
         .Upval(uv) => {
-            let r = stack[cur].alloc_reg()
+            let r = stack[cur].alloc_reg()?
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetUpval, r, uv, 0, false), line)
             r
         }
@@ -287,18 +306,19 @@ priv fn global_place(mut stack: Vec<FuncCompiler>, name: str, line: u32) -> Plac
     }
 }
 
-priv fn FuncCompiler.add_upval(mut fc: FuncCompiler, in_stack: bool, idx: u8, name: str) -> u8 {
+priv fn FuncCompiler.add_upval(mut fc: FuncCompiler, in_stack: bool, idx: u8, name: str) -> u8 fails { CompileError } {
     for i in 0..fc.upvals.len() {
         if fc.upvals[i].in_stack == in_stack && fc.upvals[i].idx == idx {
             return i.to_u8()
         }
     }
+    if fc.upvals.len() >= MAX_UPVALUES.to_u64() { fail too_many(fc, "upvalues", MAX_UPVALUES) }
     let pos = fc.upvals.len().to_u8()
     fc.upvals.push(bloodmoon.isa.UpvalDesc { in_stack, idx, kind: 0, name: name.clone() })
     pos
 }
 
-priv fn resolve_upval(mut stack: Vec<FuncCompiler>, level: u64, name: str) -> Option<u8> {
+priv fn resolve_upval(mut stack: Vec<FuncCompiler>, level: u64, name: str) -> Option<u8> fails { CompileError } {
     if stack[level].has_global(name) { return .None }
     if level == 0 {
         // Top-level chunk only has _ENV at upvalue 0
@@ -310,10 +330,10 @@ priv fn resolve_upval(mut stack: Vec<FuncCompiler>, level: u64, name: str) -> Op
     if stack[parent].resolve_local(name) is .Some(lidx) {
         let reg = stack[parent].locals[lidx].reg
         stack[parent].locals[lidx].captured = true
-        return .Some(stack[level].add_upval(true, reg, name))
+        return .Some(stack[level].add_upval(true, reg, name)?)
     }
-    if resolve_upval(mut stack, parent, name) is .Some(puv) {
-        return .Some(stack[level].add_upval(false, puv, name))
+    if resolve_upval(mut stack, parent, name)? is .Some(puv) {
+        return .Some(stack[level].add_upval(false, puv, name)?)
     }
     .None
 }
@@ -358,9 +378,27 @@ priv fn emit_operand(
     if ast.exprs[eid.to_u64()] is .Var(nm) && (stack[cur].resolve_local(nm) is .Some(l)) {
         return stack[cur].locals[l].reg
     }
-    let r = stack[cur].alloc_reg()
+    let r = stack[cur].alloc_reg()?
     emit_expr(mut vm, ast, mut stack, eid, r)?
     r
+}
+
+/// `emit_operand` for the first operand of what goes to `dst`. It can use `dst` for that if nothing
+/// else needs it, so a long chain takes no more registers than a short one.
+priv fn emit_first_operand(
+    mut vm: bloodmoon.vm.Vm,
+    ast: Ast,
+    mut stack: Vec<FuncCompiler>,
+    eid: u32,
+    dst: u8
+) -> u8 fails { CompileError } {
+    let cur = stack.len() - 1
+    if !stack[cur].is_newest(dst) { return emit_operand(mut vm, ast, mut stack, eid)? }
+    if ast.exprs[eid.to_u64()] is .Var(nm) && (stack[cur].resolve_local(nm) is .Some(l)) {
+        return stack[cur].locals[l].reg
+    }
+    emit_expr(mut vm, ast, mut stack, eid, dst)?
+    dst
 }
 
 /// The constant form of `lhs op rhs`: `ADDI` or `ADDK`..`MODK`. A subtraction never becomes `ADDI`,
@@ -377,7 +415,7 @@ priv fn emit_arith_const(
 ) -> bool fails { CompileError } {
     let cur = stack.len() - 1
     if op == .Add && (small_int(ast, rhs) is .Some(sc)) {
-        let r = emit_operand(mut vm, ast, mut stack, lhs)?
+        let r = emit_first_operand(mut vm, ast, mut stack, lhs, dst)?
         let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.AddI, dst, r, sc, false), line)
         return true
     }
@@ -394,7 +432,7 @@ priv fn emit_arith_const(
         _ => .None
     }
     let .Some(kidx) = k else { return false }
-    let r = emit_operand(mut vm, ast, mut stack, lhs)?
+    let r = emit_first_operand(mut vm, ast, mut stack, lhs, dst)?
     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(opc, dst, r, kidx, false), line)
     true
 }
@@ -524,6 +562,12 @@ priv fn writes_last(ast: Ast, eid: u32) -> bool {
     }
 }
 
+/// The line of the last instruction. What a block needs at its end counts as part of its last line.
+priv fn last_line(fc: FuncCompiler, line: u32) -> u32 {
+    let n = fc.proto.lines.len()
+    if n > 0 { fc.proto.lines[n - 1] } else { line }
+}
+
 priv fn emit_expr(
     mut vm: bloodmoon.vm.Vm,
     ast: Ast,
@@ -569,7 +613,7 @@ priv fn emit_expr(
                 if lreg != dst {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, lreg, 0, false), line)
                 }
-            } else if resolve_upval(mut stack, cur, nm) is .Some(uv) {
+            } else if resolve_upval(mut stack, cur, nm)? is .Some(uv) {
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetUpval, dst, uv, 0, false), line)
             } else {
                 let _ = check_global(stack, nm, line)?
@@ -578,7 +622,7 @@ priv fn emit_expr(
         }
         .Unary { op, expr } => {
             let saved = stack[cur].free_reg
-            let r = emit_operand(mut vm, ast, mut stack, expr)?
+            let r = emit_first_operand(mut vm, ast, mut stack, expr, dst)?
             stack[cur].free_reg = saved
             let opc: bloodmoon.isa.OpCode = match op {
                 .Neg => .Unm
@@ -612,18 +656,27 @@ priv fn emit_expr(
                 stack[cur].free_reg = saved
                 return
             }
-            let r1: u8 = 0
-            let r2: u8 = 0
             if op == .Concat {
-                // CONCAT reads neighbouring registers, so its operands are always copied.
-                r1 = stack[cur].alloc_reg()
-                r2 = stack[cur].alloc_reg()
-                emit_expr(mut vm, ast, mut stack, lhs, r1)?
-                emit_expr(mut vm, ast, mut stack, rhs, r2)?
-            } else {
-                r1 = emit_operand(mut vm, ast, mut stack, lhs)?
-                r2 = emit_operand(mut vm, ast, mut stack, rhs)?
+                // `a .. b .. c` is one instruction, which reads neighbouring registers.
+                let parts: Vec<u32> = [lhs]
+                let last = rhs
+                while ast.exprs[last.to_u64()] is .Binary { op: next, lhs: l, rhs: r } && next == .Concat {
+                    parts.push(l)
+                    last = r
+                }
+                parts.push(last)
+                let first = if stack[cur].is_newest(dst) { dst } else { stack[cur].alloc_reg()? }
+                for i in 0..parts.len() {
+                    let r = if i == 0 { first } else { stack[cur].alloc_reg()? }
+                    emit_expr(mut vm, ast, mut stack, parts[i], r)?
+                }
+                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Concat, first, parts.len().to_u8(), 0, false), line)
+                if first != dst { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, first, 0, false), line) }
+                stack[cur].free_reg = saved
+                return
             }
+            let r1 = emit_first_operand(mut vm, ast, mut stack, lhs, dst)?
+            let r2 = emit_operand(mut vm, ast, mut stack, rhs)?
             match op {
                 .Add => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Add, dst, r1, r2, false), line) }
                 .Sub => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Sub, dst, r1, r2, false), line) }
@@ -637,11 +690,6 @@ priv fn emit_expr(
                 .BXor => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.BXor, dst, r1, r2, false), line) }
                 .Shl => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Shl, dst, r1, r2, false), line) }
                 .Shr => { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Shr, dst, r1, r2, false), line) }
-                .Concat => {
-                    // CONCAT requires contiguous R[r1..r1+1]
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Concat, r1, 2, 0, false), line)
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Move, dst, r1, 0, false), line)
-                }
                 _ => {}
             }
             stack[cur].free_reg = saved
@@ -654,17 +702,20 @@ priv fn emit_expr(
             }
             let vb: u8 = if hash_count > 63 { 63 } else { hash_count }
             let vc: u16 = if list_count > 1023 { 1023 } else { list_count }
-            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, vb, vc, false), line)
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, vb, vc, false), (ast.func_lines.lookup(eid) ?? (line, line)).0)
 
             let list_idx: u16 = 0
             for e_i in 0..entries.len() {
                 let is_last_ent = e_i + 1 == entries.len()
+                // C Lua stores the last values at the end.
+                let line = if is_last_ent { line } else { ast.lines[(match entries[e_i] { .List(ve) => ve, .Field { val, .. } => val, .Indexed { val, .. } => val }).to_u64()] }
                 match entries[e_i] {
                     .List(ve) => {
                         // Multi-return expansion for trailing `Call` or `VarArg` via ivABC OP_SETLIST (vB = 0)!
                         if is_last_ent && is_multi(ast, ve) {
                             let saved_fr = stack[cur].free_reg
-                            stack[cur].set_free(dst + 2)
+                            stack[cur].set_free(dst + 1)
+                            let _ = stack[cur].alloc_reg()?
                             emit_multi(mut vm, ast, mut stack, ve, dst + 1, 0)?
                             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.SetList, dst, 0, list_idx, false), line)
                             stack[cur].free_reg = saved_fr
@@ -675,7 +726,7 @@ priv fn emit_expr(
                             if list_idx <= 255 {
                                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetI, dst, list_idx.to_u8(), vr, false), line)
                             } else {
-                                let kr = stack[cur].alloc_reg()
+                                let kr = stack[cur].alloc_reg()?
                                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_asbx(.LoadI, kr, list_idx.to_i32()), line)
                                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, dst, kr, vr, false), line)
                             }
@@ -689,7 +740,7 @@ priv fn emit_expr(
                         if k <= 255 {
                             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetField, dst, k.to_u8(), vr, false), line)
                         } else {
-                            let kr = stack[cur].alloc_reg()
+                            let kr = stack[cur].alloc_reg()?
                             emit_load_k(mut stack[cur], kr, k, line)
                             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, dst, kr, vr, false), line)
                         }
@@ -708,7 +759,7 @@ priv fn emit_expr(
         .Field { obj, name } => {
             // Lua 5.5 named vararg `.n` via OP_GETVARG!
             if vararg_param(stack[cur], ast, obj) is .Some(vreg) {
-                let kr = stack[cur].alloc_reg()
+                let kr = stack[cur].alloc_reg()?
                 let k = stack[cur].add_str_const(name)
                 emit_load_k(mut stack[cur], kr, k, line)
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetVArg, dst, vreg, kr, false), line)
@@ -716,12 +767,12 @@ priv fn emit_expr(
                 return
             }
             let saved = stack[cur].free_reg
-            let or = emit_operand(mut vm, ast, mut stack, obj)?
+            let or = emit_first_operand(mut vm, ast, mut stack, obj, dst)?
             let k = stack[cur].add_str_const(name)
             if k <= 255 {
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetField, dst, or, k.to_u8(), false), line)
             } else {
-                let kr = stack[cur].alloc_reg()
+                let kr = stack[cur].alloc_reg()?
                 emit_load_k(mut stack[cur], kr, k, line)
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, dst, or, kr, false), line)
             }
@@ -730,14 +781,14 @@ priv fn emit_expr(
         .Index { obj, key } => {
             // Lua 5.5 named vararg indexing `args[i]` via OP_GETVARG!
             if vararg_param(stack[cur], ast, obj) is .Some(vreg) {
-                let kr = stack[cur].alloc_reg()
+                let kr = stack[cur].alloc_reg()?
                 emit_expr(mut vm, ast, mut stack, key, kr)?
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetVArg, dst, vreg, kr, false), line)
                 stack[cur].free_reg -= 1
                 return
             }
             let saved = stack[cur].free_reg
-            let or = emit_operand(mut vm, ast, mut stack, obj)?
+            let or = emit_first_operand(mut vm, ast, mut stack, obj, dst)?
             if index_literal(ast, key) is .Some(i) {
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetI, dst, or, i, false), line)
             } else {
@@ -788,8 +839,12 @@ priv fn emit_multi(
     } else if results <= 2 && dst + 1 == saved && !stack[cur].is_local_reg(dst) {
         // The newest temporary: the call can sit in it and needs no copy afterwards.
         dst
+    } else if results > 2 && dst.to_u64() + results.to_u64() - 1 == saved.to_u64() && !stack[cur].is_local_reg(dst) {
+        // The newest registers wait for these results, so the call can sit in the first of them.
+        stack[cur].set_free(dst + 1)
+        dst
     } else {
-        stack[cur].alloc_reg()
+        stack[cur].alloc_reg()?
     }
     let b = emit_callee_and_args(mut vm, ast, mut stack, eid, fbase, line)?
     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Call, fbase, b, results, false), line)
@@ -818,13 +873,13 @@ priv fn emit_callee_and_args(
             emit_args(mut vm, ast, mut stack, args, 1, line)?
         }
         .MethodCall { obj, name, args } => {
-            let self_reg = stack[cur].alloc_reg()
-            let obj_reg = emit_operand(mut vm, ast, mut stack, obj)?
+            let obj_reg = emit_first_operand(mut vm, ast, mut stack, obj, fbase)?
+            let self_reg = if stack[cur].free_reg == fbase + 1 { stack[cur].alloc_reg()? } else { fbase + 1 }
             let k = stack[cur].add_str_const(name)
             if k <= 255 {
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.OpSelf, fbase, obj_reg, k.to_u8(), true), line)
             } else {
-                let kr = stack[cur].alloc_reg()
+                let kr = stack[cur].alloc_reg()?
                 emit_load_k(mut stack[cur], kr, k, line)
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.OpSelf, fbase, obj_reg, kr, false), line)
             }
@@ -845,7 +900,7 @@ priv fn emit_args(
 ) -> u8 fails { CompileError } {
     let cur = stack.len() - 1
     for i in 0..args.len() {
-        let ar = stack[cur].alloc_reg()
+        let ar = stack[cur].alloc_reg()?
         if i + 1 == args.len() && is_multi(ast, args[i]) {
             emit_multi(mut vm, ast, mut stack, args[i], ar, 0)?
             return 0
@@ -870,7 +925,7 @@ priv fn emit_value_list(
     let n = values.len()
     for i in 0..n {
         if i >= want {
-            let r = stack[cur].alloc_reg()
+            let r = stack[cur].alloc_reg()?
             emit_expr(mut vm, ast, mut stack, values[i], r)?
             stack[cur].free_reg = r
             continue
@@ -889,6 +944,7 @@ priv fn emit_value_list(
 
 /// Emits the clean-up for the locals of the current scope and leaves them declared.
 priv fn emit_scope_exit(mut fc: FuncCompiler, line: u32) {
+    let line = last_line(fc, line)
     let needs_close = false
     let close_reg: u8 = 0
     let min_reg: u8 = fc.free_reg
@@ -949,7 +1005,7 @@ priv fn pop_scope(mut fc: FuncCompiler) {
 /// block's locals already count as gone, so a `goto` may skip their declarations.
 priv fn define_label(mut fc: FuncCompiler, name: str, ends_block: bool, line: u32) fails { CompileError } {
     for l in fc.labels {
-        if l.name == name { fail compile_err("label '$name' already defined", line) }
+        if l.name == name { fail compile_err("label '$name' already defined on line ${l.line}", line) }
     }
     let count = fc.locals.len()
     let globals = fc.globals.len()
@@ -957,7 +1013,7 @@ priv fn define_label(mut fc: FuncCompiler, name: str, ends_block: bool, line: u3
         while count > 0 && fc.locals[count - 1].depth == fc.depth { count -= 1 }
         while globals > 0 && fc.globals[globals - 1].depth == fc.depth { globals -= 1 }
     }
-    let label = LabelInfo { name: name.clone(), pc: fc.proto.code.len(), depth: fc.depth, local_count: count }
+    let label = LabelInfo { name: name.clone(), pc: fc.proto.code.len(), depth: fc.depth, local_count: count, line }
     for i in 0..fc.gotos.len() {
         if !(fc.gotos[i].target is .None) || fc.gotos[i].depth != fc.depth || fc.gotos[i].name != name { continue }
         if fc.gotos[i].level < count || fc.gotos[i].globals < globals {
@@ -992,7 +1048,7 @@ priv fn finish_gotos(mut fc: FuncCompiler) fails { CompileError } {
         if fc.gotos[i].target is .Some(label) {
             to = label.pc
         } else {
-            fail compile_err("no visible label '${fc.gotos[i].name}' for goto", fc.gotos[i].line)
+            fail compile_err("no visible label '${fc.gotos[i].name}' for <goto> at line ${fc.gotos[i].line}", fc.gotos[i].line)
         }
         if fc.gotos[i].close_reg is .Some(r) {
             fc.proto.code[pc] = bloodmoon.isa.encode_abc(.Close, r, 0, 0, false)
@@ -1070,7 +1126,7 @@ priv fn emit_place(
                 }
                 return .Local(stack[cur].locals[l].reg)
             }
-            if resolve_upval(mut stack, cur, nm) is .Some(uv) {
+            if resolve_upval(mut stack, cur, nm)? is .Some(uv) {
                 if const_outside(stack, cur, nm) { fail compile_err("attempt to assign to const variable '$nm'", line) }
                 return .Upval(uv)
             }
@@ -1092,7 +1148,7 @@ priv fn emit_place(
 
 /// Local `r` is about to be a target too. Places before it that use it as table or key are stored
 /// later, so they get a copy of its value from now.
-priv fn protect_places(mut fc: FuncCompiler, mut places: Vec<Place>, r: u8, line: u32) {
+priv fn protect_places(mut fc: FuncCompiler, mut places: Vec<Place>, r: u8, line: u32) fails { CompileError } {
     let copy: Option<u8> = .None
     for i in 0..places.len() {
         let uses = match places[i] {
@@ -1102,7 +1158,7 @@ priv fn protect_places(mut fc: FuncCompiler, mut places: Vec<Place>, r: u8, line
         }
         if !uses { continue }
         if copy is .None {
-            let c = fc.alloc_reg()
+            let c = fc.alloc_reg()?
             let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.Move, c, r, 0, false), line)
             copy = .Some(c)
         }
@@ -1116,7 +1172,7 @@ priv fn protect_places(mut fc: FuncCompiler, mut places: Vec<Place>, r: u8, line
     }
 }
 
-priv fn emit_store(mut fc: FuncCompiler, place: Place, val: u8, line: u32) {
+priv fn emit_store(mut fc: FuncCompiler, place: Place, val: u8, line: u32) fails { CompileError } {
     let saved = fc.free_reg
     match place {
         .Local(r) => if r != val { let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.Move, r, val, 0, false), line) }
@@ -1125,8 +1181,8 @@ priv fn emit_store(mut fc: FuncCompiler, place: Place, val: u8, line: u32) {
             if name <= 255 {
                 let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.SetTabUp, env, name.to_u8(), val, false), line)
             } else {
-                let er = fc.alloc_reg()
-                let kr = fc.alloc_reg()
+                let er = fc.alloc_reg()?
+                let kr = fc.alloc_reg()?
                 let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.GetUpval, er, env, 0, false), line)
                 emit_load_k(mut fc, kr, name, line)
                 let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.SetTable, er, kr, val, false), line)
@@ -1136,7 +1192,7 @@ priv fn emit_store(mut fc: FuncCompiler, place: Place, val: u8, line: u32) {
             if name <= 255 {
                 let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.SetField, obj, name.to_u8(), val, false), line)
             } else {
-                let kr = fc.alloc_reg()
+                let kr = fc.alloc_reg()?
                 emit_load_k(mut fc, kr, name, line)
                 let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.SetTable, obj, kr, val, false), line)
             }
@@ -1165,7 +1221,7 @@ priv fn emit_assign_one(
     }
     let place = emit_place(mut vm, ast, mut stack, target, line)?
     let vr = emit_operand(mut vm, ast, mut stack, value)?
-    emit_store(mut stack[cur], place, vr, line)
+    emit_store(mut stack[cur], place, vr, line)?
     // Clear a temporary that may hold the last reference to an object the tracer should free.
     let plain = match ast.exprs[value.to_u64()] {
         .Nil | .Bool(_) | .Int(_) | .Float(_) | .Str(_) | .Unary { .. } => true
@@ -1196,21 +1252,21 @@ priv fn emit_stmt(
             // In `local f = function() end` it isn't in scope yet.
             if names.len() == 1 && values.len() == 1 && (ast.exprs[values[0].to_u64()] is .Func { .. })
                 && ast.spans[values[0].to_u64()].0 == ast.stmt_spans[sid.to_u64()].0 + 1 {
-                let reg = stack[cur].alloc_reg()
+                let reg = stack[cur].alloc_reg()?
                 let is_cl = attrs[0] == .Close || auto_close[0]
                 stack[cur].declare(LocalSlot {
                     name: names[0].clone()
                     reg
                     depth: stack[cur].depth
-                    is_const: attrs[0] == .Const
+                    is_const: attrs[0] != .None
                     is_close: is_cl
-                })
+                })?
                 emit_expr(mut vm, ast, mut stack, values[0], reg)?
                 // Only now, as the register had something else before.
                 let own = stack[cur].proto.locals.len() - 1
                 stack[cur].proto.locals[own].start_pc = stack[cur].proto.code.len()
                 if is_cl {
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, reg, if attrs[0] == .Close { 1 } else { 0 }, 0, false), line)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, reg, if attrs[0] == .Close { 1 } else { 0 }, 0, false), last_line(stack[cur], line))
                 }
                 return
             }
@@ -1218,7 +1274,7 @@ priv fn emit_stmt(
             let base_reg = stack[cur].free_reg
             // Reserve registers for all locals
             for _ in 0..names.len() {
-                let _ = stack[cur].alloc_reg()
+                let _ = stack[cur].alloc_reg()?
             }
             emit_value_list(mut vm, ast, mut stack, values, base_reg, names.len(), line)?
             // Register local slots & emit OP_TBC for explicit <close> and auto-<close>
@@ -1229,11 +1285,11 @@ priv fn emit_stmt(
                     name: names[i].clone()
                     reg: r
                     depth: stack[cur].depth
-                    is_const: attrs[i] == .Const
+                    is_const: attrs[i] != .None
                     is_close: is_cl
-                })
+                })?
                 if is_cl {
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, if attrs[i] == .Close { 1 } else { 0 }, 0, false), line)
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, if attrs[i] == .Close { 1 } else { 0 }, 0, false), last_line(stack[cur], line))
                 }
             }
         }
@@ -1248,16 +1304,16 @@ priv fn emit_stmt(
             if values.len() > 0 {
                 let saved = stack[cur].free_reg
                 let base = saved
-                for _ in 0..names.len() { let _ = stack[cur].alloc_reg() }
+                for _ in 0..names.len() { let _ = stack[cur].alloc_reg()? }
                 emit_value_list(mut vm, ast, mut stack, values, base, names.len(), line)?
                 for i in 0..names.len() {
                     let n = names.len() - 1 - i
                     let k = stack[cur].add_str_const(names[n])
-                    let old = stack[cur].alloc_reg()
+                    let old = stack[cur].alloc_reg()?
                     emit_get_global(mut stack, names[n], old, line)?
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ErrNNil, old, k + 1), line)
                     let place = global_place(mut stack, names[n], line)?
-                    emit_store(mut stack[cur], place, base + n.to_u8(), line)
+                    emit_store(mut stack[cur], place, base + n.to_u8(), line)?
                     stack[cur].free_reg = old
                 }
                 stack[cur].free_reg = saved
@@ -1281,16 +1337,16 @@ priv fn emit_stmt(
             let places: Vec<Place> = []
             for t in targets {
                 let place = emit_place(mut vm, ast, mut stack, t, line)?
-                if place is .Local(r) { protect_places(mut stack[cur], mut places, r, line) }
+                if place is .Local(r) { protect_places(mut stack[cur], mut places, r, line)? }
                 places.push(place)
             }
             let tmp_base = stack[cur].free_reg
-            for _ in 0..targets.len() { let _ = stack[cur].alloc_reg() }
+            for _ in 0..targets.len() { let _ = stack[cur].alloc_reg()? }
             emit_value_list(mut vm, ast, mut stack, values, tmp_base, targets.len(), line)?
             // C Lua stores from the last target to the first.
             for i in 0..places.len() {
                 let t = places.len() - 1 - i
-                emit_store(mut stack[cur], places[t], tmp_base + t.to_u8(), line)
+                emit_store(mut stack[cur], places[t], tmp_base + t.to_u8(), line)?
             }
             if targets.len() > 0 {
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.LoadNil, tmp_base, (targets.len() - 1).to_u8(), 0, false), line)
@@ -1298,7 +1354,7 @@ priv fn emit_stmt(
             stack[cur].free_reg = saved
         }
         .ExprStmt { expr, line } => {
-            let tmp = stack[cur].alloc_reg()
+            let tmp = stack[cur].alloc_reg()?
             if is_multi(ast, expr) {
                 emit_multi(mut vm, ast, mut stack, expr, tmp, 1)?
             } else {
@@ -1315,14 +1371,14 @@ priv fn emit_stmt(
 
             emit_block(mut vm, ast, mut stack, then_body, line)?
             if elseifs.len() > 0 || else_body.len() > 0 {
-                end_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line))
+                end_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), last_line(stack[cur], line)))
             }
             patch_all(mut stack[cur], false_jmps, stack[cur].proto.code.len())
 
             for br in elseifs {
                 let ef_jmps = emit_cond_jump(mut vm, ast, mut stack, br.cond, false)?
                 emit_block(mut vm, ast, mut stack, br.body, line)?
-                end_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line))
+                end_jmps.push(stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), last_line(stack[cur], line)))
                 patch_all(mut stack[cur], ef_jmps, stack[cur].proto.code.len())
             }
             if else_body.len() > 0 {
@@ -1339,7 +1395,7 @@ priv fn emit_stmt(
             let exit_jmps = emit_cond_jump(mut vm, ast, mut stack, cond, false)?
 
             emit_block(mut vm, ast, mut stack, body, line)?
-            let back_pc = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), line)
+            let back_pc = stack[cur].proto.emit(bloodmoon.isa.encode_sj(.Jmp, 0), last_line(stack[cur], line))
             stack[cur].proto.patch_jmp(back_pc, loop_start)
 
             let end_pc = stack[cur].proto.code.len()
@@ -1375,9 +1431,9 @@ priv fn emit_stmt(
         }
         .ForNum { var_name, init, limit, step, body, line } => {
             let base = stack[cur].free_reg
-            let r_init = stack[cur].alloc_reg()
-            let r_lim = stack[cur].alloc_reg()
-            let r_step = stack[cur].alloc_reg()
+            let r_init = stack[cur].alloc_reg()?
+            let r_lim = stack[cur].alloc_reg()?
+            let r_step = stack[cur].alloc_reg()?
             let r_var = r_step // Lua 5.5 3-register FORPREP/FORLOOP: visible loop var is R[A+2]
             emit_expr(mut vm, ast, mut stack, init, r_init)?
             emit_expr(mut vm, ast, mut stack, limit, r_lim)?
@@ -1400,7 +1456,7 @@ priv fn emit_stmt(
                 is_const: true
                 is_close: false
                 is_counter: true
-            })
+            })?
             emit_stmts(mut vm, ast, mut stack, body, false)?
             close_scope(mut stack[cur], line)
 
@@ -1420,15 +1476,15 @@ priv fn emit_stmt(
             let base = stack[cur].free_reg
             // R[base..base+3]: iterator, state, first control value, value to close. TForPrep swaps the last
             // two, so that the control value is the first loop variable, as in C Lua.
-            for _ in 0..4 { let _ = stack[cur].alloc_reg() }
+            for _ in 0..4 { let _ = stack[cur].alloc_reg()? }
             emit_value_list(mut vm, ast, mut stack, iters, base, 4, line)?
             let var_base = base + 3
-            for _ in 1..vars.len() { let _ = stack[cur].alloc_reg() }
+            for _ in 1..vars.len() { let _ = stack[cur].alloc_reg()? }
 
             let state = stack[cur].add_info("(for state)", base)
             let _ = stack[cur].add_info("(for state)", base + 1)
             stack[cur].depth += 1
-            stack[cur].declare(LocalSlot { name: "(for state)", reg: base + 2, depth: stack[cur].depth, is_const: true, is_close: true })
+            stack[cur].declare(LocalSlot { name: "(for state)", reg: base + 2, depth: stack[cur].depth, is_const: true, is_close: true })?
             let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.TForPrep, base, 0), line)
             let body_start = stack[cur].proto.code.len()
             // `break` and `goto` out of the loop close the value to close.
@@ -1442,7 +1498,7 @@ priv fn emit_stmt(
                     is_const: i == 0
                     is_close: false
                     is_counter: i == 0
-                })
+                })?
             }
             emit_stmts(mut vm, ast, mut stack, body, false)?
             close_scope(mut stack[cur], line)
@@ -1466,14 +1522,14 @@ priv fn emit_stmt(
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), line)
             } else if values.len() == 1 {
                 if ast.exprs[values[0].to_u64()] is .VarArg {
-                    let r = stack[cur].alloc_reg()
+                    let r = stack[cur].alloc_reg()?
                     emit_multi(mut vm, ast, mut stack, values[0], r, 0)?
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return, r, 0, 0, true), line)
                     return
                 }
                 // Tail call optimization for `return f(...)`
                 if is_multi(ast, values[0]) {
-                    let fbase = stack[cur].alloc_reg()
+                    let fbase = stack[cur].alloc_reg()?
                     let b = emit_callee_and_args(mut vm, ast, mut stack, values[0], fbase, line)?
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.TailCall, fbase, b, 0, true), line)
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Return, fbase, 0, 0, true), line)
@@ -1485,7 +1541,7 @@ priv fn emit_stmt(
                 let base = stack[cur].free_reg
                 let last_multi = false
                 for i in 0..values.len() {
-                    let r = stack[cur].alloc_reg()
+                    let r = stack[cur].alloc_reg()?
                     let is_last = i + 1 == values.len()
                     if is_last && is_multi(ast, values[i]) {
                         emit_multi(mut vm, ast, mut stack, values[i], r, 0)?
@@ -1500,7 +1556,7 @@ priv fn emit_stmt(
         }
         .Break { line } => {
             if stack[cur].loops.len() == 0 {
-                fail compile_err("'break' outside loop", line)
+                fail compile_err("break outside loop", line)
             }
             let lidx = stack[cur].loops.len() - 1
             let lbase = stack[cur].loops[lidx].base_reg
@@ -1527,18 +1583,18 @@ priv fn compile_func(
     fc.proto.first_line = lines.0
     fc.proto.last_line = lines.1
     fc.proto.source = stack[0].proto.source.clone()
-    fc.proto.num_params = params.len().to_u8()
     fc.proto.is_vararg = is_vararg
     for pname in params {
-        let r = fc.alloc_reg()
-        fc.declare(LocalSlot { name: pname.clone(), reg: r, depth: 0, is_const: false, is_close: false })
+        let r = fc.alloc_reg()?
+        fc.declare(LocalSlot { name: pname.clone(), reg: r, depth: 0, is_const: false, is_close: false })?
     }
+    fc.proto.num_params = params.len().to_u8()
     if is_vararg {
         let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.VarArgPrep, params.len().to_u8(), 0, 0, false), line)
     }
     if vararg_name is .Some(vname) {
-        let r = fc.alloc_reg()
-        fc.declare(LocalSlot { name: vname.clone(), reg: r, depth: 0, is_const: true, is_close: false, is_vararg_param: true })
+        let r = fc.alloc_reg()?
+        fc.declare(LocalSlot { name: vname.clone(), reg: r, depth: 0, is_const: true, is_close: false, is_vararg_param: true })?
     }
     stack.push(move fc)
     emit_stmts(mut vm, ast, mut stack, body, false)?
@@ -3006,7 +3062,7 @@ test "errors say where they happened, as in C Lua" {
         name:1: in
         [string "error('text')"]:1: text
         [string "local a = 1..."]:2: long
-        [string "x x"]:1: syntax error: a statement must be a call or an assignment
+        [string "x x"]:1: syntax error near 'x'
         t:33: resulting string too large
         """
     let got = vm.get_str(h)?.to_owned()

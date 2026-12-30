@@ -125,7 +125,7 @@ pub struct Ast {
     /// The first and the last token of each expression. Parentheses around it do not count.
     pub spans: Vec<(u32, u32)> = []
     pub stmt_spans: Vec<(u32, u32)> = []
-    /// The first and the last line of each function, by its expression.
+    /// The first and the last line of each function and table constructor, by its expression.
     pub func_lines: Map<u32, (u32, u32)> = Map.new()
 }
 

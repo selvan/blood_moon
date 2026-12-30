@@ -113,7 +113,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                         print_usage()?
                         return 1
                     }
-                    return bloodmoon.cli.run_script_file_cfg(pos[0].clone(), cfg)?
+                    let rest: Vec<str> = []
+                    for i in 1..pos.len() { rest.push(pos[i].clone()) }
+                    return bloodmoon.cli.run_script_file_cfg(pos[0].clone(), rest, cfg)?
                 }
             }
         }

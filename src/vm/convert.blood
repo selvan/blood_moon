@@ -195,6 +195,7 @@ priv fn parse_hex(s: str, from: u64, neg: bool) -> Option<bloodmoon.runtime.Valu
         if s.byte(i) != 'p' && s.byte(i) != 'P' { return .None }
         is_float = true
         let digits_at = if i + 1 < n && s.byte(i + 1) == '+' { i + 2 } else { i + 1 }
+        if digits_at == i + 2 && !(digits_at < n && is_digit_u8(s.byte(digits_at))) { return .None }
         let .Some(e) = (try std.num.parse_i64(s[digits_at..n])).ok() else { return .None }
         if e > 100000 || e < -100000 { return .None }
         exp += e

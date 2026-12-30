@@ -1,0 +1,92 @@
+namespace bloodmoon.vm
+
+// The coroutine library.
+
+pub const NAT_CO_CREATE: u32 = 110
+pub const NAT_CO_RESUME: u32 = 111
+pub const NAT_CO_YIELD: u32 = 112
+pub const NAT_CO_STATUS: u32 = 113
+pub const NAT_CO_WRAP: u32 = 114
+pub const NAT_CO_CLOSE: u32 = 115
+pub const NAT_CO_ISYIELDABLE: u32 = 116
+pub const NAT_CO_RUNNING: u32 = 117
+
+pub fn register_coroutine_lib(mut vm: Vm) fails { VmError } {
+    let co = vm.alloc_table_raw(0, 8, .Pinned)
+    let fns: Vec<(str, u32)> = [
+        ("create", NAT_CO_CREATE), ("resume", NAT_CO_RESUME), ("yield", NAT_CO_YIELD), ("status", NAT_CO_STATUS),
+        ("wrap", NAT_CO_WRAP), ("close", NAT_CO_CLOSE), ("isyieldable", NAT_CO_ISYIELDABLE), ("running", NAT_CO_RUNNING),
+    ]
+    for (name, id) in fns { vm.table_raw_set_str(co, name, .NativeFn(id))? }
+    vm.set_global("coroutine", .Table(co))?
+}
+
+/// The Lua function that a coroutine with the body `f` starts. Around a native one that is
+/// `function(...) return f(...) end`.
+priv fn coroutine_body(mut vm: Vm, f: bloodmoon.runtime.Value) -> bloodmoon.mem.Handle {
+    if f is .Closure(h) { return h }
+    if vm.native_body is .None {
+        let p = bloodmoon.isa.Proto.new("?")
+        p.is_vararg = true
+        p.max_stack = 3
+        p.upvals.push(bloodmoon.isa.UpvalDesc { in_stack: false, idx: 0, kind: 0 })
+        let _ = p.emit(bloodmoon.isa.encode_abc(.VarArgPrep, 0, 0, 0, false), 0)
+        let _ = p.emit(bloodmoon.isa.encode_abc(.GetUpval, 0, 0, 0, false), 0)
+        let _ = p.emit(bloodmoon.isa.encode_abc(.VarArg, 1, 0, 0, false), 0)
+        let _ = p.emit(bloodmoon.isa.encode_abc(.TailCall, 0, 0, 0, true), 0)
+        let _ = p.emit(bloodmoon.isa.encode_abc(.Return, 0, 0, 0, true), 0)
+        vm.native_body = .Some(vm.add_proto(move p))
+    }
+    let uv = vm.alloc_upvalue_raw(.Closed(f), .YoungSuspect)
+    vm.alloc_closure_raw(vm.native_body ?? 0, [uv], .YoungSuspect)
+}
+
+pub fn call_coroutine_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_CO_CREATE => {
+            let f = function_arg(mut vm, args, 0)?
+            [.Thread(vm.coroutine_create(coroutine_body(mut vm, f)))]
+        }
+        NAT_CO_WRAP => {
+            let f = function_arg(mut vm, args, 0)?
+            [.NativeFn(vm.coroutine_wrap(coroutine_body(mut vm, f)))]
+        }
+        NAT_CO_RESUME => {
+            let th = thread_arg(mut vm, args, 0)?
+            let given: Vec<bloodmoon.runtime.Value> = []
+            for i in 1..args.len() { given.push(args[i]) }
+            let (ok, vals) = vm.coroutine_resume(th, given)?
+            let out: Vec<bloodmoon.runtime.Value> = [.Bool(ok)]
+            for v in vals { out.push(v) }
+            out
+        }
+        NAT_CO_YIELD => {
+            vm.start_yield(args.clone())?
+            fail unlocated("yield")
+        }
+        NAT_CO_STATUS => {
+            let th = thread_arg(mut vm, args, 0)?
+            [.Str(vm.intern_str(vm.coroutine_status(th)?))]
+        }
+        NAT_CO_CLOSE => {
+            let th = if args.len() == 0 { vm.active_thread } else { thread_arg(mut vm, args, 0)? }
+            let status = vm.coroutine_status(th)?
+            if status == "normal" { fail vm_err(.RuntimeError, "cannot close a normal coroutine", 0, 0) }
+            if th == vm.main_thread { fail vm_err(.RuntimeError, "cannot close main thread", 0, 0) }
+            if status == "running" {
+                // `coroutine_resume` closes it. Like a yield, this passes every `pcall` on the way there.
+                vm.closes_itself = true
+                vm.yield_signal = .Some([])
+                fail unlocated("close")
+            }
+            let (ok, err) = vm.coroutine_close(th)?
+            if ok { [.Bool(true)] } else { [.Bool(false), err] }
+        }
+        NAT_CO_ISYIELDABLE => {
+            let th = if args.len() == 0 { vm.active_thread } else { thread_arg(mut vm, args, 0)? }
+            [.Bool(th != vm.main_thread && (th != vm.active_thread || vm.no_yield == 0))]
+        }
+        NAT_CO_RUNNING => [.Thread(vm.active_thread), .Bool(vm.active_thread == vm.main_thread)]
+        _ => fail vm_err(.RuntimeError, "unknown coroutine function id $id", 0, 0)
+    }
+}

@@ -86,12 +86,40 @@ priv fn push_utf8_byte_cp(mut buf: std.bytes.Bytes, cp: u32) {
         buf.push_byte((0xE0 | (cp >> 12)).to_u8())
         buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
         buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    } else if cp <= 0x10FFFF {
+    } else if cp > 0x1F_FFFF {
+        // Longer than UTF-8 allows today, like in C Lua.
+        let more: u32 = if cp > 0x3FF_FFFF { 5 } else { 4 }
+        let lead: u32 = if more == 5 { 0xFC } else { 0xF8 }
+        buf.push_byte((lead | (cp >> (6 * more))).to_u8())
+        for k in 0..more { buf.push_byte((0x80 | ((cp >> (6 * (more - 1 - k))) & 0x3F)).to_u8()) }
+    } else {
         buf.push_byte((0xF0 | (cp >> 18)).to_u8())
         buf.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
         buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
         buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
     }
+}
+
+/// An error at byte `at` of the string that starts at `from`.
+priv fn bad_escape(src: str, from: u64, at: u64, msg: str, line: u32) -> CompileError {
+    let to = if at < src.len() { char_end(src, at) } else { src.len() }
+    compile_err("$msg near '${src[from..to]}'", line)
+}
+
+/// The byte at `at` as C Lua shows it in a message.
+priv fn shown_byte(src: str, at: u64) -> str {
+    // A byte that isn't UTF-8 takes two characters in the text.
+    let end = char_end(src, at)
+    if end < src.len() { end = char_end(src, end) }
+    let c = bloodmoon.runtime.bytes_of_text(src[at..end])[0]
+    if c < 32 || c >= 127 { "<\\$c>" } else { src[at..at + 1] }
+}
+
+/// The end of the character at `at`.
+priv fn char_end(s: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < s.len() && (s.byte(end) & 0xC0) == 0x80 { end += 1 }
+    end
 }
 
 /// Checks for `[===[` at `pos`, returning `.Some((eq_count, body_start))` if matched.
@@ -115,13 +143,18 @@ priv fn string_text(buf: std.bytes.Bytes) -> str {
     bloodmoon.runtime.text_of_bytes(bloodmoon.runtime.bytes_of_text(buf.view_of()).view_of())
 }
 
-priv fn read_long_bracket(src: str, body_start: u64, eqs: u64, mut line: u32, start_line: u32) -> (str, u64) fails { CompileError } {
+/// Steps over a line break. Two different ones together are one, like in C Lua.
+priv fn skip_break(src: str, mut i: u64, mut line: u32) {
+    let c = src.byte(i)
+    i += 1
+    if i < src.len() && (src.byte(i) == '\n' || src.byte(i) == '\r') && src.byte(i) != c { i += 1 }
+    line += 1
+}
+
+priv fn read_long_bracket(src: str, body_start: u64, eqs: u64, mut line: u32, start_line: u32, is_comment: bool) -> (str, u64) fails { CompileError } {
     let n = src.len()
     let i = body_start
-    if i < n && src.byte(i) == '\n' {
-        line += 1
-        i += 1
-    }
+    if i < n && (src.byte(i) == '\n' || src.byte(i) == '\r') { skip_break(src, mut i, mut line) }
     let buf = std.bytes.Bytes.new()
     while i < n {
         if src.byte(i) == ']' {
@@ -136,11 +169,15 @@ priv fn read_long_bracket(src: str, body_start: u64, eqs: u64, mut line: u32, st
             }
         }
         let ch = src.byte(i)
-        if ch == '\n' { line += 1 }
+        if ch == '\n' || ch == '\r' {
+            skip_break(src, mut i, mut line)
+            buf.push_byte('\n')
+            continue
+        }
         buf.push_byte(ch)
         i += 1
     }
-    fail compile_err("unterminated long string/comment", start_line)
+    fail compile_err("unfinished long ${if is_comment { "comment" } else { "string" }} (starting at line $start_line) near <eof>", line)
 }
 
 pub fn tokenize(src: str) -> Vec<Token> fails { CompileError } {
@@ -153,23 +190,29 @@ pub fn tokenize_places(src: str) -> (Vec<Token>, Vec<(u64, u64)>, Vec<(u64, u64)
     let tokens: Vec<Token> = []
     let places: Vec<(u64, u64)> = []
     let comments: Vec<(u64, u64)> = []
+    let line: u32 = 1
+    scan(src, mut tokens, mut places, mut comments, mut line)?
+    tokens.push(Token { kind: .Eof, line })
+    (move tokens, move places, move comments)
+}
+
+/// Adds the tokens, places and comments of `src` up to its end or the first text that is no token.
+pub fn scan(src: str, mut tokens: Vec<Token>, mut places: Vec<(u64, u64)>, mut comments: Vec<(u64, u64)>, mut line: u32) fails { CompileError } {
     let from: u64 = 0
     let n = src.len()
     let i: u64 = 0
-    let line: u32 = 1
 
     while i < n {
         if tokens.len() > places.len() { places.push((from, i)) }
         from = i
         let c = src.byte(i)
         // Whitespace
-        if c == ' ' || c == '\t' || c == '\r' {
+        if c == ' ' || c == '\t' || c == 11 || c == 12 {
             i += 1
             continue
         }
-        if c == '\n' {
-            line += 1
-            i += 1
+        if c == '\n' || c == '\r' {
+            skip_break(src, mut i, mut line)
             continue
         }
 
@@ -178,10 +221,10 @@ pub fn tokenize_places(src: str) -> (Vec<Token>, Vec<(u64, u64)>, Vec<(u64, u64)
             let start_line = line
             i += 2
             if match_open_long_bracket(src, i) is .Some((eqs, body_start)) {
-                let (_, next_i) = read_long_bracket(src, body_start, eqs, mut line, start_line)?
+                let (_, next_i) = read_long_bracket(src, body_start, eqs, mut line, start_line, true)?
                 i = next_i
             } else {
-                while i < n && src.byte(i) != '\n' { i += 1 }
+                while i < n && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
             }
             comments.push((from, i))
             continue
@@ -191,10 +234,15 @@ pub fn tokenize_places(src: str) -> (Vec<Token>, Vec<(u64, u64)>, Vec<(u64, u64)
         if c == '[' {
             if match_open_long_bracket(src, i) is .Some((eqs, body_start)) {
                 let start_line = line
-                let (s, next_i) = read_long_bracket(src, body_start, eqs, mut line, start_line)?
-                tokens.push(Token { kind: .Str(move s), line: start_line })
+                let (s, next_i) = read_long_bracket(src, body_start, eqs, mut line, start_line, false)?
+                tokens.push(Token { kind: .Str(move s), line })
                 i = next_i
                 continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                let to = i + 1
+                while to < n && src.byte(to) == '=' { to += 1 }
+                fail compile_err("invalid long string delimiter near '${src[i..to]}'", line)
             }
         }
 
@@ -212,7 +260,7 @@ pub fn tokenize_places(src: str) -> (Vec<Token>, Vec<(u64, u64)>, Vec<(u64, u64)
                     closed = true
                     break
                 }
-                if ch == '\n' { fail compile_err("unfinished string", start_line) }
+                if ch == '\n' || ch == '\r' { fail compile_err("unfinished string near '${src[from..i]}'", line) }
                 if ch == '\\' && i + 1 < n {
                     i += 1
                     let esc = src.byte(i)
@@ -220,38 +268,45 @@ pub fn tokenize_places(src: str) -> (Vec<Token>, Vec<(u64, u64)>, Vec<(u64, u64)
                         'n' => { buf.push_byte('\n'); i += 1 }
                         't' => { buf.push_byte('\t'); i += 1 }
                         'r' => { buf.push_byte('\r'); i += 1 }
+                        'a' => { buf.push_byte(7); i += 1 }
+                        'b' => { buf.push_byte(8); i += 1 }
+                        'v' => { buf.push_byte(11); i += 1 }
+                        'f' => { buf.push_byte(12); i += 1 }
+                        '\n' | '\r' => {
+                            skip_break(src, mut i, mut line)
+                            buf.push_byte('\n')
+                        }
                         '\\' => { buf.push_byte('\\'); i += 1 }
                         '"' => { buf.push_byte('"'); i += 1 }
                         '\'' => { buf.push_byte('\''); i += 1 }
                         'x' => {
-                            if i + 2 < n && is_hex(src.byte(i + 1)) && is_hex(src.byte(i + 2)) {
-                                let b = (hex_val(src.byte(i + 1)) << 4) | hex_val(src.byte(i + 2))
-                                buf.push_byte(b.to_u8())
-                                i += 3
-                            } else {
-                                fail compile_err("invalid \\x escape", start_line)
+                            let b: u32 = 0
+                            for k in 1..3 {
+                                if i + k >= n || !is_hex(src.byte(i + k)) { fail bad_escape(src, from, i + k, "hexadecimal digit expected", line) }
+                                b = (b << 4) | hex_val(src.byte(i + k))
                             }
+                            buf.push_byte(b.to_u8())
+                            i += 3
                         }
                         'u' => {
-                            if i + 2 < n && src.byte(i + 1) == '{' {
-                                i += 2
-                                let cp: u32 = 0
-                                while i < n && src.byte(i) != '}' {
-                                    if !is_hex(src.byte(i)) { fail compile_err("invalid \\u{...} escape", start_line) }
-                                    cp = (cp << 4) | hex_val(src.byte(i))
-                                    i += 1
-                                }
-                                if i < n && src.byte(i) == '}' { i += 1 }
-                                push_utf8_byte_cp(mut buf, cp)
-                            } else {
-                                fail compile_err("expected '{' in \\u escape", start_line)
+                            i += 1
+                            if i >= n || src.byte(i) != '{' { fail bad_escape(src, from, i, "missing '{'", line) }
+                            i += 1
+                            if i >= n || !is_hex(src.byte(i)) { fail bad_escape(src, from, i, "hexadecimal digit expected", line) }
+                            let cp: u32 = 0
+                            while i < n && is_hex(src.byte(i)) {
+                                if cp >= 0x800_0000 { fail bad_escape(src, from, i, "UTF-8 value too large", line) }
+                                cp = (cp << 4) | hex_val(src.byte(i))
+                                i += 1
                             }
+                            if i >= n || src.byte(i) != '}' { fail bad_escape(src, from, i, "missing '}'", line) }
+                            i += 1
+                            push_utf8_byte_cp(mut buf, cp)
                         }
                         'z' => {
                             i += 1
-                            while i < n && (src.byte(i) == ' ' || src.byte(i) == '\t' || src.byte(i) == '\r' || src.byte(i) == '\n') {
-                                if src.byte(i) == '\n' { line += 1 }
-                                i += 1
+                            while i < n && (src.byte(i) == ' ' || src.byte(i) == '\t' || src.byte(i) == '\r' || src.byte(i) == '\n' || src.byte(i) == 11 || src.byte(i) == 12) {
+                                if src.byte(i) == '\n' || src.byte(i) == '\r' { skip_break(src, mut i, mut line) } else { i += 1 }
                             }
                         }
                         _ => {
@@ -267,11 +322,10 @@ pub fn tokenize_places(src: str) -> (Vec<Token>, Vec<(u64, u64)>, Vec<(u64, u64)
                                         i += 1
                                     }
                                 }
-                                if dval > 255 { fail compile_err("decimal escape too large", start_line) }
+                                if dval > 255 { fail bad_escape(src, from, i, "decimal escape too large", line) }
                                 buf.push_byte(dval.to_u8())
                             } else {
-                                buf.push_byte(esc)
-                                i += 1
+                                fail bad_escape(src, from, i, "invalid escape sequence", line)
                             }
                         }
                     }
@@ -280,82 +334,35 @@ pub fn tokenize_places(src: str) -> (Vec<Token>, Vec<(u64, u64)>, Vec<(u64, u64)
                     i += 1
                 }
             }
-            if !closed { fail compile_err("unterminated string", start_line) }
+            if !closed { fail compile_err("unfinished string near <eof>", line) }
             let s = string_text(buf)
-            tokens.push(Token { kind: .Str(s), line: start_line })
+            tokens.push(Token { kind: .Str(s), line })
             continue
         }
 
         // Numbers (decimal, hex, float)
         if is_digit(c) || (c == '.' && i + 1 < n && is_digit(src.byte(i + 1))) {
             let start = i
-            if c == '0' && i + 1 < n && (src.byte(i + 1) == 'x' || src.byte(i + 1) == 'X') {
-                i += 2
-                let is_hex_float = false
-                let int_part: f64 = 0.0
-                while i < n && is_hex(src.byte(i)) {
-                    int_part = int_part * 16.0 + hex_val(src.byte(i)).to_f64()
+            // As in C Lua: all that looks like part of a number, which must then be one.
+            let hex = c == '0' && i + 1 < n && (src.byte(i + 1) == 'x' || src.byte(i + 1) == 'X')
+            if hex { i += 2 }
+            while i < n {
+                let d = src.byte(i) | 0x20
+                if d == (if hex { 'p' } else { 'e' }) {
                     i += 1
-                }
-                let frac_part: f64 = 0.0
-                if i < n && src.byte(i) == '.' && (i + 1 >= n || src.byte(i + 1) != '.') {
-                    is_hex_float = true
+                    if i < n && (src.byte(i) == '+' || src.byte(i) == '-') { i += 1 }
+                } else if is_hex(src.byte(i)) || src.byte(i) == '.' {
                     i += 1
-                    let scale: f64 = 16.0
-                    while i < n && is_hex(src.byte(i)) {
-                        frac_part += hex_val(src.byte(i)).to_f64() / scale
-                        scale *= 16.0
-                        i += 1
-                    }
-                }
-                let exp_val: i64 = 0
-                if i < n && (src.byte(i) == 'p' || src.byte(i) == 'P') {
-                    is_hex_float = true
-                    i += 1
-                    let neg_exp = false
-                    if i < n && (src.byte(i) == '+' || src.byte(i) == '-') {
-                        neg_exp = src.byte(i) == '-'
-                        i += 1
-                    }
-                    while i < n && is_digit(src.byte(i)) {
-                        exp_val = exp_val * 10 + (src.byte(i) - '0').to_i64()
-                        i += 1
-                    }
-                    if neg_exp { exp_val = -exp_val }
-                }
-                if is_hex_float {
-                    let val = (int_part + frac_part) * std.f64.pow(2.0, exp_val.to_f64())
-                    tokens.push(Token { kind: .Float(val), line })
                 } else {
-                    let raw = src[start..i]
-                    tokens.push(Token { kind: .Int(parse_hex_i64(raw)), line })
+                    break
                 }
-                continue
             }
-            let is_float = false
-            while i < n && is_digit(src.byte(i)) { i += 1 }
-            if i < n && src.byte(i) == '.' && (i + 1 >= n || src.byte(i + 1) != '.') {
-                is_float = true
-                i += 1
-                while i < n && is_digit(src.byte(i)) { i += 1 }
-            }
-            if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
-                is_float = true
-                i += 1
-                if i < n && (src.byte(i) == '+' || src.byte(i) == '-') { i += 1 }
-                while i < n && is_digit(src.byte(i)) { i += 1 }
-            }
+            if i < n && is_alpha(src.byte(i)) { i += 1 }
             let raw = src[start..i]
-            if is_float {
-                let f = std.num.parse_f64(raw) catch { _ => fail compile_err("malformed float '$raw'", line) }
-                tokens.push(Token { kind: .Float(f), line })
-            } else {
-                if (try std.num.parse_i64(raw)).ok() is .Some(nval) {
-                    tokens.push(Token { kind: .Int(nval), line })
-                } else {
-                    let f = std.num.parse_f64(raw) catch { _ => fail compile_err("malformed number '$raw'", line) }
-                    tokens.push(Token { kind: .Float(f), line })
-                }
+            match bloodmoon.vm.parse_number(raw) {
+                .Some(Int(v)) => tokens.push(Token { kind: .Int(v), line })
+                .Some(Float(v)) => tokens.push(Token { kind: .Float(v), line })
+                _ => fail compile_err("malformed number near '$raw'", line)
             }
             continue
         }
@@ -428,14 +435,12 @@ pub fn tokenize_places(src: str) -> (Vec<Token>, Vec<(u64, u64)>, Vec<(u64, u64)
                     i += 1
                 }
             }
-            _ => fail compile_err("unexpected character byte $c", line)
+            _ => fail compile_err("unexpected symbol near '${shown_byte(src, i)}'", line)
         }
     }
 
     if tokens.len() > places.len() { places.push((from, i)) }
-    tokens.push(Token { kind: .Eof, line })
     places.push((n, n))
-    (move tokens, move places, move comments)
 }
 
 test "lexer tokenizes Lua 5.5 syntax" {

@@ -168,7 +168,7 @@ pub fn read_source(text: str) -> Result<Source, str> {
         code.push(text[end..text.len()])
     }
     let (tokens, places, comments) = bloodmoon.compiler.tokenize_places(code) catch { e => return .Err("line ${e.line}: ${e.msg}") }
-    let (ast, root) = bloodmoon.compiler.parse_tokens(tokens.clone()) catch { e => return .Err("line ${e.line}: ${e.msg}") }
+    let (ast, root) = bloodmoon.compiler.parse_tokens(code, tokens.clone(), places.clone()) catch { e => return .Err("line ${e.line}: ${e.msg}") }
     let tree = make_tree(ast, root)
     let names: Set<str> = Set.new()
     for x in tokens {

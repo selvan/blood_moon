@@ -10,6 +10,12 @@ pub struct CallFrame {
     pub ret_c: u8 = 0
     /// Called by native code or a metamethod, not by a call instruction of the frame below.
     pub nested: bool = false
+    /// Took the place of the function that called it.
+    pub tail: bool = false
+    /// An error has ended this function already, but its variables are still being closed.
+    pub unwound: bool = false
+    /// How many arguments `__call` handlers put in front.
+    pub extra: u8 = 0
     /// The operand a `..` had reached when it called a metamethod.
     pub concat: u8 = 0
     pub base: u64

@@ -311,6 +311,14 @@ pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
     (.Nil, .Nil)
 }
 
+/// Whether `next_entry` knows where `key` is. Nil is before the first one.
+pub fn Table.has_key(t: Table, key: Value) -> bool {
+    if key is .Nil { return true }
+    if Value.to_int(key) is .Some(i) && i >= 1 && i.to_u64() <= t.array.len() { return true }
+    let .Some(tk) = Value.to_key(key) else { return false }
+    find_node_idx(t, tk) >= 0
+}
+
 test "hybrid table array + hash + next" {
     let t = Table.new(4, 2)
     t.seti(1, .Int(10))

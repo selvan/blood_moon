@@ -108,7 +108,11 @@ pub fn register_name(p: bloodmoon.isa.Proto, pc: u64, reg: u64) -> Option<ValueN
         }
         13 => named("field", "integer index")
         14 => named(access_kind(p, at, b), const_name(p, c) ?? "?")
-        20 => named("method", const_name(p, c) ?? "?")
+        20 => {
+            if (inst >> 15) & 1 != 0 { return named("method", const_name(p, c) ?? "?") }
+            // C Lua has no short form for this, either.
+            named("field", if simple_name(p, at, c) is .Some(k) && k.kind == "constant" { k.name.clone() } else { "?" })
+        }
         _ => .None
     }
 }
@@ -143,7 +147,7 @@ pub fn called_name(p: bloodmoon.isa.Proto, pc: u64) -> Option<ValueName> {
         57 => TM_EQ
         58 | 62 | 64 => TM_LT
         59 | 63 | 65 => TM_LE
-        54 | 70 => TM_CLOSE
+        54 | 70 | 71 | 72 => TM_CLOSE
         _ => return .None
     }
     // C Lua's arithmetic says here which metamethod it is.

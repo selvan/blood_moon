@@ -52,6 +52,15 @@ pub fn Proto.new(name: str) -> Proto {
     Proto { name: name.clone() }
 }
 
+/// Removes what only messages and `debug` need.
+pub fn Proto.strip(mut p: Proto) {
+    p.source = "?"
+    p.locals = []
+    p.has_all_locals = false
+    for i in 0..p.lines.len() { p.lines[i] = 0 }
+    for i in 0..p.upvals.len() { p.upvals[i].name = "" }
+}
+
 pub fn Proto.emit(mut p: Proto, inst: u32, line: u32) -> u64 {
     let pc = p.code.len()
     p.code.push(inst)

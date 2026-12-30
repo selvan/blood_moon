@@ -1,0 +1,302 @@
+namespace bloodmoon.vm
+
+// The functions that aren't in a table: `print`, `pairs`, `pcall`, ...
+
+pub const NAT_PRINT: u32 = 1
+pub const NAT_TYPE: u32 = 2
+pub const NAT_TOSTRING: u32 = 3
+pub const NAT_TONUMBER: u32 = 4
+pub const NAT_ASSERT: u32 = 5
+pub const NAT_ERROR: u32 = 6
+pub const NAT_PCALL: u32 = 7
+pub const NAT_XPCALL: u32 = 8
+pub const NAT_SELECT: u32 = 9
+pub const NAT_PAIRS: u32 = 10
+pub const NAT_IPAIRS: u32 = 11
+pub const NAT_NEXT: u32 = 12
+pub const NAT_IPAIRS_ITER: u32 = 13
+pub const NAT_COLLECTGARBAGE: u32 = 14
+pub const NAT_WARN: u32 = 15
+pub const NAT_RAWGET: u32 = 20
+pub const NAT_RAWSET: u32 = 21
+pub const NAT_RAWEQUAL: u32 = 22
+pub const NAT_RAWLEN: u32 = 23
+pub const NAT_SETMETATABLE: u32 = 24
+pub const NAT_GETMETATABLE: u32 = 25
+
+pub fn register_base_lib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
+    if cfg.console { vm.set_global("print", .NativeFn(NAT_PRINT))? }
+    if cfg.base {
+        let fns: Vec<(str, u32)> = [
+            ("type", NAT_TYPE), ("tostring", NAT_TOSTRING), ("tonumber", NAT_TONUMBER), ("assert", NAT_ASSERT),
+            ("error", NAT_ERROR), ("pcall", NAT_PCALL), ("xpcall", NAT_XPCALL), ("select", NAT_SELECT),
+            ("pairs", NAT_PAIRS), ("ipairs", NAT_IPAIRS), ("next", NAT_NEXT), ("warn", NAT_WARN),
+            ("collectgarbage", NAT_COLLECTGARBAGE),
+        ]
+        for (name, id) in fns { vm.set_global(name, .NativeFn(id))? }
+        vm.set_global("_VERSION", .Str(vm.intern_str("Lua 5.5 (blood-lua)")))?
+    }
+    if cfg.meta {
+        let fns: Vec<(str, u32)> = [
+            ("rawget", NAT_RAWGET), ("rawset", NAT_RAWSET), ("rawequal", NAT_RAWEQUAL), ("rawlen", NAT_RAWLEN),
+            ("setmetatable", NAT_SETMETATABLE), ("getmetatable", NAT_GETMETATABLE),
+        ]
+        for (name, id) in fns { vm.set_global(name, .NativeFn(id))? }
+    }
+}
+
+/// Adds to the output. Its last line stays open: what comes next goes on there.
+pub fn write_output(mut vm: Vm, text: str) {
+    if vm.output_open {
+        vm.output[vm.output.len() - 1].push(text)
+    } else {
+        vm.output.push(text.clone())
+        vm.output_open = true
+    }
+}
+
+/// The settings of `collectgarbage("param")` and what C Lua starts with. They are only kept here.
+priv fn collector_params() -> Vec<(str, i64)> {
+    [("minormul", 20), ("majorminor", 50), ("minormajor", 68), ("pause", 250), ("stepmul", 200), ("stepsize", 9600)]
+}
+
+/// Field `name` of the metatable of `v`, or nil.
+pub fn Vm.metafield(mut vm: Vm, v: bloodmoon.runtime.Value, name: str) -> bloodmoon.runtime.Value fails { VmError } {
+    let .Some(mt) = vm.metatable_of(v)? else { return .Nil }
+    vm.table_raw_get(mt, .Str(vm.intern_str(name)))?
+}
+
+/// `pcall(args[0], ...)`, whose arguments start at `skip`.
+priv fn protected_call(
+    mut vm: Vm,
+    args: Vec<bloodmoon.runtime.Value>,
+    skip: u64,
+    handler: Option<bloodmoon.runtime.Value>
+) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let call_args: Vec<bloodmoon.runtime.Value> = []
+    for i in skip..args.len() { call_args.push(args[i]) }
+    let this = PendingPcall { depth: vm.frames.len(), top: vm.top, handler }
+    let pending = vm.pcalls.len()
+    let held = vm.held.len()
+    let no_yield = vm.no_yield
+    vm.pcalls.push(this)
+    try {
+        let vals = vm.call_value(args[0], call_args)?
+        vm.pcalls.truncate(pending)
+        let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
+        for v in vals { out.push(v) }
+        out
+    } catch {
+        e => {
+            // After a yield, `coroutine_resume` finishes this call.
+            if vm.yield_signal is .Some(_) { fail e }
+            vm.pcalls.truncate(pending)
+            vm.no_yield = no_yield
+            let out = vm.catch_error(this, e)
+            vm.held.truncate(held)
+            // A handler can end the program, too.
+            if vm.yield_signal is .Some(_) { fail unlocated("yield") }
+            out
+        }
+    }
+}
+
+priv fn collect_garbage(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let options: Vec<str> = ["stop", "restart", "collect", "count", "step", "isrunning", "generational", "incremental", "param"]
+    let what = option_arg(mut vm, args, 0, .Some("collect"), options)?
+    if what == "step" { let _ = int_arg_or(mut vm, args, 1, 0)? }
+    let param = if what == "param" {
+        let names: Vec<str> = []
+        for (name, _) in collector_params() { names.push(name.clone()) }
+        option_arg(mut vm, args, 1, .None, names)?
+    } else { "" }
+    let value = if what == "param" { int_arg_or(mut vm, args, 2, -1)? } else { -1 }
+    // As in C Lua, nothing works inside a finalizer.
+    if vm.tracer.busy { return [.Nil] }
+    match what {
+        "stop" => {
+            vm.tracer.enabled = false
+            [.Int(0)]
+        }
+        "restart" => {
+            vm.tracer.enabled = true
+            [.Int(0)]
+        }
+        "count" => {
+            let live = vm.tables.live_count.to_u64() + vm.closures.live_count.to_u64() + vm.upvalues.live_count.to_u64()
+            let bytes = vm.string_bytes + vm.strings.fresh + live * OBJECT_COST
+            for slot in vm.tables.slots { if slot.state is .Occupied(t) { bytes += (t.array.cap() + 2 * t.nodes.len()) * 16 } }
+            [.Float(bytes.to_f64() / 1024.0)]
+        }
+        // Each step here is a whole collection.
+        "step" => {
+            let _ = vm.tracer_collect_major()
+            [.Bool(true)]
+        }
+        "isrunning" => [.Bool(vm.tracer.enabled)]
+        "generational" | "incremental" => {
+            let before = if vm.gc_generational { "generational" } else { "incremental" }
+            vm.gc_generational = what == "generational"
+            [.Str(vm.intern_str(before))]
+        }
+        "param" => {
+            let before: i64 = 0
+            for (name, n) in collector_params() { if name == param { before = n } }
+            if vm.gc_params.lookup(param) is .Some(n) { before = n }
+            if value >= 0 { vm.gc_params.insert(param.clone(), value) }
+            [.Int(before)]
+        }
+        _ => {
+            let _ = vm.tracer_collect_major()
+            [.Int(0)]
+        }
+    }
+}
+
+pub fn Vm.add_warning(mut vm: Vm, msg: str) {
+    vm.os_io.warnings.push(msg.clone())
+    if vm.host.splits_err { vm.os_io.err_text.push("Lua warning: $msg\n") }
+}
+
+priv fn warn(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) fails { VmError } {
+    let msg = text_arg(mut vm, args, 0)?
+    for i in 1..args.len() { msg.push(text_arg(mut vm, args, i)?) }
+    if args.len() == 1 && msg.starts_with("@") {
+        if msg == "@on" { vm.os_io.warnings_on = true }
+        if msg == "@off" { vm.os_io.warnings_on = false }
+        return
+    }
+    if vm.os_io.warnings_on { vm.add_warning(msg) }
+}
+
+pub fn call_base_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_PRINT => {
+            let line: str = ""
+            for i in 0..args.len() {
+                if i > 0 { line.push("\t") }
+                line.push(vm.value_to_str(args[i])?)
+            }
+            write_output(mut vm, line)
+            vm.output_open = false
+            []
+        }
+        NAT_TYPE => [.Str(vm.intern_str(any_arg(args, 0)?.type_name()))]
+        NAT_TOSTRING => {
+            let v = any_arg(args, 0)?
+            if v is .Str(_) && (vm.get_metamethod(v, TM_TOSTRING)? is .None) { return [v] }
+            let text = vm.value_to_str(v)?
+            [.Str(vm.intern_str(text))]
+        }
+        NAT_TONUMBER => {
+            if arg_or_nil(args, 1) is .Nil {
+                let v = any_arg(args, 0)?
+                return [vm.to_number(v)? ?? .Nil]
+            }
+            let base = int_arg(mut vm, args, 1)?
+            // Not a number, even though that has a text.
+            let .Str(sh) = arg_or_nil(args, 0) else { fail wrong_type(mut vm, args, 0, "string") }
+            if base < 2 || base > 36 { fail bad_arg(1, "base out of range") }
+            [match parse_in_base(vm.get_str(sh)?, base.to_u64()) { .Some(n) => .Int(n), .None => .Nil }]
+        }
+        NAT_ASSERT => {
+            if !any_arg(args, 0)?.is_falsy() { return args.clone() }
+            if args.len() > 1 { fail vm.raise(args[1]) }
+            fail vm_err(.RuntimeError, "assertion failed!", 0, 0)
+        }
+        NAT_ERROR => {
+            let level = int_arg_or(mut vm, args, 1, 1)?
+            let v = arg_or_nil(args, 0)
+            // In `pcall(error, "x")`, level 1 is `pcall`, which has no position.
+            if calls_directly(vm, NAT_ERROR) { fail vm.raise_at(v, level) }
+            fail vm.raise_at(v, if level > 0 { level - 1 } else { 0 })
+        }
+        NAT_XPCALL => {
+            let handler = function_arg(mut vm, args, 1)?
+            protected_call(mut vm, args, 2, .Some(handler))?
+        }
+        NAT_SELECT => {
+            let n = args.len().to_i64()
+            if arg_or_nil(args, 0) is .Str(h) && vm.get_str(h)?.starts_with("#") { return [.Int(n - 1)] }
+            let i = int_arg(mut vm, args, 0)?
+            if i < 0 { i += n } else if i > n { i = n }
+            if i < 1 { fail bad_arg(0, "index out of range") }
+            let out: Vec<bloodmoon.runtime.Value> = []
+            for k in i.to_u64()..args.len() { out.push(args[k]) }
+            out
+        }
+        NAT_PAIRS => {
+            let t = any_arg(args, 0)?
+            let mm = vm.metafield(t, "__pairs")?
+            if mm is .Nil { return [.NativeFn(NAT_NEXT), t, .Nil, .Nil] }
+            let out = vm.call_value(mm, [t])?
+            out.truncate(4)
+            while out.len() < 4 { out.push(.Nil) }
+            out
+        }
+        NAT_IPAIRS => [.NativeFn(NAT_IPAIRS_ITER), any_arg(args, 0)?, .Int(0)]
+        NAT_IPAIRS_ITER => {
+            let i = int_arg(mut vm, args, 1)?
+            // As in C Lua, the count goes on at the smallest integer after the largest.
+            let next = if i == std.i64.MAX { std.i64.MIN } else { i + 1 }
+            let val = vm.table_get_val(arg_or_nil(args, 0), .Int(next))?
+            if val is .Nil { [.Nil] } else { [.Int(next), val] }
+        }
+        NAT_NEXT => {
+            let th = table_arg(mut vm, args, 0)?
+            let key = arg_or_nil(args, 1)
+            let (nk, nv) = vm.table_next(th, key)?
+            if nk is .Nil {
+                if !vm.table_has_key(th, key)? { fail vm_err(.RuntimeError, "invalid key to 'next'", 0, 0) }
+                return [.Nil]
+            }
+            [nk, nv]
+        }
+        NAT_RAWGET => {
+            let th = table_arg(mut vm, args, 0)?
+            [vm.table_raw_get(th, any_arg(args, 1)?)?]
+        }
+        NAT_RAWSET => {
+            let th = table_arg(mut vm, args, 0)?
+            let key = any_arg(args, 1)?
+            vm.table_raw_set(th, key, any_arg(args, 2)?)?
+            [.Table(th)]
+        }
+        NAT_RAWEQUAL => {
+            let a = any_arg(args, 0)?
+            [.Bool(bloodmoon.runtime.value_raw_eq(a, any_arg(args, 1)?))]
+        }
+        NAT_RAWLEN => {
+            match arg_or_nil(args, 0) {
+                .Table(th) => [.Int(vm.table_raw_len(th)?)]
+                .Str(sh) => [.Int(vm.str_len(sh)?.to_i64())]
+                _ => fail wrong_type(mut vm, args, 0, "table or string")
+            }
+        }
+        NAT_SETMETATABLE => {
+            let th = table_arg(mut vm, args, 0)?
+            let mt: Option<bloodmoon.mem.Handle> = match arg_or_nil(args, 1) {
+                .Table(mth) => .Some(mth)
+                .Nil if args.len() > 1 => .None
+                _ => fail wrong_type(mut vm, args, 1, "nil or table")
+            }
+            if vm.table_get_metatable(th)? is .Some(_) && !(vm.metafield(.Table(th), "__metatable")? is .Nil) {
+                fail vm_err(.RuntimeError, "cannot change a protected metatable", 0, 0)
+            }
+            vm.table_set_metatable(th, mt)?
+            [.Table(th)]
+        }
+        NAT_GETMETATABLE => {
+            let v = any_arg(args, 0)?
+            let .Some(mt) = vm.metatable_of(v)? else { return [.Nil] }
+            let shown = vm.metafield(v, "__metatable")?
+            [if shown is .Nil { .Table(mt) } else { shown }]
+        }
+        NAT_COLLECTGARBAGE => collect_garbage(mut vm, args)?
+        NAT_WARN => {
+            warn(mut vm, args)?
+            []
+        }
+        _ => fail vm_err(.RuntimeError, "unknown base function id $id", 0, 0)
+    }
+}

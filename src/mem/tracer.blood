@@ -36,6 +36,8 @@ pub struct Tracer {
     pub young_suspects: Vec<SuspectRef> = []
     pub gray_stack: Vec<SuspectRef> = []
     pub remembered_set: Vec<SuspectRef> = []
+    /// Values in tables with weak keys that this round found to be in use.
+    pub kept: u64 = 0
     pub remembered_seen: Map<SuspectRef, bool> = Map.new()
     pub sweep_cursor: u64 = 0
     /// Objects that left the young generation since the last major collection.

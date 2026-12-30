@@ -1,0 +1,101 @@
+namespace bloodmoon.vm
+
+// Arguments of library functions, checked as C Lua's `luaL_check...` functions do.
+
+priv fn arg_or_nil(args: Vec<bloodmoon.runtime.Value>, idx: u64) -> bloodmoon.runtime.Value {
+    if idx < args.len() { args[idx] } else { .Nil }
+}
+
+/// The error for argument `i`, counted from 0. `locate_native` puts in what the program calls the
+/// function.
+pub fn bad_arg(i: u64, why: str) -> VmError {
+    let head = "bad argument #${i + 1} to '?' ("
+    let start = head.len()
+    VmError { kind: .TypeError, msg: "$head$why)", arg: .Some(BadArg { index: i, why: start }) }
+}
+
+pub fn wrong_type(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, want: str) -> VmError {
+    let got = if i < args.len() { vm.shown_type(args[i]) } else { "no value" }
+    bad_arg(i, "$want expected, got $got")
+}
+
+/// Any value, but not a missing one.
+pub fn any_arg(args: Vec<bloodmoon.runtime.Value>, i: u64) -> bloodmoon.runtime.Value fails { VmError } {
+    if i >= args.len() { fail bad_arg(i, "value expected") }
+    args[i]
+}
+
+/// A number, which can also be the text of one.
+pub fn number_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> bloodmoon.runtime.Value fails { VmError } {
+    let v = arg_or_nil(args, i)
+    if v is .Int(_) || v is .Float(_) { return v }
+    if v is .Str(_) && vm.to_number(v)? is .Some(n) { return n }
+    fail wrong_type(mut vm, args, i, "number")
+}
+
+pub fn float_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> f64 fails { VmError } {
+    number_arg(mut vm, args, i)?.to_float() ?? 0.0
+}
+
+pub fn int_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> i64 fails { VmError } {
+    if i < args.len() && args[i] is .Int(n) { return n }
+    let .Some(n) = number_arg(mut vm, args, i)?.to_int() else {
+        fail bad_arg(i, "number has no integer representation")
+    }
+    n
+}
+
+/// `int_arg`, or `other` if the argument is missing or nil.
+pub fn int_arg_or(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, other: i64) -> i64 fails { VmError } {
+    if arg_or_nil(args, i) is .Nil { return other }
+    int_arg(mut vm, args, i)?
+}
+
+/// A string, or a number as text.
+pub fn str_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> bloodmoon.mem.Handle fails { VmError } {
+    let v = arg_or_nil(args, i)
+    if v is .Str(h) { return h }
+    if v is .Int(_) || v is .Float(_) { return vm.intern_str(vm.value_to_str(v)?) }
+    fail wrong_type(mut vm, args, i, "string")
+}
+
+/// The text of `str_arg`.
+pub fn text_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> str fails { VmError } {
+    let h = str_arg(mut vm, args, i)?
+    vm.get_str(h)?.to_owned()
+}
+
+/// `text_arg`, or `other` if the argument is missing or nil.
+pub fn text_arg_or(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, other: str) -> str fails { VmError } {
+    if arg_or_nil(args, i) is .Nil { return other.clone() }
+    text_arg(mut vm, args, i)?
+}
+
+pub fn table_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> bloodmoon.mem.Handle fails { VmError } {
+    if i < args.len() && args[i] is .Table(h) { return h }
+    fail wrong_type(mut vm, args, i, "table")
+}
+
+pub fn function_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> bloodmoon.runtime.Value fails { VmError } {
+    let v = arg_or_nil(args, i)
+    if v is .Closure(_) || v is .NativeFn(_) { return v }
+    fail wrong_type(mut vm, args, i, "function")
+}
+
+pub fn thread_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> bloodmoon.mem.Handle fails { VmError } {
+    if i < args.len() && args[i] is .Thread(h) { return h }
+    fail wrong_type(mut vm, args, i, "thread")
+}
+
+/// One of `options`. `other` stands for a missing argument.
+pub fn option_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, other: Option<str>, options: Vec<str>) -> str fails { VmError } {
+    if arg_or_nil(args, i) is .Nil && other is .Some(o) { return o.clone() }
+    let given = text_arg(mut vm, args, i)?
+    for o in options { if o == given { return given } }
+    fail bad_arg(i, "invalid option '$given'")
+}
+
+/// A position from 1 in something `len` long, where a negative one counts from the end.
+priv fn from_start(pos: i64, len: u64) -> i64 {
+    if pos > 0 { pos } else if pos == 0 || pos < -len.to_i64() { 1 } else { len.to_i64() + pos + 1 }
+}

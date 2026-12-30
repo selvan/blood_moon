@@ -190,7 +190,7 @@ Blood Moon ships with two layers of automated verification:
 
 1. **Blood Unit & End-to-End Suite (`blood test` — 30 tests)**:
    Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, static capability auditing, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
-2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 115 checks)**:
+2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 173 checks)**:
    Exercises end-to-end Lua 5.5 semantics across the entire language and standard library:
    - Lua 5.5 `global`, `global *`, `global<const>`, named varargs (`...args`), `table.create`
    - Numeric/generic `for`, `goto`/`::label::`, `<close>` LIFO unwinding, closures & upvalues
@@ -203,7 +203,7 @@ Run the full conformance suite:
 
 ```bash
 ./bloodmoon run tests/lua55_conformance.lua
-# ALL LUA 5.5 CONFORMANCE CHECKS PASSED: 115
+# ALL LUA 5.5 CONFORMANCE CHECKS PASSED: 173
 ```
 
 ---
@@ -392,7 +392,7 @@ bloodmoon/
 ├── tests/
 │   ├── lift/                  # Tests of `check`, with C Lua 5.5
 │   ├── lint/                  # Tests of `lint`, with C Lua 5.5
-│   └── lua55_conformance.lua  # 115-check Lua 5.5 conformance suite
+│   └── lua55_conformance.lua  # 173-check Lua 5.5 conformance suite
 ├── examples/
 │   └── showcase.lua           # Feature showcase
 └── web/

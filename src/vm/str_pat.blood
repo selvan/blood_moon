@@ -30,24 +30,23 @@ priv fn match_class(c: u8, cl: u8) -> bool {
     if cl >= 'A' && cl <= 'Z' { !res } else { res }
 }
 
-/// Returns end index of pattern item starting at `p`.
-pub fn class_end(pat: [u8], p: u64) -> u64 {
+/// The end of the pattern item that starts at `p`.
+pub fn class_end(pat: [u8], p: u64) -> u64 fails { VmError } {
     let n = pat.len()
-    if p >= n { return p }
-    let c = pat[p]
-    if c == '%' {
-        return if p + 1 < n { p + 2 } else { n }
+    let i = p + 1
+    if pat[p] == '%' {
+        if i >= n { fail pattern_error("malformed pattern (ends with '%')") }
+        return i + 1
     }
-    if c == '[' {
-        let i = p + 1
-        if i < n && pat[i] == '^' { i += 1 }
-        if i < n && pat[i] == ']' { i += 1 }
-        while i < n && pat[i] != ']' {
-            if pat[i] == '%' && i + 1 < n { i += 2 } else { i += 1 }
-        }
-        return if i < n { i + 1 } else { n }
+    if pat[p] != '[' { return i }
+    if i < n && pat[i] == '^' { i += 1 }
+    // A `]` in front stands for itself.
+    while true {
+        if i >= n { fail pattern_error("malformed pattern (missing ']')") }
+        i += if pat[i] == '%' { 2 } else { 1 }
+        if i < n && pat[i] == ']' { return i + 1 }
     }
-    p + 1
+    i
 }
 
 priv fn match_bracket(c: u8, pat: [u8], p: u64, ep: u64) -> bool {
@@ -86,11 +85,21 @@ pub fn single_match(c: u8, pat: [u8], p: u64, ep: u64) -> bool {
     c == ch
 }
 
+/// A capture of a pattern.
+@derive(Copy)
 pub struct MatchCap {
     pub start: u64
-    pub end: u64
-    pub is_pos: bool = false
+    /// Or `CAP_OPEN`, or `CAP_POSITION` for `()`.
+    pub len: i64
 }
+
+const CAP_OPEN: i64 = -1
+const CAP_POSITION: i64 = -2
+const MAX_CAPTURES: u64 = 32
+/// How deep a match may call itself.
+const MAX_MATCH_DEPTH: u64 = 200
+/// No match.
+const NO: i64 = -1
 
 pub struct MatchResult {
     pub start: u64
@@ -98,150 +107,191 @@ pub struct MatchResult {
     pub caps: Vec<MatchCap> = []
 }
 
-priv fn match_here(s: [u8], si: u64, pat: [u8], pi: u64, mut caps: Vec<MatchCap>) -> Option<u64> {
-    let slen = s.len()
-    let plen = pat.len()
-    if pi >= plen { return .Some(si) }
-
-    let ch = pat[pi]
-    if ch == '(' {
-        let cap_idx = caps.len()
-        if pi + 1 < plen && pat[pi + 1] == ')' {
-            caps.push(MatchCap { start: si, end: si, is_pos: true })
-            let r = match_here(s, si, pat, pi + 2, mut caps)
-            if r is .None { let _ = try caps.pop() }
-            return r
-        }
-        caps.push(MatchCap { start: si, end: slen + 1, is_pos: false })
-        let r = match_here(s, si, pat, pi + 1, mut caps)
-        if r is .None { let _ = try caps.pop() }
-        return r
-    }
-    if ch == ')' {
-        // Close innermost unclosed capture
-        let k = caps.len()
-        while k > 0 {
-            k -= 1
-            if !caps[k].is_pos && caps[k].end == slen + 1 {
-                let prev_end = caps[k].end
-                caps[k].end = si
-                let r = match_here(s, si, pat, pi + 1, mut caps)
-                if r is .None { caps[k].end = prev_end }
-                return r
-            }
-        }
-        return .None
-    }
-    if ch == '$' && pi + 1 == plen {
-        return if si == slen { .Some(si) } else { .None }
-    }
-    // Lua balanced match %bxy
-    if ch == '%' && pi + 3 <= plen && pat[pi + 1] == 'b' {
-        let open_c = pat[pi + 2]
-        let close_c = pat[pi + 3]
-        if si >= slen || s[si] != open_c { return .None }
-        let depth: i32 = 1
-        let cur = si + 1
-        while cur < slen && depth > 0 {
-            let bc = s[cur]
-            if bc == close_c { depth -= 1 }
-            else if bc == open_c { depth += 1 }
-            cur += 1
-        }
-        if depth != 0 { return .None }
-        return match_here(s, cur, pat, pi + 4, mut caps)
-    }
-    // Lua frontier pattern %f[set]
-    if ch == '%' && pi + 2 < plen && pat[pi + 1] == 'f' && pat[pi + 2] == '[' {
-        let ep_f = class_end(pat, pi + 2)
-        let prev_c: u8 = if si == 0 { 0 } else { s[si - 1] }
-        let cur_c: u8 = if si < slen { s[si] } else { 0 }
-        let prev_in = match_bracket(prev_c, pat, pi + 2, ep_f)
-        let cur_in = match_bracket(cur_c, pat, pi + 2, ep_f)
-        if !prev_in && cur_in {
-            return match_here(s, si, pat, ep_f, mut caps)
-        }
-        return .None
-    }
-
-    let ep = class_end(pat, pi)
-    let quant: u8 = if ep < plen { pat[ep] } else { 0 }
-
-    if quant == '*' || quant == '+' || quant == '?' {
-        let min_rep: u64 = if quant == '+' { 1 } else { 0 }
-        let max_rep: u64 = if quant == '?' { 1 } else { slen - si }
-        let count: u64 = 0
-        while count < max_rep && si + count < slen && single_match(s[si + count], pat, pi, ep) {
-            count += 1
-        }
-        // Greedy backtrack from count down to min_rep
-        let cur = count
-        while true {
-            if cur < min_rep { return .None }
-            let saved_len = caps.len()
-            if match_here(s, si + cur, pat, ep + 1, mut caps) is .Some(end_pos) {
-                return .Some(end_pos)
-            }
-            while caps.len() > saved_len { let _ = try caps.pop() }
-            if cur == 0 { return .None }
-            cur -= 1
-        }
-        return .None
-    }
-    if quant == '-' {
-        // Non-greedy 0 or more
-        let cur: u64 = 0
-        while true {
-            let saved_len = caps.len()
-            if match_here(s, si + cur, pat, ep + 1, mut caps) is .Some(end_pos) {
-                return .Some(end_pos)
-            }
-            while caps.len() > saved_len { let _ = try caps.pop() }
-            if si + cur >= slen || !single_match(s[si + cur], pat, pi, ep) {
-                return .None
-            }
-            cur += 1
-        }
-        return .None
-    }
-
-    if si < slen && single_match(s[si], pat, pi, ep) {
-        return match_here(s, si + 1, pat, ep, mut caps)
-    }
-    .None
+struct Matcher {
+    caps: Vec<MatchCap> = []
+    depth: u64 = 0
 }
 
-pub fn lua_pattern_find(s: [u8], pat: [u8], init_0: u64, plain: bool) -> Option<MatchResult> {
-    let slen = s.len()
-    if init_0 > slen { return .None }
-    if plain {
-        if pat.len() == 0 { return .Some(MatchResult { start: init_0, end: init_0 }) }
-        let plen = pat.len()
-        if plen > slen { return .None }
-        let pos = init_0
-        while pos + plen <= slen {
-            let ok = true
-            for j in 0..plen {
-                if s[pos + j] != pat[j] { ok = false; break }
-            }
-            if ok { return .Some(MatchResult { start: pos, end: pos + plen }) }
-            pos += 1
-        }
-        return .None
-    }
+@cold
+priv fn pattern_error(msg: str) -> VmError {
+    vm_err(.RuntimeError, msg, 0, 0)
+}
 
-    let anchored = pat.len() > 0 && pat[0] == '^'
+/// Whether `s[si]` fits the pattern item from `p` to `ep`.
+@inline(always)
+priv fn fits(s: [u8], si: u64, pat: [u8], p: u64, ep: u64) -> bool {
+    si < s.len() && single_match(s[si], pat, p, ep)
+}
+
+/// Where the match of `pat` from `pi` at `si` ends, or `NO`.
+priv fn match_here(mut m: Matcher, s: [u8], si: u64, pat: [u8], pi: u64) -> i64 fails { VmError } {
+    if m.depth >= MAX_MATCH_DEPTH { fail pattern_error("pattern too complex") }
+    m.depth += 1
+    let end = match_items(mut m, s, si, pat, pi)?
+    m.depth -= 1
+    end
+}
+
+priv fn match_items(mut m: Matcher, s: [u8], from: u64, pat: [u8], first: u64) -> i64 fails { VmError } {
+    let slen = s.len()
+    let plen = pat.len()
+    let si = from
+    let pi = first
+    while pi < plen {
+        let ch = pat[pi]
+        let nxt: u8 = if pi + 1 < plen { pat[pi + 1] } else { 0 }
+        if ch == '(' {
+            let position = nxt == ')'
+            if m.caps.len() >= MAX_CAPTURES { fail pattern_error("too many captures") }
+            m.caps.push(MatchCap { start: si, len: if position { CAP_POSITION } else { CAP_OPEN } })
+            let level = m.caps.len()
+            let end = match_here(mut m, s, si, pat, if position { pi + 2 } else { pi + 1 })?
+            if end == NO { m.caps.truncate(level - 1) }
+            return end
+        }
+        if ch == ')' {
+            let k = m.caps.len()
+            while true {
+                if k == 0 { fail pattern_error("invalid pattern capture") }
+                k -= 1
+                if m.caps[k].len == CAP_OPEN { break }
+            }
+            m.caps[k] = MatchCap { start: m.caps[k].start, len: (si - m.caps[k].start).to_i64() }
+            let end = match_here(mut m, s, si, pat, pi + 1)?
+            if end == NO { m.caps[k] = MatchCap { start: m.caps[k].start, len: CAP_OPEN } }
+            return end
+        }
+        if ch == '$' && pi + 1 == plen { return if si == slen { si.to_i64() } else { NO } }
+        if ch == '%' && nxt == 'b' {
+            if pi + 3 >= plen { fail pattern_error("malformed pattern (missing arguments to '%b')") }
+            let end = match_balance(s, si, pat[pi + 2], pat[pi + 3])
+            if end == NO { return NO }
+            si = end.to_u64()
+            pi += 4
+            continue
+        }
+        if ch == '%' && nxt == 'f' {
+            if pi + 2 >= plen || pat[pi + 2] != '[' { fail pattern_error("missing '[' after '%f' in pattern") }
+            let ep = class_end(pat, pi + 2)?
+            let before: u8 = if si == 0 { 0 } else { s[si - 1] }
+            let after: u8 = if si < slen { s[si] } else { 0 }
+            if match_bracket(before, pat, pi + 2, ep) || !match_bracket(after, pat, pi + 2, ep) { return NO }
+            pi = ep
+            continue
+        }
+        if ch == '%' && is_digit_u8(nxt) {
+            // The same text as a capture before.
+            let l = if nxt == '0' { m.caps.len() } else { nxt.to_u64() - 49 }
+            if l >= m.caps.len() || m.caps[l].len == CAP_OPEN {
+                fail pattern_error("invalid capture index %${nxt.to_i64() - 48} in pattern")
+            }
+            let cap = m.caps[l]
+            // `()` captures no text, which C Lua doesn't check either: nothing is that long.
+            if cap.len < 0 || slen - si < cap.len.to_u64() { return NO }
+            for k in 0..cap.len.to_u64() { if s[cap.start + k] != s[si + k] { return NO } }
+            si += cap.len.to_u64()
+            pi += 2
+            continue
+        }
+        let ep = class_end(pat, pi)?
+        let suffix: u8 = if ep < plen { pat[ep] } else { 0 }
+        match suffix {
+            '?' => {
+                if fits(s, si, pat, pi, ep) {
+                    let end = match_here(mut m, s, si + 1, pat, ep + 1)?
+                    if end != NO { return end }
+                }
+                pi = ep + 1
+            }
+            '*' | '+' => {
+                // As many as there are, then fewer until the rest matches.
+                let count: u64 = 0
+                while fits(s, si + count, pat, pi, ep) { count += 1 }
+                let least: u64 = if suffix == '+' { 1 } else { 0 }
+                if count < least { return NO }
+                while true {
+                    let end = match_here(mut m, s, si + count, pat, ep + 1)?
+                    if end != NO { return end }
+                    if count == least { return NO }
+                    count -= 1
+                }
+            }
+            '-' => {
+                while true {
+                    let end = match_here(mut m, s, si, pat, ep + 1)?
+                    if end != NO { return end }
+                    if !fits(s, si, pat, pi, ep) { return NO }
+                    si += 1
+                }
+            }
+            _ => {
+                if !fits(s, si, pat, pi, ep) { return NO }
+                si += 1
+                pi = ep
+            }
+        }
+    }
+    si.to_i64()
+}
+
+/// The end of the text from an `open` at `si` to its `close`.
+priv fn match_balance(s: [u8], si: u64, open: u8, close: u8) -> i64 {
+    if si >= s.len() || s[si] != open { return NO }
+    let depth: u64 = 1
+    for k in (si + 1)..s.len() {
+        if s[k] == close {
+            depth -= 1
+            if depth == 0 { return (k + 1).to_i64() }
+        } else if s[k] == open { depth += 1 }
+    }
+    NO
+}
+
+/// The first match of `pat` from byte `from` on. `last` is where the match before ended: another
+/// one can't end there. With `anchors`, a `^` in front ties the pattern to `from`.
+pub fn find_pattern(s: [u8], pat: [u8], from: u64, last: Option<u64>, anchors: bool) -> Option<MatchResult> fails { VmError } {
+    let anchored = anchors && pat.len() > 0 && pat[0] == '^'
     let p_start: u64 = if anchored { 1 } else { 0 }
-    let pos = init_0
-    while pos <= slen {
-        let caps: Vec<MatchCap> = []
-        if match_here(s, pos, pat, p_start, mut caps) is .Some(end_pos) {
-            return .Some(MatchResult { start: pos, end: end_pos, caps: move caps })
+    let m = Matcher {}
+    let pos = from
+    while pos <= s.len() {
+        m.caps.clear()
+        m.depth = 0
+        let end = match_here(mut m, s, pos, pat, p_start)?
+        if end != NO && last != .Some(end.to_u64()) {
+            return .Some(MatchResult { start: pos, end: end.to_u64(), caps: std.mem.take(mut m.caps) })
         }
         if anchored { break }
         pos += 1
     }
     .None
+}
+
+/// Where the text `word` is in `s` from byte `from` on.
+pub fn find_text(s: [u8], word: [u8], from: u64) -> Option<u64> {
+    let n = word.len()
+    if n == 0 { return .Some(from) }
+    let pos = from
+    while pos + n <= s.len() {
+        if s[pos] == word[0] {
+            let k: u64 = 1
+            while k < n && s[pos + k] == word[k] { k += 1 }
+            if k == n { return .Some(pos) }
+        }
+        pos += 1
+    }
+    .None
+}
+
+/// Whether `pat` stands only for itself.
+pub fn is_plain(pat: [u8]) -> bool {
+    for k in 0..pat.len() {
+        match pat[k] {
+            '^' | '$' | '*' | '+' | '?' | '.' | '(' | '[' | '%' | '-' => return false
+            _ => {}
+        }
+    }
+    true
 }
 
 // --- Lua 5.5 string.format ---
@@ -462,68 +512,160 @@ priv fn sign_of(neg: bool, spec: FmtSpec) -> str {
     if neg { "-" } else if spec.plus { "+" } else if spec.space { " " } else { "" }
 }
 
-/// `v` as the integer that conversion `conv` needs.
-priv fn format_int_arg(vm: Vm, v: bloodmoon.runtime.Value, conv: str) -> i64 fails { VmError } {
-    if vm.to_number(v)? is .Some(num) {
-        if num.to_int() is .Some(n) { return n }
+/// Reads what is between `%` and the conversion in `form`, or nothing if that isn't allowed.
+priv fn read_spec(form: str, flags: str, with_prec: bool) -> Option<FmtSpec> {
+    let spec = FmtSpec {}
+    let i: u64 = 1
+    let n = form.len() - 1
+    while i < n {
+        let c = form.byte(i)
+        let known = false
+        for k in 0..flags.len() { if flags.byte(k) == c { known = true } }
+        if !known { break }
+        match c {
+            '-' => spec.left = true
+            '+' => spec.plus = true
+            ' ' => spec.space = true
+            '0' => spec.zero = true
+            _ => spec.alt = true
+        }
+        i += 1
     }
-    fail vm_err(.TypeError, "string.format '%$conv' expects integer", 0, 0)
+    if i < n && form.byte(i) != '0' {
+        for _ in 0..2u64 {
+            if i < n && is_digit_u8(form.byte(i)) {
+                spec.width = spec.width * 10 + (form.byte(i) - '0').to_u64()
+                i += 1
+            }
+        }
+        if with_prec && i < n && form.byte(i) == '.' {
+            i += 1
+            spec.prec = 0
+            for _ in 0..2u64 {
+                if i < n && is_digit_u8(form.byte(i)) {
+                    spec.prec = spec.prec * 10 + (form.byte(i) - '0').to_i64()
+                    i += 1
+                }
+            }
+        }
+    }
+    if i == n { .Some(spec) } else { .None }
 }
+
+priv fn need_spec(form: str, flags: str, with_prec: bool) -> FmtSpec fails { VmError } {
+    let .Some(spec) = read_spec(form, flags, with_prec) else {
+        fail vm_err(.RuntimeError, "invalid conversion specification: '$form'", 0, 0)
+    }
+    spec
+}
+
+/// `|x|` as C's `%a` writes it. `x` is finite.
+priv fn hex_float(x: f64, prec: i64, alt: bool) -> str {
+    let bits = std.f64.to_bits(x)
+    let field = ((bits >> 52) & 0x7FF).to_i64()
+    let frac = bits & 0xF_FFFF_FFFF_FFFF
+    let lead: u64 = if field == 0 { 0 } else { 1 }
+    let exp: i64 = if field == 0 { (if frac == 0 { 0 } else { -1022 }) } else { field - 1023 }
+    let places: i64 = 13
+    if prec >= 0 && prec < 13 {
+        // Rounds to `prec` hexadecimal places, ties to even.
+        let drop = ((13 - prec) * 4).to_u64()
+        let all = (lead << 52) | frac
+        let rest = all & ((1u64 << drop) - 1)
+        let half = 1u64 << (drop - 1)
+        all = all >> drop
+        if rest > half || (rest == half && (all & 1) == 1) { all += 1 }
+        lead = all >> (prec * 4).to_u64()
+        frac = all & ((1u64 << (prec * 4).to_u64()) - 1)
+        places = prec
+    }
+    let digits = ""
+    if places > 0 {
+        digits = format_hex(frac, false)
+        while digits.len().to_i64() < places { digits = "0$digits" }
+    }
+    if prec < 0 {
+        let used = digits.len()
+        while used > 0 && digits.byte(used - 1) == '0' { used -= 1 }
+        digits = digits[0..used].clone()
+    }
+    while digits.len().to_i64() < prec { digits.push("0") }
+    let dot = if digits.is_empty() && !alt { "" } else { "." }
+    let sign = if exp < 0 { "-" } else { "+" }
+    "0x$lead$dot${digits}p$sign${std.i64.abs(exp)}"
+}
+
+/// A string as Lua source, for `%q`.
+priv fn quoted(raw: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    out.push_byte('"')
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '"' || c == '\\' || c == '\n' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if is_cntrl_u8(c) {
+            let text = "$c"
+            if i + 1 < raw.len() && is_digit_u8(raw[i + 1]) {
+                while text.len() < 3 { text = "0$text" }
+            }
+            out.push_byte('\\')
+            out.push_bytes(text)
+        } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    bloodmoon.runtime.text_of_bytes(out.view_of())
+}
+
+/// A value as Lua source, if it has such a form.
+priv fn literal(mut vm: Vm, v: bloodmoon.runtime.Value) -> Option<str> fails { VmError } {
+    match v {
+        .Str(h) => .Some(quoted(vm.get_raw_bytes(h)?))
+        .Int(n) => .Some(if n == std.i64.MIN { "0x8000000000000000" } else { "$n" })
+        .Float(f) => {
+            if std.f64.is_nan(f) { return .Some("(0/0)") }
+            let sign = if std.f64.to_bits(f) >> 63 == 1 { "-" } else { "" }
+            .Some(if std.f64.is_finite(f) { "$sign${hex_float(f, -1, false)}" } else { "${sign}1e9999" })
+        }
+        .Nil | .Bool(_) => .Some(vm.value_to_str(v)?)
+        _ => .None
+    }
+}
+
+/// The longest text between `%` and the end of a conversion, with the conversion itself.
+const MAX_FORM: u64 = 22
 
 pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<bloodmoon.runtime.Value>) -> str fails { VmError } {
     let out: str = ""
     let i: u64 = 0
     let n = fmt.len()
-    let arg_idx: u64 = 1
+    let arg: u64 = 0
     while i < n {
         let start = i
         while i < n && fmt.byte(i) != '%' { i += 1 }
         if i > start { out.push(fmt[start..i]) }
         if i >= n { break }
         i += 1
-        if i >= n { fail vm_err(.RuntimeError, "invalid conversion '%' to 'format'", 0, 0) }
-        if fmt.byte(i) == '%' {
+        if i < n && fmt.byte(i) == '%' {
             out.push("%")
             i += 1
             continue
         }
-        let spec = FmtSpec {}
-        while i < n {
-            match fmt.byte(i) {
-                '-' => spec.left = true
-                '+' => spec.plus = true
-                ' ' => spec.space = true
-                '0' => spec.zero = true
-                '#' => spec.alt = true
-                _ => break
-            }
-            i += 1
-        }
-        while i < n && is_digit_u8(fmt.byte(i)) && spec.width < 100 {
-            spec.width = spec.width * 10 + (fmt.byte(i) - '0').to_u64()
-            i += 1
-        }
-        if i < n && fmt.byte(i) == '.' {
-            i += 1
-            spec.prec = 0
-            while i < n && is_digit_u8(fmt.byte(i)) && spec.prec < 100 {
-                spec.prec = spec.prec * 10 + (fmt.byte(i) - '0').to_i64()
-                i += 1
-            }
-        }
-        // C Lua also allows two digits at most.
-        if i >= n || spec.width > 99 || spec.prec > 99 {
-            fail vm_err(.RuntimeError, "invalid conversion to 'format'", 0, 0)
-        }
-        let conv = fmt.byte(i)
-        i += 1
-        let val: bloodmoon.runtime.Value = if arg_idx < args.len() { args[arg_idx] } else { .Nil }
-        arg_idx += 1
-
+        arg += 1
+        if arg >= args.len() { fail bad_arg(arg, "no value") }
+        let from = i
+        while i < n && (is_digit_u8(fmt.byte(i)) || fmt.byte(i) == '-' || fmt.byte(i) == '+' || fmt.byte(i) == '#' || fmt.byte(i) == ' ' || fmt.byte(i) == '.') { i += 1 }
+        if i - from + 1 >= MAX_FORM { fail vm_err(.RuntimeError, "invalid format (too long)", 0, 0) }
+        let conv: u8 = if i < n { fmt.byte(i) } else { 0 }
+        if i < n { i += 1 }
+        // All of a character that takes several bytes.
+        while i < n && conv >= 128 && (fmt.byte(i) & 0xC0) == 0x80 { i += 1 }
+        let form = "%${fmt[from..i]}"
         match conv {
             'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
-                let nv = format_int_arg(vm, val, bloodmoon.runtime.text_of_bytes([conv]))?
+                let nv = int_arg(mut vm, args, arg)?
                 let signed = conv == 'd' || conv == 'i'
+                let spec = need_spec(form, if signed { "-+0 " } else if conv == 'u' { "-0" } else { "-#0" }, true)?
                 let body: str = match conv {
                     'x' => format_hex(nv.to_u64(), false)
                     'X' => format_hex(nv.to_u64(), true)
@@ -532,61 +674,82 @@ pub fn lua_string_format(mut vm: Vm, fmt: str, args: Vec<bloodmoon.runtime.Value
                 }
                 if spec.prec == 0 && nv == 0 { body = "" }
                 while body.len().to_i64() < spec.prec { body = "0$body" }
+                if spec.alt && conv == 'o' && !body.starts_with("0") { body = "0$body" }
                 let sign: str = if signed { sign_of(nv < 0, spec) }
                     else if spec.alt && nv != 0 && conv == 'x' { "0x" }
                     else if spec.alt && nv != 0 && conv == 'X' { "0X" }
                     else { "" }
                 push_padded(mut out, sign, body, spec, spec.zero && spec.prec < 0)
             }
-            'f' | 'e' | 'E' | 'g' | 'G' => {
-                let fv: f64 = 0.0
-                if vm.to_number(val)? is .Some(num) {
-                    fv = num.to_float() ?? 0.0
-                } else {
-                    fail vm_err(.TypeError, "string.format '%${bloodmoon.runtime.text_of_bytes([conv])}' expects number", 0, 0)
-                }
+            'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => {
+                let fv = float_arg(mut vm, args, arg)?
+                let spec = need_spec(form, "-+#0 ", true)?
                 let sign = sign_of(std.f64.to_bits(fv) >> 63 == 1, spec)
                 let finite = std.f64.is_finite(fv)
-                let lower: u8 = if conv == 'E' { 'e' } else if conv == 'G' { 'g' } else { conv }
-                let body: str = if finite { format_float(fv, lower, spec.prec, spec.alt) }
-                    else if std.f64.is_nan(fv) { "nan" }
-                    else { "inf" }
-                if lower != conv { body = body.upper() }
+                let lower: u8 = if conv < 'a' { conv + 32 } else { conv }
+                let body: str = if std.f64.is_nan(fv) { "nan" }
+                    else if !finite { "inf" }
+                    else if lower == 'a' { hex_float(fv, spec.prec, spec.alt) }
+                    else { format_float(fv, lower, spec.prec, spec.alt) }
+                if lower == 'a' && finite {
+                    // Zeros go between `0x` and the digits.
+                    sign.push("0x")
+                    body = body[2..body.len()].clone()
+                }
+                if lower != conv {
+                    body = body.upper()
+                    sign = sign.upper()
+                }
                 push_padded(mut out, sign, body, spec, spec.zero && finite)
             }
             'p' => {
-                let body: str = match val {
-                    .Table(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
-                    .Closure(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
-                    .UserData(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
-                    .Thread(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
-                    .Str(h) => "0x${format_hex(h.index.to_u64() + 1, false)}"
-                    _ => "(null)"
-                }
-                push_padded(mut out, "", body, spec, false)
+                let spec = need_spec(form, "-", false)?
+                push_padded(mut out, "", address(args[arg]) ?? "(null)", spec, false)
             }
             's' => {
-                let body = vm.value_to_str(val)?
-                if spec.prec >= 0 && spec.prec.to_u64() < body.len() {
-                    let raw = bloodmoon.runtime.bytes_of_text(body)
-                    if spec.prec.to_u64() < raw.len() { body = slice_text(raw, 0, spec.prec.to_u64()) }
+                let body = vm.value_to_str(args[arg])?
+                if form.len() == 2 {
+                    out.push(body)
+                    continue
                 }
+                let raw = bloodmoon.runtime.bytes_of_text(body)
+                for k in 0..raw.len() { if raw[k] == 0 { fail bad_arg(arg, "string contains zeros") } }
+                let spec = need_spec(form, "-", true)?
+                if spec.prec < 0 && raw.len() >= 100 {
+                    out.push(body)
+                    continue
+                }
+                if spec.prec >= 0 && spec.prec.to_u64() < raw.len() { body = slice_text(raw, 0, spec.prec.to_u64()) }
                 push_padded(mut out, "", body, spec, false)
             }
             'q' => {
-                let raw = vm.value_to_str(val)?
-                push_padded(mut out, "", "\"$raw\"", spec, false)
+                if form.len() != 2 { fail vm_err(.RuntimeError, "specifier '%q' cannot have modifiers", 0, 0) }
+                let .Some(text) = literal(mut vm, args[arg])? else { fail bad_arg(arg, "value has no literal form") }
+                out.push(text)
             }
             'c' => {
-                let nv = format_int_arg(vm, val, "c")?
-                let b = std.bytes.Bytes.new()
-                b.push_byte((nv & 255).to_u8())
-                push_padded(mut out, "", bloodmoon.runtime.text_of_bytes(b.view_of()), spec, false)
+                let spec = need_spec(form, "-", false)?
+                let nv = int_arg(mut vm, args, arg)?
+                push_padded(mut out, "", bloodmoon.runtime.text_of_bytes([(nv & 255).to_u8()]), spec, false)
             }
-            _ => fail vm_err(.RuntimeError, "invalid format specifier '%${bloodmoon.runtime.text_of_bytes([conv])}'", 0, 0)
+            _ => fail vm_err(.RuntimeError, "invalid conversion '$form' to 'format'", 0, 0)
         }
     }
     out
+}
+
+/// Where a value is, for `%p` and `tostring`. The arenas have no real addresses to show.
+pub fn address(v: bloodmoon.runtime.Value) -> Option<str> {
+    let (kind, at): (u64, u64) = match v {
+        .Table(h) => (1, h.index.to_u64())
+        .Closure(h) => (2, h.index.to_u64())
+        .NativeFn(id) => (3, id.to_u64())
+        .Thread(h) => (4, h.index.to_u64())
+        .UserData(h) => (5, h.index.to_u64())
+        .Str(h) => (6, h.index.to_u64())
+        _ => return .None
+    }
+    .Some("0x55${format_hex((kind << 36) | (at << 4), false)}")
 }
 
 test "floats print as C Lua prints them" {
@@ -617,132 +780,3 @@ test "string.format writes floats exactly as C does" {
     assert lua_string_format(mut vm, "%d", [.Nil, .Int(std.i64.MIN)])? == "-9223372036854775808"
 }
 
-// --- Lua 5.5 string.pack / string.unpack / string.packsize ---
-
-priv fn push_u16_ord(mut b: std.bytes.Bytes, v: u16, le: bool) {
-    if le { b.push_u16_le(v) } else { b.push_u16_be(v) }
-}
-priv fn push_u32_ord(mut b: std.bytes.Bytes, v: u32, le: bool) {
-    if le { b.push_u32_le(v) } else { b.push_u32_be(v) }
-}
-priv fn push_u64_ord(mut b: std.bytes.Bytes, v: u64, le: bool) {
-    if le { b.push_u64_le(v) } else { b.push_u64_be(v) }
-}
-
-pub fn lua_string_pack(mut vm: Vm, fmt: str, args: Vec<bloodmoon.runtime.Value>) -> Vec<u8> fails { VmError } {
-    let b = std.bytes.Bytes.new()
-    let le = true
-    let i: u64 = 0
-    let aidx: u64 = 1
-    while i < fmt.len() {
-        let c = fmt.byte(i)
-        i += 1
-        match c {
-            '<' => le = true
-            '>' => le = false
-            '=' | ' ' => {}
-            'b' | 'B' => {
-                let n = if aidx < args.len() { args[aidx].to_int() ?? 0 } else { 0 }
-                aidx += 1
-                b.push_byte((n & 0xFF).to_u8())
-            }
-            'h' | 'H' => {
-                let n = if aidx < args.len() { args[aidx].to_int() ?? 0 } else { 0 }
-                aidx += 1
-                push_u16_ord(mut b, (n & 0xFFFF).to_u16(), le)
-            }
-            'i' | 'I' => {
-                let n = if aidx < args.len() { args[aidx].to_int() ?? 0 } else { 0 }
-                aidx += 1
-                push_u32_ord(mut b, n.to_u32(), le)
-            }
-            'l' | 'L' | 'j' | 'J' => {
-                let n = if aidx < args.len() { args[aidx].to_int() ?? 0 } else { 0 }
-                aidx += 1
-                push_u64_ord(mut b, n.to_u64(), le)
-            }
-            'd' => {
-                let f = if aidx < args.len() { args[aidx].to_float() ?? 0.0 } else { 0.0 }
-                aidx += 1
-                push_u64_ord(mut b, std.f64.to_bits(f), le)
-            }
-            'f' => {
-                let f = (if aidx < args.len() { args[aidx].to_float() ?? 0.0 } else { 0.0 }).to_f32()
-                aidx += 1
-                push_u32_ord(mut b, std.f32.to_bits(f), le)
-            }
-            'x' => {
-                b.push_byte(0)
-            }
-            '!' => {
-                while i < fmt.len() && is_digit_u8(fmt.byte(i)) { i += 1 }
-            }
-            's' => {
-                let nsz: u64 = 0
-                while i < fmt.len() && is_digit_u8(fmt.byte(i)) {
-                    nsz = nsz * 10 + (fmt.byte(i) - '0').to_u64()
-                    i += 1
-                }
-                if nsz == 0 { nsz = 8 }
-                let s: Vec<u8> = if aidx < args.len() { vm.value_to_bytes(args[aidx])? } else { [] }
-                aidx += 1
-                match nsz {
-                    1 => b.push_byte(s.len().to_u8())
-                    2 => push_u16_ord(mut b, s.len().to_u16(), le)
-                    4 => push_u32_ord(mut b, s.len().to_u32(), le)
-                    _ => push_u64_ord(mut b, s.len(), le)
-                }
-                for k in 0..s.len() { b.push_byte(s[k]) }
-            }
-            'z' => {
-                let s: Vec<u8> = if aidx < args.len() { vm.value_to_bytes(args[aidx])? } else { [] }
-                aidx += 1
-                for k in 0..s.len() { b.push_byte(s[k]) }
-                b.push_byte(0)
-            }
-            'c' => {
-                let clen: u64 = 0
-                while i < fmt.len() && is_digit_u8(fmt.byte(i)) {
-                    clen = clen * 10 + (fmt.byte(i) - '0').to_u64()
-                    i += 1
-                }
-                let s: Vec<u8> = if aidx < args.len() { vm.value_to_bytes(args[aidx])? } else { [] }
-                aidx += 1
-                for k in 0..clen {
-                    if k < s.len() { b.push_byte(s[k]) } else { b.push_byte(0) }
-                }
-            }
-            _ => fail vm_err(.RuntimeError, "unsupported string.pack option", 0, 0)
-        }
-    }
-    std.bytes.Bytes.into_vec(move b)
-}
-
-pub fn lua_string_packsize(fmt: str) -> i64 fails { VmError } {
-    let sz: i64 = 0
-    let i: u64 = 0
-    while i < fmt.len() {
-        let c = fmt.byte(i)
-        i += 1
-        match c {
-            '<' | '>' | '=' | ' ' => {}
-            'b' | 'B' | 'x' => sz += 1
-            'h' | 'H' => sz += 2
-            'i' | 'I' | 'f' => sz += 4
-            'l' | 'L' | 'j' | 'J' | 'd' => sz += 8
-            '!' => {
-                while i < fmt.len() && is_digit_u8(fmt.byte(i)) { i += 1 }
-            }
-            'c' => {
-                let clen: i64 = 0
-                while i < fmt.len() && is_digit_u8(fmt.byte(i)) {
-                    clen = clen * 10 + (fmt.byte(i) - '0').to_i64()
-                    i += 1
-                }
-                sz += clen
-            }
-            _ => fail vm_err(.RuntimeError, "variable-length or invalid option in string.packsize", 0, 0)
-        }
-    }
-    sz
-}

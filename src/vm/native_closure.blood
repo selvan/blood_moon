@@ -1,0 +1,56 @@
+namespace bloodmoon.vm
+
+/// Functions with values of their own have ids from here on. The rest is the place in
+/// `vm.native_closures`.
+pub const NATIVE_CLOSURE_BASE: u32 = 0x4000_0000
+
+/// A native function that keeps values between calls, such as the iterator of `string.gmatch`.
+pub struct NativeClosure {
+    pub native: u32
+    pub vals: Vec<bloodmoon.runtime.Value> = []
+    pub in_use: bool = true
+    pub marked: bool = false
+}
+
+/// A new function that runs `native` with `vals`.
+pub fn Vm.native_closure(mut vm: Vm, native: u32, move vals: Vec<bloodmoon.runtime.Value>) -> bloodmoon.runtime.Value {
+    vm.strings.fresh += bloodmoon.runtime.STRING_COST
+    let made = NativeClosure { native, vals: move vals }
+    if (try vm.free_natives.pop()).ok() is .Some(at) {
+        vm.native_closures[at.to_u64()] = move made
+        return .NativeFn(NATIVE_CLOSURE_BASE + at)
+    }
+    vm.native_closures.push(move made)
+    .NativeFn(NATIVE_CLOSURE_BASE + (vm.native_closures.len() - 1).to_u32())
+}
+
+priv fn call_native_closure(mut vm: Vm, at: u64, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    match vm.native_closures[at].native {
+        NAT_STR_GMATCH_ITER => gmatch_next(mut vm, at)?
+        NAT_IO_LINES_ITER => lines_next(mut vm, at)?
+        id => fail vm_err(.RuntimeError, "unknown native closure $id", 0, 0)
+    }
+}
+
+/// Marks what function `at` holds, once in a full collection.
+priv fn mark_native_closure(mut vm: Vm, at: u64, minor_only: bool) {
+    if at >= vm.native_closures.len() { return }
+    // A minor one marks each of them once, from the roots.
+    if !minor_only {
+        if vm.native_closures[at].marked { return }
+        vm.native_closures[at].marked = true
+    }
+    for i in 0..vm.native_closures[at].vals.len() { mark_value(mut vm, vm.native_closures[at].vals[i], minor_only) }
+}
+
+/// Frees the functions that a full collection didn't mark.
+priv fn sweep_native_closures(mut vm: Vm) {
+    for at in 0..vm.native_closures.len() {
+        if vm.native_closures[at].in_use && !vm.native_closures[at].marked {
+            vm.native_closures[at].in_use = false
+            vm.native_closures[at].vals.clear()
+            vm.free_natives.push(at.to_u32())
+        }
+        vm.native_closures[at].marked = false
+    }
+}

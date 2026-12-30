@@ -14,9 +14,9 @@ priv fn write_str(mut b: std.bytes.Bytes, s: str) {
     for i in 0..s.len() { b.push_byte(s.byte(i)) }
 }
 
-priv fn dump_proto_into(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32) {
+priv fn dump_proto_into(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32, name: str) {
     let p = protos[pid.to_u64()]
-    write_str(mut b, p.name)
+    write_str(mut b, name)
     b.push_byte(p.num_params)
     b.push_byte(if p.is_vararg { 1 } else { 0 })
     b.push_byte(p.max_stack)
@@ -77,12 +77,13 @@ priv fn dump_proto_into(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32) {
     // Nested protos (recursive)
     b.push_u32_le(p.protos.len().to_u32())
     for child_pid in p.protos {
-        dump_proto_into(mut b, protos, child_pid)
+        dump_proto_into(mut b, protos, child_pid, protos[child_pid.to_u64()].name)
     }
 }
 
-/// Serializes `protos[root_pid]` (and all nested prototypes) into a Lua 5.5 binary chunk.
-pub fn dump_binary_chunk(protos: Vec<Proto>, root_pid: u32) -> Vec<u8> {
+/// Serializes `protos[root_pid]` (and all nested prototypes) into a Lua 5.5 binary chunk. `source` is
+/// the name that the source was loaded with, as `load` takes it.
+pub fn dump_binary_chunk(protos: Vec<Proto>, root_pid: u32, source: str) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_byte(LUA_SIGNATURE_0)
     b.push_byte(LUA_SIGNATURE_1)
@@ -90,7 +91,8 @@ pub fn dump_binary_chunk(protos: Vec<Proto>, root_pid: u32) -> Vec<u8> {
     b.push_byte(LUA_SIGNATURE_3)
     b.push_byte(LUA_VERSION_55)
     b.push_byte(DUMP_FORMAT)
-    dump_proto_into(mut b, protos, root_pid)
+    // The loader takes the source of all functions from the first one's name.
+    dump_proto_into(mut b, protos, root_pid, source)
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -486,32 +488,32 @@ pub fn load_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Resu
     }
     // Only the main function carries the name of the source.
     let name = out_protos[pid.to_u64()].name.clone()
-    let source = if name.len() > 0 && (name.byte(0) == '@' || name.byte(0) == '=') { chunk_id(name).clone() } else { name.clone() }
+    let source = if name.is_empty() { "?" } else { chunk_id(name).clone() }
     for i in first..out_protos.len() { out_protos[i].source = source.clone() }
     .Ok(pid)
 }
 
 priv fn read_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Result<u32, str> {
-    if data.len() < 6 { return .Err("truncated binary chunk") }
+    if data.len() < 6 { return .Err("bad binary format (truncated chunk)") }
     if data[0] != LUA_SIGNATURE_0 || data[1] != LUA_SIGNATURE_1 || data[2] != LUA_SIGNATURE_2 || data[3] != LUA_SIGNATURE_3 {
-        return .Err("invalid Lua binary signature")
+        return .Err("bad binary format (not a binary chunk)")
     }
     if data[4] != LUA_VERSION_55 {
-        return .Err("version mismatch: expected Lua 5.5 (0x55)")
+        return .Err("bad binary format (version mismatch)")
     }
     if is_upstream_luac55(data.view_of()) {
-        if data.len() < 41 { return .Err("truncated upstream luac 5.5 header") }
+        if data.len() < 41 { return .Err("bad binary format (truncated chunk)") }
         let r = BinReader { data: move data, pos: 41 }
         return match load_luac55_proto(mut r, mut out_protos) {
             .Some(pid) => .Ok(pid)
-            .None => .Err("corrupt upstream luac 5.5 chunk")
+            .None => .Err("bad binary format (truncated chunk)")
         }
     }
-    if data[5] != DUMP_FORMAT { return .Err("format mismatch: the chunk is from another version of Blood Moon") }
+    if data[5] != DUMP_FORMAT { return .Err("bad binary format (format mismatch)") }
     let r = BinReader { data: move data, pos: 6 }
     match load_proto_from(mut r, mut out_protos) {
         .Some(pid) => .Ok(pid)
-        .None => .Err("corrupt Lua 5.5 binary chunk")
+        .None => .Err("bad binary format (truncated chunk)")
     }
 }
 
@@ -539,7 +541,7 @@ pub fn load_c_lua_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Resul
         .Some(pid) => {
             if out_protos[pid.to_u64()].upvals.len() != captured { return .Err("the file is damaged") }
             let name = out_protos[pid.to_u64()].name.clone()
-            out_protos[pid.to_u64()].source = if name == "=?" { "" } else { chunk_id(name).clone() }
+            out_protos[pid.to_u64()].source = if name == "=?" { "?" } else { chunk_id(name).clone() }
             .Ok(pid)
         }
         .None => .Err("the file is damaged or cut off")
@@ -552,7 +554,7 @@ test "Lua 5.5 binary chunk dump and load round-trip" {
     let _ = p.emit(encode_abx(.LoadK, 0, k0), 1)
     let _ = p.emit(encode_abc(.Return1, 0, 0, 0, false), 2)
     let orig: Vec<Proto> = [move p]
-    let bytes = dump_binary_chunk(orig, 0)
+    let bytes = dump_binary_chunk(orig, 0, "bin_test")
     assert is_binary_chunk(bytes.view_of())
 
     let loaded: Vec<Proto> = []

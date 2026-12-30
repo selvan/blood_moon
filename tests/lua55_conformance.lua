@@ -439,7 +439,8 @@ do
     check(x[1] == nil, "collected while a loop joins strings")
     x, n = weak(), 0
     while x[1] and n < LIMIT do
-        local t = {}
+        s = { s }
+        s = n
         n = n + 1
     end
     check(x[1] == nil, "collected while a loop makes tables")
@@ -459,7 +460,7 @@ do
     while n < LIMIT do
         local size = #tostring(x[1])
         if size == 3 then break end
-        local t = {}
+        s = { size }
         n = n + 1
     end
     check(x[1] == nil, "collected after a call that used the value")
@@ -473,6 +474,130 @@ do
     co()
     collectgarbage()
     check(t[1][1] + t[2][1] + t[4][1] + kept[1] + co() == 15, "values in use stay")
+end
+
+-- ============================================================
+-- 15. What C Lua's own library tests check
+-- ============================================================
+do
+    local function message(src, ...)
+        local f, err = load(src, "=t")
+        if not f then return err end
+        local _, msg = pcall(f, ...)
+        return tostring(msg)
+    end
+    local function has(text, part, name) check(text:find(part, 1, true) ~= nil, name .. ": " .. text) end
+
+    -- `require` and `package`
+    for _, name in ipairs({ "string", "table", "math", "utf8", "coroutine", "os", "io", "debug" }) do
+        check(require(name) == _G[name] and package.loaded[name] == _G[name], "require " .. name)
+    end
+    check(require("_G") == _G, "require _G")
+    has(select(2, pcall(require, "no.such")), "module 'no.such' not found", "require without a module")
+
+    -- `_ENV` and `global`
+    check(load([[
+        local function f(_ENV) return a + b end
+        local sum = f({ a = 1, b = 2 })
+        local _ENV <const> = { x = 11 }
+        x = x + 1
+        return sum + x
+    ]])() == 15, "local _ENV")
+    has(message("global x; y = 1"), "variable 'y'", "undeclared global")
+
+    -- Names in messages
+    has(message("local a = nil; return a.b"), "t:1: attempt to index a nil value (local 'a')", "local name")
+    has(message("return zz.b"), "(global 'zz')", "global name")
+    has(message("local t = {} ; return t.x.y"), "(field 'x')", "field name")
+    has(message("local t = {} ; t:go()"), "(method 'go')", "method name")
+    has(message("local u ; return (function() return u + 1 end)()"), "(upvalue 'u')", "upvalue name")
+    has(message("return 1 .. {}"), "attempt to concatenate a table value", "concat message")
+    has(message("return math.floor()"), "bad argument #1 to 'floor' (number expected, got no value)", "missing argument")
+    has(message("return ('x'):rep({})"), "bad argument #1 to 'rep'", "argument of a method")
+    has(message("return 2^53 | 1.5"), "number has no integer representation", "integer message")
+
+    -- Compiler messages
+    has(message("if x then"), "'end' expected near <eof>", "unfinished block")
+    has(message("x x"), "syntax error near 'x'", "statement message")
+    has(message("goto z"), "no visible label 'z'", "goto message")
+    has(message("local x <const> = 1; x = 2"), "attempt to assign to const variable 'x'", "const message")
+    has(message("return " .. ("("):rep(500)), "C stack overflow", "nesting")
+    has(message("return '\\400'"), "decimal escape too large", "escape message")
+
+    -- Numbers of values
+    check(select("#", table.unpack({}, 1, 200)) == 200, "200 values")
+    has(message("return table.unpack({}, 1, 1e8)"), "too many results to unpack", "unpack limit")
+
+    -- string
+    check(string.pack("<i4z", 7, "ab") == "\7\0\0\0ab\0" and string.unpack("<i4", "\7\0\0\0") == 7, "pack and unpack")
+    check(string.packsize("<!8 i1 i8") == 16, "packsize")
+    check(string.format("%q %5.1f %-4d| %a", "a\n", 2.25, 7, 1) == '"a\\\n"   2.2 7   | 0x1p+0', "format")
+    check(("abc"):gsub("%w", { a = "1", b = true and "2" }) == "12c", "gsub with a table")
+    check(#string.char(255, 0, 128) == 3 and ("\xff"):byte() == 255, "bytes that aren't UTF-8")
+    check(load(string.dump(function() return 42 end, true))() == 42, "dump")
+
+    -- os
+    check(math.type(os.time()) == "integer" and os.time() > 1600000000, "os.time")
+    check(os.time({ year = 2020, month = 14, day = -3, hour = 12 }) == os.time({ year = 2021, month = 1, day = 28, hour = 12 }), "os.time normalizes")
+    check(os.date("!%Y-%m-%d %H:%M:%S", 86400) == "1970-01-02 00:00:00", "os.date")
+    check(os.date("!*t", 0).yday == 1, "os.date table")
+    check(type(os.clock()) == "number" and os.clock() >= 0, "os.clock")
+
+    -- io
+    local name = os.tmpname()
+    local f = assert(io.open(name, "w"))
+    check(f:write("12 0x1F\nline\n", "rest"):seek("cur") == 17, "write and seek")
+    check(f:close() and io.type(f) == "closed file", "close")
+    f = io.open(name)
+    local a, b, c, d, e = f:read("n", "n", "l", "L", "a")
+    check(a == 12 and b == 31 and c == "" and d == "line\n" and e == "rest", "read formats")
+    f:close()
+    local lines = {}
+    for l in io.lines(name) do lines[#lines + 1] = l end
+    check(#lines == 3 and lines[2] == "line", "io.lines")
+    check(os.remove(name) and io.open(name) == nil, "os.remove")
+    has(select(2, io.open("/no/such/file")), "No such file or directory", "io.open message")
+
+    -- debug
+    local info = debug.getinfo(1, "Sl")
+    check(info.currentline > 0 and info.what == "main", "getinfo")
+    do
+        local first, second = 10, 20
+        local names, i = {}, 1
+        while debug.getlocal(1, i) do names[debug.getlocal(1, i)] = i; i = i + 1 end
+        check(names.first and names.second and select(2, debug.getlocal(1, names.second)) == 20, "getlocal")
+        debug.setlocal(1, names.first, 30)
+        check(first == 30, "setlocal")
+        local g = function() return second end
+        check(debug.getupvalue(g, 1) == "second" and debug.setupvalue(g, 1, 5) == "second" and second == 5, "upvalues")
+        has(debug.traceback("msg"), "msg\nstack traceback:\n", "traceback")
+        local calls = 0
+        debug.sethook(function() calls = calls + 1 end, "l")
+        local z = 1
+        z = 2
+        debug.sethook()
+        check(calls >= 3 and debug.gethook() == nil, "line hook")
+    end
+    check(debug.getmetatable("").__index == string, "getmetatable")
+
+    -- Closing variables
+    local log = {}
+    local function closer(id, err) return setmetatable({}, { __close = function(_, m) log[#log + 1] = id .. "=" .. tostring(m) if err then error(err, 0) end end }) end
+    local ok, msg = pcall(function()
+        local x <close> = closer("x")
+        local y <close> = closer("y", "late")
+        error("early", 0)
+    end)
+    check(not ok and msg == "late" and table.concat(log, " ") == "y=early x=late", "errors while closing")
+
+    -- Coroutines
+    local co = coroutine.create(function(...) for _, v in ipairs({ ... }) do coroutine.yield(v) end error("end", 0) end)
+    check(select(2, coroutine.resume(co, 1)) == 1 and select(2, coroutine.resume(co)) == "end", "error in a coroutine")
+    check(coroutine.close(coroutine.create(print)) == true, "close a coroutine that hasn't started")
+    local sorted = coroutine.wrap(function() return pcall(table.sort, { 3, 2, 1 }, function(p, q) coroutine.yield() end) end)
+    check(select(2, sorted()):find("attempt to yield across a C-call boundary", 1, true) ~= nil, "yield in a comparison")
+    local meta = coroutine.wrap(function() return setmetatable({}, { __index = function(_, k) return coroutine.yield(k) end }).key end)
+    check(meta() == "key" and meta(7) == 7, "yield in a metamethod")
 end
 
 print("ALL LUA 5.5 CONFORMANCE CHECKS PASSED:", passed)

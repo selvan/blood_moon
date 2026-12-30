@@ -128,146 +128,22 @@ pub fn StdlibConfig.set_lib(mut cfg: StdlibConfig, name: str, enabled: bool) -> 
 }
 
 // Native function IDs
-pub const NAT_PRINT: u32 = 1
-pub const NAT_TYPE: u32 = 2
-pub const NAT_TOSTRING: u32 = 3
-pub const NAT_TONUMBER: u32 = 4
-pub const NAT_ASSERT: u32 = 5
-pub const NAT_ERROR: u32 = 6
-pub const NAT_PCALL: u32 = 7
-pub const NAT_XPCALL: u32 = 8
-pub const NAT_SELECT: u32 = 9
-pub const NAT_PAIRS: u32 = 10
-pub const NAT_IPAIRS: u32 = 11
-pub const NAT_NEXT: u32 = 12
-pub const NAT_IPAIRS_ITER: u32 = 13
-
-pub const NAT_RAWGET: u32 = 20
-pub const NAT_RAWSET: u32 = 21
-pub const NAT_RAWEQUAL: u32 = 22
-pub const NAT_RAWLEN: u32 = 23
-pub const NAT_SETMETATABLE: u32 = 24
-pub const NAT_GETMETATABLE: u32 = 25
-
-pub const NAT_MATH_ABS: u32 = 30
-pub const NAT_MATH_FLOOR: u32 = 31
-pub const NAT_MATH_CEIL: u32 = 32
-pub const NAT_MATH_SQRT: u32 = 33
-pub const NAT_MATH_SIN: u32 = 34
-pub const NAT_MATH_COS: u32 = 35
-pub const NAT_MATH_MIN: u32 = 36
-pub const NAT_MATH_MAX: u32 = 37
-pub const NAT_MATH_TOINT: u32 = 38
-pub const NAT_MATH_TYPE: u32 = 39
-
-pub const NAT_STR_LEN: u32 = 50
-pub const NAT_STR_SUB: u32 = 51
-pub const NAT_STR_UPPER: u32 = 52
-pub const NAT_STR_LOWER: u32 = 53
-pub const NAT_STR_REP: u32 = 54
-pub const NAT_STR_BYTE: u32 = 55
-pub const NAT_STR_CHAR: u32 = 56
-pub const NAT_STR_REVERSE: u32 = 57
-
-pub const NAT_TBL_INSERT: u32 = 70
-pub const NAT_TBL_REMOVE: u32 = 71
-pub const NAT_TBL_CONCAT: u32 = 72
-pub const NAT_TBL_PACK: u32 = 73
-pub const NAT_TBL_UNPACK: u32 = 74
-
 pub const NAT_ARENA_STATS: u32 = 90
 pub const NAT_ARENA_FREE: u32 = 91
 pub const NAT_ARENA_SCOPE: u32 = 92
 pub const NAT_ARENA_TRACER: u32 = 93
 pub const NAT_ARENA_COLLECT: u32 = 94
 
-pub const NAT_CO_CREATE: u32 = 110
-pub const NAT_CO_RESUME: u32 = 111
-pub const NAT_CO_YIELD: u32 = 112
-pub const NAT_CO_STATUS: u32 = 113
-pub const NAT_CO_WRAP: u32 = 114
-pub const NAT_CO_CLOSE: u32 = 115
-pub const NAT_CO_ISYIELDABLE: u32 = 116
-pub const NAT_CO_RUNNING: u32 = 117
-
 pub fn register_stdlib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
-    if cfg.console {
-        vm.set_global("print", .NativeFn(NAT_PRINT))?
-    }
-    if cfg.base {
-        vm.set_global("type", .NativeFn(NAT_TYPE))?
-        vm.set_global("tostring", .NativeFn(NAT_TOSTRING))?
-        vm.set_global("tonumber", .NativeFn(NAT_TONUMBER))?
-        vm.set_global("assert", .NativeFn(NAT_ASSERT))?
-        vm.set_global("error", .NativeFn(NAT_ERROR))?
-        vm.set_global("pcall", .NativeFn(NAT_PCALL))?
-        vm.set_global("xpcall", .NativeFn(NAT_XPCALL))?
-        vm.set_global("select", .NativeFn(NAT_SELECT))?
-        vm.set_global("pairs", .NativeFn(NAT_PAIRS))?
-        vm.set_global("ipairs", .NativeFn(NAT_IPAIRS))?
-        vm.set_global("next", .NativeFn(NAT_NEXT))?
-        let ver_h = vm.intern_str("Lua 5.5 (blood-lua)")
-        vm.set_global("_VERSION", .Str(ver_h))?
-    }
-    if cfg.meta {
-        vm.set_global("rawget", .NativeFn(NAT_RAWGET))?
-        vm.set_global("rawset", .NativeFn(NAT_RAWSET))?
-        vm.set_global("rawequal", .NativeFn(NAT_RAWEQUAL))?
-        vm.set_global("rawlen", .NativeFn(NAT_RAWLEN))?
-        vm.set_global("setmetatable", .NativeFn(NAT_SETMETATABLE))?
-        vm.set_global("getmetatable", .NativeFn(NAT_GETMETATABLE))?
-    }
-    if cfg.math {
-        let m = vm.alloc_table_raw(0, 12, .Pinned)
-        vm.table_raw_set_str(m, "abs", .NativeFn(NAT_MATH_ABS))?
-        vm.table_raw_set_str(m, "floor", .NativeFn(NAT_MATH_FLOOR))?
-        vm.table_raw_set_str(m, "ceil", .NativeFn(NAT_MATH_CEIL))?
-        vm.table_raw_set_str(m, "sqrt", .NativeFn(NAT_MATH_SQRT))?
-        vm.table_raw_set_str(m, "sin", .NativeFn(NAT_MATH_SIN))?
-        vm.table_raw_set_str(m, "cos", .NativeFn(NAT_MATH_COS))?
-        vm.table_raw_set_str(m, "min", .NativeFn(NAT_MATH_MIN))?
-        vm.table_raw_set_str(m, "max", .NativeFn(NAT_MATH_MAX))?
-        vm.table_raw_set_str(m, "tointeger", .NativeFn(NAT_MATH_TOINT))?
-        vm.table_raw_set_str(m, "type", .NativeFn(NAT_MATH_TYPE))?
-        vm.table_raw_set_str(m, "pi", .Float(std.f64.PI))?
-        vm.table_raw_set_str(m, "huge", .Float(std.f64.INFINITY))?
-        vm.table_raw_set_str(m, "maxinteger", .Int(9223372036854775807))?
-        vm.table_raw_set_str(m, "mininteger", .Int(-9223372036854775807 - 1))?
-        vm.set_global("math", .Table(m))?
-    }
-    if cfg.string {
-        let s = vm.alloc_table_raw(0, 8, .Pinned)
-        vm.table_raw_set_str(s, "len", .NativeFn(NAT_STR_LEN))?
-        vm.table_raw_set_str(s, "sub", .NativeFn(NAT_STR_SUB))?
-        vm.table_raw_set_str(s, "upper", .NativeFn(NAT_STR_UPPER))?
-        vm.table_raw_set_str(s, "lower", .NativeFn(NAT_STR_LOWER))?
-        vm.table_raw_set_str(s, "rep", .NativeFn(NAT_STR_REP))?
-        vm.table_raw_set_str(s, "byte", .NativeFn(NAT_STR_BYTE))?
-        vm.table_raw_set_str(s, "char", .NativeFn(NAT_STR_CHAR))?
-        vm.table_raw_set_str(s, "reverse", .NativeFn(NAT_STR_REVERSE))?
-        vm.set_global("string", .Table(s))?
-    }
-    if cfg.table {
-        let t = vm.alloc_table_raw(0, 6, .Pinned)
-        vm.table_raw_set_str(t, "insert", .NativeFn(NAT_TBL_INSERT))?
-        vm.table_raw_set_str(t, "remove", .NativeFn(NAT_TBL_REMOVE))?
-        vm.table_raw_set_str(t, "concat", .NativeFn(NAT_TBL_CONCAT))?
-        vm.table_raw_set_str(t, "pack", .NativeFn(NAT_TBL_PACK))?
-        vm.table_raw_set_str(t, "unpack", .NativeFn(NAT_TBL_UNPACK))?
-        vm.set_global("table", .Table(t))?
-    }
-    if cfg.coroutine {
-        let co = vm.alloc_table_raw(0, 8, .Pinned)
-        vm.table_raw_set_str(co, "create", .NativeFn(NAT_CO_CREATE))?
-        vm.table_raw_set_str(co, "resume", .NativeFn(NAT_CO_RESUME))?
-        vm.table_raw_set_str(co, "yield", .NativeFn(NAT_CO_YIELD))?
-        vm.table_raw_set_str(co, "status", .NativeFn(NAT_CO_STATUS))?
-        vm.table_raw_set_str(co, "wrap", .NativeFn(NAT_CO_WRAP))?
-        vm.table_raw_set_str(co, "close", .NativeFn(NAT_CO_CLOSE))?
-        vm.table_raw_set_str(co, "isyieldable", .NativeFn(NAT_CO_ISYIELDABLE))?
-        vm.table_raw_set_str(co, "running", .NativeFn(NAT_CO_RUNNING))?
-        vm.set_global("coroutine", .Table(co))?
-    }
+    register_base_lib(mut vm, cfg)?
+    if cfg.math { register_math_lib(mut vm)? }
+    if cfg.string { register_string_lib(mut vm)? }
+    if cfg.table { register_table_lib(mut vm)? }
+    if cfg.coroutine { register_coroutine_lib(mut vm)? }
+    if cfg.utf8 { register_utf8_lib(mut vm)? }
+    if cfg.debug_lib { register_debug_lib(mut vm)? }
+    if cfg.os { register_os_lib(mut vm)? }
+    if cfg.io { register_io_lib(mut vm)? }
     if cfg.task {
         register_task_lib(mut vm, cfg)?
     }
@@ -282,15 +158,9 @@ pub fn register_stdlib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
     }
     if cfg.package {
         register_package_lib(mut vm, cfg)?
+        list_loaded_libs(mut vm)?
     }
-    register_extra_libs(mut vm, cfg)?
-    register_os_io_and_extras(mut vm, cfg)?
 }
-
-/// The longest result of `string.rep`, in bytes.
-const MAX_REP: f64 = 2147483648.0
-/// The most values that `table.unpack` returns. C Lua's stack has room for a million.
-const MAX_UNPACK: u64 = 999999
 
 /// Whether the active Lua function calls the native function `native` itself, and not through another
 /// one, such as `pcall`.
@@ -306,133 +176,36 @@ pub fn calls_directly(vm: Vm, native: u32) -> bool {
     if at < vm.stack.len() && vm.stack[at] is .NativeFn(id) { id == native } else { false }
 }
 
-/// Adds to the output. Its last line stays open: what comes next goes on there.
-pub fn write_output(mut vm: Vm, text: str) {
-    if vm.output_open {
-        vm.output[vm.output.len() - 1].push(text)
-    } else {
-        vm.output.push(text.clone())
-        vm.output_open = true
-    }
-}
-
-/// Bytes `from..to` of `data` as text.
-priv fn slice_text(data: [u8], from: u64, to: u64) -> str {
-    bloodmoon.runtime.text_of_bytes(data[from..to])
-}
-
-priv fn arg_or_nil(args: Vec<bloodmoon.runtime.Value>, idx: u64) -> bloodmoon.runtime.Value {
-    if idx < args.len() { args[idx] } else { .Nil }
-}
-
-/// A number argument, which can also be the text of one.
-pub fn number_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, fname: str) -> bloodmoon.runtime.Value fails { VmError } {
-    let v = arg_or_nil(args, i)
-    if v is .Int(_) || v is .Float(_) { return v }
-    if v is .Str(_) && vm.to_number(v)? is .Some(n) { return n }
-    let got = if i < args.len() { v.type_name() } else { "no value" }
-    fail bad_arg(i, fname, "number expected, got $got")
-}
-
-pub fn float_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, fname: str) -> f64 fails { VmError } {
-    number_arg(mut vm, args, i, fname)?.to_float() ?? 0.0
-}
-
-pub fn int_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, fname: str) -> i64 fails { VmError } {
-    let .Some(n) = number_arg(mut vm, args, i, fname)?.to_int() else {
-        fail bad_arg(i, fname, "number has no integer representation")
-    }
-    n
-}
-
-/// `int_arg`, or `other` if the argument is missing or nil.
-pub fn int_arg_or(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, other: i64, fname: str) -> i64 fails { VmError } {
-    if arg_or_nil(args, i) is .Nil { return other }
-    int_arg(mut vm, args, i, fname)?
-}
-
-pub fn bad_arg(i: u64, fname: str, why: str) -> VmError {
-    let head = "bad argument #${i + 1} to '$fname' ("
-    let start = head.len()
-    // `locate_native` puts the name in that the program uses.
-    VmError { kind: .TypeError, msg: "$head$why)", arg: .Some(BadArg { index: i, why: start }) }
-}
-
-priv fn expect_num(args: Vec<bloodmoon.runtime.Value>, idx: u64, fname: str) -> f64 fails { VmError } {
-    let v = arg_or_nil(args, idx)
-    let .Some(f) = v.to_float() else {
-        fail vm_err(.TypeError, "bad argument #${idx + 1} to '$fname' (number expected, got ${v.type_name()})", 0, 0)
-    }
-    f
-}
-
-priv fn ascii_upper(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let ch = s.byte(i)
-        if ch >= 'a' && ch <= 'z' {
-            b.push_byte(ch - 32)
-        } else {
-            b.push_byte(ch)
-        }
-    }
-    b.to_str() ?? s.clone()
-}
-
-priv fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let ch = s.byte(i)
-        if ch >= 'A' && ch <= 'Z' {
-            b.push_byte(ch + 32)
-        } else {
-            b.push_byte(ch)
-        }
-    }
-    b.to_str() ?? s.clone()
-}
-
-/// `to - from`, which can be more than an `i64` holds.
-@overflow(wrap)
-priv fn distance(from: i64, to: i64) -> u64 {
-    to.to_u64() - from.to_u64()
-}
-
-/// `pcall(args[0], ...)`, whose arguments start at `skip`.
-priv fn protected_call(
-    mut vm: Vm,
-    args: Vec<bloodmoon.runtime.Value>,
-    skip: u64,
-    handler: Option<bloodmoon.runtime.Value>
-) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
-    let call_args: Vec<bloodmoon.runtime.Value> = []
-    for i in skip..args.len() { call_args.push(args[i]) }
-    let this = PendingPcall { depth: vm.frames.len(), top: vm.top, handler }
-    let pending = vm.pcalls.len()
-    let held = vm.held.len()
-    let no_yield = vm.no_yield
-    vm.pcalls.push(this)
-    try {
-        let vals = vm.call_value(args[0], call_args)?
-        vm.pcalls.truncate(pending)
-        let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
-        for v in vals { out.push(v) }
-        out
-    } catch {
-        e => {
-            // After a yield, `coroutine_resume` finishes this call.
-            if vm.yield_signal is .Some(_) { fail e }
-            vm.pcalls.truncate(pending)
-            vm.no_yield = no_yield
-            let out = vm.catch_error(this, e)
-            vm.held.truncate(held)
-            out
-        }
-    }
-}
-
 pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
-    let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try run_native(mut vm, id, args)
+    if vm.hook.func is .Nil {
+        let res = run_native(mut vm, id, args) catch { e => fail vm.locate_native(id, e) }
+        // The function may have set a hook, which then sees the return.
+        if vm.hook.func is .Nil { return res }
+        return end_hooked(mut vm, id, args.len().to_i64(), .Ok(move res))?
+    }
+    call_hooked(mut vm, id, args)?
+}
+
+@cold
+priv fn call_hooked(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let nargs = args.len().to_i64()
+    if vm.hook.on_call && !vm.in_hook {
+        let held = vm.held.len()
+        for v in args { vm.held.push(v) }
+        run_hook(mut vm, "call", 0, Transfer { first: 1, count: nargs, held }, .Some(id))?
+        vm.held.truncate(held)
+    }
+    end_hooked(mut vm, id, nargs, try run_native(mut vm, id, args))?
+}
+
+@cold
+priv fn end_hooked(mut vm: Vm, id: u32, nargs: i64, move res: Result<Vec<bloodmoon.runtime.Value>, VmError>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    if vm.hook.on_return && !vm.in_hook && res is .Ok(vals) {
+        let held = vm.held.len()
+        for v in vals { vm.held.push(v) }
+        run_hook(mut vm, "return", 0, Transfer { first: nargs + 1, count: vals.len().to_i64(), held }, .Some(id))?
+        vm.held.truncate(held)
+    }
     match move res {
         .Ok(vals) => move vals
         .Err(e) => fail vm.locate_native(id, e)
@@ -441,9 +214,11 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
 
 priv fn run_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     if id == NAT_PCALL {
-        if args.len() == 0 { fail bad_arg(0, "pcall", "value expected") }
+        if args.len() == 0 { fail bad_arg(0, "value expected") }
         return protected_call(mut vm, args, 1, .None)?
     }
+    // A function that these call may yield, as nothing comes after it.
+    if id == NAT_PAIRS || id == NAT_DOFILE { return call_library(mut vm, id, args)? }
     // These may be left by a yield, too. Whoever catches an error of the others resets the count.
     if id == NAT_XPCALL || id == NAT_CO_YIELD || id == NAT_CO_ISYIELDABLE {
         return call_library(mut vm, id, args)?
@@ -456,6 +231,7 @@ priv fn run_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
 }
 
 priv fn call_library(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    if id >= NATIVE_CLOSURE_BASE { return call_native_closure(mut vm, (id - NATIVE_CLOSURE_BASE).to_u64(), args)? }
     if id >= WRAP_FN_BASE {
         let idx = (id - WRAP_FN_BASE).to_u64()
         if idx >= vm.wrapped_threads.len() {
@@ -479,393 +255,26 @@ priv fn call_library(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) ->
             .Err(e) => fail e.clone()
         }
     }
+    // Each library has some tens of ids.
+    match id / 10 {
+        0 | 1 | 2 => call_base_native(mut vm, id, args)?
+        5 | 6 => call_string_native(mut vm, id, args)?
+        3 | 15 | 16 | 17 => call_math_native(mut vm, id, args)?
+        7 => call_table_native(mut vm, id, args)?
+        9 => call_mem_native(mut vm, id, args)?
+        11 => call_coroutine_native(mut vm, id, args)?
+        12 => call_task_native(mut vm, id, args)?
+        13 => call_package_native(mut vm, id, args)?
+        18 => call_utf8_native(mut vm, id, args)?
+        19 | 20 => call_debug_native(mut vm, id, args)?
+        21 | 22 => call_os_native(mut vm, id, args)?
+        23 | 24 | 25 => call_io_native(mut vm, id, args)?
+        _ => fail vm_err(.RuntimeError, "unknown native function id $id", 0, 0)
+    }
+}
+
+priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     match id {
-        NAT_PRINT => {
-            let line: str = ""
-            for i in 0..args.len() {
-                if i > 0 { line.push("\t") }
-                line.push(vm.value_to_str(args[i])?)
-            }
-            write_output(mut vm, line)
-            vm.output_open = false
-            []
-        }
-        NAT_TYPE => {
-            let v = arg_or_nil(args, 0)
-            let h = vm.intern_str(v.type_name())
-            [.Str(h)]
-        }
-        NAT_TOSTRING => {
-            let v = arg_or_nil(args, 0)
-            let s = vm.value_to_str(v)?
-            let h = vm.intern_str(s)
-            [.Str(h)]
-        }
-        NAT_TONUMBER => {
-            let v = arg_or_nil(args, 0)
-            let radix = arg_or_nil(args, 1)
-            if !(radix is .Nil) {
-                let .Some(base) = (vm.to_number(radix)? ?? .Nil).to_int() else {
-                    let why = if radix is .Float(_) { "number has no integer representation" } else { "number expected, got ${radix.type_name()}" }
-                    fail vm_err(.TypeError, "bad argument #2 to 'tonumber' ($why)", 0, 0)
-                }
-                let .Str(sh) = v else {
-                    let got = if args.len() == 0 { "no value" } else { v.type_name() }
-                    fail vm_err(.TypeError, "bad argument #1 to 'tonumber' (string expected, got $got)", 0, 0)
-                }
-                if base < 2 || base > 36 { fail vm_err(.RuntimeError, "bad argument #2 to 'tonumber' (base out of range)", 0, 0) }
-                return [match parse_in_base(vm.get_str(sh)?, base.to_u64()) { .Some(n) => .Int(n), .None => .Nil }]
-            }
-            if args.len() == 0 { fail vm_err(.ArityMismatch, "bad argument #1 to 'tonumber' (value expected)", 0, 0) }
-            match v {
-                .Int(_) | .Float(_) => [v]
-                .Str(_) => [vm.to_number(v)? ?? .Nil]
-                _ => [.Nil]
-            }
-        }
-        NAT_ASSERT => {
-            let cond = arg_or_nil(args, 0)
-            if cond.is_falsy() {
-                if args.len() > 1 { fail vm.raise(args[1]) }
-                fail vm_err(.RuntimeError, "assertion failed!", 0, 0)
-            }
-            args.clone()
-        }
-        NAT_ERROR => {
-            let level = arg_or_nil(args, 1).to_int() ?? 1
-            let v = arg_or_nil(args, 0)
-            // In `pcall(error, "x")`, level 1 is `pcall`, which has no position.
-            if calls_directly(vm, NAT_ERROR) { fail vm.raise_at(v, level) }
-            fail vm.raise_at(v, if level > 0 { level - 1 } else { 0 })
-        }
-        NAT_XPCALL => {
-            if args.len() < 2 {
-                fail vm_err(.ArityMismatch, "xpcall requires function and message handler", 0, 0)
-            }
-            let handler = args[1]
-            if !(handler is .Closure(_) || handler is .NativeFn(_)) {
-                fail vm_err(.TypeError, "bad argument #2 to 'xpcall' (function expected, got ${handler.type_name()})", 0, 0)
-            }
-            protected_call(mut vm, args, 2, .Some(handler))?
-        }
-        NAT_SELECT => {
-            let first = arg_or_nil(args, 0)
-            if first is .Str(h) {
-                if vm.get_str(h)? == "#" {
-                    let count: i64 = if args.len() > 0 { (args.len() - 1).to_i64() } else { 0 }
-                    return [.Int(count)]
-                }
-            }
-            let .Some(idx_i) = first.to_int() else {
-                fail vm_err(.TypeError, "bad argument #1 to 'select'", 0, 0)
-            }
-            let n = (args.len() - 1).to_i64()
-            let start = if idx_i < 0 { n + idx_i + 1 } else { idx_i }
-            let out: Vec<bloodmoon.runtime.Value> = []
-            if start >= 1 && start <= n {
-                for i in start.to_u64()..args.len() { out.push(args[i]) }
-            }
-            out
-        }
-        NAT_PAIRS => {
-            let t = arg_or_nil(args, 0)
-            [.NativeFn(NAT_NEXT), t, .Nil]
-        }
-        NAT_IPAIRS => {
-            let t = arg_or_nil(args, 0)
-            [.NativeFn(NAT_IPAIRS_ITER), t, .Int(0)]
-        }
-        NAT_IPAIRS_ITER => {
-            let t = arg_or_nil(args, 0)
-            let .Some(i) = arg_or_nil(args, 1).to_int() else {
-                fail vm_err(.TypeError, "ipairs iterator expects integer index", 0, 0)
-            }
-            // As in C Lua, the count goes on at the smallest integer after the largest.
-            let next_i = if i == std.i64.MAX { std.i64.MIN } else { i + 1 }
-            let val = vm.table_get_val(t, .Int(next_i))?
-            if val is .Nil { [.Nil] } else { [.Int(next_i), val] }
-        }
-        NAT_NEXT => {
-            let .Table(th) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "bad argument #1 to 'next' (table expected)", 0, 0)
-            }
-            let key = arg_or_nil(args, 1)
-            let (nk, nv) = vm.table_next(th, key)?
-            if nk is .Nil { [.Nil] } else { [nk, nv] }
-        }
-        NAT_RAWGET => {
-            let .Table(th) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "rawget expects table", 0, 0)
-            }
-            [vm.table_raw_get(th, arg_or_nil(args, 1))?]
-        }
-        NAT_RAWSET => {
-            let .Table(th) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "rawset expects table", 0, 0)
-            }
-            vm.table_raw_set(th, arg_or_nil(args, 1), arg_or_nil(args, 2))?
-            [.Table(th)]
-        }
-        NAT_RAWEQUAL => {
-            [.Bool(bloodmoon.runtime.value_raw_eq(arg_or_nil(args, 0), arg_or_nil(args, 1)))]
-        }
-        NAT_RAWLEN => {
-            let v = arg_or_nil(args, 0)
-            match v {
-                .Table(th) => [.Int(vm.table_raw_len(th)?)]
-                .Str(sh) => [.Int(vm.str_len(sh)?.to_i64())]
-                _ => fail vm_err(.TypeError, "rawlen expects table or string", 0, 0)
-            }
-        }
-        NAT_SETMETATABLE => {
-            let .Table(th) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "setmetatable expects table", 0, 0)
-            }
-            let mt_val = arg_or_nil(args, 1)
-            match mt_val {
-                .Nil => vm.table_set_metatable(th, .None)?
-                .Table(mth) => vm.table_set_metatable(th, .Some(mth))?
-                _ => fail vm_err(.TypeError, "setmetatable expects table or nil", 0, 0)
-            }
-            [.Table(th)]
-        }
-        NAT_GETMETATABLE => {
-            let v = arg_or_nil(args, 0)
-            match v {
-                .Table(th) => {
-                    if vm.table_get_metatable(th)? is .Some(mth) { return [.Table(mth)] }
-                }
-                .Str(_) => {
-                    if vm.string_mt is .Some(mth) { return [.Table(mth)] }
-                }
-                .UserData(uh) => {
-                    let ud = vm.userdata.get_view(uh) catch { _ => return [.Nil] }
-                    if ud.metatable is .Some(mth) { return [.Table(mth)] }
-                }
-                _ => {}
-            }
-            [.Nil]
-        }
-        NAT_MATH_ABS => {
-            let v = arg_or_nil(args, 0)
-            match v {
-                .Int(n) => [.Int(if n < 0 && n != std.i64.MIN { -n } else { n })]
-                .Float(f) => [.Float(std.f64.abs(f))]
-                _ => fail vm_err(.TypeError, "math.abs expects number", 0, 0)
-            }
-        }
-        NAT_MATH_FLOOR => {
-            let v = arg_or_nil(args, 0)
-            match v {
-                .Int(n) => [.Int(n)]
-                .Float(f) => {
-                    let fl = std.f64.floor(f)
-                    if bloodmoon.runtime.float_to_exact_int(fl) is .Some(ni) { [.Int(ni)] } else { [.Float(fl)] }
-                }
-                _ => fail vm_err(.TypeError, "math.floor expects number", 0, 0)
-            }
-        }
-        NAT_MATH_CEIL => {
-            let v = arg_or_nil(args, 0)
-            match v {
-                .Int(n) => [.Int(n)]
-                .Float(f) => {
-                    let cl = std.f64.ceil(f)
-                    if bloodmoon.runtime.float_to_exact_int(cl) is .Some(ni) { [.Int(ni)] } else { [.Float(cl)] }
-                }
-                _ => fail vm_err(.TypeError, "math.ceil expects number", 0, 0)
-            }
-        }
-        NAT_MATH_SQRT => [.Float(std.f64.sqrt(expect_num(args, 0, "math.sqrt")?))]
-        NAT_MATH_SIN => [.Float(std.f64.sin(expect_num(args, 0, "math.sin")?))]
-        NAT_MATH_COS => [.Float(std.f64.cos(expect_num(args, 0, "math.cos")?))]
-        NAT_MATH_MIN => {
-            if args.len() == 0 { fail vm_err(.ArityMismatch, "math.min expects >= 1 arg", 0, 0) }
-            let best = args[0]
-            for i in 1..args.len() {
-                if vm.val_lt(args[i], best)? { best = args[i] }
-            }
-            [best]
-        }
-        NAT_MATH_MAX => {
-            if args.len() == 0 { fail vm_err(.ArityMismatch, "math.max expects >= 1 arg", 0, 0) }
-            let best = args[0]
-            for i in 1..args.len() {
-                if vm.val_lt(best, args[i])? { best = args[i] }
-            }
-            [best]
-        }
-        NAT_MATH_TOINT => {
-            if arg_or_nil(args, 0).to_int() is .Some(n) { [.Int(n)] } else { [.Nil] }
-        }
-        NAT_MATH_TYPE => {
-            match arg_or_nil(args, 0) {
-                .Int(_) => [.Str(vm.intern_str("integer"))]
-                .Float(_) => [.Str(vm.intern_str("float"))]
-                _ => [.Nil]
-            }
-        }
-        NAT_STR_LEN => {
-            let .Str(sh) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "string.len expects string", 0, 0) }
-            [.Int(vm.str_len(sh)?.to_i64())]
-        }
-        NAT_STR_SUB => {
-            let .Str(sh) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "string.sub expects string", 0, 0) }
-            let slen = vm.str_len(sh)?.to_i64()
-            let i_raw = arg_or_nil(args, 1).to_int() ?? 1
-            let j_raw = arg_or_nil(args, 2).to_int() ?? slen
-            let i = if i_raw < 0 { slen + i_raw + 1 } else { i_raw }
-            let j = if j_raw < 0 { slen + j_raw + 1 } else { j_raw }
-            let a = if i < 1 { 1 } else { i }
-            let b = if j > slen { slen } else { j }
-            if a > b {
-                return [.Str(vm.intern_str(""))]
-            }
-            let from = (a - 1).to_u64()
-            let part = match vm.strings.raw_bytes(sh) {
-                .Some(raw) => slice_text(raw, from, b.to_u64())
-                .None => slice_text(vm.get_str(sh)?, from, b.to_u64())
-            }
-            [.Str(vm.intern_str(part))]
-        }
-        NAT_STR_UPPER => {
-            let .Str(sh) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "string.upper expects string", 0, 0) }
-            let s = ascii_upper(vm.get_str(sh)?.to_owned())
-            [.Str(vm.intern_str(s))]
-        }
-        NAT_STR_LOWER => {
-            let .Str(sh) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "string.lower expects string", 0, 0) }
-            let s = ascii_lower(vm.get_str(sh)?.to_owned())
-            [.Str(vm.intern_str(s))]
-        }
-        NAT_STR_REP => {
-            let .Str(sh) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "string.rep expects string", 0, 0) }
-            let n = arg_or_nil(args, 1).to_int() ?? 0
-            let sep = if args.len() > 2 { vm.value_to_str(args[2])? } else { "" }
-            let base = vm.get_str(sh)?.clone()
-            let out: str = ""
-            if n > 0 && n.to_f64() * (vm.str_len(sh)? + sep.len()).to_f64() > MAX_REP { fail vm_err(.RuntimeError, "resulting string too large", 0, 0) }
-            if n > 0 {
-                for i in 0..n.to_u64() {
-                    if i > 0 && !sep.is_empty() { out.push(sep) }
-                    out.push(base)
-                }
-            }
-            [.Str(vm.intern_str(out))]
-        }
-        NAT_STR_BYTE => {
-            let .Str(sh) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "string.byte expects string", 0, 0) }
-            let n = vm.str_len(sh)?.to_i64()
-            let i = arg_or_nil(args, 1).to_int() ?? 1
-            let j = arg_or_nil(args, 2).to_int() ?? i
-            // Negative positions count from the end, and the range is cut to the string.
-            if i < 0 { i = if i < -n { 1 } else { n + i + 1 } } else if i == 0 { i = 1 }
-            if j < 0 { j = if j < -n { 0 } else { n + j + 1 } } else if j > n { j = n }
-            let out: Vec<bloodmoon.runtime.Value> = []
-            if vm.strings.raw_bytes(sh) is .Some(raw) {
-                for k in i..=j { out.push(.Int(raw[(k - 1).to_u64()].to_i64())) }
-                return out
-            }
-            let s = vm.get_str(sh)?
-            for k in i..=j { out.push(.Int(s.byte((k - 1).to_u64()).to_i64())) }
-            out
-        }
-        NAT_STR_CHAR => {
-            let out = std.bytes.Bytes.new()
-            for a in args {
-                let .Some(n) = a.to_int() else { fail vm_err(.TypeError, "string.char expects integer", 0, 0) }
-                out.push_byte((n & 255).to_u8())
-            }
-            [.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(out.view_of())))]
-        }
-        NAT_STR_REVERSE => {
-            let .Str(sh) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "string.reverse expects string", 0, 0) }
-            let s = vm.get_raw_bytes(sh)?
-            let out = std.bytes.Bytes.with_capacity(s.len())
-            let i = s.len()
-            while i > 0 {
-                i -= 1
-                out.push_byte(s[i])
-            }
-            [.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(out.view_of())))]
-        }
-        NAT_TBL_INSERT => {
-            let .Table(th) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "table.insert expects table", 0, 0) }
-            let n = vm.table_raw_len(th)?
-            if args.len() == 2 {
-                vm.table_raw_set(th, .Int(n + 1), args[1])?
-            } else if args.len() == 3 {
-                let pos = int_arg(mut vm, args, 1, "insert")?
-                if pos < 1 || pos - 1 > n { fail bad_arg(1, "insert", "position out of bounds") }
-                let idx = n + 1
-                while idx > pos {
-                    let prev = vm.table_raw_get(th, .Int(idx - 1))?
-                    vm.table_raw_set(th, .Int(idx), prev)?
-                    idx -= 1
-                }
-                vm.table_raw_set(th, .Int(pos), args[2])?
-            } else {
-                fail vm_err(.ArityMismatch, "wrong number of arguments to 'insert'", 0, 0)
-            }
-            []
-        }
-        NAT_TBL_REMOVE => {
-            let .Table(th) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "table.remove expects table", 0, 0) }
-            let n = vm.table_raw_len(th)?
-            let pos = int_arg_or(mut vm, args, 1, n, "remove")?
-            if pos != n && (pos < 1 || pos - 1 > n) { fail bad_arg(1, "remove", "position out of bounds") }
-            let removed = vm.table_raw_get(th, .Int(pos))?
-            while pos < n {
-                let nxt = vm.table_raw_get(th, .Int(pos + 1))?
-                vm.table_raw_set(th, .Int(pos), nxt)?
-                pos += 1
-            }
-            vm.table_raw_set(th, .Int(pos), .Nil)?
-            [removed]
-        }
-        NAT_TBL_CONCAT => {
-            let .Table(th) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "table.concat expects table", 0, 0) }
-            let sep = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "" }
-            let cur = int_arg_or(mut vm, args, 2, 1, "concat")?
-            let last = int_arg_or(mut vm, args, 3, vm.table_raw_len(th)?, "concat")?
-            let out: str = ""
-            while cur <= last {
-                let v = vm.table_raw_get(th, .Int(cur))?
-                if !(v is .Str(_) || v is .Int(_) || v is .Float(_)) {
-                    fail vm_err(.TypeError, "invalid value (at index $cur) in table for 'concat'", 0, 0)
-                }
-                out.push(vm.value_to_str(v)?)
-                // Not one further: `last` can be the largest integer.
-                if cur == last { break }
-                out.push(sep)
-                cur += 1
-            }
-            [.Str(vm.intern_str(out))]
-        }
-        NAT_TBL_PACK => {
-            let th = vm.alloc_table_raw(args.len(), 1, .YoungSuspect)
-            for i in 0..args.len() {
-                vm.table_raw_set(th, .Int((i + 1).to_i64()), args[i])?
-            }
-            vm.table_raw_set_str(th, "n", .Int(args.len().to_i64()))?
-            [.Table(th)]
-        }
-        NAT_TBL_UNPACK => {
-            let .Table(th) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "table.unpack expects table", 0, 0) }
-            let cur = int_arg_or(mut vm, args, 1, 1, "unpack")?
-            let last = int_arg_or(mut vm, args, 2, vm.table_raw_len(th)?, "unpack")?
-            let out: Vec<bloodmoon.runtime.Value> = []
-            if cur > last { return out }
-            if distance(cur, last) >= MAX_UNPACK {
-                fail vm_err(.RuntimeError, "too many results to unpack", 0, 0)
-            }
-            while true {
-                out.push(vm.table_raw_get(th, .Int(cur))?)
-                if cur == last { break }
-                cur += 1
-            }
-            out
-        }
         NAT_ARENA_STATS => {
             let st = vm.alloc_table_raw(0, 10, .YoungSuspect)
             vm.table_raw_set_str(st, "tables", .Int(vm.tables.live_count.to_i64()))?
@@ -923,73 +332,6 @@ priv fn call_library(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) ->
             let freed = vm.tracer_collect_major()
             [.Int(freed.to_i64())]
         }
-        NAT_CO_CREATE => {
-            let .Closure(cl_h) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "bad argument #1 to 'coroutine.create' (Lua function expected)", 0, 0)
-            }
-            let th_h = vm.coroutine_create(cl_h)
-            [.Thread(th_h)]
-        }
-        NAT_CO_RESUME => {
-            let .Thread(th_h) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "bad argument #1 to 'coroutine.resume' (thread expected)", 0, 0)
-            }
-            let rargs: Vec<bloodmoon.runtime.Value> = []
-            for i in 1..args.len() { rargs.push(args[i]) }
-            let (ok, vals) = vm.coroutine_resume(th_h, rargs)?
-            let out: Vec<bloodmoon.runtime.Value> = [.Bool(ok)]
-            for v in vals { out.push(v) }
-            out
-        }
-        NAT_CO_YIELD => {
-            vm.start_yield(args.clone())?
-            fail unlocated("yield")
-        }
-        NAT_CO_STATUS => {
-            let .Thread(th_h) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "bad argument #1 to 'coroutine.status' (thread expected)", 0, 0)
-            }
-            let st = vm.coroutine_status(th_h)?
-            [.Str(vm.intern_str(st))]
-        }
-        NAT_CO_WRAP => {
-            let .Closure(cl_h) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "bad argument #1 to 'coroutine.wrap' (Lua function expected)", 0, 0)
-            }
-            let wid = vm.coroutine_wrap(cl_h)
-            [.NativeFn(wid)]
-        }
-        NAT_CO_CLOSE => {
-            let .Thread(th_h) = arg_or_nil(args, 0) else {
-                fail vm_err(.TypeError, "bad argument #1 to 'coroutine.close' (thread expected)", 0, 0)
-            }
-            if vm.coroutine_status(th_h)? == "normal" { fail vm_err(.RuntimeError, "cannot close a normal coroutine", 0, 0) }
-            if th_h == vm.main_thread { fail vm_err(.RuntimeError, "cannot close main thread", 0, 0) }
-            let (ok, err) = vm.coroutine_close(th_h)?
-            if ok { [.Bool(true)] } else { [.Bool(false), err] }
-        }
-        NAT_CO_ISYIELDABLE => {
-            if arg_or_nil(args, 0) is .Thread(th_h) && th_h != vm.active_thread { return [.Bool(th_h != vm.main_thread)] }
-            [.Bool(vm.active_thread != vm.main_thread && vm.no_yield == 0)]
-        }
-        NAT_CO_RUNNING => {
-            let is_main = vm.active_thread == vm.main_thread
-            [.Thread(vm.active_thread), .Bool(is_main)]
-        }
-        NAT_TASK_SCOPE | NAT_TASK_SPAWN | NAT_TASK_AWAIT | NAT_TASK_CANCEL | NAT_TASK_CANCEL_ALL | NAT_TASK_RACE => {
-            call_task_native(mut vm, id, args)?
-        }
-        NAT_REQUIRE | NAT_LOAD | NAT_PKG_LOADLIB | NAT_PKG_SEARCHPATH => {
-            call_package_native(mut vm, id, args)?
-        }
-        _ => {
-            if id >= 140 && id <= 199 {
-                return call_extra_native(mut vm, id, args)?
-            }
-            if id >= 200 && id <= 249 {
-                return call_os_io_native(mut vm, id, args)?
-            }
-            fail vm_err(.RuntimeError, "unknown native function id $id", 0, 0)
-        }
+        _ => fail vm_err(.RuntimeError, "unknown mem function id $id", 0, 0)
     }
 }

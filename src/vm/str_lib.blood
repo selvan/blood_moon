@@ -1,0 +1,329 @@
+namespace bloodmoon.vm
+
+// The string library.
+
+pub const NAT_STR_LEN: u32 = 50
+pub const NAT_STR_SUB: u32 = 51
+pub const NAT_STR_UPPER: u32 = 52
+pub const NAT_STR_LOWER: u32 = 53
+pub const NAT_STR_REP: u32 = 54
+pub const NAT_STR_BYTE: u32 = 55
+pub const NAT_STR_CHAR: u32 = 56
+pub const NAT_STR_REVERSE: u32 = 57
+pub const NAT_STR_FIND: u32 = 58
+pub const NAT_STR_MATCH: u32 = 59
+pub const NAT_STR_GSUB: u32 = 60
+pub const NAT_STR_GMATCH: u32 = 61
+pub const NAT_STR_FORMAT: u32 = 62
+pub const NAT_STR_GMATCH_ITER: u32 = 63
+pub const NAT_STR_DUMP: u32 = 64
+pub const NAT_STR_PACK: u32 = 65
+pub const NAT_STR_UNPACK: u32 = 66
+pub const NAT_STR_PACKSIZE: u32 = 67
+
+/// The longest result of `string.rep`, in bytes.
+const MAX_REP: f64 = 2147483648.0
+
+pub fn register_string_lib(mut vm: Vm) fails { VmError } {
+    let st = vm.alloc_table_raw(0, 24, .Pinned)
+    let fns: Vec<(str, u32)> = [
+        ("len", NAT_STR_LEN), ("sub", NAT_STR_SUB), ("upper", NAT_STR_UPPER), ("lower", NAT_STR_LOWER),
+        ("rep", NAT_STR_REP), ("byte", NAT_STR_BYTE), ("char", NAT_STR_CHAR), ("reverse", NAT_STR_REVERSE),
+        ("find", NAT_STR_FIND), ("match", NAT_STR_MATCH), ("gsub", NAT_STR_GSUB), ("gmatch", NAT_STR_GMATCH),
+        ("format", NAT_STR_FORMAT), ("dump", NAT_STR_DUMP), ("pack", NAT_STR_PACK), ("unpack", NAT_STR_UNPACK),
+        ("packsize", NAT_STR_PACKSIZE),
+    ]
+    for (name, id) in fns { vm.table_raw_set_str(st, name, .NativeFn(id))? }
+    vm.set_global("string", .Table(st))?
+    // So that `("hello"):upper()` works.
+    let smt = vm.alloc_table_raw(0, 2, .Pinned)
+    vm.table_raw_set_str(smt, "__index", .Table(st))?
+    vm.string_mt = .Some(smt)
+}
+
+/// Bytes `from..to` of `data` as text.
+priv fn slice_text(data: [u8], from: u64, to: u64) -> str {
+    bloodmoon.runtime.text_of_bytes(data[from..to])
+}
+
+/// Bytes `from..to` of a string, as a string.
+priv fn sub_string(mut vm: Vm, h: bloodmoon.mem.Handle, from: u64, to: u64) -> bloodmoon.runtime.Value fails { VmError } {
+    let part = match vm.strings.raw_bytes(h) {
+        .Some(raw) => slice_text(raw, from, to)
+        .None => slice_text(vm.get_str(h)?, from, to)
+    }
+    .Str(vm.intern_str(part))
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        b.push_byte(if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch })
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        b.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch })
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// `find_pattern` on two strings.
+priv fn search(vm: Vm, sh: bloodmoon.mem.Handle, ph: bloodmoon.mem.Handle, from: u64, last: Option<u64>, anchors: bool) -> Option<MatchResult> fails { VmError } {
+    if vm.strings.raw_bytes(sh) is .None && vm.strings.raw_bytes(ph) is .None {
+        return find_pattern(vm.get_str(sh)?, vm.get_str(ph)?, from, last, anchors)?
+    }
+    let s = vm.get_raw_bytes(sh)?
+    let p = vm.get_raw_bytes(ph)?
+    find_pattern(s, p, from, last, anchors)?
+}
+
+/// Capture `l` of a match, or all of it if the pattern has none.
+priv fn one_capture(mut vm: Vm, sh: bloodmoon.mem.Handle, mr: MatchResult, l: u64) -> bloodmoon.runtime.Value fails { VmError } {
+    if l >= mr.caps.len() { return sub_string(mut vm, sh, mr.start, mr.end)? }
+    let cap = mr.caps[l]
+    if cap.len == CAP_POSITION { return .Int((cap.start + 1).to_i64()) }
+    if cap.len == CAP_OPEN { fail pattern_error("unfinished capture") }
+    sub_string(mut vm, sh, cap.start, cap.start + cap.len.to_u64())?
+}
+
+/// Adds the captures of a match to `out`. With `whole`, a pattern without any gives all of it.
+priv fn push_captures(mut vm: Vm, mut out: Vec<bloodmoon.runtime.Value>, sh: bloodmoon.mem.Handle, mr: MatchResult, whole: bool) fails { VmError } {
+    let n = if whole && mr.caps.len() == 0 { 1u64 } else { mr.caps.len() }
+    for l in 0..n { out.push(one_capture(mut vm, sh, mr, l)?) }
+}
+
+priv fn str_find(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, find: bool) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let sh = str_arg(mut vm, args, 0)?
+    let ph = str_arg(mut vm, args, 1)?
+    let slen = vm.str_len(sh)?
+    let init = from_start(int_arg_or(mut vm, args, 2, 1)?, slen) - 1
+    if init > slen.to_i64() { return [.Nil] }
+    let from = init.to_u64()
+    if find && (!arg_or_nil(args, 3).is_falsy() || is_plain(vm.get_str(ph)?)) {
+        let plen = vm.str_len(ph)?
+        let at = if vm.strings.raw_bytes(sh) is .None && vm.strings.raw_bytes(ph) is .None {
+            find_text(vm.get_str(sh)?, vm.get_str(ph)?, from)
+        } else {
+            find_text(vm.get_raw_bytes(sh)?, vm.get_raw_bytes(ph)?, from)
+        }
+        let .Some(start) = at else { return [.Nil] }
+        return [.Int((start + 1).to_i64()), .Int((start + plen).to_i64())]
+    }
+    let .Some(mr) = search(vm, sh, ph, from, .None, true)? else { return [.Nil] }
+    let out: Vec<bloodmoon.runtime.Value> = if find { [.Int((mr.start + 1).to_i64()), .Int(mr.end.to_i64())] } else { [] }
+    push_captures(mut vm, mut out, sh, mr, !find)?
+    out
+}
+
+/// Adds the replacement text `repl` of `gsub`, with `%0` to `%9` filled in.
+priv fn expand_replacement(mut vm: Vm, mut out: std.bytes.Bytes, repl: Vec<u8>, sh: bloodmoon.mem.Handle, s: Vec<u8>, mr: MatchResult) fails { VmError } {
+    let i: u64 = 0
+    while i < repl.len() {
+        let c = repl[i]
+        i += 1
+        if c != '%' {
+            out.push_byte(c)
+            continue
+        }
+        let nxt: u8 = if i < repl.len() { repl[i] } else { 0 }
+        i += 1
+        if nxt == '%' && i <= repl.len() {
+            out.push_byte('%')
+        } else if nxt == '0' {
+            out.push_bytes(s[mr.start..mr.end])
+        } else if is_digit_u8(nxt) {
+            let l = nxt.to_u64() - 49
+            if l >= mr.caps.len() && l > 0 { fail pattern_error("invalid capture index %${l + 1} in replacement string") }
+            let v = one_capture(mut vm, sh, mr, l)?
+            out.push_bytes(vm.value_to_bytes(v)?)
+        } else {
+            fail pattern_error("invalid use of '%' in replacement string")
+        }
+    }
+}
+
+priv fn str_gsub(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let sh = str_arg(mut vm, args, 0)?
+    let ph = str_arg(mut vm, args, 1)?
+    let slen = vm.str_len(sh)?
+    let max_n = int_arg_or(mut vm, args, 3, slen.to_i64() + 1)?
+    let repl = arg_or_nil(args, 2)
+    let text: Vec<u8> = match repl {
+        .Str(_) | .Int(_) | .Float(_) => vm.value_to_bytes(repl)?
+        .Closure(_) | .NativeFn(_) | .Table(_) => []
+        _ => fail wrong_type(mut vm, args, 2, "string/function/table")
+    }
+    let s = vm.get_raw_bytes(sh)?
+    let p = vm.get_raw_bytes(ph)?
+    let anchored = p.len() > 0 && p[0] == '^'
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let changed = false
+    let pos: u64 = 0
+    let last: Option<u64> = .None
+    let count: i64 = 0
+    while count < max_n {
+        let .Some(mr) = find_pattern(s, p, pos, last, true)? else { break }
+        count += 1
+        out.push_bytes(s[pos..mr.start])
+        let val: bloodmoon.runtime.Value = match repl {
+            .Closure(_) | .NativeFn(_) => {
+                let cargs: Vec<bloodmoon.runtime.Value> = []
+                push_captures(mut vm, mut cargs, sh, mr, true)?
+                let vals = vm.call_value(repl, cargs)?
+                if vals.len() > 0 { vals[0] } else { .Nil }
+            }
+            .Table(_) => {
+                let key = one_capture(mut vm, sh, mr, 0)?
+                vm.table_get_val(repl, key)?
+            }
+            _ => {
+                expand_replacement(mut vm, mut out, text, sh, s, mr)?
+                changed = true
+                .Nil
+            }
+        }
+        if !(repl is .Str(_) || repl is .Int(_) || repl is .Float(_)) {
+            if val.is_falsy() {
+                out.push_bytes(s[mr.start..mr.end])
+            } else {
+                if !(val is .Str(_) || val is .Int(_) || val is .Float(_)) {
+                    fail vm_err(.TypeError, "invalid replacement value (a ${vm.shown_type(val)})", 0, 0)
+                }
+                out.push_bytes(vm.value_to_bytes(val)?)
+                changed = true
+            }
+        }
+        pos = mr.end
+        last = .Some(mr.end)
+        if anchored { break }
+    }
+    if !changed { return [.Str(sh), .Int(count)] }
+    out.push_bytes(s[pos..s.len()])
+    [.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(out.view_of()))), .Int(count)]
+}
+
+/// The next match of a `gmatch`, whose string, pattern, position and last end `at` holds.
+priv fn gmatch_next(mut vm: Vm, at: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let .Str(sh) = vm.native_closures[at].vals[0] else { return [.Nil] }
+    let .Str(ph) = vm.native_closures[at].vals[1] else { return [.Nil] }
+    let pos = vm.native_closures[at].vals[2].to_int() ?? 0
+    let last: Option<u64> = if vm.native_closures[at].vals[3] is .Int(e) { .Some(e.to_u64()) } else { .None }
+    if pos > vm.str_len(sh)?.to_i64() { return [.Nil] }
+    let .Some(mr) = search(vm, sh, ph, pos.to_u64(), last, false)? else { return [.Nil] }
+    vm.native_closures[at].vals[2] = .Int(mr.end.to_i64())
+    vm.native_closures[at].vals[3] = .Int(mr.end.to_i64())
+    let out: Vec<bloodmoon.runtime.Value> = []
+    push_captures(mut vm, mut out, sh, mr, true)?
+    out
+}
+
+pub fn call_string_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_STR_LEN => {
+            let sh = str_arg(mut vm, args, 0)?
+            [.Int(vm.str_len(sh)?.to_i64())]
+        }
+        NAT_STR_SUB => {
+            let sh = str_arg(mut vm, args, 0)?
+            let len = vm.str_len(sh)?.to_i64()
+            let i = from_start(int_arg(mut vm, args, 1)?, len.to_u64())
+            let j = int_arg_or(mut vm, args, 2, -1)?
+            if j > len { j = len } else if j < 0 { j = if j < -len { 0 } else { len + j + 1 } }
+            if i > j { return [.Str(vm.intern_str(""))] }
+            if i == 1 && j == len { return [.Str(sh)] }
+            [sub_string(mut vm, sh, (i - 1).to_u64(), j.to_u64())?]
+        }
+        NAT_STR_UPPER => [.Str(vm.intern_str(ascii_upper(text_arg(mut vm, args, 0)?)))]
+        NAT_STR_LOWER => [.Str(vm.intern_str(ascii_lower(text_arg(mut vm, args, 0)?)))]
+        NAT_STR_REP => {
+            let sh = str_arg(mut vm, args, 0)?
+            let n = int_arg(mut vm, args, 1)?
+            let sep = text_arg_or(mut vm, args, 2, "")?
+            if n <= 0 { return [.Str(vm.intern_str(""))] }
+            if n.to_f64() * (vm.str_len(sh)? + sep.len()).to_f64() > MAX_REP { fail vm_err(.RuntimeError, "resulting string too large", 0, 0) }
+            let base = vm.get_str(sh)?.clone()
+            let out: str = ""
+            for i in 0..n.to_u64() {
+                if i > 0 && !sep.is_empty() { out.push(sep) }
+                out.push(base)
+            }
+            [.Str(vm.intern_str(out))]
+        }
+        NAT_STR_BYTE => {
+            let sh = str_arg(mut vm, args, 0)?
+            let n = vm.str_len(sh)?.to_i64()
+            let given = int_arg_or(mut vm, args, 1, 1)?
+            let i = from_start(given, n.to_u64())
+            let j = int_arg_or(mut vm, args, 2, if given == 0 { 1 } else { given })?
+            if j < 0 { j = if j < -n { 0 } else { n + j + 1 } } else if j > n { j = n }
+            let out: Vec<bloodmoon.runtime.Value> = []
+            if i > j { return out }
+            if (j - i).to_u64() >= MAX_UNPACK { fail vm_err(.RuntimeError, "string slice too long", 0, 0) }
+            if vm.strings.raw_bytes(sh) is .Some(raw) {
+                for k in i..=j { out.push(.Int(raw[(k - 1).to_u64()].to_i64())) }
+                return out
+            }
+            let s = vm.get_str(sh)?
+            for k in i..=j { out.push(.Int(s.byte((k - 1).to_u64()).to_i64())) }
+            out
+        }
+        NAT_STR_CHAR => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..args.len() {
+                let n = int_arg(mut vm, args, i)?
+                if n < 0 || n > 255 { fail bad_arg(i, "value out of range") }
+                out.push_byte(n.to_u8())
+            }
+            [.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(out.view_of())))]
+        }
+        NAT_STR_REVERSE => {
+            let s = vm.get_raw_bytes(str_arg(mut vm, args, 0)?)?
+            let out = std.bytes.Bytes.with_capacity(s.len())
+            for i in 0..s.len() { out.push_byte(s[s.len() - 1 - i]) }
+            [.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(out.view_of())))]
+        }
+        NAT_STR_FIND => str_find(mut vm, args, true)?
+        NAT_STR_MATCH => str_find(mut vm, args, false)?
+        NAT_STR_GSUB => str_gsub(mut vm, args)?
+        NAT_STR_GMATCH => {
+            let sh = str_arg(mut vm, args, 0)?
+            let ph = str_arg(mut vm, args, 1)?
+            let init = from_start(int_arg_or(mut vm, args, 2, 1)?, vm.str_len(sh)?) - 1
+            [vm.native_closure(NAT_STR_GMATCH_ITER, [.Str(sh), .Str(ph), .Int(init), .Nil])]
+        }
+        NAT_STR_FORMAT => {
+            let fmt = text_arg(mut vm, args, 0)?
+            let text = lua_string_format(mut vm, fmt, args)?
+            [.Str(vm.intern_str(text))]
+        }
+        NAT_STR_DUMP => {
+            let .Closure(cl_h) = arg_or_nil(args, 0) else {
+                fail bad_arg(0, "Lua function expected")
+            }
+            let cl = vm.closures.get_view(cl_h) catch {
+                bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
+            }
+            let protos = vm.protos.clone()
+            let source = chunk_source(vm, cl.proto_id)
+            if !arg_or_nil(args, 1).is_falsy() {
+                source = "=?"
+                for i in 0..protos.len() { protos[i].strip() }
+            }
+            let bytes = bloodmoon.isa.dump_binary_chunk(protos, cl.proto_id, source)
+            [.Str(vm.intern_bytes(move bytes))]
+        }
+        NAT_STR_PACK => {
+            let bytes = lua_string_pack(mut vm, args)?
+            [.Str(vm.intern_bytes(move bytes))]
+        }
+        NAT_STR_UNPACK => lua_string_unpack(mut vm, args)?
+        NAT_STR_PACKSIZE => [.Int(lua_string_packsize(mut vm, args)?)]
+        _ => fail vm_err(.RuntimeError, "unknown string function id $id", 0, 0)
+    }
+}

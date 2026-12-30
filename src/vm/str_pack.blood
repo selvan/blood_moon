@@ -1,0 +1,238 @@
+namespace bloodmoon.vm
+
+// string.pack, string.unpack and string.packsize, after C Lua's lstrlib.c.
+
+/// The most bytes of an integer in a format.
+const MAX_INT_SIZE: i64 = 16
+const MAX_PACKED: u64 = 9223372036854775807
+
+@derive(Copy, Eq)
+enum PackKind {
+    Int
+    Uint
+    Float
+    Double
+    Char
+    Str
+    Zstr
+    Padding
+    PadAlign
+    Nop
+}
+
+/// Reads a format string option by option.
+struct PackReader {
+    fmt: Vec<u8>
+    at: u64 = 0
+    little: bool = true
+    max_align: u64 = 1
+}
+
+struct PackItem {
+    kind: PackKind
+    size: u64
+    /// Padding bytes in front.
+    pad: u64
+}
+
+/// The number at the current place, or `other` if there is none.
+priv fn PackReader.number(mut r: PackReader, other: i64) -> i64 {
+    if r.at >= r.fmt.len() || !is_digit_u8(r.fmt[r.at]) { return other }
+    let n: i64 = 0
+    while r.at < r.fmt.len() && is_digit_u8(r.fmt[r.at]) && n <= (std.i64.MAX - 9) / 10 {
+        n = n * 10 + (r.fmt[r.at] - '0').to_i64()
+        r.at += 1
+    }
+    n
+}
+
+priv fn PackReader.int_size(mut r: PackReader, other: i64) -> u64 fails { VmError } {
+    let n = r.number(other)
+    if n < 1 || n > MAX_INT_SIZE { fail vm_err(.RuntimeError, "integral size ($n) out of limits [1,16]", 0, 0) }
+    n.to_u64()
+}
+
+priv fn PackReader.option(mut r: PackReader) -> (PackKind, u64) fails { VmError } {
+    let c = r.fmt[r.at]
+    r.at += 1
+    match c {
+        'b' => (.Int, 1)
+        'B' => (.Uint, 1)
+        'h' => (.Int, 2)
+        'H' => (.Uint, 2)
+        'l' | 'j' => (.Int, 8)
+        'L' | 'J' | 'T' => (.Uint, 8)
+        'f' => (.Float, 4)
+        'n' | 'd' => (.Double, 8)
+        'i' => (.Int, r.int_size(4)?)
+        'I' => (.Uint, r.int_size(4)?)
+        's' => (.Str, r.int_size(8)?)
+        'c' => {
+            let n = r.number(-1)
+            if n < 0 { fail vm_err(.RuntimeError, "missing size for format option 'c'", 0, 0) }
+            (.Char, n.to_u64())
+        }
+        'z' => (.Zstr, 0)
+        'x' => (.Padding, 1)
+        'X' => (.PadAlign, 0)
+        ' ' => (.Nop, 0)
+        '<' | '=' => {
+            r.little = true
+            (.Nop, 0)
+        }
+        '>' => {
+            r.little = false
+            (.Nop, 0)
+        }
+        '!' => {
+            r.max_align = r.int_size(8)?
+            (.Nop, 0)
+        }
+        _ => fail vm_err(.RuntimeError, "invalid format option '${bloodmoon.runtime.text_of_bytes([c])}'", 0, 0)
+    }
+}
+
+/// The next option, for a place `total` bytes from the start.
+priv fn PackReader.next(mut r: PackReader, total: u64) -> PackItem fails { VmError } {
+    let (kind, size) = r.option()?
+    let align = size
+    if kind == .PadAlign {
+        // `X` aligns to the option after it.
+        if r.at >= r.fmt.len() { fail bad_arg(0, "invalid next option for option 'X'") }
+        let (next, next_size) = r.option()?
+        if next == .Char || next_size == 0 { fail bad_arg(0, "invalid next option for option 'X'") }
+        align = next_size
+    }
+    if align <= 1 || kind == .Char { return PackItem { kind, size, pad: 0 } }
+    if align > r.max_align { align = r.max_align }
+    if align & (align - 1) != 0 { fail bad_arg(0, "format asks for alignment not power of 2") }
+    PackItem { kind, size, pad: (align - (total & (align - 1))) & (align - 1) }
+}
+
+/// The low `size` bytes of `n`. Beyond its eight, `fill`.
+priv fn push_int(mut out: Vec<u8>, n: u64, little: bool, size: u64, fill: u8) {
+    for k in 0..size {
+        let i = if little { k } else { size - 1 - k }
+        out.push(if i < 8 { ((n >> (i * 8)) & 255).to_u8() } else { fill })
+    }
+}
+
+priv fn read_int(data: Vec<u8>, at: u64, little: bool, size: u64, signed: bool) -> i64 fails { VmError } {
+    let n: u64 = 0
+    for i in 0..size {
+        let b = data[at + (if little { i } else { size - 1 - i })]
+        if i < 8 {
+            n = n | (b.to_u64() << (i * 8))
+            if i + 1 == size && size < 8 && signed && b >= 128 { n = n | (std.u64.MAX << (size * 8)) }
+        } else {
+            let fill: u8 = if signed && n >> 63 == 1 { 255 } else { 0 }
+            if b != fill { fail vm_err(.RuntimeError, "$size-byte integer does not fit into Lua Integer", 0, 0) }
+        }
+    }
+    n.to_i64()
+}
+
+pub fn lua_string_pack(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> Vec<u8> fails { VmError } {
+    let out: Vec<u8> = []
+    let arg: u64 = 0
+    let r = PackReader { fmt: vm.get_raw_bytes(str_arg(mut vm, args, 0)?)? }
+    while r.at < r.fmt.len() {
+        let item = r.next(out.len())?
+        if item.size > MAX_PACKED - out.len() - item.pad { fail bad_arg(arg, "result too long") }
+        for _ in 0..item.pad { out.push(0) }
+        arg += 1
+        let size = item.size
+        match item.kind {
+            .Int => {
+                let n = int_arg(mut vm, args, arg)?
+                if size < 8 {
+                    let lim = 1i64 << (size.to_i64() * 8 - 1)
+                    if n < -lim || n >= lim { fail bad_arg(arg, "integer overflow") }
+                }
+                push_int(mut out, n.to_u64(), r.little, size, if n < 0 { 255 } else { 0 })
+            }
+            .Uint => {
+                let n = int_arg(mut vm, args, arg)?.to_u64()
+                if size < 8 && n >> (size * 8) != 0 { fail bad_arg(arg, "unsigned overflow") }
+                push_int(mut out, n, r.little, size, 0)
+            }
+            .Float => push_int(mut out, std.f32.to_bits(float_arg(mut vm, args, arg)?.to_f32()).to_u64(), r.little, 4, 0)
+            .Double => push_int(mut out, std.f64.to_bits(float_arg(mut vm, args, arg)?), r.little, 8, 0)
+            .Char => {
+                let s = vm.get_raw_bytes(str_arg(mut vm, args, arg)?)?
+                if s.len() > size { fail bad_arg(arg, "string longer than given size") }
+                for k in 0..size { out.push(if k < s.len() { s[k] } else { 0 }) }
+            }
+            .Str => {
+                let s = vm.get_raw_bytes(str_arg(mut vm, args, arg)?)?
+                if size < 8 && s.len() >> (size * 8) != 0 { fail bad_arg(arg, "string length does not fit in given size") }
+                push_int(mut out, s.len(), r.little, size, 0)
+                for b in s { out.push(b) }
+            }
+            .Zstr => {
+                for b in vm.get_raw_bytes(str_arg(mut vm, args, arg)?)? {
+                    if b == 0 { fail bad_arg(arg, "string contains zeros") }
+                    out.push(b)
+                }
+                out.push(0)
+            }
+            .Padding => {
+                out.push(0)
+                arg -= 1
+            }
+            .PadAlign | .Nop => arg -= 1
+        }
+    }
+    out
+}
+
+pub fn lua_string_packsize(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> i64 fails { VmError } {
+    let r = PackReader { fmt: vm.get_raw_bytes(str_arg(mut vm, args, 0)?)? }
+    let total: u64 = 0
+    while r.at < r.fmt.len() {
+        let item = r.next(total)?
+        if item.kind == .Str || item.kind == .Zstr { fail bad_arg(0, "variable-length format") }
+        if total + item.pad > MAX_PACKED || item.size > MAX_PACKED - total - item.pad { fail bad_arg(0, "format result too large") }
+        total += item.size + item.pad
+    }
+    total.to_i64()
+}
+
+pub fn lua_string_unpack(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let r = PackReader { fmt: vm.get_raw_bytes(str_arg(mut vm, args, 0)?)? }
+    let data = vm.get_raw_bytes(str_arg(mut vm, args, 1)?)?
+    let first = from_start(int_arg_or(mut vm, args, 2, 1)?, data.len()) - 1
+    if first > data.len().to_i64() { fail bad_arg(2, "initial position out of string") }
+    let pos = first.to_u64()
+    let out: Vec<bloodmoon.runtime.Value> = []
+    while r.at < r.fmt.len() {
+        let item = r.next(pos)?
+        let size = item.size
+        if size > data.len() - pos || item.pad > data.len() - pos - size { fail bad_arg(1, "data string too short") }
+        pos += item.pad
+        match item.kind {
+            .Int => out.push(.Int(read_int(data, pos, r.little, size, true)?))
+            .Uint => out.push(.Int(read_int(data, pos, r.little, size, false)?))
+            .Float => out.push(.Float(std.f32.from_bits(read_int(data, pos, r.little, 4, false)?.to_u32()).to_f64()))
+            .Double => out.push(.Float(std.f64.from_bits(read_int(data, pos, r.little, 8, false)?.to_u64())))
+            .Char => out.push(.Str(vm.intern_str(slice_text(data, pos, pos + size))))
+            .Str => {
+                let n = read_int(data, pos, r.little, size, false)?.to_u64()
+                if n > data.len() - pos - size { fail bad_arg(1, "data string too short") }
+                out.push(.Str(vm.intern_str(slice_text(data, pos + size, pos + size + n))))
+                pos += n
+            }
+            .Zstr => {
+                let end = pos
+                while end < data.len() && data[end] != 0 { end += 1 }
+                if end >= data.len() { fail bad_arg(1, "unfinished string for format 'z'") }
+                out.push(.Str(vm.intern_str(slice_text(data, pos, end))))
+                pos = end + 1
+            }
+            _ => {}
+        }
+        pos += size
+    }
+    out.push(.Int((pos + 1).to_i64()))
+    out
+}

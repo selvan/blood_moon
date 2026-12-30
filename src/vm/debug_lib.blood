@@ -1,0 +1,777 @@
+namespace bloodmoon.vm
+
+// The debug library.
+
+pub const NAT_DBG_TRACEBACK: u32 = 190
+pub const NAT_DBG_GETINFO: u32 = 191
+pub const NAT_DBG_GETUPVALUE: u32 = 192
+pub const NAT_DBG_SETUPVALUE: u32 = 193
+pub const NAT_DBG_GETMETATABLE: u32 = 194
+pub const NAT_DBG_SETMETATABLE: u32 = 195
+pub const NAT_DBG_GETLOCAL: u32 = 196
+pub const NAT_DBG_SETLOCAL: u32 = 197
+pub const NAT_DBG_SETHOOK: u32 = 198
+pub const NAT_DBG_GETHOOK: u32 = 199
+pub const NAT_DBG_UPVALUEID: u32 = 200
+pub const NAT_DBG_UPVALUEJOIN: u32 = 201
+pub const NAT_DBG_GETREGISTRY: u32 = 202
+pub const NAT_DBG_GETUSERVALUE: u32 = 203
+pub const NAT_DBG_SETUSERVALUE: u32 = 204
+pub const NAT_DBG_DEBUG: u32 = 205
+
+/// How many levels a traceback shows at each end when it leaves some out.
+const FIRST_LEVELS: u64 = 10
+const LAST_LEVELS: u64 = 11
+
+/// What `debug.sethook` set for a coroutine.
+@derive(Copy)
+pub struct Hook {
+    pub func: bloodmoon.runtime.Value = .Nil
+    pub on_call: bool = false
+    pub on_return: bool = false
+    pub on_line: bool = false
+    /// Runs each `count` instructions, if that isn't 0. `left` of them are to come.
+    pub count: u64 = 0
+    pub left: u64 = 0
+    /// The instruction that ran before, to notice a new line.
+    pub last_pc: u64 = 0
+}
+
+/// The place of the first value that a call or return passes on, counted as a local variable, and how many there are.
+@derive(Copy)
+pub struct Transfer {
+    pub first: i64 = 0
+    pub count: i64 = 0
+    /// Where the first of them is in `held`, for a native function.
+    pub held: u64 = 0
+}
+
+/// Text of a chunk that `load` or `require` compiled, for its functions `first..end`.
+pub struct ChunkText {
+    pub first: u32
+    pub end: u32
+    pub text: str
+}
+
+/// A function on the call stack.
+@derive(Copy)
+struct Level {
+    /// Its frame, if it is a Lua function.
+    frame: Option<u64> = .None
+    func: bloodmoon.runtime.Value
+    /// For a native function: the frame whose instruction called it.
+    caller: Option<u64> = .None
+}
+
+pub fn register_debug_lib(mut vm: Vm) fails { VmError } {
+    let t = vm.alloc_table_raw(0, 20, .Pinned)
+    let fns: Vec<(str, u32)> = [
+        ("traceback", NAT_DBG_TRACEBACK), ("getinfo", NAT_DBG_GETINFO), ("getupvalue", NAT_DBG_GETUPVALUE),
+        ("setupvalue", NAT_DBG_SETUPVALUE), ("getmetatable", NAT_DBG_GETMETATABLE), ("setmetatable", NAT_DBG_SETMETATABLE),
+        ("getlocal", NAT_DBG_GETLOCAL), ("setlocal", NAT_DBG_SETLOCAL), ("sethook", NAT_DBG_SETHOOK),
+        ("gethook", NAT_DBG_GETHOOK), ("upvalueid", NAT_DBG_UPVALUEID), ("upvaluejoin", NAT_DBG_UPVALUEJOIN),
+        ("getregistry", NAT_DBG_GETREGISTRY), ("getuservalue", NAT_DBG_GETUSERVALUE),
+        ("setuservalue", NAT_DBG_SETUSERVALUE), ("debug", NAT_DBG_DEBUG),
+    ]
+    for (name, id) in fns { vm.table_raw_set_str(t, name, .NativeFn(id))? }
+    vm.set_global("debug", .Table(t))?
+}
+
+/// The functions on the running stack, the newest first. `own` is the native function that asks.
+priv fn call_levels(vm: Vm, own: Option<u32>) -> Vec<Level> {
+    let out: Vec<Level> = []
+    let n = vm.frames.len()
+    let top: Option<u64> = if n > 0 { .Some(n - 1) } else { .None }
+    let direct = true
+    if own is .Some(id) {
+        direct = calls_directly(vm, id)
+        out.push(Level { func: .NativeFn(id), caller: if direct { top } else { .None } })
+    }
+    if n == 0 { return out }
+    if (own is .None || !direct) && calls_native(vm, n - 1) { out.push(Level { func: called_slot(vm, n - 1), caller: top }) }
+    for k in 0..n {
+        let i = n - 1 - k
+        if vm.frames[i].unwound {
+            // The native function that catches the error.
+            if i > 0 && !vm.frames[i - 1].unwound && calls_native(vm, i - 1) {
+                out.push(Level { func: called_slot(vm, i - 1), caller: .Some(i - 1) })
+            }
+            continue
+        }
+        out.push(Level { frame: .Some(i), func: .Closure(vm.frames[i].closure) })
+        if i == vm.hook_depth {
+            // The hook runs for this function. The frame below may be about to call another one.
+            if vm.hook_native is .Some(id) { out.push(Level { func: .NativeFn(id), caller: .Some(i - 1) }) }
+        } else if i > 0 && vm.frames[i].nested && !vm.frames[i - 1].unwound && calls_native(vm, i - 1) {
+            out.push(Level { func: called_slot(vm, i - 1), caller: .Some(i - 1) })
+        }
+    }
+    // C Lua's main program runs in a C function.
+    if vm.active_thread == vm.main_thread { out.push(Level { func: .NativeFn(0) }) }
+    out
+}
+
+/// What the call instruction that frame `i` has reached calls.
+priv fn called_slot(vm: Vm, i: u64) -> bloodmoon.runtime.Value {
+    let f = vm.frames[i]
+    let inst = vm.protos[f.proto_id.to_u64()].code[f.pc - 1]
+    vm.stack[f.base + ((inst >> 7) & 0xFF).to_u64()]
+}
+
+/// What the code that called the function of a level calls it.
+priv fn level_name(vm: Vm, l: Level) -> Option<ValueName> {
+    let from: u64 = 0
+    if l.frame is .Some(i) {
+        if vm.frames[i].tail { return .None }
+        if i == vm.hook_depth { return named("hook", "?") }
+        if i == vm.gc_depth { return named("metamethod", "__gc") }
+        if i == 0 || vm.frames[i - 1].unwound || vm.frames[i].nested && calls_native(vm, i - 1) { return .None }
+        from = i - 1
+    } else {
+        let .Some(i) = l.caller else { return .None }
+        from = i
+    }
+    let f = vm.frames[from]
+    if f.pc == 0 { return .None }
+    called_name(vm.protos[f.proto_id.to_u64()], f.pc - 1)
+}
+
+/// The line that a level has reached, or -1.
+priv fn level_line(vm: Vm, l: Level) -> i64 {
+    let .Some(i) = l.frame else { return -1 }
+    let f = vm.frames[i]
+    let line = pc_line(vm, f.proto_id, if f.pc > 0 { f.pc - 1 } else { 0 })
+    if line > 0 { line.to_i64() } else { -1 }
+}
+
+/// Names the chunk of the functions from `first` on, which have just been added.
+pub fn Vm.name_chunk(mut vm: Vm, first: u64, text: str) {
+    vm.chunk_texts.push(ChunkText { first: first.to_u32(), end: vm.protos.len().to_u32(), text: text.clone() })
+}
+
+/// The name that a function's chunk was loaded with.
+priv fn chunk_source(vm: Vm, pid: u32) -> str {
+    for c in vm.chunk_texts { if pid >= c.first && pid < c.end { return c.text.clone() } }
+    let short = vm.protos[pid.to_u64()].source.clone()
+    if short == "?" || short.is_empty() { "=?" } else if short.starts_with("[string") { "=$short" } else { "@$short" }
+}
+
+/// Goes to coroutine `th` to look at its stack, if it isn't the running one. False if it hasn't started.
+priv fn visit(mut vm: Vm, th: bloodmoon.mem.Handle) -> bool {
+    if th == vm.active_thread { return true }
+    let started = false
+    if (try vm.threads.get_view(th)).ok() is .Some(t) { started = t.started }
+    if !started { return false }
+    park_thread(mut vm, .Normal)
+    enter_thread(mut vm, th)
+    true
+}
+
+/// Undoes `visit`. `status` and `err` are what the coroutine had.
+priv fn leave(mut vm: Vm, home: bloodmoon.mem.Handle, status: ThreadStatus, err: Option<bloodmoon.runtime.Value>) {
+    let th = vm.active_thread
+    if th == home { return }
+    park_thread(mut vm, status)
+    if err is .Some(e) { set_thread_error(mut vm, th, e) }
+    enter_thread(mut vm, home)
+}
+
+/// The coroutine that a function of this library is to look at, and whether it was given.
+priv fn asked_thread(vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> (bloodmoon.mem.Handle, u64) {
+    if args.len() > 0 && args[0] is .Thread(h) { return (h, 1) }
+    (vm.active_thread, 0)
+}
+
+/// Runs `look` on the stack of coroutine `th`.
+priv fn on_thread(
+    mut vm: Vm,
+    th: bloodmoon.mem.Handle,
+    id: u32,
+    args: Vec<bloodmoon.runtime.Value>,
+    shift: u64,
+    look: fn(mut Vm, Vec<Level>, Vec<bloodmoon.runtime.Value>, u64) -> Result<Vec<bloodmoon.runtime.Value>, VmError>
+) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let home = vm.active_thread
+    if th == home { return look(mut vm, call_levels(vm, .Some(id)), args, shift)? }
+    let t = vm.threads.get_view(th) catch { _ => fail vm_err(.StaleHandle, "stale thread handle #${th.index}", 0, 0) }
+    let status = t.status
+    let err = t.err
+    let (hook_depth, gc_depth) = (vm.hook_depth, vm.gc_depth)
+    if !visit(mut vm, th) { return look(mut vm, [], args, shift)? }
+    vm.hook_depth = std.u64.MAX
+    vm.gc_depth = std.u64.MAX
+    let res = look(mut vm, call_levels(vm, .None), args, shift)
+    vm.hook_depth = hook_depth
+    vm.gc_depth = gc_depth
+    leave(mut vm, home, status, err)
+    match move res {
+        .Ok(vals) => move vals
+        .Err(e) => fail move e
+    }
+}
+
+// --- getinfo ---
+
+priv fn info_table(
+    mut vm: Vm,
+    level: Option<Level>,
+    func: bloodmoon.runtime.Value,
+    what: str
+) -> bloodmoon.runtime.Value fails { VmError } {
+    let th = vm.alloc_table_raw(0, 16, .YoungSuspect)
+    let pid: Option<u32> = .None
+    let nups: i64 = 0
+    if func is .Closure(ch) && (try vm.closures.get_view(ch)).ok() is .Some(cl) {
+        pid = .Some(cl.proto_id)
+        nups = cl.upvals.len().to_i64()
+    }
+    if what.contains("S") {
+        let source: str = "=[C]"
+        let short: str = "[C]"
+        let kind: str = "C"
+        let first: i64 = -1
+        let last: i64 = -1
+        if pid is .Some(p) {
+            source = chunk_source(vm, p)
+            short = bloodmoon.isa.chunk_id(source).clone()
+            first = vm.protos[p.to_u64()].first_line.to_i64()
+            last = vm.protos[p.to_u64()].last_line.to_i64()
+            kind = if first == 0 { "main" } else { "Lua" }
+        }
+        vm.table_raw_set_str(th, "source", .Str(vm.intern_str(source)))?
+        vm.table_raw_set_str(th, "short_src", .Str(vm.intern_str(short)))?
+        vm.table_raw_set_str(th, "what", .Str(vm.intern_str(kind)))?
+        vm.table_raw_set_str(th, "linedefined", .Int(first))?
+        vm.table_raw_set_str(th, "lastlinedefined", .Int(last))?
+    }
+    if what.contains("l") {
+        vm.table_raw_set_str(th, "currentline", .Int(if level is .Some(l) { level_line(vm, l) } else { -1 }))?
+    }
+    if what.contains("u") {
+        let params: i64 = 0
+        if func is .NativeFn(id) && id >= NATIVE_CLOSURE_BASE {
+            let at = (id - NATIVE_CLOSURE_BASE).to_u64()
+            if at < vm.native_closures.len() { nups = vm.native_closures[at].vals.len().to_i64() }
+        }
+        let vararg = true
+        if pid is .Some(p) {
+            params = vm.protos[p.to_u64()].num_params.to_i64()
+            // A main function takes the arguments of the program.
+            vararg = vm.protos[p.to_u64()].is_vararg || vm.protos[p.to_u64()].first_line == 0
+        }
+        vm.table_raw_set_str(th, "nups", .Int(nups))?
+        vm.table_raw_set_str(th, "nparams", .Int(params))?
+        vm.table_raw_set_str(th, "isvararg", .Bool(vararg))?
+    }
+    if what.contains("n") {
+        let name: Option<ValueName> = if level is .Some(l) { level_name(vm, l) } else { .None }
+        let kind: str = ""
+        if name is .Some(n) {
+            kind = n.kind.clone()
+            vm.table_raw_set_str(th, "name", .Str(vm.intern_str(n.name)))?
+        }
+        vm.table_raw_set_str(th, "namewhat", .Str(vm.intern_str(kind)))?
+    }
+    if what.contains("r") {
+        // Only while a hook runs, and for the function that it runs for.
+        let at = Transfer {}
+        if level is .Some(l) && l.frame is .Some(i) && i + 1 == vm.hook_depth && vm.hook_native is .None {
+            at = vm.hook_transfer
+            // Behind the variable that C Lua has for `...`.
+            let p = vm.protos[vm.frames[i].proto_id.to_u64()]
+            if at.first > p.num_params.to_i64() && hides_vararg(p) { at.first += 1 }
+        } else if level is .Some(l) && is_hooked_native(vm, l) {
+            at = vm.hook_transfer
+        }
+        vm.table_raw_set_str(th, "ftransfer", .Int(at.first))?
+        vm.table_raw_set_str(th, "ntransfer", .Int(at.count))?
+    }
+    if what.contains("t") {
+        let tail = if level is .Some(l) && l.frame is .Some(i) { vm.frames[i].tail } else { false }
+        let extra: i64 = if level is .Some(l) && l.frame is .Some(i) { vm.frames[i].extra.to_i64() } else { 0 }
+        vm.table_raw_set_str(th, "istailcall", .Bool(tail))?
+        vm.table_raw_set_str(th, "extraargs", .Int(extra))?
+    }
+    if what.contains("L") && pid is .Some(p) {
+        let lines = vm.alloc_table_raw(0, 8, .YoungSuspect)
+        vm.table_raw_set_str(th, "activelines", .Table(lines))?
+        let proto = p.to_u64()
+        for i in 0..vm.protos[proto].lines.len() {
+            let line = vm.protos[proto].lines[i]
+            // The start of a function with extra arguments isn't a line of its own.
+            if line > 0 && vm.protos[proto].code[i] & 0x7F != 83 { vm.table_raw_set(lines, .Int(line.to_i64()), .Bool(true))? }
+        }
+    }
+    if what.contains("f") { vm.table_raw_set_str(th, "func", func)? }
+    .Table(th)
+}
+
+priv fn is_function(v: bloodmoon.runtime.Value) -> bool { v is .Closure(_) || v is .NativeFn(_) }
+
+priv fn get_info(mut vm: Vm, levels: Vec<Level>, args: Vec<bloodmoon.runtime.Value>, shift: u64) -> Result<Vec<bloodmoon.runtime.Value>, VmError> {
+    try {
+        let what = text_arg_or(mut vm, args, shift + 1, "flnSrtu")?
+        if what.starts_with(">") { fail bad_arg(shift + 1, "invalid option '>'") }
+        let func = arg_or_nil(args, shift)
+        let level: Option<Level> = .None
+        if !is_function(func) {
+            let n = int_arg(mut vm, args, shift)?
+            if n < 0 || n >= levels.len().to_i64() { return .Ok([.Nil]) }
+            level = .Some(levels[n.to_u64()])
+            func = levels[n.to_u64()].func
+        }
+        for i in 0..what.len() { if !has_byte("SlnrutLf", what.byte(i)) { fail bad_arg(shift + 1, "invalid option") } }
+        [info_table(mut vm, level, func, what)?]
+    }
+}
+
+// --- Local variables ---
+
+/// The slot and name of local variable `n` of a level. Negative numbers are for extra arguments.
+/// Whether a level is the native function that the hook runs for.
+priv fn is_hooked_native(vm: Vm, l: Level) -> bool {
+    l.frame is .None && vm.hook_depth > 0 && l.caller == .Some(vm.hook_depth - 1) && vm.hook_native is .Some(id) && (l.func is .NativeFn(f)) && f == id
+}
+
+/// The place of a variable that has none.
+const NO_SLOT: u64 = std.u64.MAX
+
+/// Whether the function takes more arguments and has no name for them. A name would count from the
+/// first instruction on.
+priv fn hides_vararg(p: bloodmoon.isa.Proto) -> bool {
+    let at = p.num_params.to_u64()
+    p.is_vararg && !(at < p.locals.len() && p.locals[at].start_pc <= 1)
+}
+
+priv fn find_local(vm: Vm, levels: Vec<Level>, at: u64, n: i64) -> Option<(u64, str)> {
+    let .Some(i) = levels[at].frame else { return .None }
+    let f = vm.frames[i]
+    let p = f.proto_id.to_u64()
+    if n < 0 {
+        if !vm.protos[p].is_vararg || n < -f.num_varargs.to_i64() || vm.protos[p].vararg_kind == 2 { return .None }
+        return .Some((f.vararg_base() + (-n - 1).to_u64(), "(vararg)"))
+    }
+    let pc = if f.pc > 0 { f.pc - 1 } else { 0 }
+    let left = n
+    if vm.protos[p].has_all_locals {
+        // C Lua has a hidden variable after the parameters if `...` has no name.
+        let hidden = hides_vararg(vm.protos[p])
+        let params = vm.protos[p].num_params.to_i64()
+        if hidden && n == params + 1 { return .Some((NO_SLOT, "(vararg table)")) }
+        if hidden && n > params { left -= 1 }
+        for l in vm.protos[p].locals {
+            if l.start_pc > pc { break }
+            if pc >= l.end_pc { continue }
+            left -= 1
+            if left == 0 { return .Some((f.base + l.reg.to_u64(), l.name.clone())) }
+        }
+    }
+    // Other registers in use, up to the function that is called.
+    let reg = if hides_vararg(vm.protos[p]) && n > vm.protos[p].num_params.to_i64() { n - 1 } else { n }
+    let size = vm.protos[p].max_stack.to_i64()
+    if f.pc > 0 {
+        let inst = vm.protos[p].code[f.pc - 1]
+        if inst & 0x7F == 68 || inst & 0x7F == 69 { size = ((inst >> 7) & 0xFF).to_i64() }
+        // Open results can go further.
+        if inst & 0x7F == 70 && bloodmoon.isa.decode_b(inst) == 0 && vm.hook_depth == i + 1 {
+            size = ((inst >> 7) & 0xFF).to_i64() + vm.hook_transfer.count
+        }
+    }
+    if reg > 0 && reg <= size { .Some((f.base + (reg - 1).to_u64(), "(temporary)")) } else { .None }
+}
+
+priv fn local_level(mut vm: Vm, levels: Vec<Level>, args: Vec<bloodmoon.runtime.Value>, i: u64) -> u64 fails { VmError } {
+    let n = int_arg(mut vm, args, i)?
+    if n < 0 || n >= levels.len().to_i64() { fail bad_arg(i, "level out of range") }
+    n.to_u64()
+}
+
+priv fn get_local(mut vm: Vm, levels: Vec<Level>, args: Vec<bloodmoon.runtime.Value>, shift: u64) -> Result<Vec<bloodmoon.runtime.Value>, VmError> {
+    try {
+        let n = int_arg(mut vm, args, shift + 1)?
+        let func = arg_or_nil(args, shift)
+        if is_function(func) {
+            // A function that doesn't run has only its parameters.
+            if func is .Closure(ch) && (try vm.closures.get_view(ch)).ok() is .Some(cl) {
+                let left = n
+                for l in vm.protos[cl.proto_id.to_u64()].locals {
+                    if l.start_pc > 0 { break }
+                    left -= 1
+                    if left == 0 { return .Ok([.Str(vm.intern_str(l.name))]) }
+                }
+            }
+            return .Ok([.Nil])
+        }
+        let at = local_level(mut vm, levels, args, shift)?
+        if is_hooked_native(vm, levels[at]) {
+            let t = vm.hook_transfer
+            if n < t.first || n >= t.first + t.count { return .Ok([.Nil]) }
+            return .Ok([.Str(vm.intern_str("(C temporary)")), vm.held[t.held + (n - t.first).to_u64()]])
+        }
+        let .Some((slot, name)) = find_local(vm, levels, at, n) else { return .Ok([.Nil]) }
+        [.Str(vm.intern_str(name)), get_slot(vm, slot)]
+    }
+}
+
+priv fn set_local(mut vm: Vm, levels: Vec<Level>, args: Vec<bloodmoon.runtime.Value>, shift: u64) -> Result<Vec<bloodmoon.runtime.Value>, VmError> {
+    try {
+        let _ = int_arg(mut vm, args, shift)?
+        let n = int_arg(mut vm, args, shift + 1)?
+        let at = local_level(mut vm, levels, args, shift)?
+        let v = any_arg(args, shift + 2)?
+        let .Some((slot, name)) = find_local(vm, levels, at, n) else { return .Ok([.Nil]) }
+        if slot != NO_SLOT { set_slot(mut vm, slot, v) }
+        [.Str(vm.intern_str(name))]
+    }
+}
+
+// --- traceback ---
+
+priv fn level_text(mut vm: Vm, l: Level) -> str {
+    let out: str = "\n\t"
+    let pid: Option<u32> = if l.frame is .Some(i) { .Some(vm.frames[i].proto_id) } else { .None }
+    let short = if pid is .Some(p) { bloodmoon.isa.chunk_id(chunk_source(vm, p)).clone() } else { "[C]" }
+    let line = level_line(vm, l)
+    out.push(if line > 0 { "$short:$line: in " } else { "$short: in " })
+    let first: u32 = if pid is .Some(p) { vm.protos[p.to_u64()].first_line } else { 0 }
+    if level_name(vm, l) is .Some(n) {
+        out.push("${n.kind} '${n.name}'")
+    } else if vm.library_name(l.func) is .Some(name) {
+        out.push("function '$name'")
+    } else if pid is .None {
+        out.push("?")
+    } else if first == 0 {
+        out.push("main chunk")
+    } else {
+        out.push("function <$short:$first>")
+    }
+    if l.frame is .Some(i) && vm.frames[i].tail { out.push("\n\t(...tail calls...)") }
+    out
+}
+
+priv fn trace_text(mut vm: Vm, levels: Vec<Level>, args: Vec<bloodmoon.runtime.Value>, shift: u64) -> Result<Vec<bloodmoon.runtime.Value>, VmError> {
+    try {
+        let out: str = ""
+        if !(arg_or_nil(args, shift) is .Nil) { out = "${text_arg(mut vm, args, shift)?}\n" }
+        out.push("stack traceback:")
+        // `levels` starts with `traceback` itself, unless another coroutine is shown.
+        let start = int_arg_or(mut vm, args, shift + 1, if own_stack(vm, args, shift, levels) { 1 } else { 0 })?
+        let n = levels.len()
+        let at: u64 = if start < 0 { n } else { start.to_u64() }
+        let shown: u64 = 0
+        let cuts = n > at && n - at > FIRST_LEVELS + LAST_LEVELS + 1
+        while at < n {
+            if cuts && shown == FIRST_LEVELS {
+                let skipped = n - LAST_LEVELS - at
+                // C Lua doesn't count the level that this line stands for.
+                out.push("\n\t...\t(skipping ${skipped - 1} levels)")
+                at += skipped
+            }
+            out.push(level_text(mut vm, levels[at]))
+            shown += 1
+            at += 1
+        }
+        [.Str(vm.intern_str(out))]
+    }
+}
+
+priv fn own_stack(vm: Vm, args: Vec<bloodmoon.runtime.Value>, shift: u64, levels: Vec<Level>) -> bool {
+    // On another coroutine's stack, the first level isn't this function.
+    if levels.len() == 0 { return false }
+    if shift == 1 && args[0] is .Thread(h) && h != vm.active_thread { return false }
+    levels[0].func is .NativeFn(id) && id == NAT_DBG_TRACEBACK && levels[0].frame is .None
+}
+
+// --- Upvalues ---
+
+/// Upvalue `n` of the function in argument `i`, from 1.
+priv fn upvalue_at(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, n: i64) -> Option<bloodmoon.mem.Handle> fails { VmError } {
+    let .Closure(ch) = function_arg(mut vm, args, i)? else { return .None }
+    let cl = vm.closures.get_view(ch) catch { _ => return .None }
+    if n < 1 || n > cl.upvals.len().to_i64() { return .None }
+    .Some(cl.upvals[(n - 1).to_u64()])
+}
+
+/// The place of value `n` that a native function keeps, which counts as an upvalue without a name.
+priv fn native_value(vm: Vm, f: bloodmoon.runtime.Value, n: i64) -> Option<(u64, u64)> {
+    let .NativeFn(id) = f else { return .None }
+    if id < NATIVE_CLOSURE_BASE || n < 1 { return .None }
+    let at = (id - NATIVE_CLOSURE_BASE).to_u64()
+    if at >= vm.native_closures.len() || n > vm.native_closures[at].vals.len().to_i64() { return .None }
+    .Some((at, (n - 1).to_u64()))
+}
+
+priv fn upvalue_label(vm: Vm, f: bloodmoon.runtime.Value, n: i64) -> str {
+    let .Closure(ch) = f else { return "" }
+    let cl = vm.closures.get_view(ch) catch { _ => return "" }
+    let p = cl.proto_id.to_u64()
+    let at = (n - 1).to_u64()
+    if at >= vm.protos[p].upvals.len() || vm.protos[p].upvals[at].name.is_empty() { return "(no name)" }
+    vm.protos[p].upvals[at].name.clone()
+}
+
+priv fn read_upvalue(vm: Vm, h: bloodmoon.mem.Handle) -> bloodmoon.runtime.Value {
+    let uv = vm.upvalues.get_view(h) catch { _ => return .Nil }
+    match uv.state {
+        .Open { owner, pos } => read_open_upval(vm, owner, pos)
+        .Closed(v) => v
+    }
+}
+
+priv fn write_upvalue(mut vm: Vm, h: bloodmoon.mem.Handle, v: bloodmoon.runtime.Value) {
+    let uv = vm.upvalues.get_view(h) catch { _ => return }
+    match uv.state {
+        .Open { owner, pos } => write_open_upval(mut vm, owner, pos, v)
+        .Closed(_) => {
+            let _ = try vm.upvalues.replace(h, bloodmoon.runtime.Upvalue { state: .Closed(v) })
+            vm_write_barrier(mut vm, .Upvalue, h, v)
+        }
+    }
+}
+
+/// Makes upvalue `n` of a closure the variable `uv`.
+priv fn join_upvalue(mut vm: Vm, ch: bloodmoon.mem.Handle, n: u64, uv: bloodmoon.mem.Handle) {
+    let idx = ch.index.to_u64()
+    match std.mem.replace(mut vm.closures.slots[idx].state, .Free(.None)) {
+        .Occupied(c) => {
+            let cl = move c
+            cl.upvals[n] = uv
+            vm.closures.slots[idx].state = .Occupied(move cl)
+        }
+        .Free(f) => vm.closures.slots[idx].state = .Free(f)
+    }
+    vm.tracer.remember(.Closure, ch)
+}
+
+// --- Hooks ---
+
+priv fn set_hook(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, shift: u64) -> Hook fails { VmError } {
+    if arg_or_nil(args, shift) is .Nil { return Hook {} }
+    let mask = text_arg(mut vm, args, shift + 1)?
+    let func = function_arg(mut vm, args, shift)?
+    let n = int_arg_or(mut vm, args, shift + 2, 0)?
+    let count: u64 = if n > 0 { n.to_u64() } else { 0 }
+    let h = Hook {
+        func
+        on_call: mask.contains("c")
+        on_return: mask.contains("r")
+        on_line: mask.contains("l")
+        count
+        left: count
+    }
+    // Nothing to wait for turns it off.
+    if h.on_call || h.on_return || h.on_line || count > 0 { h } else { Hook {} }
+}
+
+/// The hook of coroutine `th`.
+priv fn hook_of(vm: Vm, th: bloodmoon.mem.Handle) -> Hook {
+    if th == vm.active_thread { return vm.hook }
+    if (try vm.threads.get_view(th)).ok() is .Some(t) { t.hook } else { Hook {} }
+}
+
+priv fn store_hook(mut vm: Vm, th: bloodmoon.mem.Handle, h: Hook) {
+    if th == vm.active_thread {
+        vm.hook = h
+        return
+    }
+    let idx = th.index.to_u64()
+    if !vm.threads.is_alive(th) { return }
+    match std.mem.replace(mut vm.threads.slots[idx].state, .Free(.None)) {
+        .Occupied(t) => {
+            t.hook = h
+            vm.threads.slots[idx].state = .Occupied(move t)
+        }
+        .Free(_) => {}
+    }
+}
+
+/// The hooks at the start of a Lua function, or after a return to it.
+@cold
+priv fn enter_hooked(mut vm: Vm, fidx: u64) fails { VmError } {
+    let f = vm.frames[fidx]
+    if f.pc > 0 {
+        vm.hook.last_pc = f.pc - 1
+        return
+    }
+    let p = f.proto_id.to_u64()
+    if vm.hook.on_call {
+        run_hook(mut vm, if f.tail { "tail call" } else { "call" }, 0, Transfer { first: 1, count: vm.protos[p].num_params.to_i64() }, .None)?
+    }
+    // The first instruction always starts a line. `VarArgPrep` isn't one for the program.
+    vm.hook.last_pc = if vm.protos[p].code.len() > 0 && vm.protos[p].code[0] & 0x7F == 83 { 1 } else { 0 }
+}
+
+/// The hooks before the instruction at `pc` of the active function.
+@cold
+priv fn trace_instruction(mut vm: Vm, pid: u32, pc: u64) fails { VmError } {
+    if vm.in_hook || vm.protos[pid.to_u64()].code[pc] & 0x7F == 83 { return }
+    if vm.hook.count > 0 {
+        vm.hook.left -= 1
+        if vm.hook.left == 0 {
+            vm.hook.left = vm.hook.count
+            run_hook(mut vm, "count", 0, Transfer {}, .None)?
+        }
+    }
+    if vm.hook.on_line {
+        let line = pc_line(vm, pid, pc)
+        if pc <= vm.hook.last_pc || line != pc_line(vm, pid, vm.hook.last_pc) {
+            run_hook(mut vm, "line", line.to_i64(), Transfer {}, .None)?
+        }
+        vm.hook.last_pc = pc
+    }
+}
+
+/// Runs the hook for `event` of the active function, or of the function `native` that it calls.
+priv fn run_hook(mut vm: Vm, event: str, line: i64, transfer: Transfer, native: Option<u32>) fails { VmError } {
+    let no_yield = vm.no_yield
+    let depth = vm.hook_depth
+    let before = vm.hook_transfer
+    vm.no_yield = no_yield + 1
+    vm.in_hook = true
+    vm.hook_depth = vm.frames.len()
+    vm.hook_transfer = transfer
+    let native_before = vm.hook_native
+    let func = vm.hook.func
+    vm.hook_native = native
+    let args: Vec<bloodmoon.runtime.Value> = [.Str(vm.intern_str(event)), if line > 0 { .Int(line) } else { .Nil }]
+    let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try vm.call_value(func, args)
+    vm.in_hook = false
+    vm.hook_depth = depth
+    vm.hook_transfer = before
+    vm.hook_native = native_before
+    vm.no_yield = no_yield
+    if res is .Err(e) { fail e.clone() }
+}
+
+/// Reads commands from the standard input and runs them, until the line `cont`.
+priv fn debug_prompt(mut vm: Vm) fails { VmError } {
+    while vm.os_io.files.len() > STDIN && (read_line(mut vm, STDIN, true) is .Some(line)) {
+        let text = bloodmoon.runtime.text_of_bytes(line.view_of())
+        if text == "cont\n" { return }
+        let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
+            let f = load_chunk(mut vm, std.bytes.of_str(text), "=(debug command)", "bt", .None)?
+            if f is .Str(_) { fail vm.raise(f) }
+            vm.call_value(f, [])?
+        }
+        if res is .Err(e) {
+            if vm.yield_signal is .Some(_) { fail e.clone() }
+            let v = vm.error_value(e)
+            write_output(mut vm, "${vm.value_to_str(v)?}\n")
+        }
+    }
+}
+
+pub fn call_debug_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_DBG_TRACEBACK => {
+            let (th, shift) = asked_thread(vm, args)
+            let msg = arg_or_nil(args, shift)
+            // What isn't text comes back as it is.
+            if !(msg is .Nil || msg is .Str(_) || msg is .Int(_) || msg is .Float(_)) { return [msg] }
+            on_thread(mut vm, th, id, args, shift, trace_text)?
+        }
+        NAT_DBG_GETINFO => {
+            let (th, shift) = asked_thread(vm, args)
+            on_thread(mut vm, th, id, args, shift, get_info)?
+        }
+        NAT_DBG_GETLOCAL => {
+            let (th, shift) = asked_thread(vm, args)
+            on_thread(mut vm, th, id, args, shift, get_local)?
+        }
+        NAT_DBG_SETLOCAL => {
+            let (th, shift) = asked_thread(vm, args)
+            on_thread(mut vm, th, id, args, shift, set_local)?
+        }
+        NAT_DBG_GETUPVALUE => {
+            let n = int_arg(mut vm, args, 1)?
+            if native_value(vm, args[0], n) is .Some((at, i)) { return [.Str(vm.intern_str("")), vm.native_closures[at].vals[i]] }
+            let .Some(uv) = upvalue_at(mut vm, args, 0, n)? else { return [] }
+            [.Str(vm.intern_str(upvalue_label(vm, args[0], n))), read_upvalue(vm, uv)]
+        }
+        NAT_DBG_SETUPVALUE => {
+            let v = any_arg(args, 2)?
+            let n = int_arg(mut vm, args, 1)?
+            let .Some(uv) = upvalue_at(mut vm, args, 0, n)? else { return [] }
+            write_upvalue(mut vm, uv, v)
+            [.Str(vm.intern_str(upvalue_label(vm, args[0], n)))]
+        }
+        NAT_DBG_UPVALUEID => {
+            let n = int_arg(mut vm, args, 1)?
+            if native_value(vm, args[0], n) is .Some((at, i)) {
+                return [.UserData(bloodmoon.mem.Handle { index: at.to_u32(), gen: 0xC000_0000 | i.to_u32() })]
+            }
+            let .Some(uv) = upvalue_at(mut vm, args, 0, n)? else { return [.Nil] }
+            // Userdata that nothing is behind, but that is equal for the same variable.
+            [.UserData(bloodmoon.mem.Handle { index: uv.index, gen: uv.gen | 0x8000_0000 })]
+        }
+        NAT_DBG_UPVALUEJOIN => {
+            let n1 = int_arg(mut vm, args, 1)?
+            if upvalue_at(mut vm, args, 0, n1)? is .None && !(args[0] is .NativeFn(_)) { fail bad_arg(1, "invalid upvalue index") }
+            let n2 = int_arg(mut vm, args, 3)?
+            let to = upvalue_at(mut vm, args, 2, n2)?
+            if to is .None && !(args[2] is .NativeFn(_)) { fail bad_arg(3, "invalid upvalue index") }
+            let .Closure(ch) = args[0] else { fail bad_arg(0, "Lua function expected") }
+            let .Some(uv) = to else { fail bad_arg(2, "Lua function expected") }
+            join_upvalue(mut vm, ch, (n1 - 1).to_u64(), uv)
+            []
+        }
+        NAT_DBG_GETMETATABLE => {
+            let v = any_arg(args, 0)?
+            [if vm.metatable_of(v)? is .Some(mt) { .Table(mt) } else { .Nil }]
+        }
+        NAT_DBG_SETMETATABLE => {
+            let mt: Option<bloodmoon.mem.Handle> = match arg_or_nil(args, 1) {
+                .Table(h) => .Some(h)
+                .Nil if args.len() > 1 => .None
+                _ => fail wrong_type(mut vm, args, 1, "nil or table")
+            }
+            vm.set_metatable_of(args[0], mt)?
+            [args[0]]
+        }
+        NAT_DBG_GETREGISTRY => [.Table(vm.registry_table()?)]
+        // The files here have no values of their own to set.
+        NAT_DBG_GETUSERVALUE => {
+            let _ = int_arg_or(mut vm, args, 1, 1)?
+            [.Nil]
+        }
+        NAT_DBG_SETUSERVALUE => {
+            let _ = int_arg_or(mut vm, args, 2, 1)?
+            if !(arg_or_nil(args, 0) is .UserData(_)) { fail wrong_type(mut vm, args, 0, "userdata") }
+            if arg_or_nil(args, 0) is .UserData(h) && h.gen >= 0x8000_0000 { fail bad_arg(0, "userdata expected, got light userdata") }
+            let _ = any_arg(args, 1)?
+            [.Nil]
+        }
+        NAT_DBG_SETHOOK => {
+            let (th, shift) = asked_thread(vm, args)
+            let h = set_hook(mut vm, args, shift)?
+            store_hook(mut vm, th, h)
+            []
+        }
+        NAT_DBG_GETHOOK => {
+            let (th, _) = asked_thread(vm, args)
+            let h = hook_of(vm, th)
+            if h.func is .Nil { return [.Nil] }
+            let mask = "${if h.on_call { "c" } else { "" }}${if h.on_return { "r" } else { "" }}${if h.on_line { "l" } else { "" }}"
+            [h.func, .Str(vm.intern_str(mask)), .Int(h.count.to_i64())]
+        }
+        NAT_DBG_DEBUG => {
+            debug_prompt(mut vm)?
+            []
+        }
+        _ => fail vm_err(.RuntimeError, "unknown debug function id $id", 0, 0)
+    }
+}
+
+/// C Lua's registry, with what programs look for in it.
+pub fn Vm.registry_table(mut vm: Vm) -> bloodmoon.mem.Handle fails { VmError } {
+    if vm.registry is .Some(h) { return h }
+    let h = vm.alloc_table_raw(3, 4, .Pinned)
+    vm.table_raw_set(h, .Int(2), .Table(vm.env))?
+    vm.table_raw_set(h, .Int(3), .Thread(vm.main_thread))?
+    if vm.tables.is_alive(vm.pkg.loaded_tbl) {
+        vm.table_raw_set_str(h, "_LOADED", .Table(vm.pkg.loaded_tbl))?
+        vm.table_raw_set_str(h, "_PRELOAD", .Table(vm.pkg.preload_tbl))?
+    }
+    vm.registry = .Some(h)
+    h
+}

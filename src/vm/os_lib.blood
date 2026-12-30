@@ -1,0 +1,413 @@
+namespace bloodmoon.vm
+
+// The os library. It works on files in memory, and asks the host for the time.
+
+pub const NAT_OS_CLOCK: u32 = 220
+pub const NAT_OS_TIME: u32 = 221
+pub const NAT_OS_DIFFTIME: u32 = 222
+pub const NAT_OS_DATE: u32 = 223
+pub const NAT_OS_GETENV: u32 = 224
+pub const NAT_OS_REMOVE: u32 = 225
+pub const NAT_OS_RENAME: u32 = 226
+pub const NAT_OS_TMPNAME: u32 = 227
+pub const NAT_OS_EXIT: u32 = 228
+pub const NAT_OS_EXECUTE: u32 = 229
+pub const NAT_OS_SETLOCALE: u32 = 219
+
+/// What the VM knows of the machine. It has no access of its own, so the program that runs it fills
+/// this in. Without it, clocks only count their own calls, and a run always gives the same results.
+pub struct Host {
+    /// Nanoseconds since 1970 when the program started, and `std.perf.now_ns` at that time.
+    pub wall_start: Option<i64> = .None
+    pub mono_start: u64 = 0
+    /// The changes of the local clock, oldest first.
+    pub zones: Vec<ZoneSpan> = []
+    /// What goes to the standard error is kept apart from the output.
+    pub splits_err: bool = false
+}
+
+/// From `from` on, in seconds since 1970, local time is `ahead` seconds ahead of UTC.
+@derive(Copy)
+pub struct ZoneSpan {
+    pub from: i64
+    pub ahead: i64
+}
+
+/// Nanoseconds since the program started.
+pub fn Vm.elapsed_ns(vm: Vm) -> u64 {
+    let now = std.perf.now_ns()
+    if now > vm.host.mono_start { now - vm.host.mono_start } else { 0 }
+}
+
+/// Nanoseconds since 1970, if the machine's clock is known.
+pub fn Vm.wall_ns(vm: Vm) -> Option<i64> {
+    let .Some(start) = vm.host.wall_start else { return .None }
+    .Some(start + vm.elapsed_ns().to_i64())
+}
+
+pub fn register_os_lib(mut vm: Vm) fails { VmError } {
+    let t = vm.alloc_table_raw(0, 12, .Pinned)
+    let fns: Vec<(str, u32)> = [
+        ("clock", NAT_OS_CLOCK), ("time", NAT_OS_TIME), ("difftime", NAT_OS_DIFFTIME), ("date", NAT_OS_DATE),
+        ("getenv", NAT_OS_GETENV), ("remove", NAT_OS_REMOVE), ("rename", NAT_OS_RENAME), ("tmpname", NAT_OS_TMPNAME),
+        ("exit", NAT_OS_EXIT), ("execute", NAT_OS_EXECUTE), ("setlocale", NAT_OS_SETLOCALE),
+    ]
+    for (name, id) in fns { vm.table_raw_set_str(t, name, .NativeFn(id))? }
+    vm.set_global("os", .Table(t))?
+}
+
+pub fn Vm.set_env_var(mut vm: Vm, key: str, val: str) {
+    vm.os_io.env_vars.insert(key.clone(), val.clone())
+}
+
+/// What a file function returns when it fails: nil, the reason and C's number for it.
+priv fn file_error(mut vm: Vm, msg: str, code: i64) -> Vec<bloodmoon.runtime.Value> {
+    [.Nil, .Str(vm.intern_str(msg)), .Int(code)]
+}
+
+/// The name under which `path` is stored: as given, or without a `./` in front.
+pub fn stored_name(vm: Vm, path: str) -> Option<str> {
+    if vm.pkg.virtual_files.contains(path) { return .Some(path.clone()) }
+    if path.starts_with("./") {
+        let rest = path[2..path.len()].clone()
+        if vm.pkg.virtual_files.contains(rest) { return .Some(rest) }
+    }
+    .None
+}
+
+/// A date and time of day, as C's `struct tm` holds it but with months from 1 and full years.
+struct Calendar {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    min: i64
+    sec: i64
+    /// From 1.
+    yday: i64
+    /// 0 is Sunday.
+    wday: i64
+}
+
+const DAY_SECONDS: i64 = 86400
+const DAYS: Vec<str> = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const MONTHS: Vec<str> = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]
+
+/// Days from 1970-01-01 to a date. The month can be any number.
+priv fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let m0 = month - 1
+    let m = bloodmoon.runtime.lua_imod(m0, 12) + 1
+    let y = year + bloodmoon.runtime.lua_idiv(m0, 12) - (if m <= 2 { 1 } else { 0 })
+    let era = bloodmoon.runtime.lua_idiv(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy + day - 1 - 719468
+}
+
+priv fn calendar_of(time: i64) -> Calendar {
+    let days = bloodmoon.runtime.lua_idiv(time, DAY_SECONDS)
+    let rem = bloodmoon.runtime.lua_imod(time, DAY_SECONDS)
+    let z = days + 719468
+    let era = bloodmoon.runtime.lua_idiv(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Calendar {
+        year
+        month
+        day: doy - (153 * mp + 2) / 5 + 1
+        hour: rem / 3600
+        min: rem % 3600 / 60
+        sec: rem % 60
+        yday: days - day_number(year, 1, 1) + 1
+        wday: bloodmoon.runtime.lua_imod(days + 4, 7)
+    }
+}
+
+/// After 28 years, weekdays fall on the same dates again.
+const CALENDAR_CYCLE: i64 = 883612800
+
+/// Seconds that local time is ahead of UTC.
+priv fn zone_at(vm: Vm, time: i64) -> i64 {
+    let n = vm.host.zones.len()
+    if n == 0 { return 0 }
+    let t = time
+    // `zones` covers more than one cycle. The rules of its last one go on from there.
+    let last = vm.host.zones[n - 1].from
+    if n > 1 && t > last { t = last - CALENDAR_CYCLE + bloodmoon.runtime.lua_imod(t - last, CALENDAR_CYCLE) }
+    let ahead = vm.host.zones[0].ahead
+    for z in vm.host.zones { if z.from <= t { ahead = z.ahead } }
+    ahead
+}
+
+/// Whether daylight saving time is on: the zone is ahead of where it is in winter.
+priv fn is_dst(vm: Vm, time: i64) -> bool {
+    let year = calendar_of(time).year
+    let here = zone_at(vm, time)
+    let january = zone_at(vm, day_number(year, 1, 1) * DAY_SECONDS)
+    let july = zone_at(vm, day_number(year, 7, 1) * DAY_SECONDS)
+    january != july && here > (if january < july { january } else { july })
+}
+
+priv fn now_seconds(mut vm: Vm) -> i64 {
+    if vm.wall_ns() is .Some(now) { return bloodmoon.runtime.lua_idiv(now, 1_000_000_000) }
+    vm.os_io.clock_ticks += 1
+    vm.os_io.base_epoch + (vm.os_io.clock_ticks / 1000).to_i64()
+}
+
+priv fn time_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> i64 fails { VmError } {
+    int_arg(mut vm, args, i)?
+}
+
+priv fn set_calendar(mut vm: Vm, th: bloodmoon.mem.Handle, c: Calendar, dst: bool) fails { VmError } {
+    let fields: Vec<(str, i64)> = [
+        ("year", c.year), ("month", c.month), ("day", c.day), ("hour", c.hour), ("min", c.min), ("sec", c.sec),
+        ("yday", c.yday), ("wday", c.wday + 1),
+    ]
+    for (name, n) in fields { vm.table_set_val(.Table(th), .Str(vm.intern_str(name)), .Int(n))? }
+    vm.table_set_val(.Table(th), .Str(vm.intern_str("isdst")), .Bool(dst))?
+}
+
+/// Field `name` of the table that `os.time` gets. `other` is for a missing one, if that is allowed.
+priv fn date_field(mut vm: Vm, t: bloodmoon.runtime.Value, name: str, other: Option<i64>, delta: i64) -> i64 fails { VmError } {
+    let v = vm.table_get_val(t, .Str(vm.intern_str(name)))?
+    let .Some(n) = (vm.to_number(v)? ?? .Nil).to_int() else {
+        if !(v is .Nil) { fail vm_err(.RuntimeError, "field '$name' is not an integer", 0, 0) }
+        let .Some(d) = other else { fail vm_err(.RuntimeError, "field '$name' missing in date table", 0, 0) }
+        return d
+    }
+    let fits = if n >= 0 { n - delta <= 2147483647 } else { n >= delta - 2147483648 }
+    if !fits { fail vm_err(.RuntimeError, "field '$name' is out-of-bound", 0, 0) }
+    n
+}
+
+priv fn os_time(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> i64 fails { VmError } {
+    if arg_or_nil(args, 0) is .Nil { return now_seconds(mut vm) }
+    let th = table_arg(mut vm, args, 0)?
+    let t: bloodmoon.runtime.Value = .Table(th)
+    let year = date_field(mut vm, t, "year", .None, 1900)?
+    let month = date_field(mut vm, t, "month", .None, 1)?
+    let day = date_field(mut vm, t, "day", .None, 0)?
+    let hour = date_field(mut vm, t, "hour", .Some(12), 0)?
+    let min = date_field(mut vm, t, "min", .Some(0), 0)?
+    let sec = date_field(mut vm, t, "sec", .Some(0), 0)?
+    let dst_field = vm.table_get_val(t, .Str(vm.intern_str("isdst")))?
+    let local = day_number(year, month, day) * DAY_SECONDS + hour * 3600 + min * 60 + sec
+    // The offset at the time itself, which the first guess can miss near a change of the clocks.
+    let time = local - zone_at(vm, local)
+    time = local - zone_at(vm, time)
+    // The table says that the clock it was read from is on the other of summer and winter time.
+    if !(dst_field is .Nil) && dst_field.is_falsy() == is_dst(vm, time) {
+        let january = zone_at(vm, day_number(year, 1, 1) * DAY_SECONDS)
+        let july = zone_at(vm, day_number(year, 7, 1) * DAY_SECONDS)
+        let shift = if january > july { january - july } else { july - january }
+        time = if dst_field.is_falsy() { time + shift } else { time - shift }
+    }
+    let norm = calendar_of(time + zone_at(vm, time))
+    if time == -1 || norm.year - 1900 > 2147483647 || norm.year - 1900 < -2147483648 {
+        fail vm_err(.RuntimeError, "time result cannot be represented in this installation", 0, 0)
+    }
+    set_calendar(mut vm, th, norm, is_dst(vm, time))?
+    time
+}
+
+priv fn padded(n: i64, width: u64, fill: str) -> str {
+    let body = "${if n < 0 { -n } else { n }}"
+    let out = if n < 0 { "-".clone() } else { "".clone() }
+    for _ in (out.len() + body.len())..width { out.push(fill) }
+    out.push(body)
+    out
+}
+
+priv fn days_in(year: i64) -> i64 { day_number(year + 1, 1, 1) - day_number(year, 1, 1) }
+
+/// The year and week that ISO 8601 counts a day to. Its weeks start on Monday.
+priv fn iso_week(c: Calendar) -> (i64, i64) {
+    let monday0 = (c.wday + 6) % 7
+    let week = (c.yday - 1 - monday0 + 10) / 7
+    if week < 1 {
+        let before = days_in(c.year - 1)
+        return (c.year - 1, (c.yday - 1 + before - monday0 + 10) / 7)
+    }
+    if week == 53 {
+        // The week with next year's first Thursday belongs to next year.
+        let to_thursday = 3 - monday0
+        if c.yday + to_thursday > days_in(c.year) { return (c.year + 1, 1) }
+    }
+    (c.year, week)
+}
+
+/// What `strftime` writes for `%conv` in the C locale.
+priv fn date_item(conv: u8, c: Calendar, zone: i64, utc: bool) -> str {
+    let hour12 = if c.hour % 12 == 0 { 12 } else { c.hour % 12 }
+    let (iso_year, week) = iso_week(c)
+    let day = DAYS[c.wday.to_u64()].clone()
+    let month = MONTHS[(c.month - 1).to_u64()].clone()
+    let time = "${padded(c.hour, 2, "0")}:${padded(c.min, 2, "0")}"
+    let sec = padded(c.sec, 2, "0")
+    let half = if c.hour < 12 { "AM" } else { "PM" }
+    let century = bloodmoon.runtime.lua_idiv(c.year, 100)
+    let in_century = padded(bloodmoon.runtime.lua_imod(c.year, 100), 2, "0")
+    match conv {
+        'a' => day[0..3].clone()
+        'A' => day
+        'b' | 'h' => month[0..3].clone()
+        'B' => month
+        'c' => "${day[0..3]} ${month[0..3]} ${padded(c.day, 2, " ")} $time:$sec ${c.year}"
+        'C' => padded(century, 2, "0")
+        'd' => padded(c.day, 2, "0")
+        'D' | 'x' => "${padded(c.month, 2, "0")}/${padded(c.day, 2, "0")}/$in_century"
+        'e' => padded(c.day, 2, " ")
+        'F' => "${c.year}-${padded(c.month, 2, "0")}-${padded(c.day, 2, "0")}"
+        'g' => padded(bloodmoon.runtime.lua_imod(iso_year, 100), 2, "0")
+        'G' => "$iso_year"
+        'H' => padded(c.hour, 2, "0")
+        'I' => padded(hour12, 2, "0")
+        'j' => padded(c.yday, 3, "0")
+        'm' => padded(c.month, 2, "0")
+        'M' => padded(c.min, 2, "0")
+        'n' => "\n"
+        'p' => half
+        'r' => "${padded(hour12, 2, "0")}:${padded(c.min, 2, "0")}:$sec $half"
+        'R' => time
+        'S' => sec
+        't' => "\t"
+        'T' | 'X' => "$time:$sec"
+        'u' => "${if c.wday == 0 { 7 } else { c.wday }}"
+        'U' => padded((c.yday - 1 + 7 - c.wday) / 7, 2, "0")
+        'V' => padded(week, 2, "0")
+        'w' => "${c.wday}"
+        'W' => padded((c.yday - 1 + 7 - (c.wday + 6) % 7) / 7, 2, "0")
+        'y' => in_century
+        'Y' => "${c.year}"
+        'z' => {
+            let mins = (if zone < 0 { -zone } else { zone }) / 60
+            "${if zone < 0 { "-" } else { "+" }}${padded(mins / 60, 2, "0")}${padded(mins % 60, 2, "0")}"
+        }
+        // The host doesn't tell what the local zone is called.
+        'Z' => if utc { "GMT" } else if zone == 0 { "UTC" } else { "" }
+        _ => "%"
+    }
+}
+
+const DATE_ITEMS: str = "aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%"
+const DATE_ITEMS_E: str = "cCxXyY"
+const DATE_ITEMS_O: str = "deHImMSuUVwWy"
+
+priv fn os_date(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let fmt = text_arg_or(mut vm, args, 0, "%c")?
+    let time = if arg_or_nil(args, 1) is .Nil { now_seconds(mut vm) } else { time_arg(mut vm, args, 1)? }
+    let utc = fmt.starts_with("!")
+    let i: u64 = if utc { 1 } else { 0 }
+    let zone = if utc { 0 } else { zone_at(vm, time) }
+    if time > 67768036191676799 || time < -67768040609740800 {
+        fail vm_err(.RuntimeError, "date result cannot be represented in this installation", 0, 0)
+    }
+    let c = calendar_of(time + zone)
+    if fmt[i..fmt.len()] == "*t" {
+        let th = vm.alloc_table_raw(0, 9, .YoungSuspect)
+        set_calendar(mut vm, th, c, !utc && is_dst(vm, time))?
+        return [.Table(th)]
+    }
+    let out = std.bytes.Bytes.new()
+    while i < fmt.len() {
+        let ch = fmt.byte(i)
+        i += 1
+        if ch != '%' {
+            out.push_byte(ch)
+            continue
+        }
+        let first: u8 = if i < fmt.len() { fmt.byte(i) } else { 0 }
+        let second: u8 = if i + 1 < fmt.len() { fmt.byte(i + 1) } else { 0 }
+        if first != 0 && has_byte(DATE_ITEMS, first) {
+            out.push_bytes(std.bytes.of_str(date_item(first, c, zone, utc)))
+            i += 1
+        } else if second != 0 && (first == 'E' && has_byte(DATE_ITEMS_E, second) || first == 'O' && has_byte(DATE_ITEMS_O, second)) {
+            out.push_bytes(std.bytes.of_str(date_item(second, c, zone, utc)))
+            i += 2
+        } else {
+            fail bad_arg(0, "invalid conversion specifier '%${slice_text(std.bytes.of_str(fmt), i, fmt.len())}'")
+        }
+    }
+    [.Str(vm.intern_str(out.to_str() ?? fmt.clone()))]
+}
+
+priv fn has_byte(set: str, c: u8) -> bool {
+    for i in 0..set.len() { if set.byte(i) == c { return true } }
+    false
+}
+
+pub fn call_os_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_OS_CLOCK => {
+            // The VM can't ask for the processor time, but it is busy almost all the time.
+            if vm.host.wall_start is .Some(_) { return [.Float((vm.elapsed_ns() / 1000).to_f64() / 1000000.0)] }
+            vm.os_io.clock_ticks += 1
+            [.Float(vm.os_io.clock_ticks.to_f64() * 0.001)]
+        }
+        NAT_OS_TIME => [.Int(os_time(mut vm, args)?)]
+        NAT_OS_DIFFTIME => {
+            let to = time_arg(mut vm, args, 0)?
+            [.Float(to.to_f64() - time_arg(mut vm, args, 1)?.to_f64())]
+        }
+        NAT_OS_DATE => os_date(mut vm, args)?
+        NAT_OS_GETENV => {
+            let name = text_arg(mut vm, args, 0)?
+            [if vm.os_io.env_vars.lookup(name) is .Some(v) { .Str(vm.intern_str(v)) } else { .Nil }]
+        }
+        NAT_OS_REMOVE => {
+            let path = text_arg(mut vm, args, 0)?
+            let .Some(name) = stored_name(vm, path) else {
+                return file_error(mut vm, "$path: No such file or directory", 2)
+            }
+            let _ = vm.pkg.virtual_files.remove(name)
+            [.Bool(true)]
+        }
+        NAT_OS_RENAME => {
+            let from = text_arg(mut vm, args, 0)?
+            let to = text_arg(mut vm, args, 1)?
+            if stored_name(vm, from) is .Some(name) && vm.pkg.virtual_files.remove(name) is .Some(content) {
+                let _ = vm.pkg.virtual_files.insert(to, move content)
+                return [.Bool(true)]
+            }
+            file_error(mut vm, "No such file or directory", 2)
+        }
+        NAT_OS_TMPNAME => {
+            vm.os_io.tmp_counter += 1
+            [.Str(vm.intern_str("/tmp/blood_lua_${vm.os_io.tmp_counter}"))]
+        }
+        // There is no shell.
+        NAT_OS_EXECUTE => {
+            if arg_or_nil(args, 0) is .Nil { return [.Bool(false)] }
+            let _ = str_arg(mut vm, args, 0)?
+            [.Nil, .Str(vm.intern_str("exit")), .Int(127)]
+        }
+        NAT_OS_SETLOCALE => {
+            let name = text_arg_or(mut vm, args, 0, "C")?
+            let _ = option_arg(mut vm, args, 1, .Some("all"), ["all", "collate", "ctype", "monetary", "numeric", "time"])?
+            [if name == "" || name == "C" || name == "POSIX" { .Str(vm.intern_str("C")) } else { .Nil }]
+        }
+        NAT_OS_EXIT => {
+            let code: i64 = 0
+            if arg_or_nil(args, 0) is .Bool(good) { code = if good { 0 } else { 1 } } else { code = int_arg_or(mut vm, args, 0, 0)? }
+            vm.exit = .Some(Exit { code, close: !arg_or_nil(args, 1).is_falsy() })
+            // Like a yield, this passes every `pcall`.
+            vm.yield_signal = .Some([])
+            fail unlocated("os.exit($code)")
+        }
+        _ => fail vm_err(.RuntimeError, "unknown os function id $id", 0, 0)
+    }
+}
+
+/// `os.exit` was called.
+@derive(Copy)
+pub struct Exit {
+    pub code: i64
+    /// Whether to run the finalizers first.
+    pub close: bool
+}

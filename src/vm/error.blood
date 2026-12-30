@@ -121,7 +121,7 @@ pub fn Vm.locate_native(mut vm: Vm, id: u32, e: VmError) -> VmError {
     let msg = e.msg.clone()
     if e.arg is .Some(bad) {
         let at = bad.index + 1
-        let why = msg[bad.why..msg.len()].clone()
+        let why = msg[bad.why..msg.len() - 1].clone()
         let name: Option<str> = .None
         if direct && (vm.callee_name() is .Some(who)) {
             name = .Some(who.name.clone())

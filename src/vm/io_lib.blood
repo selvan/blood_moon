@@ -1,0 +1,479 @@
+namespace bloodmoon.vm
+
+// The io library, on files in memory.
+
+pub const NAT_IO_OPEN: u32 = 230
+pub const NAT_IO_TYPE: u32 = 231
+pub const NAT_IO_LINES: u32 = 232
+pub const NAT_IO_LINES_ITER: u32 = 233
+pub const NAT_FILE_READ: u32 = 234
+pub const NAT_FILE_WRITE: u32 = 235
+pub const NAT_FILE_CLOSE: u32 = 236
+pub const NAT_FILE_LINES: u32 = 237
+pub const NAT_FILE_SEEK: u32 = 238
+pub const NAT_FILE_FLUSH: u32 = 239
+pub const NAT_IO_TMPFILE: u32 = 240
+pub const NAT_IO_POPEN: u32 = 241
+pub const NAT_IO_WRITE: u32 = 242
+pub const NAT_IO_READ: u32 = 243
+pub const NAT_IO_CLOSE: u32 = 244
+pub const NAT_IO_FLUSH: u32 = 245
+pub const NAT_IO_INPUT: u32 = 246
+pub const NAT_IO_OUTPUT: u32 = 247
+pub const NAT_FILE_SETVBUF: u32 = 248
+pub const NAT_FILE_TOSTRING: u32 = 249
+pub const NAT_FILE_GC: u32 = 250
+
+pub struct OpenFile {
+    pub path: str
+    pub data: Vec<u8> = []
+    pub cursor: u64 = 0
+    pub closed: bool = false
+    pub reads: bool = false
+    pub writes: bool = false
+    pub appends: bool = false
+    /// Has data that `virtual_files` hasn't.
+    pub changed: bool = false
+}
+
+pub struct OsIoState {
+    pub files: Vec<OpenFile> = []
+    /// Where `io.read` reads and `io.write` writes.
+    pub input: bloodmoon.runtime.Value = .Nil
+    pub output: bloodmoon.runtime.Value = .Nil
+    pub file_mt: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
+    pub env_vars: Map<str, str> = Map.new()
+    /// What went to the standard error, if that is kept apart.
+    pub err_text: str = ""
+    pub warnings_on: bool = false
+    pub warnings: Vec<str> = []
+    pub tmp_counter: u64 = 0
+    pub clock_ticks: u64 = 0
+    pub base_epoch: i64 = 1798280000
+}
+
+/// The places of the standard files in `files`.
+const STDIN: u64 = 0
+const STDERR: u64 = 2
+const MAX_NUMERAL: u64 = 200
+const MAX_LINE_FORMATS: u64 = 250
+
+pub fn register_io_lib(mut vm: Vm) fails { VmError } {
+    let methods = vm.alloc_table_raw(0, 8, .Pinned)
+    let own: Vec<(str, u32)> = [
+        ("read", NAT_FILE_READ), ("write", NAT_FILE_WRITE), ("close", NAT_FILE_CLOSE), ("lines", NAT_FILE_LINES),
+        ("seek", NAT_FILE_SEEK), ("flush", NAT_FILE_FLUSH), ("setvbuf", NAT_FILE_SETVBUF),
+    ]
+    for (name, id) in own { vm.table_raw_set_str(methods, name, .NativeFn(id))? }
+    let mt = vm.alloc_table_raw(0, 8, .Pinned)
+    vm.table_raw_set_str(mt, "__name", .Str(vm.intern_str("FILE*")))?
+    vm.table_raw_set_str(mt, "__index", .Table(methods))?
+    vm.table_raw_set_str(mt, "__gc", .NativeFn(NAT_FILE_GC))?
+    vm.table_raw_set_str(mt, "__close", .NativeFn(NAT_FILE_GC))?
+    vm.table_raw_set_str(mt, "__tostring", .NativeFn(NAT_FILE_TOSTRING))?
+    vm.os_io.file_mt = mt
+
+    let t = vm.alloc_table_raw(0, 16, .Pinned)
+    let fns: Vec<(str, u32)> = [
+        ("open", NAT_IO_OPEN), ("write", NAT_IO_WRITE), ("read", NAT_IO_READ), ("type", NAT_IO_TYPE),
+        ("lines", NAT_IO_LINES), ("tmpfile", NAT_IO_TMPFILE), ("popen", NAT_IO_POPEN), ("close", NAT_IO_CLOSE),
+        ("flush", NAT_IO_FLUSH), ("input", NAT_IO_INPUT), ("output", NAT_IO_OUTPUT),
+    ]
+    for (name, id) in fns { vm.table_raw_set_str(t, name, .NativeFn(id))? }
+    vm.os_io.input = new_file(mut vm, OpenFile { path: "stdin", reads: true }, .Pinned)
+    vm.os_io.output = new_file(mut vm, OpenFile { path: "stdout", writes: true }, .Pinned)
+    let err = new_file(mut vm, OpenFile { path: "stderr", writes: true }, .Pinned)
+    vm.table_raw_set_str(t, "stdin", vm.os_io.input)?
+    vm.table_raw_set_str(t, "stdout", vm.os_io.output)?
+    vm.table_raw_set_str(t, "stderr", err)?
+    vm.set_global("io", .Table(t))?
+}
+
+priv fn new_file(mut vm: Vm, move f: OpenFile, tier: bloodmoon.mem.SlotTier) -> bloodmoon.runtime.Value {
+    vm.os_io.files.push(move f)
+    .UserData(vm.alloc_userdata("FILE*", vm.os_io.files.len() - 1, .Some(vm.os_io.file_mt), tier))
+}
+
+/// The place in `files` of `v`, if that is a file.
+priv fn file_id(vm: Vm, v: bloodmoon.runtime.Value) -> Option<u64> {
+    let .UserData(uh) = v else { return .None }
+    (try vm.get_userdata_id(uh, "FILE*")).ok()
+}
+
+/// The file in argument `i`, which can be closed.
+priv fn any_file(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> u64 fails { VmError } {
+    let .Some(fid) = file_id(vm, arg_or_nil(args, i)) else { fail wrong_type(mut vm, args, i, "FILE*") }
+    fid
+}
+
+priv fn open_file(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> u64 fails { VmError } {
+    let fid = any_file(mut vm, args, 0)?
+    if vm.os_io.files[fid].closed { fail vm_err(.RuntimeError, "attempt to use a closed file", 0, 0) }
+    fid
+}
+
+/// The file that `io.read` or `io.write` uses.
+priv fn default_file(vm: Vm, v: bloodmoon.runtime.Value, what: str) -> u64 fails { VmError } {
+    let fid = file_id(vm, v) ?? 0
+    if vm.os_io.files[fid].closed { fail vm_err(.RuntimeError, "default $what file is closed", 0, 0) }
+    fid
+}
+
+/// Makes what was written visible under the file's name.
+priv fn save_file(mut vm: Vm, fid: u64) {
+    if !vm.os_io.files[fid].changed { return }
+    vm.os_io.files[fid].changed = false
+    let path = vm.os_io.files[fid].path.clone()
+    if path.is_empty() { return }
+    let content = bloodmoon.runtime.text_of_bytes(vm.os_io.files[fid].data.view_of())
+    let _ = vm.pkg.virtual_files.insert(move path, move content)
+}
+
+priv fn close_file(mut vm: Vm, fid: u64) -> Vec<bloodmoon.runtime.Value> {
+    if fid <= STDERR { return [.Nil, .Str(vm.intern_str("cannot close standard file"))] }
+    save_file(mut vm, fid)
+    vm.os_io.files[fid].closed = true
+    vm.os_io.files[fid].data = []
+    [.Bool(true)]
+}
+
+/// Saves what open files hold, as a C program does when it ends.
+pub fn Vm.save_files(mut vm: Vm) {
+    for fid in 0..vm.os_io.files.len() { if !vm.os_io.files[fid].closed { save_file(mut vm, fid) } }
+}
+
+priv fn good_mode(mode: str) -> bool {
+    if mode.is_empty() || !has_byte("rwa", mode.byte(0)) { return false }
+    let rest = if mode.len() > 1 && mode.byte(1) == '+' { mode[2..mode.len()].clone() } else { mode[1..mode.len()].clone() }
+    rest.is_empty() || rest == "b"
+}
+
+/// Opens `path`, or gives nothing if there is no such file.
+priv fn open_path(mut vm: Vm, path: str, mode: str) -> Option<bloodmoon.runtime.Value> {
+    let kind = mode.byte(0)
+    let both = mode.contains("+")
+    let known = stored_name(vm, path)
+    if known is .None && kind == 'r' { return .None }
+    let name = known ?? path.clone()
+    let data: Vec<u8> = []
+    if kind != 'w' && vm.pkg.virtual_files.lookup(name) is .Some(text) { data = bloodmoon.runtime.bytes_of_text(text) }
+    let f = OpenFile {
+        path: name
+        data: move data
+        reads: both || kind == 'r'
+        writes: both || kind != 'r'
+        appends: kind == 'a'
+        changed: kind != 'r'
+    }
+    let v = new_file(mut vm, move f, .YoungSuspect)
+    // Opening a file to write makes it exist, and empties it.
+    save_file(mut vm, vm.os_io.files.len() - 1)
+    .Some(v)
+}
+
+priv fn open_or_fail(mut vm: Vm, path: str, mode: str) -> bloodmoon.runtime.Value fails { VmError } {
+    let .Some(v) = open_path(mut vm, path, mode) else {
+        fail vm_err(.RuntimeError, "cannot open file '$path' (No such file or directory)", 0, 0)
+    }
+    v
+}
+
+// --- Reading ---
+
+/// The next byte of a file, which stays unread. -1 at the end.
+priv fn peek_byte(vm: Vm, fid: u64) -> i64 {
+    let at = vm.os_io.files[fid].cursor
+    if at < vm.os_io.files[fid].data.len() { vm.os_io.files[fid].data[at].to_i64() } else { -1 }
+}
+
+/// Sets what the program reads from the standard input.
+pub fn Vm.set_input(mut vm: Vm, move data: Vec<u8>) {
+    if vm.os_io.files.len() > STDIN { vm.os_io.files[STDIN].data = move data }
+}
+
+/// Up to `n` bytes.
+priv fn read_bytes(mut vm: Vm, fid: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < n && peek_byte(vm, fid) >= 0 {
+        let from = vm.os_io.files[fid].cursor
+        let to = vm.os_io.files[fid].data.len()
+        if to - from > n - out.len() { to = from + n - out.len() }
+        for i in from..to { out.push(vm.os_io.files[fid].data[i]) }
+        vm.os_io.files[fid].cursor = to
+    }
+    out
+}
+
+priv fn read_line(mut vm: Vm, fid: u64, keep_break: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let any = false
+    while peek_byte(vm, fid) >= 0 {
+        any = true
+        let from = vm.os_io.files[fid].cursor
+        let len = vm.os_io.files[fid].data.len()
+        let at = from
+        while at < len && vm.os_io.files[fid].data[at] != '\n' {
+            out.push(vm.os_io.files[fid].data[at])
+            at += 1
+        }
+        if at < len {
+            vm.os_io.files[fid].cursor = at + 1
+            if keep_break { out.push('\n') }
+            return .Some(out)
+        }
+        vm.os_io.files[fid].cursor = at
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// Moves the next byte to `text` if it is in `set`.
+priv fn take_byte(mut vm: Vm, fid: u64, mut text: str, set: str) -> bool {
+    let c = peek_byte(vm, fid)
+    if c < 0 || !has_byte(set, c.to_u8()) { return false }
+    if text.len() >= MAX_NUMERAL {
+        // Too long for a number. The text isn't one with this.
+        text.push("?")
+        return false
+    }
+    vm.os_io.files[fid].cursor += 1
+    text.push(bloodmoon.runtime.text_of_bytes([c.to_u8()]))
+    true
+}
+
+priv fn read_number(mut vm: Vm, fid: u64) -> bloodmoon.runtime.Value {
+    while true {
+        let c = peek_byte(vm, fid)
+        if c < 0 || !is_space_u8(c.to_u8()) { break }
+        vm.os_io.files[fid].cursor += 1
+    }
+    let text: str = ""
+    let digits = "0123456789"
+    let any = false
+    let hex = false
+    let _ = take_byte(mut vm, fid, mut text, "-+")
+    if take_byte(mut vm, fid, mut text, "0") {
+        if take_byte(mut vm, fid, mut text, "xX") { hex = true } else { any = true }
+    }
+    if hex { digits = "0123456789abcdefABCDEF" }
+    while take_byte(mut vm, fid, mut text, digits) { any = true }
+    if take_byte(mut vm, fid, mut text, ".") {
+        while take_byte(mut vm, fid, mut text, digits) { any = true }
+    }
+    if any && take_byte(mut vm, fid, mut text, if hex { "pP" } else { "eE" }) {
+        let _ = take_byte(mut vm, fid, mut text, "-+")
+        while take_byte(mut vm, fid, mut text, "0123456789") {}
+    }
+    parse_number(text) ?? .Nil
+}
+
+/// Reads what the formats from argument `first` on ask for.
+priv fn read_formats(mut vm: Vm, fid: u64, args: Vec<bloodmoon.runtime.Value>, first: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    if !vm.os_io.files[fid].reads { return file_error(mut vm, "Bad file descriptor", 9) }
+    let formats: Vec<bloodmoon.runtime.Value> = args.clone()
+    if args.len() <= first {
+        formats.truncate(0)
+        while formats.len() < first { formats.push(.Nil) }
+        formats.push(.Str(vm.intern_str("l")))
+    }
+    let out: Vec<bloodmoon.runtime.Value> = []
+    for i in first..formats.len() {
+        let got: Option<Vec<u8>> = .None
+        if formats[i] is .Int(_) || formats[i] is .Float(_) {
+            let n = int_arg(mut vm, formats, i)?
+            if n == 0 {
+                got = if peek_byte(vm, fid) >= 0 { .Some([]) } else { .None }
+            } else {
+                let data = read_bytes(mut vm, fid, n.to_u64())
+                got = if data.len() > 0 { .Some(move data) } else { .None }
+            }
+        } else {
+            let f = text_arg(mut vm, formats, i)?
+            let at: u64 = if f.starts_with("*") { 1 } else { 0 }
+            match if at < f.len() { f.byte(at) } else { 0 } {
+                'n' => {
+                    let n = read_number(mut vm, fid)
+                    out.push(n)
+                    if n is .Nil { break }
+                    continue
+                }
+                'l' => got = read_line(mut vm, fid, false)
+                'L' => got = read_line(mut vm, fid, true)
+                'a' => got = .Some(read_bytes(mut vm, fid, std.u64.MAX))
+                _ => fail bad_arg(i, "invalid format")
+            }
+        }
+        let .Some(data) = got else {
+            out.push(.Nil)
+            break
+        }
+        out.push(.Str(vm.intern_str(bloodmoon.runtime.text_of_bytes(data.view_of()))))
+    }
+    out
+}
+
+/// The iterator of `lines`. It holds the file, whether to close it at the end, and the formats.
+priv fn lines_next(mut vm: Vm, at: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let args = vm.native_closures[at].vals.clone()
+    let fid = file_id(vm, args[0]) ?? 0
+    if vm.os_io.files[fid].closed { fail vm_err(.RuntimeError, "file is already closed", 0, 0) }
+    let out = read_formats(mut vm, fid, args, 2)?
+    if !out[0].is_falsy() { return out }
+    if out.len() > 1 { fail vm_err(.RuntimeError, vm.value_to_str(out[1])?, 0, 0) }
+    if !args[1].is_falsy() { let _ = close_file(mut vm, fid) }
+    []
+}
+
+priv fn lines_of(mut vm: Vm, file: bloodmoon.runtime.Value, closes: bool, args: Vec<bloodmoon.runtime.Value>) -> bloodmoon.runtime.Value fails { VmError } {
+    if args.len() > MAX_LINE_FORMATS + 1 { fail bad_arg(MAX_LINE_FORMATS + 1, "too many arguments") }
+    let vals: Vec<bloodmoon.runtime.Value> = [file, .Bool(closes)]
+    for i in 1..args.len() { vals.push(args[i]) }
+    vm.native_closure(NAT_IO_LINES_ITER, move vals)
+}
+
+// --- Writing ---
+
+priv fn write_values(mut vm: Vm, file: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>, first: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let fid = file_id(vm, file) ?? 0
+    for i in first..args.len() {
+        let sh = str_arg(mut vm, args, i)?
+        if !vm.os_io.files[fid].writes {
+            let out = file_error(mut vm, "Bad file descriptor", 9)
+            out.push(.Int(0))
+            return out
+        }
+        if fid == STDERR && vm.host.splits_err {
+            vm.os_io.err_text.push(vm.get_str(sh)?.to_owned())
+            continue
+        }
+        if fid <= STDERR {
+            write_output(mut vm, vm.get_str(sh)?.to_owned())
+            continue
+        }
+        let data = vm.get_raw_bytes(sh)?
+        if vm.os_io.files[fid].appends { vm.os_io.files[fid].cursor = vm.os_io.files[fid].data.len() }
+        while vm.os_io.files[fid].data.len() < vm.os_io.files[fid].cursor { vm.os_io.files[fid].data.push(0) }
+        for b in data {
+            let at = vm.os_io.files[fid].cursor
+            if at < vm.os_io.files[fid].data.len() { vm.os_io.files[fid].data[at] = b } else { vm.os_io.files[fid].data.push(b) }
+            vm.os_io.files[fid].cursor = at + 1
+        }
+        vm.os_io.files[fid].changed = true
+    }
+    [file]
+}
+
+/// `io.input` and `io.output`: the file to use from now on, if one is given.
+priv fn chosen_file(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, mode: str) -> Option<bloodmoon.runtime.Value> fails { VmError } {
+    let v = arg_or_nil(args, 0)
+    if v is .Nil { return .None }
+    if v is .Str(_) || v is .Int(_) || v is .Float(_) { return .Some(open_or_fail(mut vm, text_arg(mut vm, args, 0)?, mode)?) }
+    let _ = open_file(mut vm, args)?
+    .Some(v)
+}
+
+pub fn call_io_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_IO_OPEN => {
+            let path = text_arg(mut vm, args, 0)?
+            let mode = text_arg_or(mut vm, args, 1, "r")?
+            if !good_mode(mode) { fail bad_arg(1, "invalid mode") }
+            if open_path(mut vm, path, mode) is .Some(v) { return [v] }
+            file_error(mut vm, "$path: No such file or directory", 2)
+        }
+        NAT_IO_TYPE => {
+            let .Some(fid) = file_id(vm, any_arg(args, 0)?) else { return [.Nil] }
+            [.Str(vm.intern_str(if vm.os_io.files[fid].closed { "closed file" } else { "file" }))]
+        }
+        NAT_IO_READ => {
+            let fid = default_file(vm, vm.os_io.input, "input")?
+            read_formats(mut vm, fid, args, 0)?
+        }
+        NAT_FILE_READ => {
+            let fid = open_file(mut vm, args)?
+            read_formats(mut vm, fid, args, 1)?
+        }
+        NAT_IO_WRITE => {
+            let _ = default_file(vm, vm.os_io.output, "output")?
+            let out = vm.os_io.output
+            write_values(mut vm, out, args, 0)?
+        }
+        NAT_FILE_WRITE => {
+            let _ = open_file(mut vm, args)?
+            write_values(mut vm, args[0], args, 1)?
+        }
+        NAT_IO_INPUT => {
+            if chosen_file(mut vm, args, "r")? is .Some(v) { vm.os_io.input = v }
+            [vm.os_io.input]
+        }
+        NAT_IO_OUTPUT => {
+            if chosen_file(mut vm, args, "w")? is .Some(v) { vm.os_io.output = v }
+            [vm.os_io.output]
+        }
+        NAT_IO_CLOSE => {
+            let fid = if args.len() == 0 { open_file(mut vm, [vm.os_io.output])? } else { open_file(mut vm, args)? }
+            close_file(mut vm, fid)
+        }
+        NAT_FILE_CLOSE => {
+            let fid = open_file(mut vm, args)?
+            close_file(mut vm, fid)
+        }
+        NAT_FILE_GC => {
+            let fid = any_file(mut vm, args, 0)?
+            if fid > STDERR && !vm.os_io.files[fid].closed { let _ = close_file(mut vm, fid) }
+            []
+        }
+        NAT_FILE_TOSTRING => {
+            let fid = any_file(mut vm, args, 0)?
+            let shown = if vm.os_io.files[fid].closed { "closed" } else { address(args[0]) ?? "" }
+            [.Str(vm.intern_str("file ($shown)"))]
+        }
+        NAT_IO_LINES => {
+            if arg_or_nil(args, 0) is .Nil {
+                let _ = open_file(mut vm, [vm.os_io.input])?
+                let input = vm.os_io.input
+                return [lines_of(mut vm, input, false, args)?]
+            }
+            let file = open_or_fail(mut vm, text_arg(mut vm, args, 0)?, "r")?
+            [lines_of(mut vm, file, true, args)?, .Nil, .Nil, file]
+        }
+        NAT_FILE_LINES => {
+            let _ = open_file(mut vm, args)?
+            [lines_of(mut vm, args[0], false, args)?]
+        }
+        NAT_FILE_SEEK => {
+            let fid = open_file(mut vm, args)?
+            let whence = option_arg(mut vm, args, 1, .Some("cur"), ["set", "cur", "end"])?
+            let offset = int_arg_or(mut vm, args, 2, 0)?
+            if fid <= STDERR { return file_error(mut vm, "Illegal seek", 29) }
+            let start: u64 = match whence {
+                "set" => 0
+                "end" => vm.os_io.files[fid].data.len()
+                _ => vm.os_io.files[fid].cursor
+            }
+            // No file gets that long.
+            if offset > MAX_C_INT * 1024 || start.to_i64() + offset < 0 { return file_error(mut vm, "Invalid argument", 22) }
+            vm.os_io.files[fid].cursor = (start.to_i64() + offset).to_u64()
+            [.Int(start.to_i64() + offset)]
+        }
+        NAT_FILE_FLUSH | NAT_IO_FLUSH => {
+            let fid = if id == NAT_FILE_FLUSH { open_file(mut vm, args)? } else { default_file(vm, vm.os_io.output, "output")? }
+            save_file(mut vm, fid)
+            [.Bool(true)]
+        }
+        NAT_FILE_SETVBUF => {
+            let _ = open_file(mut vm, args)?
+            let _ = option_arg(mut vm, args, 1, .None, ["no", "full", "line"])?
+            let _ = int_arg_or(mut vm, args, 2, 0)?
+            [.Bool(true)]
+        }
+        NAT_IO_TMPFILE => [new_file(mut vm, OpenFile { path: "", reads: true, writes: true }, .YoungSuspect)]
+        // There are no other programs to run.
+        NAT_IO_POPEN => {
+            let cmd = text_arg(mut vm, args, 0)?
+            let mode = text_arg_or(mut vm, args, 1, "r")?
+            if mode != "r" && mode != "w" { fail bad_arg(1, "invalid mode") }
+            file_error(mut vm, "$cmd: Operation not permitted", 1)
+        }
+        _ => fail vm_err(.RuntimeError, "unknown io function id $id", 0, 0)
+    }
+}
