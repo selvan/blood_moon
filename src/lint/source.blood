@@ -41,6 +41,18 @@ pub fn line_at(lines: Vec<u64>, at: u64) -> u64 {
     low
 }
 
+/// Whether none of the edits touches one of the others. New lines can go to the same place.
+pub fn are_free(others: Vec<Edit>, edits: Vec<Edit>) -> bool {
+    for e in edits {
+        for o in others {
+            if e.from < o.to && e.to > o.from { return false }
+            if e.from == e.to && e.from > o.from && e.from < o.to { return false }
+            if o.from == o.to && o.from > e.from && o.from < e.to { return false }
+        }
+    }
+    true
+}
+
 /// The text with the edits, which do not overlap. Those at the same place keep their order.
 pub fn with_edits(text: str, edits: Vec<Edit>) -> str {
     let order: Vec<(u64, u64)> = []
@@ -96,6 +108,53 @@ pub fn push_lines(mut out: str, mark: str, text: str) {
         out.push(if all[i].ends_with("\r") { all[i][0..all[i].len() - 1].clone() } else { all[i].clone() })
         out.push("\n")
     }
+}
+
+/// Lines that are different in a new text.
+pub struct Hunk {
+    /// The first of them in the old text, from 0, and how many there are.
+    pub at: u64
+    pub count: u64
+    pub text: str
+}
+
+/// What is different between two texts, as `-` and `+` lines.
+pub fn compare_texts(old: str, new: str) -> Vec<Hunk> {
+    let a = std.text.split(old, "\n")
+    let b = std.text.split(new, "\n")
+    let out: Vec<Hunk> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            i += 1
+            j += 1
+            continue
+        }
+        // The nearest place where both go on with the same line.
+        let x = a.len() - i
+        let y = b.len() - j
+        let found = false
+        for n in 1..400u64 {
+            for k in 0..n + 1 {
+                if i + k >= a.len() || j + n - k >= b.len() || a[i + k] != b[j + n - k] { continue }
+                // An empty line or an `end` says little.
+                if n > 1 && a[i + k].trim().len() < 4 && !(i + k + 1 < a.len() && j + n - k + 1 < b.len() && a[i + k + 1] == b[j + n - k + 1]) { continue }
+                x = k
+                y = n - k
+                found = true
+                break
+            }
+            if found { break }
+        }
+        let text = "  @@ line ${i + 1} @@\n"
+        for k in i..i + x { push_lines(mut text, "  -", "${a[k]}\n") }
+        for k in j..j + y { push_lines(mut text, "  +", "${b[k]}\n") }
+        out.push(Hunk { at: i, count: x, text })
+        i += x
+        j += y
+    }
+    out
 }
 
 pub fn read_source(text: str) -> Result<Source, str> {

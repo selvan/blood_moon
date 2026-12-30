@@ -1,0 +1,376 @@
+namespace bloodmoon.lint
+
+// `self.pos = { x = a.x + 1, y = a.y }` with the old `self.pos` in `a`: writing to the old table saves the new one. This
+// is wrong if anything still has the old one. What the file shows is checked here, other files cannot be.
+
+/// What the file does with fields, looked up once.
+struct Uses {
+    owners: Map<u32, u32>
+    /// Every `o.name` and every table that is written out with it, by the name.
+    fields: Map<str, Vec<u32>> = Map.new()
+    /// Texts that could name a field, as in `rawset(o, "pos", ...)`.
+    texts: Set<str> = Set.new()
+    /// What objects get their default values from.
+    classes: Set<str> = Set.new()
+    /// Any field can be shared.
+    is_shared: bool = false
+}
+
+/// Whether a call runs nothing but a library function that calls nothing back.
+priv fn Source.is_harmless(s: Source, call: u32) -> bool {
+    let .Call { callee, .. } = s.ast.exprs[call.to_u64()] else { return false }
+    let lib = s.library(callee)
+    if lib.starts_with("math.") || (lib.starts_with("string.") && lib != "string.gsub") { return true }
+    match lib {
+        "ipairs" | "type" | "tonumber" | "select" => true
+        _ => false
+    }
+}
+
+/// The fields of a table that is written out. Empty if they are not all known.
+priv fn Source.fields(s: Source, e: u32) -> (Vec<str>, Vec<u32>) {
+    let keys: Vec<str> = []
+    let values: Vec<u32> = []
+    let .Table { entries } = s.ast.exprs[e.to_u64()] else { return (move keys, move values) }
+    let next: u32 = 1
+    for i in 0..entries.len() {
+        let key = ""
+        let value = NONE
+        match entries[i] {
+            .List(v) => {
+                if i + 1 == entries.len() && s.gives_many(v) { return ([], []) }
+                key = "$next"
+                value = v
+                next += 1
+            }
+            .Field { name, val } => {
+                key = name.clone()
+                value = val
+            }
+            .Indexed { key: k, val } => {
+                key = s.key_text(k)
+                value = val
+            }
+        }
+        if key.is_empty() || key.starts_with("-") || keys.contains(key) { return ([], []) }
+        keys.push(key)
+        values.push(value)
+    }
+    (move keys, move values)
+}
+
+/// Whether `e` creates a table with exactly these fields, by itself or in a function that it certainly calls.
+priv fn Source.creates(s: Source, e: u32, keys: Vec<str>, depth: u32) -> bool {
+    if depth > 5 { return false }
+    match s.ast.exprs[e.to_u64()] {
+        .Table { .. } => {
+            let (own, _) = s.fields(e)
+            if own.len() != keys.len() { return false }
+            for k in own {
+                if !keys.contains(k) { return false }
+            }
+            true
+        }
+        .Call { callee, .. } => {
+            let f = s.tree.sure_callee(s.ast, callee)
+            if s.short_body(f) is .Some((_, result)) { s.creates(result, keys, depth + 1) } else { false }
+        }
+        _ => false
+    }
+}
+
+/// `a.b.c` from a variable that is the same everywhere in the statement. Empty for anything else.
+priv fn Source.steady_path(s: Source, e: u32) -> str {
+    match s.ast.exprs[e.to_u64()] {
+        .Var(name) => if s.is_steady(e) { "${s.tree.bind[e.to_u64()]} $name" } else { "" }
+        .Field { obj, name } => {
+            let first = s.steady_path(obj)
+            if first.is_empty() { "" } else { "$first.$name" }
+        }
+        _ => ""
+    }
+}
+
+/// Whether nothing between the tokens could run other code or set the field again.
+priv fn Source.is_quiet(s: Source, uses: Uses, from: u32, to: u32, field: str) -> bool {
+    for c in s.tree.calls {
+        let at = s.ast.spans[c.to_u64()].1
+        if at >= from && at <= to && !s.is_harmless(c) { return false }
+    }
+    for e in uses.fields.lookup(field) ?? [] {
+        let at = s.ast.spans[e.to_u64()].0
+        if s.tree.is_target[e.to_u64()] && at >= from && at <= to { return false }
+    }
+    true
+}
+
+priv fn Source.field_of(s: Source, e: u32) -> str {
+    match s.ast.exprs[e.to_u64()] {
+        .Field { name, .. } => name.clone()
+        .Index { key, .. } => s.key_text(key)
+        _ => ""
+    }
+}
+
+/// Whether an expression with a table from the field is done with it before anything can write to it.
+priv fn Source.is_glance(s: Source, uses: Uses, e: u32, field: str, depth: u32) -> bool {
+    let p = s.tree.parent[e.to_u64()]
+    if p == NONE || depth == 0 { return false }
+    if s.ast.exprs[p.to_u64()] is .Call { callee, args } {
+        let f = s.tree.sure_callee(s.ast, callee)
+        let at = place_of(args, e)
+        if f != NONE {
+            if at >= s.tree.funcs[f.to_u64()].params.len() { return false }
+            return s.is_brief(uses, s.tree.funcs[f.to_u64()].params[at], field, NONE, depth - 1)
+        }
+        // The loop has it until it ends.
+        match s.library(callee) {
+            "pairs" | "ipairs" | "next" => return false
+            _ => {}
+        }
+    }
+    let (a, b) = s.ast.spans[p.to_u64()]
+    match s.look(e, 5) {
+        .Get(_) => s.is_quiet(uses, a, b, field)
+        .Set(_) => {
+            let (x, y) = s.ast.stmt_spans[s.tree.at[e.to_u64()].stmt.to_u64()]
+            s.is_quiet(uses, x, y, field)
+        }
+        .Any => true
+        _ => false
+    }
+}
+
+priv fn Source.uses(s: Source) -> Uses {
+    let out = Uses { owners: s.owners() }
+    for i in 0..s.ast.exprs.len() {
+        let e = i.to_u32()
+        let list: Vec<u32> = []
+        match s.ast.exprs[i] {
+            .Str(text) => {
+                let p = s.tree.parent[i]
+                let key = p != NONE && s.ast.exprs[p.to_u64()] is .Index { .. }
+                if !key { let _ = out.texts.insert(text.clone()) }
+            }
+            .Table { entries } => for x in entries {
+                let (name, v) = match x {
+                    .Field { name, val } => (name.clone(), val)
+                    .Indexed { key, val } => (s.key_text(key), val)
+                    _ => continue
+                }
+                out.fields.push_entry(name.clone(), e)
+                if name == "__index" { list.push(v) }
+            }
+            .Field { .. } | .Index { .. } => {
+                let name = s.field_of(e)
+                out.fields.push_entry(name.clone(), e)
+                if s.tree.is_target[i] && name == "__index" {
+                    let .Assign { targets, values, .. } = s.ast.stmts[s.tree.at[i].stmt.to_u64()] else {
+                        out.is_shared = true
+                        return out
+                    }
+                    if targets.len() != 1 || values.len() != 1 { out.is_shared = true } else { list.push(values[0]) }
+                }
+                if s.tree.is_target[i] && s.copies_fields(e) { out.is_shared = true }
+            }
+            _ => {}
+        }
+        for v in list {
+            let .Var(name) = s.ast.exprs[v.to_u64()] else {
+                out.is_shared = true
+                continue
+            }
+            let b = s.tree.bind[v.to_u64()]
+            if b != NONE {
+                // It has to be a class that is written out, and not an object that became one.
+                let x = s.tree.binds[b.to_u64()]
+                if x.func != 0 || x.assigned || x.value == NONE || !s.is_written(x.value) { out.is_shared = true }
+            }
+            let _ = out.classes.insert("$b $name")
+        }
+    }
+    out
+}
+
+/// Whether this is `copy[k] = v` with both from one loop.
+priv fn Source.copies_fields(s: Source, e: u32) -> bool {
+    let .Index { key, .. } = s.ast.exprs[e.to_u64()] else { return false }
+    let k = s.tree.bind[key.to_u64()]
+    if k == NONE || s.tree.binds[k.to_u64()].stmt != NONE { return false }
+    let x = s.tree.binds[k.to_u64()]
+    if s.tree.funcs[x.func.to_u64()].params.contains(k) { return false }
+    let .Assign { values, .. } = s.ast.stmts[s.tree.at[e.to_u64()].stmt.to_u64()] else { return false }
+    for v in values {
+        let b = s.tree.bind[v.to_u64()]
+        if b != NONE && b != k && s.tree.binds[b.to_u64()].stmt == NONE && s.tree.binds[b.to_u64()].token == x.token { return true }
+    }
+    false
+}
+
+/// Whether a variable, given by its use, has default values for objects.
+priv fn Source.is_class(s: Source, uses: Uses, e: u32) -> bool {
+    if s.ast.exprs[e.to_u64()] is .Var(name) { uses.classes.contains("${s.tree.bind[e.to_u64()]} $name") } else { false }
+}
+
+/// Whether the file shows that objects can share what is in the field: as a default value in a class, or because the fields
+/// of one table are copied to another.
+priv fn Source.is_shared(s: Source, uses: Uses, field: str) -> bool {
+    if uses.is_shared || uses.texts.contains(field) { return true }
+    for first in uses.fields.lookup(field) ?? [] {
+        let e = first
+        match s.ast.exprs[e.to_u64()] {
+            .Field { obj, .. } | .Index { obj, .. } => if s.tree.is_target[e.to_u64()] && s.is_class(uses, obj) { return true }
+            _ => {
+                let p = s.tree.parent[e.to_u64()]
+                if p != NONE {
+                    if s.ast.exprs[p.to_u64()] is .Call { callee, args } {
+                        // `class({ pos = ... })` could make it a default value.
+                        match s.library(callee) {
+                            "setmetatable" => {
+                                if args[0] != e { return true }
+                                e = p
+                            }
+                            "table.insert" => {}
+                            _ => return true
+                        }
+                    }
+                }
+                let b = uses.owners.lookup(e) ?? NONE
+                if b != NONE && uses.classes.contains("$b ${s.tree.binds[b.to_u64()].name}") { return true }
+                if s.tree.parent[e.to_u64()] == NONE {
+                    if s.ast.stmts[s.tree.at[e.to_u64()].stmt.to_u64()] is .Assign { targets, .. } {
+                        for t in targets {
+                            if s.is_class(uses, t) { return true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `e` is a table that is written out, maybe with a metatable.
+priv fn Source.is_written(s: Source, e: u32) -> bool {
+    match s.ast.exprs[e.to_u64()] {
+        .Table { .. } => true
+        .Call { callee, args } => s.library(callee) == "setmetatable" && args.len() > 0 && s.ast.exprs[args[0].to_u64()] is .Table { .. }
+        _ => false
+    }
+}
+
+/// Whether the variable, which has a table from the field, is done with it before anything can write to it.
+priv fn Source.is_brief(s: Source, uses: Uses, b: u32, field: str, until: u32, depth: u32) -> bool {
+    let x = s.tree.binds[b.to_u64()]
+    if x.assigned || x.captured { return false }
+    let last = x.from
+    let l = if x.stmt == NONE { NONE } else { s.tree.stmt_at[x.stmt.to_u64()].looped }
+    for u in x.uses {
+        if s.tree.at[u.to_u64()].looped != l { return false }
+        if !(s.look(u, 5) is .Get(_) | .Any) || !s.is_glance(uses, u, field, depth) { return false }
+        last = std.num.max(last, s.ast.spans[u.to_u64()].1)
+    }
+    // The statement that writes in place reads it, and is the last to do so.
+    if until != NONE && last > s.ast.stmt_spans[until.to_u64()].1 { return false }
+    let stop = if until != NONE { s.ast.stmt_spans[until.to_u64()].0 - 1 } else { last }
+    stop < x.from || s.is_quiet(uses, x.from, stop, field)
+}
+
+/// Whether the file shows that nothing keeps what is in a field with this name, and that it always gets a new table with
+/// the same fields. `alias` is the variable for the old table.
+priv fn Source.is_alone(s: Source, uses: Uses, field: str, keys: Vec<str>, alias: u32) -> bool {
+    if s.is_shared(uses, field) { return false }
+    for e in uses.fields.lookup(field) ?? [] {
+        let i = e.to_u64()
+        if s.ast.exprs[i] is .Table { entries } {
+            for x in entries {
+                match x {
+                    .Field { name, val } => if name == field && !s.creates(val, keys, 0) { return false }
+                    .Indexed { key, val } => if s.key_text(key) == field && !s.creates(val, keys, 0) { return false }
+                    _ => {}
+                }
+            }
+            continue
+        }
+        let p = s.tree.parent[i]
+        if s.tree.is_target[i] {
+            let .Assign { targets, values, .. } = s.ast.stmts[s.tree.at[i].stmt.to_u64()] else { return false }
+            if targets.len() != 1 || values.len() != 1 || !s.creates(values[0], keys, 0) { return false }
+            continue
+        }
+        if p == NONE {
+            let b = s.holder(e, uses.owners)
+            if b != NONE && b == alias { continue }
+            if b == NONE || !s.is_brief(uses, b, field, NONE, 5) { return false }
+            continue
+        }
+        if !s.is_glance(uses, e, field, 5) { return false }
+    }
+    true
+}
+
+/// Statements that could write to the old table.
+pub fn Source.in_place(s: Source) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let uses = s.uses()
+    // By field and keys, so that a file with many of them is not read again for each.
+    let known: Map<str, bool> = Map.new()
+    for e in s.tree.sites {
+        let x = s.tree.at[e.to_u64()].stmt
+        if s.tree.parent[e.to_u64()] != NONE || s.often(e).is_empty() { continue }
+        let .Assign { targets, values: from, .. } = s.ast.stmts[x.to_u64()] else { continue }
+        if targets.len() != 1 || from.len() != 1 || from[0] != e { continue }
+        let path = s.steady_path(targets[0])
+        let field = s.field_of(targets[0])
+        let (keys, values) = s.fields(e)
+        if path.is_empty() || field.is_empty() || keys.len() == 0 { continue }
+        let (first, last) = s.ast.stmt_spans[x.to_u64()]
+        let (p, q) = s.range(targets[0])
+        if s.has_comment(p, s.places[last.to_u64()].1) || !s.is_quiet(uses, s.ast.spans[targets[0].to_u64()].1 + 1, last, field) { continue }
+        // Each field has to be read from the old table, so there is one.
+        let alias = NONE
+        let clear = true
+        let read: Set<str> = Set.new()
+        for i in s.parts(e) {
+            let .Field { obj, name } = s.ast.exprs[i.to_u64()] else { continue }
+            if s.steady_path(obj) == path {
+                let _ = read.insert(name.clone())
+                continue
+            }
+            let b = s.tree.bind[obj.to_u64()]
+            if b == NONE || s.tree.binds[b.to_u64()].value == NONE { continue }
+            if s.steady_path(s.tree.binds[b.to_u64()].value) != path { continue }
+            if s.holder(s.tree.binds[b.to_u64()].value, uses.owners) != b { clear = false }
+            if alias != NONE && alias != b { clear = false }
+            alias = b
+            let _ = read.insert(name.clone())
+        }
+        for k in keys {
+            if !read.contains(k) { clear = false }
+        }
+        if !clear { continue }
+        if alias != NONE {
+            if s.tree.block[s.tree.binds[alias.to_u64()].stmt.to_u64()] != s.tree.block[x.to_u64()] || !s.is_brief(uses, alias, field, x, 5) { continue }
+        }
+        let which = "$field ${joined(keys)} $alias"
+        let alone = known.lookup(which) ?? s.is_alone(uses, field, keys, alias)
+        known.insert(which, alone)
+        if !alone { continue }
+        let base = if alias != NONE { s.tree.binds[alias.to_u64()].name.clone() } else { s.text[p..q].clone() }
+        let left: Vec<str> = []
+        let right: Vec<str> = []
+        for i in 0..keys.len() {
+            left.push(if keys[i].byte(0) <= '9' { "$base[${keys[i]}]" } else { "$base.${keys[i]}" })
+            let (a, b) = s.range(values[i])
+            right.push(s.text[a..b].clone())
+        }
+        out.push(Finding {
+            line: (s.line(s.range(e).0) + 1).to_u32()
+            text: "a table is created ${s.often(e)}"
+            advice: "only with --in-place: wrong if other code still has the old `${s.text[p..q]}`"
+            edits: [Edit { from: s.places[first.to_u64()].0, to: s.places[last.to_u64()].1, text: "${joined(left)} = ${joined(right)}" }]
+            in_place: true
+        })
+    }
+    out
+}

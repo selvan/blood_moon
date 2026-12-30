@@ -1,8 +1,9 @@
 namespace bloodmoon.cli
 
-/// `bloodmoon lint`: `frame` has the names of the functions that run every frame. With `fix` it changes the file.
+/// `bloodmoon lint`: `frame` has the names of the functions that run every frame. With `fix` it changes the file, and with
+/// `in_place` also in ways that are only right if no other file has the tables.
 /// Gives 0 if there is nothing left to fix, 2 if there is, and 1 for an error.
-pub fn lint_file(path: str, frame: Vec<str>, fix: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn lint_file(path: str, frame: Vec<str>, fix: bool, in_place: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let text = std.sys.Fs.read_text(path) catch {
         _ => {
             std.sys.Stdio.eprintln("Failed to read file: $path (it has to be UTF-8 text)")
@@ -20,23 +21,28 @@ pub fn lint_file(path: str, frame: Vec<str>, fix: bool) -> u8 needs { std.sys.Fs
         std.sys.Stdio.write_out("$path: nothing found\n")?
         return 0
     }
-    if !fix {
-        let n = l.fixable()
-        std.sys.Stdio.write_out(l.report(path))?
-        std.sys.Stdio.write_out("${l.findings.len()} found, $n with a fix\n")?
-        if n == 0 { return 0 }
-        std.sys.Stdio.write_out("Nothing was changed. --fix applies the fixes.\n")?
-        return 2
-    }
-    let (left, n) = match bloodmoon.lint.fix_source(text, frame) {
+    let (left, n) = match bloodmoon.lint.fix_source(text, frame, in_place) {
         .Ok(x) => x
         .Err(e) => {
             std.sys.Stdio.eprintln("$path: $e")
             return 1
         }
     }
+    if !fix {
+        let fixable = l.fixable()
+        std.sys.Stdio.write_out(l.report(path))?
+        let more = left.only_in_place()
+        if more.findings.len() > 0 {
+            if fixable > 0 { std.sys.Stdio.write_out("After these fixes, with the lines as they are then:\n\n")? }
+            std.sys.Stdio.write_out(more.report(path))?
+        }
+        std.sys.Stdio.write_out("${l.findings.len()} found, $fixable with a fix\n")?
+        if fixable == 0 && more.findings.len() == 0 { return 0 }
+        std.sys.Stdio.write_out("Nothing was changed. --fix applies the fixes${if more.findings.len() > 0 { ", --fix --in-place also the ones marked so" } else { "" }}.\n")?
+        return if fixable > 0 { 2 } else { 0 }
+    }
     if n > 0 {
-        try { std.sys.write_text(path, left.text)? } catch {
+        std.sys.write_text(path, left.text) catch {
             _ => {
                 std.sys.Stdio.eprintln("Failed to write file: $path")
                 return 1

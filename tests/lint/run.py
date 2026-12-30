@@ -1,6 +1,6 @@
 """Tests `bloodmoon lint --fix` with C Lua 5.5: a fixed program must print the same, and other lines must not change.
 
-run.py --bloodmoon BLOODMOON --lua LUA [--random N] [--seed N] [--more DIR]
+run.py --bloodmoon BLOODMOON --lua LUA [--random N] [--seed N] [--more DIR] [--in-place]
 """
 import argparse, concurrent.futures, difflib, os, random, re, subprocess, sys, tempfile
 
@@ -110,6 +110,9 @@ def program(seed):
 
     def stmt(d, before, vs, loop, depth):
         k = r.random()
+        if with_helpers and r.random() < .5:
+            helped(d, before + (["o.pos"] if r.random() < .2 else []))
+            return
         if r.random() < .1: w(d, r.choice(["-- about the next", "--[[ long\n comment ]]", "-- { x = 1 }"]))
         if k < .4:
             t = r.choice(names)
@@ -152,7 +155,81 @@ def program(seed):
             if "H(q" in head: w(d, r.choice(["H(1)", "for i = 1, 2 do H(i) end", "L(pcall(H, 2))"]))
         else: w(d, "L(1)")
 
+    helpers = []
+
+    def helper(i):
+        """A short function, in `V` or a variable of its own. Some cannot be copied, or not safely."""
+        ps = r.sample(["a", "b", "k", "v", "x"], r.choice([0, 1, 2, 2, 2, 3, 4]))
+        name = r.choice(["V.h%d", "V.h%d", "V.h%d", "h%d"]) % i
+        outer = ["scale", "G", "base"]
+        num = lambda vs: r.choice(["%s.x" % r.choice(ps) if ps else "1", "%s.y" % r.choice(ps) if ps else "2", "N(%s)" % (r.choice(ps) if ps else "3"), r.choice(outer), r.choice(vs + ["7"]), "%s.x + %s" % (r.choice(ps), r.choice(outer)) if ps else "4"])
+        body, own = [], []
+        for _ in range(r.choice([0, 0, 0, 1, 2])):
+            n = r.choice(["len", "t", "scale", "a", "s"])
+            body.append("local %s = %s" % (n, r.choice([num(own), num(own), "{ x = %s, y = %s }" % (num(own), num(own)), call(own + ps)])))
+            if n in ps: ps.remove(n)
+            own.append(n)
+        k = r.random()
+        vals = own + ps
+        if k < .5: res = "{ x = %s, y = %s }" % (num(own), num(own))
+        elif k < .6: res = "{ %s }" % ", ".join("%s = %s" % (f, p) if r.random() < .7 else p for f, p in zip("xyzw", vals or ["1"]))
+        elif k < .75: res = call(vals)
+        elif k < .9: res = num(own)
+        else: res = r.choice(["Two(%s)" % num(own), r.choice(vals or ["nil"]), "scale, 1", "function() return %s end" % num(own)])
+        if r.random() < .08: body.insert(0, r.choice(["if G == 9 then return nil end", "scale = scale + 1", "L(0)", "-- a comment"]))
+        return ps, name, body + ["return " + res]
+
+    def call(vs):
+        if not helpers: return "{ x = 1, y = 2 }"
+        name, n = r.choice(helpers[-6:])
+        n = max(0, n + r.choice([0] * 8 + [1, -1]))
+        return "%s(%s)" % (name, ", ".join(arg(vs) for _ in range(n)))
+
+    def arg(vs, d=[0]):
+        k = r.random()
+        if k < .45 and vs: return r.choice(vs)
+        if k < .6: return "{ x = %s, y = %s }" % (const(), "N(%s)" % (r.choice(vs) if vs else 1))
+        if k < .7 and d[0] < 2:
+            d[0] += 1
+            out = call(vs)
+            d[0] -= 1
+            return out
+        if k < .8: return "o.pos"
+        if k < .9: return const()
+        return r.choice(["Two({ x = 4, y = 5 })", "(Two(3))", "N(1)", "G", "o.vel"])
+
+    def helped(d, vs):
+        """Statements that call helpers."""
+        n = r.choice(["p", "q", "a", "b", "scale", "len", "base", "x"])
+        k = r.random()
+        if k < .4:
+            w(d, "local %s = %s" % (n, call(vs)))
+            w(d, r.choice(["L(%s.x, %s.y)", "L(%s.x, %s.y)", "L(%s, %s)", "%s.x = 3 L(%s.x)", "Keep(%s) L(%s)"]) % (n, n))
+        elif k < .5:
+            w(d, "local %s = { x = N(1), y = 2 }" % n)
+            w(d, "o.pos = %s" % call(vs + [n, n, n]))
+        elif k < .7: w(d, r.choice(["o.pos = %s", "o.vel = %s", "o.pos = %s;", "o.in_.pos = %s", "OO.vel = %s", "G = %s G = 5"]) % call(vs))
+        elif k < .8 and vs: w(d, "%s = %s" % (r.choice([v for v in vs if v != "i"] or ["G"]), call(vs)))
+        elif k < .87: w(d, "local function made(m) return %s end L(made(2))" % call(vs + ["m"]))
+        elif k < .94:
+            a = r.choice(["o.pos", "o.vel"])
+            w(d, r.choice(["%s = { x = %s.x + 1, y = %s.y }", "local e = %s %s = { x = e.x + 1, y = %s.x + e.y }", "local e = %s %s = { x = e.y, y = e.x } L(e.x, %s.x)",
+                "local e = %s L(e.x) %s = { x = e.x, y = N(e.y) } L(%s)", "for j = 1, 2 do %s = { y = %s.y - 1, x = %s.x * 2 } end"]) % (a, a, a))
+        else:
+            w(d, r.choice(["Keep(o.pos)", "local was = o.pos V.h0() L(was.x)", "o.vel = o.pos", "L(o.pos == o.vel)", "o.pos = { x = 1, y = 2, z = 3 }", "L(o.pos.x, o.vel.y)", "o.pos.x = 3", "Kept.p = { pos = o.vel }"]))
+
     w(0, HEAD.rstrip("\n"))
+    with_helpers = r.random() < .7
+    if with_helpers:
+        w(0, "local V, scale, base = {}, 2, 3" if r.random() < .1 else "local scale, base = 2, 3\nlocal V = {}")
+        w(0, "local o = { pos = { x = 1, y = 2 }, vel = { x = 0.5, y = 1 }, in_ = {} } OO = o")
+        for i in range(r.randrange(2, 7)):
+            ps, name, body = helper(i)
+            head = "local function " if name[0] == "h" else "function "
+            glue = r.choice(["\n  ", " "]) if "-- a comment" not in body else "\n  "
+            w(0, "%s%s(%s)%s%s%send" % (head, name, ", ".join(ps), glue, glue.join(body), glue.rstrip(" ") or " "))
+            helpers.append((name, len(ps)))
+        if r.random() < .1: w(0, r.choice(["V.h0 = function(a) return { x = 8, y = a } end", "if G then V.h1 = nil end", "Keep(V)", "for k in pairs(V) do N(1) end", "V[1] = 2"]))
     for i in range(r.randrange(1, 4)):
         w(0, "-- part %d" % i)
         w(0, "local function part%d(n)" % i)
@@ -177,7 +254,13 @@ def plain(data):
     """Without addresses, lines and random numbers, which may differ."""
     data = re.sub(rb"0x[0-9a-f]+", b"0x", data)
     data = re.sub(rb"(random seeds:|msec|time).*", b"", data)
+    # A copied function has other variables, and an error message names them.
+    data = re.sub(rb" \((local|field|upvalue|global|constant|method) '[^']*'\)", b"", data)
     return re.sub(rb":\d+:", b":", data)
+
+
+# Nothing may change in these, and with --in-place neither.
+KEEP = ("lint/helpers_keep.lua", "lint/in_place_keep.lua", "lint/in_place_copy.lua")
 
 
 def one(job):
@@ -191,14 +274,16 @@ def one(job):
     report = run([args.bloodmoon, "lint", path])
     if report[0] == 1: return name, "error", 0, report[2].decode(errors="replace").strip()
     if open(path, "rb").read() != old: return name, "FAILED", 0, "the report changed the file"
-    r = run([args.bloodmoon, "lint", fixed, "--fix"])
+    extra = ["--fix", "--in-place"] if args.in_place or name in KEEP else ["--fix"]
+    r = run([args.bloodmoon, "lint", fixed] + extra)
     if r[0] not in (0, 2): return name, "FAILED", 0, "status %s: %s" % (r[0], r[2][-300:].decode(errors="replace"))
     m = re.search(rb"(\d+) fixed", r[1])
     n = int(m.group(1)) if m else 0
     new = open(fixed, "rb").read()
+    if n and name in KEEP + ("lint/keep.lua",): return name, "FAILED", n, "it was changed"
     if n == 0: return name, "FAILED" if new != old else "unchanged", 0, "changed without a fix" if new != old else ""
     # Nothing is left that a second run fixes.
-    again = run([args.bloodmoon, "lint", fixed, "--fix"])
+    again = run([args.bloodmoon, "lint", fixed] + extra)
     if open(fixed, "rb").read() != new: return name, "FAILED", n, "a second run changes it again"
     a, b = (run([args.lua, os.path.basename(p)], cwd=os.path.dirname(p)) for p in (path, fixed))
     if a[0] == "timeout": return name, "too slow", n, ""
@@ -206,7 +291,8 @@ def one(job):
         x, y = plain(a[1]).splitlines(), plain(b[1]).splitlines()
         at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
         return name, "FAILED", n, "status %s and %s, output line %d: %s and %s %s" % (a[0], b[0], at + 1, x[at:at + 1], y[at:at + 1], b[2][-300:].decode(errors="replace"))
-    return name, "same", n, ""
+    kinds = [k for k, t in (("copied", rb"are created by calling"), ("in place", rb"only with --in-place")) if t in report[1]]
+    return name, "same", n, ", ".join(kinds)
 
 
 def main():
@@ -216,11 +302,12 @@ def main():
     p.add_argument("--random", type=int, default=300)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--more", help="a directory with other Lua programs")
+    p.add_argument("--in-place", action="store_true", help="also test changes in place, in programs that show who has each table")
     args = p.parse_args()
     args.bloodmoon, args.lua = os.path.abspath(args.bloodmoon), os.path.abspath(args.lua)
     with tempfile.TemporaryDirectory() as work:
         with open(os.path.join(work, "valid.lua"), "w") as h: h.write("assert(loadfile(...))")
-        files = [(f, os.path.join(HERE, "..", f)) for f in ("lift/game.lua", "lift/traps.lua", "lift/decompile.lua", "lua55_conformance.lua", "lint/keep.lua")]
+        files = [(f, os.path.join(HERE, "..", f)) for f in ("lift/game.lua", "lift/traps.lua", "lift/decompile.lua", "lua55_conformance.lua", "lint/keep.lua", "lint/helpers.lua") + KEEP]
         if args.more:
             files += [("more " + f, os.path.join(args.more, f)) for f in sorted(os.listdir(args.more)) if f.endswith(".lua")]
         for s in range(args.seed, args.seed + args.random):
@@ -234,6 +321,7 @@ def main():
     count = {}
     for _, kind, n, _ in results: count[kind] = count.get(kind, 0) + 1
     print(", ".join("%d %s" % (v, k) for k, v in sorted(count.items())), "- %d fixes" % sum(n for _, _, n, _ in results))
+    for k in ("copied", "in place"): print("  %s: %d programs" % (k, sum(1 for x in results if x[1] == "same" and k in x[3])))
     for name, kind, _, why in results:
         if kind in ("FAILED", "error"): print(kind, name + ":", why[:600])
     failed = count.get("FAILED", 0)

@@ -266,6 +266,7 @@ The program does not run. The exit status is 0 if nothing is found, 2 if somethi
 ```bash
 ./bloodmoon lint game.lua --frame update,draw        # shows the changes
 ./bloodmoon lint game.lua --frame update,draw --fix  # makes them
+./bloodmoon lint game.lua --frame update,draw --fix --in-place  # also the risky ones, see below
 ```
 
 ```text
@@ -277,11 +278,13 @@ game.lua:49: a table is created in the loop at line 48, in draw, which runs ever
 ```
 
 - **What it fixes:** a table that only its own function uses becomes local variables. A table that is always the same, or a function that needs nothing from inside, is created once, in a new line above the loop or function.
+- **Small functions** such as `Vec.add(a, b)` that create a table on every call are copied to where they are called, if that saves tables. They need to have only `local` lines and a `return`, to be in the same file, and to never change. If the file returns `Vec`, other files are trusted not to replace its functions. Methods (`a:add(b)`) and operators are left alone, because it is not certain which function runs.
+- **Changes in place, only with `--in-place`:** `self.pos = { x = a.x + 1, y = a.y }` becomes `a.x, a.y = a.x + 1, a.y`, which creates no table. This is wrong if other code still has the old `self.pos`, or if its table is shared or has other fields. It is only offered if nothing in the file shows that, but other files cannot be checked.
 - **What it only reports:** joined texts, and what other code may keep, with the reason.
 - `--fix` changes only the lines shown and leaves all others as they are. One fix can make another possible, so it goes on until nothing is left to fix.
 - It assumes that library functions such as `ipairs` are the original ones, unless the file itself changes them. Files that use `_ENV` are refused.
 - Different after a fix can be: line numbers and variable names in error messages, and what a program sees that looks at itself with `debug`.
-- The exit status is 0 if there is nothing to fix, 2 if there is, and 1 for an error.
+- The exit status is 0 if there is nothing to fix, 2 if there is, and 1 for an error. Changes in place only count with `--in-place`.
 
 `tests/lint/run.py` tests it with C Lua 5.5: programs must print the same before and after. For ordinary mistakes, such as unused variables, use [luacheck](https://github.com/lunarmodules/luacheck).
 

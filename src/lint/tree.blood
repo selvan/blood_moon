@@ -17,6 +17,9 @@ pub struct Bind {
     pub assigned: bool = false
     /// A nested function uses it.
     pub captured: bool = false
+    /// The first and the last token that can see it.
+    pub from: u32 = 0
+    pub to: u32 = 0xFFFFFFFF
 }
 
 pub struct Fun {
@@ -73,6 +76,12 @@ pub struct Tree {
     /// All names of variables, global ones too, with how many variables have each.
     pub names: Map<str, u32> = Map.new()
     pub env: Vec<u32> = []
+    pub by_name: Map<str, Vec<u32>> = Map.new()
+    /// The functions in tables like `Vec`, by the variable and the field, with the last token of the statement that
+    /// puts them there. Only those that never change.
+    pub members: Map<(u32, str), (u32, u32)> = Map.new()
+    /// The token from which on a new variable can be seen.
+    pub after: u32 = 0
     pub has_global: bool = false
     pub has_env: bool = false
 }
@@ -91,6 +100,7 @@ pub fn make_tree(ast: bloodmoon.compiler.Ast, root: Vec<u32>) -> Tree {
     }
     t.funcs.push(Fun { expr: NONE, stmt: NONE, func: NONE, looped: NONE, name: "the main program", is_open: true })
     t.walk_block(ast, root, Spot { stmt: NONE, func: 0, looped: NONE }, NONE)
+    t.find_members(ast)
     t
 }
 
@@ -102,7 +112,9 @@ pub fn Tree.see_name(mut t: Tree, name: str) {
 pub fn Tree.declare(mut t: Tree, name: str, token: u32, func: u32, stmt: u32, value: u32) -> u32 {
     let id = t.binds.len().to_u32()
     t.see_name(name)
-    t.binds.push(Bind { name: name.clone(), token, func, stmt, value })
+    let from = if stmt == NONE { token } else { t.after }
+    t.binds.push(Bind { name: name.clone(), token, func, stmt, value, from })
+    t.by_name.push_entry(name.clone(), id)
     t.env.push(id)
     let n = 0u32
     while n.to_u64() < t.env.len() && t.binds[t.env[t.env.len() - 1 - n.to_u64()].to_u64()].func == func { n += 1 }
@@ -122,6 +134,13 @@ pub fn Tree.walk_block(mut t: Tree, ast: bloodmoon.compiler.Ast, stmts: Vec<u32>
         t.walk_stmt(ast, s, Spot { stmt: s, func: at.func, looped: at.looped })
     }
     if last != NONE { t.walk(ast, last, NONE, at) }
+    let end: u32 = if last != NONE { ast.spans[last.to_u64()].1 } else if stmts.len() > 0 { ast.stmt_spans[stmts[stmts.len() - 1].to_u64()].1 } else { 0 }
+    t.leave(had, end)
+}
+
+/// Ends the variables that came after the first `had`. `end` is the last token that sees them.
+pub fn Tree.leave(mut t: Tree, had: u64, end: u32) {
+    for i in had..t.env.len() { t.binds[t.env[i].to_u64()].to = end }
     t.env.truncate(had)
 }
 
@@ -159,9 +178,11 @@ pub fn Tree.walk_stmt(mut t: Tree, ast: bloodmoon.compiler.Ast, s: u32, at: Spot
             // A function can use itself, but `local x = x` has another `x`.
             let own = names.len() == 1 && values.len() == 1 && ast.exprs[values[0].to_u64()] is .Func { .. }
                 && ast.spans[values[0].to_u64()].0 == first + 1
+            t.after = if own { first } else { ast.stmt_spans[s.to_u64()].1 + 1 }
             if own { let _ = t.declare(names[0], first, at.func, s, values[0]) }
             t.walk_all(ast, values, at)
             if !own {
+                t.after = ast.stmt_spans[s.to_u64()].1 + 1
                 for i in 0..names.len() {
                     let value = if names.len() == values.len() { values[i] } else { NONE }
                     let _ = t.declare(names[i], first, at.func, s, value)
@@ -226,7 +247,7 @@ pub fn Tree.walk_stmt(mut t: Tree, ast: bloodmoon.compiler.Ast, s: u32, at: Spot
             let inside = t.enter_loop(at)
             let _ = t.declare(var_name, first, at.func, NONE, NONE)
             t.walk_block(ast, body, inside, NONE)
-            t.env.truncate(had)
+            t.leave(had, ast.stmt_spans[s.to_u64()].1)
         }
         .ForIn { vars, iters, body, .. } => {
             t.walk_all(ast, iters, at)
@@ -234,7 +255,7 @@ pub fn Tree.walk_stmt(mut t: Tree, ast: bloodmoon.compiler.Ast, s: u32, at: Spot
             let inside = t.enter_loop(at)
             for v in vars { let _ = t.declare(v, first, at.func, NONE, NONE) }
             t.walk_block(ast, body, inside, NONE)
-            t.env.truncate(had)
+            t.leave(had, ast.stmt_spans[s.to_u64()].1)
         }
         .Return { values, .. } => t.walk_all(ast, values, at)
     }
@@ -313,16 +334,81 @@ pub fn Tree.walk(mut t: Tree, ast: bloodmoon.compiler.Ast, e: u32, parent: u32, 
             }
             if vararg_name is .Some(p) { let _ = t.declare(p, ast.spans[i].0, f, NONE, NONE) }
             t.walk_block(ast, body, Spot { stmt: at.stmt, func: f, looped: NONE }, NONE)
-            t.env.truncate(had)
+            t.leave(had, ast.spans[i].1)
         }
     }
 }
 
-/// The function that a call certainly runs: a local variable that never gets another value.
+/// Finds tables like `Vec` that only have functions put into them, once and at the top level. A file can return one, and
+/// then other files are trusted not to change it.
+pub fn Tree.find_members(mut t: Tree, ast: bloodmoon.compiler.Ast) {
+    for i in 0..t.binds.len() {
+        let b = t.binds[i]
+        if b.func != 0 || b.assigned || b.value == NONE || t.block[b.stmt.to_u64()] != 0 { continue }
+        let sets: Map<str, u32> = Map.new()
+        let found: Vec<(str, u32, u32)> = []
+        if ast.exprs[b.value.to_u64()] is .Table { entries } {
+            for x in entries {
+                if x is .Field { name, val } {
+                    sets.insert(name.clone(), (sets.lookup(name) ?? 0) + 1)
+                    if t.func_of.lookup(val) is .Some(f) { found.push((name.clone(), f, ast.stmt_spans[b.stmt.to_u64()].1)) }
+                } else {
+                    sets.insert("", 1)
+                }
+            }
+        } else {
+            continue
+        }
+        let plain = !sets.contains("")
+        for u in b.uses {
+            let p = t.parent[u.to_u64()]
+            if p == NONE {
+                let returned = ast.stmts[t.at[u.to_u64()].stmt.to_u64()] is .Return { .. } && t.at[u.to_u64()].func == 0
+                if !returned { plain = false }
+                continue
+            }
+            let .Field { name, .. } = ast.exprs[p.to_u64()] else {
+                plain = false
+                continue
+            }
+            if !t.is_target[p.to_u64()] { continue }
+            sets.insert(name.clone(), (sets.lookup(name) ?? 0) + 1)
+            let s = t.at[p.to_u64()].stmt
+            if t.at[p.to_u64()].func != 0 || t.block[s.to_u64()] != 0 { continue }
+            if ast.stmts[s.to_u64()] is .Assign { targets, values, .. } {
+                if targets.len() != 1 || values.len() != 1 { continue }
+                if t.func_of.lookup(values[0]) is .Some(f) { found.push((name.clone(), f, ast.stmt_spans[s.to_u64()].1)) }
+            }
+        }
+        if !plain { continue }
+        for (name, f, end) in found {
+            if (sets.lookup(name) ?? 0) == 1 { t.members.insert((i.to_u32(), name.clone()), (f, end)) }
+        }
+    }
+}
+
+/// The function that a call certainly runs: a local variable that never gets another value, or a field that is set once,
+/// before the call.
 pub fn Tree.sure_callee(t: Tree, ast: bloodmoon.compiler.Ast, callee: u32) -> u32 {
+    if ast.exprs[callee.to_u64()] is .Field { obj, name } {
+        let b = t.bind[obj.to_u64()]
+        if b == NONE { return NONE }
+        let (f, end) = t.members.lookup((b, name.clone())) ?? (NONE, 0u32)
+        return if ast.spans[callee.to_u64()].0 > end { f } else { NONE }
+    }
     let b = t.bind[callee.to_u64()]
     if b == NONE || t.binds[b.to_u64()].assigned || t.binds[b.to_u64()].value == NONE { return NONE }
     t.func_of.lookup(t.binds[b.to_u64()].value) ?? NONE
+}
+
+/// The variable that `name` means at the token `at`. `NONE` for a global one.
+pub fn Tree.meaning(t: Tree, name: str, at: u32) -> u32 {
+    let all = t.by_name.lookup(name) ?? []
+    for k in 0..all.len() {
+        let b = t.binds[all[all.len() - 1 - k].to_u64()]
+        if b.from <= at && at <= b.to { return all[all.len() - 1 - k] }
+    }
+    NONE
 }
 
 /// Functions with one of the names, the whole name first, then its last part.

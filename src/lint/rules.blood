@@ -6,7 +6,7 @@ namespace bloodmoon.lint
 /// More local variables than this are not made for one table.
 const MAX_FIELDS: u64 = 16
 /// C Lua allows 200 in a function. The linter stays well below.
-const MAX_LOCALS: u32 = 150
+pub const MAX_LOCALS: u32 = 150
 
 pub struct Finding {
     /// From 1.
@@ -16,10 +16,14 @@ pub struct Finding {
     pub advice: str
     /// Empty if there is no fix.
     pub edits: Vec<Edit> = []
+    /// The lines of a fix that is more than edits.
+    pub diff: str = ""
+    /// Only right if no other code has the table.
+    pub in_place: bool = false
 }
 
 /// What a piece of the program does with a table or function that it has.
-enum Look {
+pub enum Look {
     Get(str)
     Set(str)
     /// Reads any part of it.
@@ -28,7 +32,7 @@ enum Look {
     Kept(str)
 }
 
-priv fn Source.is_number(s: Source, e: u32) -> bool {
+pub fn Source.is_number(s: Source, e: u32) -> bool {
     match s.ast.exprs[e.to_u64()] {
         .Int(_) | .Float(_) => true
         .Unary { op, expr } => op == .Neg && s.is_number(expr)
@@ -37,11 +41,11 @@ priv fn Source.is_number(s: Source, e: u32) -> bool {
     }
 }
 
-priv fn Source.gives_many(s: Source, e: u32) -> bool {
+pub fn Source.gives_many(s: Source, e: u32) -> bool {
     s.ast.exprs[e.to_u64()] is .Call { .. } || s.ast.exprs[e.to_u64()] is .MethodCall { .. } || s.ast.exprs[e.to_u64()] is .VarArg
 }
 
-priv fn Source.is_fixed(s: Source, e: u32) -> bool {
+pub fn Source.is_fixed(s: Source, e: u32) -> bool {
     match s.ast.exprs[e.to_u64()] {
         .Nil | .Bool(_) | .Str(_) => true
         _ => s.is_number(e)
@@ -49,7 +53,7 @@ priv fn Source.is_fixed(s: Source, e: u32) -> bool {
 }
 
 /// A key that is written out, as text.
-priv fn Source.key_text(s: Source, e: u32) -> str {
+pub fn Source.key_text(s: Source, e: u32) -> str {
     match s.ast.exprs[e.to_u64()] {
         .Str(x) => if bloodmoon.lua_text.is_lua_name(x) { x.clone() } else { "" }
         .Int(n) => "$n"
@@ -58,7 +62,7 @@ priv fn Source.key_text(s: Source, e: u32) -> str {
 }
 
 /// The library function that a call runs, such as `table.sort`. Empty if the file could have changed it.
-priv fn Source.library(s: Source, callee: u32) -> str {
+pub fn Source.library(s: Source, callee: u32) -> str {
     let changed = s.tree.changed
     match s.ast.exprs[callee.to_u64()] {
         .Var(name) => if s.tree.bind[callee.to_u64()] == NONE && !changed.contains(name) { name.clone() } else { "" }
@@ -72,7 +76,7 @@ priv fn Source.library(s: Source, callee: u32) -> str {
     }
 }
 
-priv fn place_of(list: Vec<u32>, e: u32) -> u64 {
+pub fn place_of(list: Vec<u32>, e: u32) -> u64 {
     for i in 0..list.len() {
         if list[i] == e { return i }
     }
@@ -80,7 +84,7 @@ priv fn place_of(list: Vec<u32>, e: u32) -> u64 {
 }
 
 /// What happens to the value of `e`, which is a table or function, or a variable that has it.
-priv fn Source.look(s: Source, e: u32, depth: u32) -> Look {
+pub fn Source.look(s: Source, e: u32, depth: u32) -> Look {
     let p = s.tree.parent[e.to_u64()]
     if p == NONE {
         return match s.ast.stmts[s.tree.at[e.to_u64()].stmt.to_u64()] {
@@ -148,8 +152,17 @@ priv fn Source.look(s: Source, e: u32, depth: u32) -> Look {
     }
 }
 
+/// The variable that each value goes to.
+pub fn Source.owners(s: Source) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    for i in 0..s.tree.binds.len() {
+        if s.tree.binds[i].value != NONE { out.insert(s.tree.binds[i].value, i.to_u32()) }
+    }
+    out
+}
+
 /// The variable that has only this value, from a statement of its own.
-priv fn Source.holder(s: Source, e: u32, owners: Map<u32, u32>) -> u32 {
+pub fn Source.holder(s: Source, e: u32, owners: Map<u32, u32>) -> u32 {
     let b = owners.lookup(e) ?? NONE
     if b == NONE || s.tree.binds[b.to_u64()].assigned { return NONE }
     match s.ast.stmts[s.tree.binds[b.to_u64()].stmt.to_u64()] {
@@ -230,7 +243,7 @@ priv fn Source.above(s: Source, to: u32) -> u64 {
     s.lines[line]
 }
 
-priv fn Source.newline(s: Source) -> str {
+pub fn Source.newline(s: Source) -> str {
     if s.lines.len() > 1 && s.lines[1] >= 2 && s.text.byte(s.lines[1] - 2) == '\r' { "\r\n" } else { "\n" }
 }
 
@@ -309,7 +322,7 @@ priv fn Source.name_for(s: Source, e: u32) -> str {
 }
 
 /// Local variables in place of the fields of a table. Gives the names of the fields too.
-priv fn Source.split_up(mut s: Source, e: u32, own: u32) -> (Vec<Edit>, Vec<str>) {
+pub fn Source.split_up(mut s: Source, e: u32, own: u32) -> (Vec<Edit>, Vec<str>) {
     let b = s.tree.binds[own.to_u64()].clone()
     if b.captured { return ([], []) }
     let keys: Vec<str> = []
@@ -400,7 +413,7 @@ priv fn Source.split_up(mut s: Source, e: u32, own: u32) -> (Vec<Edit>, Vec<str>
 }
 
 /// Where something is created, in words. Empty if it is not created often.
-priv fn Source.often(s: Source, e: u32) -> str {
+pub fn Source.often(s: Source, e: u32) -> str {
     let at = s.tree.at[e.to_u64()]
     let f = s.tree.funcs[at.func.to_u64()]
     let inside = if at.func == 0 { "" } else if f.name.is_empty() { "in a function" } else { "in ${f.name}" }
@@ -412,7 +425,7 @@ priv fn Source.often(s: Source, e: u32) -> str {
     "$inside, ${f.hot}"
 }
 
-priv fn listed(names: Vec<str>) -> str {
+pub fn listed(names: Vec<str>) -> str {
     let out = ""
     for i in 0..names.len() {
         if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
@@ -424,10 +437,7 @@ priv fn listed(names: Vec<str>) -> str {
 /// Everything in the file that is created again and again.
 pub fn Source.findings(mut s: Source) -> Vec<Finding> {
     let out: Vec<Finding> = []
-    let owners: Map<u32, u32> = Map.new()
-    for i in 0..s.tree.binds.len() {
-        if s.tree.binds[i].value != NONE { owners.insert(s.tree.binds[i].value, i.to_u32()) }
-    }
+    let owners = s.owners()
     for e in s.tree.sites.clone() {
         let often = s.often(e)
         if often.is_empty() { continue }
@@ -489,7 +499,10 @@ priv fn Source.table_finding(mut s: Source, e: u32, line: u32, text: str, fixed:
     let uses: Vec<u32> = if own == NONE { [e] } else { s.tree.binds[own.to_u64()].uses.clone() }
     for u in uses {
         match s.look(u, 0) {
-            .Kept(x) => if why.is_empty() { why = x }
+            .Kept(x) => if why.is_empty() {
+                why = x.clone()
+                if x == "it is returned" { why.push(s.why_stays(s.tree.at[e.to_u64()].func)) }
+            }
             .Set(_) => if why.is_empty() { why = "it changes" }
             _ => {}
         }

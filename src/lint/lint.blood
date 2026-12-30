@@ -7,8 +7,8 @@ pub struct Lint {
     pub findings: Vec<Finding>
 }
 
-/// `frame` has the names of the functions that run every frame.
-pub fn lint_source(text: str, frame: Vec<str>) -> Result<Lint, str> {
+/// Reads the source and finds out what runs often.
+priv fn load(text: str, frame: Vec<str>) -> Result<Source, str> {
     let s = match read_source(text) {
         .Ok(x) => x
         .Err(e) => return .Err(e)
@@ -22,16 +22,79 @@ pub fn lint_source(text: str, frame: Vec<str>) -> Result<Lint, str> {
     }
     if s.tree.has_env { return .Err("the file uses `_ENV`, so names cannot be relied on") }
     s.tree.find_hot(s.ast, ids)
+    .Ok(s)
+}
+
+priv fn sort_findings(move all: Vec<Finding>) -> Vec<Finding> {
+    let order: Vec<(u32, u64)> = []
+    for i in 0..all.len() { order.push((all[i].line, i)) }
+    order.sort()
+    let out: Vec<Finding> = []
+    for (_, i) in order { out.push(all[i].clone()) }
+    out
+}
+
+/// `frame` has the names of the functions that run every frame.
+pub fn lint_source(text: str, frame: Vec<str>) -> Result<Lint, str> {
+    let s = match load(text, frame) {
+        .Ok(x) => x
+        .Err(e) => return .Err(e)
+    }
+    let copies = s.copy_helpers()
     let findings = s.findings()
-    .Ok(Lint { text: text.clone(), findings: move findings })
+    let .Some((next, copied)) = copies else { return .Ok(Lint { text: text.clone(), findings: move findings }) }
+    // The changed lines of each function that something is copied into.
+    let hunks = compare_texts(text, next)
+    let more: Vec<Finding> = []
+    for x in copied {
+        let (first, last) = if x.func == 0 { (0u64, s.lines.len()) } else {
+            let (a, b) = s.ast.spans[s.tree.funcs[x.func.to_u64()].expr.to_u64()]
+            (s.line(s.places[a.to_u64()].0), s.line(s.places[b.to_u64()].1))
+        }
+        let diff = ""
+        for h in hunks {
+            if h.at < first || h.at > last { continue }
+            let inner = false
+            for y in copied {
+                if y.func == x.func || y.func == 0 { continue }
+                let (a, b) = s.ast.spans[s.tree.funcs[y.func.to_u64()].expr.to_u64()]
+                let low = s.line(s.places[a.to_u64()].0)
+                if low >= first && h.at >= low && h.at <= s.line(s.places[b.to_u64()].1) { inner = true }
+            }
+            if !inner { diff.push(h.text) }
+        }
+        let names: Vec<str> = []
+        for n in x.names { names.push("`$n`") }
+        more.push(Finding { line: x.line, text: "tables are created by calling ${listed(names)} ${x.often}", advice: "copy the function to where it is called", diff })
+    }
+    for x in findings {
+        // These are gone with the lines above.
+        let gone = false
+        if x.edits.len() == 0 {
+            for h in hunks {
+                if x.line.to_u64() > h.at && x.line.to_u64() <= h.at + h.count { gone = true }
+            }
+        }
+        if !gone { more.push(x.clone()) }
+    }
+    .Ok(Lint { text: text.clone(), findings: sort_findings(move more) })
 }
 
 pub fn Lint.fixable(l: Lint) -> u64 {
     let n: u64 = 0
     for x in l.findings {
-        if x.edits.len() > 0 { n += 1 }
+        if (x.edits.len() > 0 || !x.diff.is_empty()) && !x.in_place { n += 1 }
     }
     n
+}
+
+/// Only the changes that `--in-place` makes.
+pub fn Lint.only_in_place(l: Lint) -> Lint {
+    let out: Vec<Finding> = []
+    for x in l.findings {
+        if x.in_place { out.push(x.clone()) }
+    }
+    Lint { text: l.text.clone(), findings: move out }
 }
 
 /// The report, with the changes as `-` and `+` lines.
@@ -40,6 +103,7 @@ pub fn Lint.report(l: Lint, path: str) -> str {
     let lines = line_starts(l.text)
     for x in l.findings {
         out.push("$path:${x.line}: ${x.text}\n  ${x.advice}\n")
+        out.push(x.diff)
         out.push(diff_text(l.text, lines, x.edits))
         out.push("\n")
     }
@@ -47,54 +111,67 @@ pub fn Lint.report(l: Lint, path: str) -> str {
 }
 
 /// The text with all fixes that do not touch the same places, and how many those are.
-priv fn Lint.apply(l: Lint) -> (str, u64) {
+priv fn apply(text: str, findings: Vec<Finding>) -> (str, u64) {
     let all: Vec<Edit> = []
-    // The places that are taken, by where they end.
-    let taken: Vec<(u64, u64)> = []
     let n: u64 = 0
-    for x in l.findings {
-        if x.edits.len() == 0 { continue }
-        let free = true
-        for e in x.edits {
-            for (a, b) in taken {
-                // New lines can go to the same place.
-                if e.from < b && e.to > a { free = false }
-                if e.from == e.to && e.from > a && e.from < b { free = false }
-                if a == b && a > e.from && a < e.to { free = false }
-            }
-        }
-        if !free { continue }
-        for e in x.edits {
-            taken.push((e.from, e.to))
-            all.push(Edit { from: e.from, to: e.to, text: e.text.clone() })
-        }
+    for x in findings {
+        if x.edits.len() == 0 || !are_free(all, x.edits) { continue }
+        for e in x.edits { all.push(Edit { from: e.from, to: e.to, text: e.text.clone() }) }
         n += 1
     }
-    (with_edits(l.text, all), n)
+    (with_edits(text, all), n)
 }
 
-/// Fixes everything that can be fixed, and gives what is left with the new text, and the number of fixes.
-pub fn fix_source(text: str, frame: Vec<str>) -> Result<(Lint, u64), str> {
-    let l = match lint_source(text, frame) {
-        .Ok(x) => x
-        .Err(e) => return .Err(e)
-    }
+/// Fixes everything that can be fixed, and gives what is left with the new text, and the number of fixes. What is left
+/// includes changes in place, unless `in_place` makes those too.
+pub fn fix_source(text: str, frame: Vec<str>, in_place: bool) -> Result<(Lint, u64), str> {
+    let now = text.clone()
     let total: u64 = 0
     // One fix can make another possible. Each gets something out of a loop or function, so this ends.
-    for _ in 0..100u32 {
-        let (next, n) = l.apply()
-        if n == 0 { break }
-        total += n
-        l = match lint_source(next, frame) {
+    for _ in 0..1000u32 {
+        let s = match load(now, frame) {
             .Ok(x) => x
-            .Err(e) => return .Err("the fixed source would be wrong, so nothing was changed: $e")
+            .Err(e) => return .Err(if total == 0 { e } else { "the fixed source would be wrong, so nothing was changed: $e" })
         }
+        let copies = s.clone()
+        let findings = s.findings()
+        let (next, n) = apply(now, findings)
+        if n > 0 {
+            now = next
+            total += n
+            continue
+        }
+        if copies.copy_helpers() is .Some((next, copied)) {
+            now = next.clone()
+            total += copied.len()
+            continue
+        }
+        let places = copies.in_place()
+        if in_place {
+            let (next, n) = apply(now, places)
+            if n > 0 {
+                now = next
+                total += n
+                continue
+            }
+        }
+        // One line for each table.
+        let left: Vec<Finding> = []
+        for x in findings {
+            let twice = false
+            for y in places {
+                if y.line == x.line { twice = true }
+            }
+            if !twice { left.push(x.clone()) }
+        }
+        for y in places { left.push(y.clone()) }
+        return .Ok((Lint { text: now, findings: sort_findings(move left) }, total))
     }
-    .Ok((move l, total))
+    .Err("the fixes do not come to an end, so nothing was changed")
 }
 
 priv fn fixed(text: str) -> str {
-    match fix_source(text, []) {
+    match fix_source(text, [], false) {
         .Ok((l, _)) => l.text.clone()
         .Err(e) => e
     }
@@ -119,4 +196,26 @@ test "lint fixes" {
         let text = "$head  $body\nend\n"
         assert fixed(text) == text
     }
+}
+
+test "lint copies small functions" {
+    let text = "local V = {}\nfunction V.add(a, b) return { x = a.x + b.x } end\nlocal o = { pos = { x = 0 } }\nfor i = 1, 3 do\n  local s = { x = i }\n  o.pos = V.add(o.pos, s)\nend\nprint(o.pos.x)\n"
+    let .Ok((safe, n)) = fix_source(text, [], false) else {
+        assert false
+        return
+    }
+    assert n == 1
+    assert std.text.contains(safe.text, "  local s_x = i\n  local a_2 = o.pos\n  o.pos = { x = a_2.x + s_x }\n")
+    assert safe.fixable() == 0 && safe.only_in_place().findings.len() == 1
+    let .Ok((all, _)) = fix_source(text, [], true) else {
+        assert false
+        return
+    }
+    assert std.text.contains(all.text, "  a_2.x = a_2.x + s_x\n")
+    // Something else has the old table.
+    let .Ok((kept, _)) = fix_source("local old = {}\n${std.text.replace(text, "  local s =", "  old[i] = o.pos\n  local s =")}", [], true) else {
+        assert false
+        return
+    }
+    assert std.text.contains(kept.text, "o.pos = { x = a_2.x + s_x }")
 }
