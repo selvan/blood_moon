@@ -1197,8 +1197,9 @@ priv fn propagate_plain(mut vm: Vm, minor_only: bool) {
                 if u_opt is .Some(u) {
                     match u.state {
                         .Closed(cv) => mark_value(mut vm, cv, minor_only)
-                        // The variable is on that coroutine's stack.
-                        .Open { owner, .. } => if !minor_only { mark_thread(mut vm, owner) }
+                        // The variable is on that coroutine's stack. It doesn't keep the coroutine:
+                        // `sweep_threads` moves it here. A minor collection looks at all stacks.
+                        .Open { owner, pos } => if !minor_only { mark_value(mut vm, read_open_upval(vm, owner, pos), false) }
                     }
                 }
             }
@@ -1325,7 +1326,12 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
             let tier = vm.upvalues.slots[i].tier
             if !(tier == .Scoped || tier == .Pinned) { continue }
             let held: bloodmoon.runtime.Value = .Nil
-            if vm.upvalues.slots[i].state is .Occupied(u) && u.state is .Closed(cv) { held = cv }
+            if vm.upvalues.slots[i].state is .Occupied(u) {
+                held = match u.state {
+                    .Closed(cv) => cv
+                    .Open { owner, pos } => read_open_upval(vm, owner, pos)
+                }
+            }
             mark_value(mut vm, held, false)
         }
         for i in 0..vm.tm_handles.len() { vm.strings.arena.set_color(vm.tm_handles[i], .Black) }
@@ -1510,7 +1516,8 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
     freed
 }
 
-/// Frees the coroutines that nothing can resume.
+/// Frees the coroutines that nothing can resume. Functions that are left keep the variables they share
+/// with one.
 priv fn sweep_threads(mut vm: Vm) -> u64 {
     let freed: u64 = 0
     for i in 0..vm.threads.slots.len() {
@@ -1521,6 +1528,11 @@ priv fn sweep_threads(mut vm: Vm) -> u64 {
             for slot in th.tbc_slots { if slot < th.stack.len() { scoped.push(th.stack[slot]) } }
         } else {
             continue
+        }
+        for open in vm.parked[i].open_upvals.clone() {
+            if !vm.upvalues.is_alive(open.upval) { continue }
+            let val: bloodmoon.runtime.Value = if open.pos < vm.parked[i].stack.len() { vm.parked[i].stack[open.pos] } else { .Nil }
+            let _ = try vm.upvalues.replace(open.upval, bloodmoon.runtime.Upvalue { state: .Closed(val) })
         }
         // Its scopes won't end, so what they would free is the collector's now.
         for v in scoped {

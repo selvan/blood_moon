@@ -2974,6 +2974,49 @@ test "strings and coroutines are freed" {
     assert vm.threads.live_count == 1
 }
 
+test "a function keeps its variables of a coroutine, but not the coroutine" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        local function make(i)
+            local get, set
+            local weak = setmetatable({}, { __mode = "v" })
+            local co = coroutine.wrap(function()
+                local shared, other = { "s" .. i }, { "o" .. i }
+                get = function() return shared[1] end
+                set = function(v) shared = { v } end
+                weak.other = other
+                coroutine.yield()
+                return other
+            end)
+            co()
+            return get, set, weak
+        end
+        local gets, sets, weaks = {}, {}, {}
+        for i = 1, 500 do gets[i], sets[i], weaks[i] = make(i) end
+        collectgarbage()
+        local ok = true
+        for i = 1, 500 do
+            ok = ok and gets[i]() == "s" .. i and weaks[i].other == nil
+            sets[i]("n" .. i)
+        end
+        for i = 1, 20000 do local junk = { { i } } end
+        collectgarbage()
+        for i = 1, 500 do ok = ok and gets[i]() == "n" .. i end
+        -- Inside mem.scope, functions belong to the scope.
+        mem.scope(function()
+            local get = make(0)
+            collectgarbage()
+            for i = 1, 20000 do local junk = { { i } } end
+            collectgarbage()
+            ok = ok and get() == "s0"
+        end)
+        return ok
+    """
+    let res = vm.run_proto(compile_chunk(mut vm, src, "shared")?)?
+    assert res[0] is .Bool(true)
+    assert vm.threads.live_count < 20
+}
+
 test "a full collection keeps what the program can still reach" {
     let src = """
         function string.trim(s) return (s:gsub("^%s+", "")) end
