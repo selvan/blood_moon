@@ -1,0 +1,159 @@
+namespace bloodmoon.vm
+
+// Files of the disk that a program may use. The VM can't touch the disk: whoever runs it loads the files
+// first and saves the changes when the program has ended.
+
+/// A folder that a program may use, with all that is in it.
+pub struct DiskRoot {
+    /// The absolute path as the user wrote it, and without symbolic links.
+    pub shown: str
+    pub real: str
+    pub writes: bool = false
+}
+
+pub struct Disk {
+    /// The working folder, which other paths start from.
+    pub cwd: str = ""
+    /// Without any, all files are in memory only.
+    pub roots: Vec<DiskRoot> = []
+    /// What the files hold, by real path.
+    pub files: Map<str, str> = Map.new()
+    pub folders: Map<str, bool> = Map.new()
+    /// Links and other things that aren't plain files. A program can't use them.
+    pub blocked: Map<str, bool> = Map.new()
+    /// The files that the program wrote or removed.
+    pub changed: Map<str, bool> = Map.new()
+}
+
+/// Where a path leads.
+enum Place {
+    Memory
+    Disk { key: str, writes: bool }
+    /// On the disk, but in no folder that the program may use.
+    Outside
+}
+
+/// The names from `os.tmpname`. Those files stay in memory.
+const TEMP_NAMES: str = "/tmp/blood_lua_"
+
+/// `path` below `root`, starting with `/`, or empty for `root` itself.
+priv fn below(path: str, root: str) -> Option<str> {
+    if root == "/" { return if path == "/" { .Some("") } else { .Some(path.clone()) } }
+    if path == root { return .Some("") }
+    if path.starts_with("$root/") { .Some(path[root.len()..path.len()].clone()) } else { .None }
+}
+
+priv fn place_of(vm: Vm, path: str) -> Place {
+    if vm.disk.roots.len() == 0 { return .Memory }
+    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { "${vm.disk.cwd}/$path" })
+    let found: Option<str> = .None
+    let writes = false
+    for r in vm.disk.roots {
+        let rest = below(full, r.shown) ?? (below(full, r.real) ?? "?")
+        if rest == "?" { continue }
+        found = .Some(if r.real == "/" { rest } else { "${r.real}$rest" })
+        if r.writes { writes = true }
+    }
+    if found is .Some(key) { return .Disk { key, writes } }
+    if path.starts_with(TEMP_NAMES) && !path[TEMP_NAMES.len()..path.len()].contains("/") { .Memory } else { .Outside }
+}
+
+priv fn memory_text(vm: Vm, path: str) -> Option<str> {
+    let name = stored_name(vm, path)?
+    vm.pkg.virtual_files.lookup(name)
+}
+
+/// What the file `path` holds, if the program may read it.
+priv fn file_text(vm: Vm, path: str) -> Option<str> {
+    match place_of(vm, path) {
+        .Disk { key, .. } => vm.disk.files.lookup(key)
+        // Modules beside the program are loaded, too.
+        _ => memory_text(vm, path)
+    }
+}
+
+/// The same for `require`, which looks beside the program first.
+priv fn module_text(vm: Vm, path: str) -> Option<str> {
+    if memory_text(vm, path) is .Some(text) { return .Some(text) }
+    file_text(vm, path)
+}
+
+/// Why the program can't use a file, as C words it, and the error's number.
+struct FileProblem {
+    text: str
+    code: i64
+}
+
+priv fn denied() -> FileProblem { FileProblem { text: "Permission denied", code: 13 } }
+
+priv fn not_there() -> FileProblem { FileProblem { text: "No such file or directory", code: 2 } }
+
+/// What keeps the program from reading `path`, or from writing it.
+priv fn file_problem(vm: Vm, path: str, writes: bool) -> Option<FileProblem> {
+    match place_of(vm, path) {
+        .Memory => if writes || memory_text(vm, path) is .Some(_) { .None } else { .Some(not_there()) }
+        .Outside => if !writes && memory_text(vm, path) is .Some(_) { .None } else { .Some(denied()) }
+        .Disk { key, writes: allowed } => {
+            if vm.disk.blocked.contains_str(key) || (writes && !allowed) { return .Some(denied()) }
+            if vm.disk.files.contains_str(key) { return .None }
+            if !writes { return .Some(not_there()) }
+            if vm.disk.folders.contains_str(key) { return .Some(FileProblem { text: "Is a directory", code: 21 }) }
+            // The disk has no names with such bytes, or they mean something else there.
+            if path.ends_with("/") || path.contains("\0") || path.contains("\u{10FFFF}") {
+                return .Some(FileProblem { text: "Invalid argument", code: 22 })
+            }
+            let folder = (try std.path.parent(key)).ok() ?? "/"
+            if vm.disk.folders.contains_str(folder) { .None } else { .Some(not_there()) }
+        }
+    }
+}
+
+/// What keeps the program from removing or renaming the file `path`.
+priv fn move_problem(vm: Vm, path: str) -> Option<FileProblem> {
+    if file_problem(vm, path, true) is .Some(p) { return .Some(p) }
+    file_problem(vm, path, false)
+}
+
+/// Keeps what file `path` holds from now on. The disk gets it when the program ends.
+priv fn put_file(mut vm: Vm, path: str, move text: str) {
+    match place_of(vm, path) {
+        .Disk { key, .. } => {
+            let _ = vm.disk.changed.insert(key.clone(), true)
+            let _ = vm.disk.files.insert(key, move text)
+        }
+        _ => {
+            let name = stored_name(vm, path) ?? path.clone()
+            let _ = vm.pkg.virtual_files.insert(name, move text)
+        }
+    }
+}
+
+/// Takes a file away and gives what it held.
+priv fn take_file(mut vm: Vm, path: str) -> Option<str> {
+    match place_of(vm, path) {
+        .Disk { key, .. } => {
+            let _ = vm.disk.changed.insert(key.clone(), true)
+            vm.disk.files.remove(key)
+        }
+        _ => {
+            let name = stored_name(vm, path)?
+            vm.pkg.virtual_files.remove(name)
+        }
+    }
+}
+
+/// A file that the program changed. No text means that it is gone.
+pub struct DiskChange {
+    pub path: str
+    pub text: Option<str>
+}
+
+/// All changes to files of the disk, by name.
+pub fn Vm.disk_changes(vm: Vm) -> Vec<DiskChange> {
+    let names: Vec<str> = []
+    for name in vm.disk.changed.keys() { names.push(name.clone()) }
+    names.sort()
+    let out: Vec<DiskChange> = []
+    for name in names { out.push(DiskChange { path: name.clone(), text: vm.disk.files.lookup(name) }) }
+    out
+}

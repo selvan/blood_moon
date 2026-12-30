@@ -1,5 +1,7 @@
 namespace bloodmoon
 
+const ONLY_RUN: str = "Option error: --read and --write only work with `run`"
+
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
         "bloodmoon — Lua 5.5 85-opcode VM in Blood (Zero-GC Arenas + Incremental Suspect Tracer)\n"
@@ -21,6 +23,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  --deny <a,b,c>                            Disable individual libraries from preset\n")?
     std.sys.Stdio.write_out("  --workers <N>                             Max s:spawn({ kind = \"compute\" }) workers per scope (0 disables)\n")?
     std.sys.Stdio.write_out("  --worker-libs <sandbox|embedded|inherit>  Library preset for spawned compute workers\n")?
+    std.sys.Stdio.write_out("  --read <folder>                           Let the program read this folder's files (run only)\n")?
+    std.sys.Stdio.write_out("  --write <folder>                          Let it read and change them. Saved when the program ends\n")?
 }
 
 priv fn apply_lib_list(mut cfg: bloodmoon.vm.StdlibConfig, csv: str, enabled: bool) -> Result<(), str> {
@@ -35,13 +39,21 @@ priv fn apply_lib_list(mut cfg: bloodmoon.vm.StdlibConfig, csv: str, enabled: bo
     .Ok(())
 }
 
-priv fn parse_runtime_args(args: Vec<str>, start: u64) -> Result<(bloodmoon.vm.StdlibConfig, Vec<str>), str> {
+/// The libraries, the folders the program may use, and the other arguments.
+priv fn parse_runtime_args(args: Vec<str>, start: u64) -> Result<(bloodmoon.vm.StdlibConfig, Vec<bloodmoon.cli.FolderGrant>, Vec<str>), str> {
     let cfg = bloodmoon.vm.StdlibConfig.full()
     let pos: Vec<str> = []
+    let grants: Vec<bloodmoon.cli.FolderGrant> = []
+    let sandboxed = false
     let i = start
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--sandbox" {
+        // After the program's name, these are its own arguments and must not give it access.
+        if (a == "--read" || a == "--write") && i + 1 < args.len() && pos.len() == 0 {
+            grants.push(bloodmoon.cli.FolderGrant { path: args[i + 1].clone(), writes: a == "--write" })
+            i += 2
+        } else if a == "--sandbox" {
+            sandboxed = true
             cfg = bloodmoon.vm.StdlibConfig.sandbox()
             i += 1
         } else if a == "--preset" && i + 1 < args.len() {
@@ -49,6 +61,7 @@ priv fn parse_runtime_args(args: Vec<str>, start: u64) -> Result<(bloodmoon.vm.S
             if p == "full" {
                 cfg = bloodmoon.vm.StdlibConfig.full()
             } else if p == "sandbox" {
+                sandboxed = true
                 cfg = bloodmoon.vm.StdlibConfig.sandbox()
             } else if p == "embedded" {
                 cfg = bloodmoon.vm.StdlibConfig.embedded()
@@ -91,7 +104,11 @@ priv fn parse_runtime_args(args: Vec<str>, start: u64) -> Result<(bloodmoon.vm.S
             i += 1
         }
     }
-    .Ok((cfg, move pos))
+    if grants.len() > 0 {
+        if sandboxed { return .Err("a program in the sandbox can't use --read or --write") }
+        if !cfg.io && !cfg.os { return .Err("--read and --write need the io or the os library") }
+    }
+    .Ok((cfg, move grants, move pos))
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
@@ -108,14 +125,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     std.sys.Stdio.eprintln("Option error: $e")
                     return 1
                 }
-                .Ok((cfg, pos)) => {
+                .Ok((cfg, grants, pos)) => {
                     if pos.len() < 1 {
                         print_usage()?
                         return 1
                     }
                     let rest: Vec<str> = []
                     for i in 1..pos.len() { rest.push(pos[i].clone()) }
-                    return bloodmoon.cli.run_script_file_cfg(pos[0].clone(), rest, cfg)?
+                    return bloodmoon.cli.run_script_file_cfg(pos[0].clone(), rest, cfg, grants)?
                 }
             }
         }
@@ -202,7 +219,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     std.sys.Stdio.eprintln("Option error: $e")
                     return 1
                 }
-                .Ok((cfg, pos)) => {
+                .Ok((cfg, grants, pos)) => {
+                    if grants.len() > 0 {
+                        std.sys.Stdio.eprintln(ONLY_RUN)
+                        return 1
+                    }
                     if pos.len() < 1 {
                         print_usage()?
                         return 1
@@ -220,7 +241,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     std.sys.Stdio.eprintln("Option error: $e")
                     return 1
                 }
-                .Ok((cfg, _)) => {
+                .Ok((cfg, grants, _)) => {
+                    if grants.len() > 0 {
+                        std.sys.Stdio.eprintln(ONLY_RUN)
+                        return 1
+                    }
                     return bloodmoon.cli.run_repl_cfg(cfg)?
                 }
             }

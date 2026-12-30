@@ -1,0 +1,115 @@
+namespace bloodmoon.cli
+
+// Loads the folders that a program may use, and saves what it changed there.
+
+/// A folder from the command line.
+pub struct FolderGrant {
+    pub path: str
+    pub writes: bool
+}
+
+/// More than this is refused, as all of it is held in memory.
+const MAX_ENTRIES: u64 = 20000
+const MAX_BYTES: u64 = 256 * 1024 * 1024
+
+/// How a file was when it was loaded, to notice when another program changes it.
+@derive(Copy, Eq)
+struct FileState {
+    modified: i64
+    len: u64
+    inode: u64
+}
+
+/// The files as they were on the disk, by path.
+struct DiskSnapshot {
+    states: Map<str, FileState> = Map.new()
+    entries: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn state_of(s: std.sys.Stat) -> FileState {
+    FileState { modified: s.modified.ns, len: s.len, inode: s.inode }
+}
+
+/// Loads the folders of `grants` into the VM. Links are not followed, so nothing outside is reachable.
+priv fn load_folders(mut vm: bloodmoon.vm.Vm, grants: Vec<FolderGrant>) -> Result<DiskSnapshot, str> needs { std.sys.Fs } {
+    let snap = DiskSnapshot {}
+    if grants.len() == 0 { return .Ok(move snap) }
+    let .Some(cwd) = (try std.sys.Fs.resolve(".")).ok() else { return .Err("The working folder can't be read") }
+    vm.disk.cwd = cwd.clone()
+    for g in grants {
+        let .Some(real) = (try std.sys.Fs.resolve(g.path)).ok() else { return .Err("No such folder: ${g.path}") }
+        let .Some(st) = (try std.sys.Fs.stat(real)).ok() else { return .Err("No such folder: ${g.path}") }
+        if !(st.kind is .Dir) { return .Err("Not a folder: ${g.path}") }
+        let shown = std.path.normalize(if g.path.starts_with("/") { g.path.clone() } else { "$cwd/${g.path}" })
+        vm.disk.roots.push(bloodmoon.vm.DiskRoot { shown, real: real.clone(), writes: g.writes })
+        let left: Vec<str> = [real.clone()]
+        while (try left.pop()).ok() is .Some(folder) {
+            // Folders can be inside each other.
+            if vm.disk.folders.contains_str(folder) { continue }
+            let .Some(listing) = (try std.sys.Fs.list_lossless(folder)).ok() else {
+                if folder == real { return .Err("The folder can't be read: ${g.path}") }
+                let _ = vm.disk.blocked.insert(folder.clone(), true)
+                continue
+            }
+            let _ = vm.disk.folders.insert(folder.clone(), true)
+            for ent in listing.entries {
+                if ent.name == "." || ent.name == ".." { continue }
+                let path = std.path.join(folder, ent.name)
+                snap.entries += 1
+                if snap.entries > MAX_ENTRIES { return .Err("${g.path} has more than $MAX_ENTRIES files. Name a smaller folder.") }
+                let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { continue }
+                if st.kind is .Dir {
+                    left.push(path)
+                    continue
+                }
+                if !(st.kind is .File) {
+                    let _ = vm.disk.blocked.insert(path.clone(), true)
+                    continue
+                }
+                snap.bytes += st.len
+                if snap.bytes > MAX_BYTES { return .Err("${g.path} holds more than ${MAX_BYTES / 1048576} MB. Name a smaller folder.") }
+                let _ = snap.states.insert(path.clone(), state_of(st))
+                if (try std.sys.Fs.read(path)).ok() is .Some(data) {
+                    let _ = vm.disk.files.insert(path.clone(), bloodmoon.runtime.text_of_bytes(data.view_of()))
+                } else {
+                    let _ = vm.disk.blocked.insert(path.clone(), true)
+                }
+            }
+        }
+    }
+    .Ok(move snap)
+}
+
+/// Saves one change, or says why not.
+priv fn save_change(c: bloodmoon.vm.DiskChange, snap: DiskSnapshot) -> Option<str> needs { std.sys.Fs } {
+    // The folder may have become a link since.
+    let folder = (try std.path.parent(c.path)).ok() ?? "/"
+    if ((try std.sys.Fs.resolve(folder)).ok() ?? "") != folder { return .Some("its folder has moved") }
+    let now: Option<FileState> = .None
+    if (try std.sys.Fs.stat(c.path)).ok() is .Some(st) {
+        if !(st.kind is .File) { return .Some("it is no plain file any more") }
+        now = .Some(state_of(st))
+    }
+    if now != snap.states.lookup(c.path) { return .Some("another program changed it") }
+    let done: Result<(), std.sys.IoError> = if c.text is .Some(text) {
+        try std.sys.Fs.write(c.path, bloodmoon.runtime.bytes_of_text(text))
+    } else if now is .Some(_) {
+        try std.sys.Fs.remove(c.path)
+    } else {
+        .Ok(())
+    }
+    if done is .Err(e) { .Some(e.kind.message()) } else { .None }
+}
+
+/// Saves what the program changed. False if a file couldn't be saved, which it reports.
+priv fn save_folders(vm: bloodmoon.vm.Vm, snap: DiskSnapshot) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let good = true
+    for c in vm.disk_changes() {
+        if save_change(c, snap) is .Some(why) {
+            std.sys.Stdio.eprintln("Not saved: ${bloodmoon.runtime.shown_text(c.path)} ($why)")
+            good = false
+        }
+    }
+    good
+}

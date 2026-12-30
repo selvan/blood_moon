@@ -201,7 +201,7 @@ Blood Moon ships with two layers of automated verification:
 
 Known differences from C Lua 5.5:
 
-- `io`, `loadfile` and `dofile` work on files in memory only. A program can't read or write the disk.
+- `io`, `loadfile` and `dofile` work on files in memory. A program gets files of the disk only from folders that you name (see [Files on the disk](#files-on-the-disk)).
 - Standard input reaches a program only when it is piped in, and output appears when the program ends.
 - `os.clock` counts elapsed time, not processor time.
 - `string.dump` has a format of its own. `load` reads chunks of C Lua, but C Lua doesn't read these.
@@ -321,6 +321,23 @@ You have fine-grained control over **which libraries**, **whether `s:spawn({ kin
 ./bloodmoon run --workers 4 --worker-libs embedded job.lua  # allow up to 4 embedded workers
 ```
 
+#### Files on the disk
+
+A program can't touch the disk unless you name a folder, in front of the program's name:
+
+```bash
+./bloodmoon run --read assets script.lua                 # read the files in assets
+./bloodmoon run --read assets --write saves script.lua   # and also change those in saves
+```
+
+The VM itself has no access to the disk. The folder is loaded before the program starts, and changes are saved when it ends, also after an error or `os.exit`. This means:
+
+- If the program is killed, for example with Ctrl-C, its changes are lost.
+- The program doesn't see what others change meanwhile. A file that another program changed isn't overwritten: Blood Moon reports it and ends with status 1.
+- A folder can have up to 20,000 files and 256 MB.
+- Everything outside gives `Permission denied`. Symbolic links inside the folder can't be used.
+- `--sandbox`, `repl` and `-e` don't take these options, and compute workers don't get the files.
+
 #### Blood Host API (`StdlibConfig`)
 
 ```blood
@@ -398,6 +415,7 @@ bloodmoon/
 │   ├── cli/                   # REPL & script runner
 │   └── wasm.blood             # Freestanding browser Wasm entry points
 ├── tests/
+│   ├── disk/                  # Tests of `--read` and `--write`
 │   ├── lift/                  # Tests of `check`, with C Lua 5.5
 │   ├── lint/                  # Tests of `lint`, with C Lua 5.5
 │   └── lua55_conformance.lua  # 173-check Lua 5.5 conformance suite

@@ -183,7 +183,7 @@ pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u
 
 pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
-    run_script_file_cfg(path, [], cfg)?
+    run_script_file_cfg(path, [], cfg, [])?
 }
 
 /// The global `arg`: the script's name at 0, then its arguments.
@@ -242,7 +242,7 @@ priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
     bloodmoon.runtime.text_of_bytes(std.sys.Fs.read(path)?.view_of())
 }
 
-pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibConfig, grants: Vec<FolderGrant>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let src = read_source(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Failed to read file: $path")
@@ -272,6 +272,13 @@ pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibCo
                     vm.add_module_source(ent.name.clone(), msrc)
                 }
             }
+        }
+    }
+    let snap = match load_folders(mut vm, grants) {
+        .Ok(s) => move s
+        .Err(why) => {
+            std.sys.Stdio.eprintln(why)
+            return 1
         }
     }
     let pid = if path.ends_with(".pls") {
@@ -305,11 +312,14 @@ pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibCo
     for a in args { given.push(.Str(vm.intern_str(a))) }
     if cfg.base { let _ = try add_arg_table(mut vm, path, given) }
     let _ = vm.run_main(pid, given) catch {
-        e => return end_with_error(mut vm, e)?
+        e => {
+            let code = end_with_error(mut vm, e)?
+            return if save_folders(vm, snap) || code != 0 { code } else { 1 }
+        }
     }
     vm.finish()
     flush_output(mut vm)?
-    0
+    if save_folders(vm, snap) { 0 } else { 1 }
 }
 
 /// Writes a PulseScript program as Lua source, with each `.pls` module it imports beside it.

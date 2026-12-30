@@ -56,6 +56,7 @@ pub struct Vm {
     /// The state of `math.random`.
     pub rng_state: Vec<u64> = [0x9E37_79B9_7F4A_7C15, 0xFF, 0x1234_5678_9ABC_DEF1, 0]
     pub host: Host = Host {}
+    pub disk: Disk = Disk {}
     pub os_io: OsIoState = OsIoState {}
     pub string_mt: Option<bloodmoon.mem.Handle> = .None
     /// The metatables that all values of a type share, by `type_slot`. Only `debug.setmetatable` sets them.

@@ -1,6 +1,6 @@
 namespace bloodmoon.vm
 
-// The io library, on files in memory.
+// The io library, on files in memory. `disk.blood` says which of them come from the disk.
 
 pub const NAT_IO_OPEN: u32 = 230
 pub const NAT_IO_TYPE: u32 = 231
@@ -32,7 +32,7 @@ pub struct OpenFile {
     pub reads: bool = false
     pub writes: bool = false
     pub appends: bool = false
-    /// Has data that `virtual_files` hasn't.
+    /// Has data that isn't kept under the file's name yet.
     pub changed: bool = false
 }
 
@@ -125,8 +125,7 @@ priv fn save_file(mut vm: Vm, fid: u64) {
     vm.os_io.files[fid].changed = false
     let path = vm.os_io.files[fid].path.clone()
     if path.is_empty() { return }
-    let content = bloodmoon.runtime.text_of_bytes(vm.os_io.files[fid].data.view_of())
-    let _ = vm.pkg.virtual_files.insert(move path, move content)
+    put_file(mut vm, path, bloodmoon.runtime.text_of_bytes(vm.os_io.files[fid].data.view_of()))
 }
 
 priv fn close_file(mut vm: Vm, fid: u64) -> Vec<bloodmoon.runtime.Value> {
@@ -148,17 +147,16 @@ priv fn good_mode(mode: str) -> bool {
     rest.is_empty() || rest == "b"
 }
 
-/// Opens `path`, or gives nothing if there is no such file.
-priv fn open_path(mut vm: Vm, path: str, mode: str) -> Option<bloodmoon.runtime.Value> {
+/// Opens `path`, or says why that isn't possible.
+priv fn open_path(mut vm: Vm, path: str, mode: str) -> Result<bloodmoon.runtime.Value, FileProblem> {
     let kind = mode.byte(0)
     let both = mode.contains("+")
-    let known = stored_name(vm, path)
-    if known is .None && kind == 'r' { return .None }
-    let name = known ?? path.clone()
+    if file_problem(vm, path, false) is .Some(p) && kind == 'r' { return .Err(p) }
+    if (both || kind != 'r') && (file_problem(vm, path, true) is .Some(p)) { return .Err(p) }
     let data: Vec<u8> = []
-    if kind != 'w' && vm.pkg.virtual_files.lookup(name) is .Some(text) { data = bloodmoon.runtime.bytes_of_text(text) }
+    if kind != 'w' && file_text(vm, path) is .Some(text) { data = bloodmoon.runtime.bytes_of_text(text) }
     let f = OpenFile {
-        path: name
+        path: path.clone()
         data: move data
         reads: both || kind == 'r'
         writes: both || kind != 'r'
@@ -168,14 +166,14 @@ priv fn open_path(mut vm: Vm, path: str, mode: str) -> Option<bloodmoon.runtime.
     let v = new_file(mut vm, move f, .YoungSuspect)
     // Opening a file to write makes it exist, and empties it.
     save_file(mut vm, vm.os_io.files.len() - 1)
-    .Some(v)
+    .Ok(v)
 }
 
 priv fn open_or_fail(mut vm: Vm, path: str, mode: str) -> bloodmoon.runtime.Value fails { VmError } {
-    let .Some(v) = open_path(mut vm, path, mode) else {
-        fail vm_err(.RuntimeError, "cannot open file '$path' (No such file or directory)", 0, 0)
+    match open_path(mut vm, path, mode) {
+        .Ok(v) => v
+        .Err(p) => fail vm_err(.RuntimeError, "cannot open file '$path' (${p.text})", 0, 0)
     }
-    v
 }
 
 // --- Reading ---
@@ -377,8 +375,10 @@ pub fn call_io_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -
             let path = text_arg(mut vm, args, 0)?
             let mode = text_arg_or(mut vm, args, 1, "r")?
             if !good_mode(mode) { fail bad_arg(1, "invalid mode") }
-            if open_path(mut vm, path, mode) is .Some(v) { return [v] }
-            file_error(mut vm, "$path: No such file or directory", 2)
+            match open_path(mut vm, path, mode) {
+                .Ok(v) => [v]
+                .Err(p) => file_error(mut vm, "$path: ${p.text}", p.code)
+            }
         }
         NAT_IO_TYPE => {
             let .Some(fid) = file_id(vm, any_arg(args, 0)?) else { return [.Nil] }

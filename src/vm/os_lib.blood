@@ -65,6 +65,11 @@ priv fn file_error(mut vm: Vm, msg: str, code: i64) -> Vec<bloodmoon.runtime.Val
     [.Nil, .Str(vm.intern_str(msg)), .Int(code)]
 }
 
+/// Open files of a file that is gone, or has another name now.
+priv fn forget_path(mut vm: Vm, path: str, now: str) {
+    for i in 0..vm.os_io.files.len() { if vm.os_io.files[i].path == path { vm.os_io.files[i].path = now.clone() } }
+}
+
 /// The name under which `path` is stored: as given, or without a `./` in front.
 pub fn stored_name(vm: Vm, path: str) -> Option<str> {
     if vm.pkg.virtual_files.contains(path) { return .Some(path.clone()) }
@@ -362,20 +367,23 @@ pub fn call_os_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -
         }
         NAT_OS_REMOVE => {
             let path = text_arg(mut vm, args, 0)?
-            let .Some(name) = stored_name(vm, path) else {
-                return file_error(mut vm, "$path: No such file or directory", 2)
+            if move_problem(vm, path) is .Some(p) {
+                return file_error(mut vm, "$path: ${p.text}", p.code)
             }
-            let _ = vm.pkg.virtual_files.remove(name)
+            let _ = take_file(mut vm, path)
+            forget_path(mut vm, path, "")
             [.Bool(true)]
         }
         NAT_OS_RENAME => {
             let from = text_arg(mut vm, args, 0)?
             let to = text_arg(mut vm, args, 1)?
-            if stored_name(vm, from) is .Some(name) && vm.pkg.virtual_files.remove(name) is .Some(content) {
-                let _ = vm.pkg.virtual_files.insert(to, move content)
-                return [.Bool(true)]
+            if move_problem(vm, from) is .Some(p) { return file_error(mut vm, p.text, p.code) }
+            if file_problem(vm, to, true) is .Some(p) { return file_error(mut vm, p.text, p.code) }
+            if from != to && take_file(mut vm, from) is .Some(content) {
+                put_file(mut vm, to, move content)
+                forget_path(mut vm, from, to)
             }
-            file_error(mut vm, "No such file or directory", 2)
+            [.Bool(true)]
         }
         NAT_OS_TMPNAME => {
             vm.os_io.tmp_counter += 1

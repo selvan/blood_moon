@@ -87,7 +87,7 @@ priv fn search_path(vm: Vm, name: str, path: str, sep: str, dir_sep: str) -> Res
     let file = if sep.is_empty() { name.clone() } else { name.replace(sep, dir_sep) }
     let missing: str = ""
     for part in path.replace("?", file).split(";") {
-        if stored_name(vm, part) is .Some(_) { return .Ok(part.clone()) }
+        if module_text(vm, part) is .Some(_) { return .Ok(part.clone()) }
         if !missing.is_empty() { missing.push("\n\t") }
         missing.push("no file '$part'")
     }
@@ -136,10 +136,13 @@ pub fn load_chunk(mut vm: Vm, move bytes: Vec<u8>, name: str, mode: str, env: Op
 
 /// Loads the file `path`. Its first line may start with `#`.
 priv fn load_path(mut vm: Vm, path: str, mode: str, env: Option<bloodmoon.runtime.Value>) -> bloodmoon.runtime.Value fails { VmError } {
-    let .Some(name) = stored_name(vm, path) else {
-        return .Str(vm.intern_str("cannot open $path: No such file or directory"))
-    }
-    let bytes = bloodmoon.runtime.bytes_of_text(vm.pkg.virtual_files.lookup(name) ?? "")
+    if file_problem(vm, path, false) is .Some(p) { return .Str(vm.intern_str("cannot open $path: ${p.text}")) }
+    load_file_text(mut vm, path, file_text(vm, path) ?? "", mode, env)?
+}
+
+/// Makes a function of what the file `path` holds.
+priv fn load_file_text(mut vm: Vm, path: str, text: str, mode: str, env: Option<bloodmoon.runtime.Value>) -> bloodmoon.runtime.Value fails { VmError } {
+    let bytes = bloodmoon.runtime.bytes_of_text(text)
     let at: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
     if at < bytes.len() && bytes[at] == '#' {
         while at < bytes.len() && bytes[at] != '\n' { at += 1 }
@@ -185,7 +188,7 @@ priv fn read_pieces(mut vm: Vm, reader: bloodmoon.runtime.Value) -> Vec<u8> fail
 
 /// The loader of the file `path` for module `name`, and the file's name.
 priv fn module_loader(mut vm: Vm, name: str, path: str) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
-    let f = load_path(mut vm, path, "bt", .None)?
+    let f = load_file_text(mut vm, path, module_text(vm, path) ?? "", "bt", .None)?
     if f is .Str(h) {
         fail vm_err(.RuntimeError, "error loading module '$name' from file '$path':\n\t${vm.get_str(h)?}", 0, 0)
     }
