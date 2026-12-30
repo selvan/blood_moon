@@ -307,7 +307,7 @@ def main():
     args.bloodmoon, args.lua = os.path.abspath(args.bloodmoon), os.path.abspath(args.lua)
     with tempfile.TemporaryDirectory() as work:
         with open(os.path.join(work, "valid.lua"), "w") as h: h.write("assert(loadfile(...))")
-        files = [(f, os.path.join(HERE, "..", f)) for f in ("lift/game.lua", "lift/traps.lua", "lift/decompile.lua", "lua55_conformance.lua", "lint/keep.lua", "lint/helpers.lua") + KEEP]
+        files = [(f, os.path.join(HERE, "..", f)) for f in ("lift/game.lua", "lift/traps.lua", "lua55_conformance.lua", "lint/syntax.lua", "lint/keep.lua", "lint/helpers.lua") + KEEP]
         if args.more:
             files += [("more " + f, os.path.join(args.more, f)) for f in sorted(os.listdir(args.more)) if f.endswith(".lua")]
         for s in range(args.seed, args.seed + args.random):

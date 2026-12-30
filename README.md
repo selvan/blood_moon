@@ -309,22 +309,7 @@ draw(): every frame
 - It assumes that library functions such as `ipairs` are the original ones, unless the file itself changes them.
 - The exit status is 0 for a report and 1 for an error.
 
-### Turning C Lua Bytecode Back into Source (`decompile`)
-
-`decompile` writes a bytecode file for **C Lua 5.5** as Lua 5.5 source that does the same:
-
-```bash
-./bloodmoon decompile game.luac game.lua
-```
-
-- **Right or nothing:** what cannot be written yet is an error with the function, the line and the reason, and no file is written. These are not supported yet: `<close>`, `global` with a value, extra arguments with a name (`...t`), and some unusual jumps that only other compilers write.
-- Names come from the debug information. Without it they are made up: `a1` for parameters, `l1` for other variables. Comments and the original formatting are not in the bytecode.
-- The program does not run. A file that C Lua cannot run safely is refused.
-- An existing file is only replaced with `--force`.
-- Different from the original can be: line numbers in error messages, stack traces, memory use, when unused values are collected, and what a program sees that looks at itself, with `debug` or `string.dump`.
-- The exit status is 0 if the source is written and 1 if not.
-
-`tests/lift/run.py` tests `check`, `garbage` and `decompile` with C Lua 5.5. It compiles the source again and compares the bytecode, or else what both programs print.
+`tests/lift/run.py` tests `check` and `garbage` with C Lua 5.5.
 
 ### 3. Pre-Execution Policy Verification & Runtime / Sandbox Controls
 
@@ -421,7 +406,7 @@ bloodmoon/
 │   ├── runtime/               # Value, Table, Closure, StringPool, UserData
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
 │   ├── vm/                    # Dispatch loop, coroutines, task, stdlib, convert
-│   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, garbage and safety reports, Lua source
+│   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, garbage and safety reports
 │   ├── lint/                  # Suggests and makes changes to Lua source that create less garbage
 │   ├── cli/                   # REPL & script runner
 │   └── wasm.blood             # Freestanding browser Wasm entry points

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests the commands for C Lua 5.5 bytecode: `bloodmoon garbage`, `bloodmoon check` and `bloodmoon decompile`.
+"""Tests the analysis of C Lua 5.5 bytecode (`bloodmoon garbage` and `bloodmoon check`).
 
     tests/lift/run.py --bloodmoon ./bloodmoon --lua lua5.5 [--random N] [--damaged N] [--seed S] [--more DIR]
 
@@ -8,10 +8,7 @@
 2. `traps.lua` marks what is avoidable and what is not. The report must say the same.
 3. `check/plain.lua`, `check/hidden.lua` and `check/handed.lua` mark what `check` must find. In harmless programs it must find nothing.
 4. What `check` works out about random expressions is what C Lua gives.
-5. What `decompile` writes is the same bytecode again, or a program with the same output and exit status. That also
-   holds for `decompile.lua`, N * 5 random programs, and code that was changed before in ways that must not matter.
-6. Damaged files give a clear result: exit status 0, 1 or 2, and never a crash or an endless run. Source that
-   `decompile` writes for one is valid Lua.
+5. Damaged files give a clear result: exit status 0, 1 or 2, and never a crash or an endless run.
 """
 import argparse
 import concurrent.futures
@@ -24,7 +21,6 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-import decompile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -33,9 +29,9 @@ if not f then io.stderr:write(e, "\\n") os.exit(3) end
 local o = assert(io.open(arg[2], "wb")) o:write(string.dump(f, arg[3] == "1")) o:close()"""
 
 
-def run(cmd, timeout=60, cwd=None):
+def run(cmd, timeout=60):
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd)
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "timeout", "", ""
     return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
@@ -252,7 +248,7 @@ def damage(data, r):
     return bytes(data)
 
 
-def survives(args, work, files, seed, tests):
+def survives(args, work, files, seed):
     r = random.Random(seed)
     with open(r.choice(files), "rb") as h:
         data = damage(h.read(), r)
@@ -261,14 +257,11 @@ def survives(args, work, files, seed, tests):
         h.write(data)
     got = run([args.bloodmoon, ("garbage", "check")[seed % 2], path], 60)
     if got[0] in (0, 1, 2) and (got[0] != 1 or got[2]) and "went wrong" not in got[2]:
-        bad, status = tests.damaged(path, f"damaged file, seed {seed}")
-        if not bad:
-            os.remove(path)
-            return None, got[0], status
-        got = (status, "", bad)
+        os.remove(path)
+        return None, got[0]
     keep = os.path.join(tempfile.gettempdir(), f"bloodmoon_damaged_{seed}.luac")
     os.replace(path, keep)
-    return f"damaged file, seed {seed}: status {got[0]}: {got[2].strip()[:300]} ({keep})", got[0], 1
+    return f"damaged file, seed {seed}: status {got[0]}: {got[2].strip()[:300]} ({keep})", got[0]
 
 
 def main():
@@ -280,8 +273,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--more")
     args = ap.parse_args()
-    args.bloodmoon, args.lua = os.path.abspath(args.bloodmoon), os.path.abspath(args.lua)
-    args.more = args.more and os.path.abspath(args.more)
+    args.bloodmoon = os.path.abspath(args.bloodmoon)
     errors = []
     with tempfile.TemporaryDirectory() as work, concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         with open(os.path.join(work, "dump.lua"), "w") as h:
@@ -299,17 +291,13 @@ def main():
         for e, k, n in pool.map(lambda s: worked_out(args, work, s), range(args.seed, args.seed + args.random // 4)):
             errors, known, total = errors + e, known + k, total + n
         print(f"expressions: {total}, {known} worked out")
-        tests = decompile.Tests(args, work, run)
-        errors += tests.all(pool, items)
-        tests.report()
         files = [os.path.join(work, f) for f in sorted(os.listdir(work)) if f.endswith(".luac")]
-        refused = written = 0
-        for e, status, other in pool.map(lambda s: survives(args, work, files, s, tests), range(args.seed, args.seed + args.damaged)):
+        refused = 0
+        for e, status in pool.map(lambda s: survives(args, work, files, s), range(args.seed, args.seed + args.damaged)):
             refused += status != 0
-            written += other == 0
             if e:
                 errors.append(e)
-        print(f"damaged files: {args.damaged}, {refused} refused, {written} written as Lua source")
+        print(f"damaged files: {args.damaged}, {refused} refused")
     for e in errors[:40]:
         print("FAILED", e)
     print("OK" if not errors else f"{len(errors)} failures")

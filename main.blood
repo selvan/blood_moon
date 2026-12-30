@@ -9,7 +9,6 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  bloodmoon disasm <file.lua|file.pls>         Disassemble bytecode\n")?
     std.sys.Stdio.write_out("  bloodmoon export-lua <in.pls> <out.lua>  Write PulseScript as Lua source for C Lua 5.5\n")?
     std.sys.Stdio.write_out("  bloodmoon check <in.luac> [--allow <os,io.write>]  List suspicious code; exit status 2 if there is any\n")?
-    std.sys.Stdio.write_out("  bloodmoon decompile <in.luac> <out.lua> [--force]  Write bytecode of C Lua 5.5 as Lua source\n")?
     std.sys.Stdio.write_out("  bloodmoon lint <file.lua> [--frame <a,b>] [--fix [--in-place]]  Suggest changes to Lua source that create less garbage\n")?
     std.sys.Stdio.write_out("  bloodmoon garbage <in.luac> [--frame <a,b>]  List what creates garbage in loops and per-frame functions\n")?
     std.sys.Stdio.write_out("  bloodmoon caps <file.lua|file.pls>           Inspect static capabilities before running\n")?
@@ -169,25 +168,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if cmd == "lint" { return bloodmoon.cli.lint_file(files[0], names, fix, in_place)? }
             if cmd == "check" { return bloodmoon.cli.check_file(files[0], move names)? }
             return bloodmoon.cli.garbage_file(files[0], names)?
-        }
-        if cmd == "decompile" {
-            let files: Vec<str> = []
-            let force = false
-            let shake: u64 = 0
-            for i in 1..args.len() {
-                if args[i] == "--force" {
-                    force = true
-                } else if args[i].starts_with("--shake=") {
-                    shake = args[i][8..args[i].len()].parse_u64() ?? 0
-                } else {
-                    files.push(args[i].clone())
-                }
-            }
-            if files.len() != 2 || files[0].starts_with("--") || files[1].starts_with("--") {
-                print_usage()?
-                return 1
-            }
-            return bloodmoon.cli.decompile_file(files[0], files[1], force, shake)
         }
         if cmd == "caps" {
             if args.len() < 2 {

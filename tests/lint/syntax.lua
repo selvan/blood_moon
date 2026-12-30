@@ -1,4 +1,4 @@
--- Traps for `bloodmoon decompile`: each part prints what must stay the same. `run.py` also runs each part alone.
+-- Many kinds of Lua code, to test that `lint --fix` changes nothing that it prints.
 
 local log = {}
 local function out(...)
