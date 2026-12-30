@@ -1,0 +1,39 @@
+namespace bloodmoon.cli
+
+/// Reads and analyses a bytecode file. Says what is wrong and gives none if that is not possible.
+priv fn load_luac(path: str) -> Option<bloodmoon.lift.Program> needs { std.sys.Fs, std.sys.Stdio } {
+    let data = std.sys.Fs.read(path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to read file: $path")
+            return .None
+        }
+    }
+    match bloodmoon.lift.load_program(move data) {
+        .Ok(g) => .Some(g.clone())
+        .Err(e) => {
+            std.sys.Stdio.eprintln("$path: $e")
+            .None
+        }
+    }
+}
+
+/// `bloodmoon garbage`: `frame` has the names of the functions that run every frame.
+pub fn garbage_file(path: str, frame: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(g) = load_luac(path) else { return 1 }
+    if g.faults.len() > 0 {
+        std.sys.Stdio.eprintln("$path: C Lua cannot run this bytecode safely, so it was not analysed")
+        for x in g.faults { std.sys.Stdio.eprintln("  ${g.fault_text(x)}") }
+        return 1
+    }
+    let ids: Vec<u32> = []
+    for name in frame {
+        let found = g.named(name)
+        if found.len() == 0 {
+            std.sys.Stdio.eprintln("$path has no function called '$name'")
+            return 1
+        }
+        for id in found { ids.push(id) }
+    }
+    std.sys.Stdio.write_out(g.garbage_text(g.garbage(ids), g.source_name(path)))?
+    0
+}

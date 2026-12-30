@@ -1,0 +1,579 @@
+namespace bloodmoon.lift
+
+// Finds what creates garbage in loops and in functions that run every frame, and whether that can be avoided.
+
+/// A table with more fields than this stays one: a function has at most 200 local variables.
+const MAX_FIELDS: u64 = 50
+
+pub enum Verdict {
+    /// Its fields can be local variables. The names of the fields.
+    Locals(Vec<str>)
+    /// Creating it once is enough. Where to.
+    Once(str)
+    /// Why it has to stay.
+    Stays(str)
+}
+
+pub struct Site {
+    pub func: u32
+    pub pc: u32
+    /// What it creates.
+    pub what: str
+    pub verdict: Verdict
+}
+
+pub struct Report {
+    pub sites: Vec<Site> = []
+    /// Why each function matters. Empty for one that does not run often by itself.
+    pub hot: Vec<str> = []
+}
+
+/// How a value is used, by everything that can have it.
+struct Look {
+    /// Why other code can still have it later. Empty if none can.
+    kept: str = ""
+    /// Something changes it after it is complete.
+    changed: bool = false
+    /// Used for more than its fields.
+    whole: str = ""
+    fields: Vec<str> = []
+}
+
+priv fn Look.keep(mut l: Look, why: str) {
+    if l.kept.is_empty() { l.kept = why.clone() }
+}
+
+priv fn Look.use_whole(mut l: Look, why: str) {
+    if l.whole.is_empty() { l.whole = why.clone() }
+}
+
+priv fn Look.field(mut l: Look, key: Option<bloodmoon.isa.ConstVal>) {
+    if key is .Some(c) {
+        if key_text(c) is .Some(k) {
+            for f in l.fields {
+                if f == k { return }
+            }
+            if l.fields.len() <= MAX_FIELDS { l.fields.push(k.clone()) }
+            return
+        }
+    }
+    l.use_whole("its keys are not known in advance")
+}
+
+/// What functions do with their parameters.
+struct Params {
+    /// By function and parameter: whether it may be kept, and whether it may be changed.
+    kept: Vec<Vec<bool>> = []
+    changed: Vec<Vec<bool>> = []
+}
+
+/// Follows the value `v` through its function. `after` is the last node that still builds it.
+priv fn Program.look(g: Program, params: Params, func: u32, v: u32, after: Option<u32>) -> Look {
+    let f = g.funcs[func.to_u64()]
+    let l = Look {}
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [v]
+    while work.len() > 0 {
+        let a = work.pop() ?? 0
+        if !seen.insert(a) { continue }
+        for u in f.vals[a.to_u64()].uses {
+            let x = f.nodes[u.to_u64()]
+            let building = after is .Some(last) && u <= last && x.block == f.nodes[f.node_of(v).to_u64()].block
+            match x.kind {
+                .Copy => work.push(x.first)
+                .Phi => {
+                    l.use_whole("a variable can hold it or something else")
+                    work.push(x.first)
+                }
+                .Index => {
+                    if x.args[1] == a { l.keep("it is used as a key") }
+                    if x.args[0] == a { l.field(g.constant(func, x.args[1])) }
+                }
+                .Method => {
+                    l.field(g.constant(func, x.args[1]))
+                    work.push(x.first + 1)
+                }
+                .SetIndex => {
+                    if x.args[0] == a {
+                        l.field(g.constant(func, x.args[1]))
+                        if !building { l.changed = true }
+                    }
+                    if x.args[1] == a { l.keep("it is used as a key") }
+                    if x.args[2] == a {
+                        l.keep(if g.fact(func, x.args[0]) == .Env { "it is stored in a global variable" } else { "it is stored in a table" })
+                    }
+                }
+                .SetList => {
+                    if x.args[0] == a {
+                        let last = x.args.len() - (if x.takes_list { 1 } else { 0 })
+                        for i in 1..last { l.field(.Some(.Int((x.n.to_u64() + i).to_i64()))) }
+                        if x.takes_list { l.use_whole("the number of its values is not known in advance") }
+                        if !building { l.changed = true }
+                    }
+                    for i in 1..x.args.len() {
+                        if x.args[i] == a { l.keep("it is stored in a table") }
+                    }
+                }
+                .SetCell => l.keep("a nested function uses it")
+                .SetUpval => l.keep("it is stored in a variable outside of the function")
+                .Return => l.keep("it is returned")
+                .TailCall | .Call => g.look_at_call(params, func, x, a, mut l, mut work)
+                .If => {
+                    let other: Option<bloodmoon.isa.ConstVal> = if x.n == CMP_TRUE {
+                        .Some(.Nil)
+                    } else {
+                        g.constant(func, if x.args[0] == a { x.args[1] } else { x.args[0] })
+                    }
+                    if other is .Some(_) {
+                        l.use_whole("it is tested as a whole")
+                    } else {
+                        l.keep("it is compared with another value")
+                    }
+                }
+                .Un => l.use_whole(if x.n == 4 { "its length is used" } else { "it is used with an operator" })
+                .EachInit => {
+                    // The state of `pairs(t)`, which is `t` itself.
+                    if x.args[1] == a && x.args[0] != a && x.args[2] != a && x.args[3] != a && g.walks_table(func, x.args[0]) {
+                        l.use_whole("a loop goes through all of it")
+                    } else {
+                        l.keep("it controls a loop")
+                    }
+                }
+                .EachCall => {
+                    if !(x.args[1] == a && x.args[0] != a && x.args[2] != a && g.walks_table(func, x.args[0])) {
+                        l.keep("it controls a loop")
+                    }
+                }
+                .Tbc => l.keep("it is closed at the end of its block")
+                _ => l.keep("it is used with an operator")
+            }
+        }
+    }
+    l
+}
+
+/// Whether `v` is the function that `pairs` or `ipairs` gives.
+priv fn Program.walks_table(g: Program, func: u32, v: u32) -> bool {
+    let f = g.funcs[func.to_u64()]
+    let x = f.nodes[f.node_of(v).to_u64()]
+    if x.kind != .Call || x.first != v { return g.lib_name(func, v) == "next" }
+    let name = g.lib_name(func, x.args[0])
+    name == "pairs" || name == "ipairs"
+}
+
+priv fn Program.look_at_call(g: Program, params: Params, func: u32, x: Node, a: u32, mut l: Look, mut work: Vec<u32>) {
+    let name = g.lib_name(func, x.args[0])
+    if x.args[0] == a { l.use_whole("it is called") }
+    for i in 1..x.args.len() {
+        if x.args[i] != a { continue }
+        if only_reads(name) {
+            l.use_whole("$name uses all of it")
+            // Both give their argument back as the state of the loop.
+            if name == "pairs" || name == "ipairs" {
+                if x.open || x.kind == .TailCall {
+                    l.keep("it is passed on with the results of $name")
+                } else if x.count > 1 {
+                    work.push(x.first + 1)
+                }
+            }
+            continue
+        }
+        // Whatever these call only gets the arguments behind it.
+        if only_calls(name) && g.fact(func, a) is .Func(_) {
+            l.use_whole("$name calls it")
+            continue
+        }
+        if name == "table.sort" && i == 1 {
+            l.use_whole("$name uses all of it")
+            l.changed = true
+            continue
+        }
+        if name == "setmetatable" {
+            l.keep(if i == 1 { "it gets a metatable" } else { "it is used as a metatable" })
+            continue
+        }
+        if g.fact(func, x.args[0]) is .Func(id) {
+            let who = g.func_name(id)
+            let n = i - 1
+            if n < params.kept[id.to_u64()].len() && !params.kept[id.to_u64()][n] && !(x.takes_list && i == x.args.len() - 1) {
+                l.use_whole("$who uses it")
+                if params.changed[id.to_u64()][n] { l.changed = true }
+                continue
+            }
+            l.keep("it is passed to $who, which may keep it")
+            continue
+        }
+        let to = if name.is_empty() { g.called(func, x.args[0], x.pc) } else { name.clone() }
+        l.keep(if to.is_empty() { "it is passed to an unknown function" } else { "it is passed to $to, which may keep it" })
+    }
+}
+
+/// The name of an unknown function in a call.
+priv fn Program.called(g: Program, func: u32, v: u32, pc: u32) -> str {
+    let f = g.funcs[func.to_u64()]
+    let x = f.nodes[f.node_of(v).to_u64()]
+    if x.kind == .Method {
+        if g.constant(func, x.args[1]) is .Some(.Str(s)) { return ":$s()" }
+        return ""
+    }
+    let path = g.path_of(f, v, pc.to_u64())
+    if path.is_empty() { "" } else { "$path()" }
+}
+
+/// Starts with functions that do nothing to their parameters, and corrects that until it holds for all.
+priv fn Program.look_at_params(g: Program) -> Params {
+    let s = Params {}
+    for i in 0..g.funcs.len() {
+        let kept: Vec<bool> = []
+        for _ in 0..g.protos[i].num_params.to_u64() { kept.push(false) }
+        s.changed.push(kept.clone())
+        s.kept.push(move kept)
+    }
+    // The functions that call each function with a value of their own.
+    let callers: Vec<Vec<u64>> = []
+    for _ in 0..g.funcs.len() { callers.push([]) }
+    for i in 0..g.funcs.len() {
+        for x in g.funcs[i].nodes {
+            if x.kind != .Call && x.kind != .TailCall { continue }
+            if g.fact(i.to_u32(), x.args[0]) is .Func(id) { callers[id.to_u64()].push(i) }
+        }
+    }
+    let work = Queue {}
+    for i in 0..g.funcs.len() { work.put(i) }
+    while work.take() is .Some(i) {
+        let news = false
+        if g.funcs[i].blocks.len() == 0 { continue }
+        // Block 0 makes the parameters.
+        for nd in g.funcs[i].blocks[0].nodes {
+            let x = g.funcs[i].nodes[nd.to_u64()]
+            if x.kind != .Param { continue }
+            let n = x.n.to_u64()
+            if s.kept[i][n] && s.changed[i][n] { continue }
+            let l = g.look(s, i.to_u32(), x.first, .None)
+            if !l.kept.is_empty() && !s.kept[i][n] {
+                s.kept[i][n] = true
+                news = true
+            }
+            if l.changed && !s.changed[i][n] {
+                s.changed[i][n] = true
+                news = true
+            }
+        }
+        if news {
+            for c in callers[i] { work.put(c) }
+        }
+    }
+    s
+}
+
+/// The functions with this name. If there is none, those with it as the last part of their name.
+pub fn Program.named(g: Program, name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let parts: Vec<u32> = []
+    for i in 0..g.names.len() {
+        if g.names[i] == name { out.push(i.to_u32()) }
+        if g.names[i].ends_with(".$name") { parts.push(i.to_u32()) }
+    }
+    if out.len() > 0 { out } else { parts }
+}
+
+/// The innermost loop of a block, and the line it is at.
+priv fn Program.loop_line(g: Program, func: u32, b: u32) -> u32 {
+    let f = g.funcs[func.to_u64()]
+    let .Some(l) = f.blocks[b.to_u64()].inner else { return g.line(func, f.blocks[b.to_u64()].start.to_u32()) }
+    let x = f.loops[l.to_u64()]
+    let end = f.blocks[x.latches[0].to_u64()]
+    let last = f.nodes[end.nodes[end.nodes.len() - 1].to_u64()]
+    // The end of a `for` is at the line of the `for`.
+    if last.kind == .ForStep || last.kind == .EachStep { return g.line(func, last.pc) }
+    g.line(func, f.blocks[x.header.to_u64()].start.to_u32())
+}
+
+priv fn in_some_loop(f: Func, b: u32) -> bool {
+    f.blocks[b.to_u64()].inner is .Some(_) || f.blocks[b.to_u64()].odd_loop
+}
+
+/// For each function why it runs often, from the ones that run every frame and from what loops call.
+priv fn Program.find_hot(g: Program, frame: Vec<u32>) -> Vec<str> {
+    let hot: Vec<str> = []
+    for _ in 0..g.funcs.len() { hot.push("") }
+    let by_field: Map<str, Vec<u32>> = Map.new()
+    for i in 0..g.names.len() {
+        if g.names[i].is_empty() { continue }
+        let parts = std.text.split(g.names[i], ".")
+        if parts.len() > 1 { by_field.push_entry(parts[parts.len() - 1].clone(), i.to_u32()) }
+    }
+    let work = Queue {}
+    for id in frame {
+        hot[id.to_u64()] = "every frame"
+        work.put(id.to_u64())
+    }
+    // What runs every frame matters most, so it comes before what other loops call.
+    let next: u64 = 0
+    while true {
+        let func: u64 = 0
+        let all = true
+        match work.take() {
+            .Some(i) => func = i
+            .None => {
+                if next >= g.funcs.len() { break }
+                func = next
+                all = false
+                next += 1
+            }
+        }
+        let f = g.funcs[func]
+        for x in f.nodes {
+            if x.kind != .Call && x.kind != .TailCall { continue }
+            let looped = in_some_loop(f, x.block)
+            if !all && !looped { continue }
+            let framed = hot[func].ends_with("every frame")
+            let line = if looped { g.loop_line(f.id, x.block) } else { 0 }
+            let why = if framed {
+                "called from ${g.func_name(f.id)} every frame"
+            } else if !looped {
+                "called from ${g.func_name(f.id)}"
+            } else if line == 0 {
+                "called in a loop"
+            } else {
+                "called in the loop at line $line"
+            }
+            for id in g.callees(f, x, by_field) {
+                if hot[id.to_u64()].is_empty() {
+                    hot[id.to_u64()] = why.clone()
+                    work.put(id.to_u64())
+                }
+            }
+        }
+    }
+    hot
+}
+
+/// The functions of the file that a call may run.
+priv fn Program.callees(g: Program, f: Func, x: Node, by_field: Map<str, Vec<u32>>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if g.fact(f.id, x.args[0]) is .Func(id) {
+        out.push(id)
+        return out
+    }
+    let name = g.lib_name(f.id, x.args[0])
+    if only_calls(name) {
+        for a in x.args {
+            if g.fact(f.id, a) is .Func(id) { out.push(id) }
+        }
+    }
+    let from = f.nodes[f.node_of(x.args[0]).to_u64()]
+    // Which `update` an `enemy:update()` runs is not known, so take all of them.
+    if from.kind == .Method && name.is_empty() {
+        if g.constant(f.id, from.args[1]) is .Some(.Str(s)) { return by_field.lookup_str(s) ?? out }
+    }
+    out
+}
+
+/// The last node that still builds the table `v`, and whether all its values so far are constants.
+priv fn Program.built(g: Program, f: Func, v: u32) -> (u32, bool) {
+    let start = f.node_of(v)
+    let last = start
+    let fixed = true
+    let same: Set<u32> = Set.new()
+    let _ = same.insert(v)
+    for nd in f.blocks[f.nodes[start.to_u64()].block.to_u64()].nodes {
+        if nd <= start { continue }
+        let x = f.nodes[nd.to_u64()]
+        let used = false
+        for a in x.args {
+            if same.contains(a) { used = true }
+        }
+        if !used { continue }
+        if x.kind == .Copy {
+            let _ = same.insert(x.first)
+            continue
+        }
+        if (x.kind != .SetIndex && x.kind != .SetList) || !same.contains(x.args[0]) { break }
+        let mine = true
+        for i in 1..x.args.len() {
+            if same.contains(x.args[i]) { mine = false }
+            if g.constant(f.id, x.args[i]) is .None { fixed = false }
+        }
+        if !mine { break }
+        if x.takes_list { fixed = false }
+        last = nd
+    }
+    (last, fixed)
+}
+
+priv fn Program.judge_table(g: Program, params: Params, f: Func, x: Node, hot: bool) -> Verdict {
+    let (last, fixed) = g.built(f, x.first)
+    let l = g.look(params, f.id, x.first, .Some(last))
+    if !l.kept.is_empty() { return .Stays(l.kept.clone()) }
+    if l.whole.is_empty() {
+        if l.fields.len() > MAX_FIELDS { return .Stays("it has too many fields") }
+        return .Locals(l.fields.clone())
+    }
+    if fixed && !l.changed { return .Once(once_where(f, x, hot)) }
+    if l.changed { return .Stays("${l.whole}, and it changes") }
+    .Stays("${l.whole}, and its values are not always the same")
+}
+
+priv fn once_where(f: Func, x: Node, hot: bool) -> str {
+    if hot { "outside of the function" } else if in_some_loop(f, x.block) { "before the loop" } else { "" }
+}
+
+priv fn Program.judge_function(g: Program, params: Params, f: Func, x: Node, hot: bool) -> Verdict {
+    let l = g.look(params, f.id, x.first, .None)
+    let p = g.protos[x.n.to_u64()]
+    let shares = false
+    for u in p.upvals {
+        if u.in_stack { shares = true }
+    }
+    if !l.kept.is_empty() { return .Stays(l.kept.clone()) }
+    if !shares { return .Once(once_where(f, x, hot)) }
+    let .Some(loop_id) = f.blocks[x.block.to_u64()].inner else {
+        return .Stays("it uses local variables that are new in each call")
+    }
+    // The variables must be there before the loop, and no round may make new ones.
+    let start = f.blocks[f.loops[loop_id.to_u64()].header.to_u64()].start
+    let known = (f.states[start] ?? RegState { known: Regs {} }).known
+    for u in p.upvals {
+        if !u.in_stack { continue }
+        let bad = !known.has(u.idx.to_u64())
+        for y in f.nodes {
+            if y.kind == .Close && y.n <= u.idx.to_u32() && f.in_loop(y.block, loop_id) { bad = true }
+        }
+        if bad { return .Stays("it uses variables that are new each time round") }
+    }
+    .Once("before the loop")
+}
+
+/// What a call of the library creates each time. Empty if nothing.
+priv fn lib_makes(name: str) -> str {
+    match name {
+        "table.pack" => "table"
+        "tostring" | "table.concat" | "string.format" | "string.rep" | "string.sub" | "string.gsub" | "string.upper"
+        | "string.lower" | "string.reverse" | "string.char" | "string.pack" | "utf8.char" | "os.date" => "string"
+        "string.gmatch" | "coroutine.wrap" => "function"
+        "coroutine.create" => "coroutine"
+        _ => ""
+    }
+}
+
+/// Everything that creates garbage in a loop, in the functions `frame`, and in what those call.
+pub fn Program.garbage(g: Program, frame: Vec<u32>) -> Report {
+    let r = Report { hot: g.find_hot(frame) }
+    let params = g.look_at_params()
+    for i in 0..g.funcs.len() {
+        let f = g.funcs[i]
+        let hot = !r.hot[i].is_empty()
+        for x in f.nodes {
+            if !hot && !in_some_loop(f, x.block) { continue }
+            let what = ""
+            let verdict: Verdict = .Stays("")
+            match x.kind {
+                .NewTable => {
+                    what = "table"
+                    verdict = g.judge_table(params, f, x, hot)
+                }
+                .Closure => {
+                    what = "function"
+                    verdict = g.judge_function(params, f, x, hot)
+                }
+                .Concat => {
+                    what = "string"
+                    verdict = .Stays("it joins texts")
+                }
+                .VarargTable => {
+                    what = "table"
+                    verdict = .Stays("it holds the extra arguments")
+                }
+                .Call | .TailCall => {
+                    let name = g.lib_name(f.id, x.args[0])
+                    what = lib_makes(name)
+                    if what.is_empty() { continue }
+                    verdict = .Stays("$name creates it")
+                }
+                _ => continue
+            }
+            r.sites.push(Site { func: i.to_u32(), pc: x.pc, what, verdict: move verdict })
+        }
+    }
+    r
+}
+
+/// The report as text.
+pub fn Program.garbage_text(g: Program, r: Report, source: str) -> str {
+    let out = "$source\n"
+    let avoid: u64 = 0
+    let func: Option<u32> = .None
+    let place = 0u64
+    for s in r.sites {
+        let line = g.line(s.func, s.pc)
+        let at = if line > 0 { "line $line" } else { "instruction ${s.pc + 1}" }
+        place = std.num.max(place, at.len())
+    }
+    // In the order of the source, as far as it is known.
+    let sorted: Vec<u64> = []
+    for i in 0..r.sites.len() { sorted.push(i) }
+    sorted.sort_by_key(|i| (g.protos[r.sites[i].func.to_u64()].first_line, r.sites[i].func, g.line(r.sites[i].func, r.sites[i].pc), r.sites[i].pc))
+    for i in sorted {
+        let s = r.sites[i]
+        if func != .Some(s.func) {
+            func = .Some(s.func)
+            let why = r.hot[s.func.to_u64()]
+            out.push("\n${g.func_name(s.func)}: ${if why.is_empty() { "in its loops" } else { why }}\n")
+        }
+        let line = g.line(s.func, s.pc)
+        let at = if line > 0 { "line $line" } else { "instruction ${s.pc + 1}" }
+        out.push("  $at")
+        for _ in at.len()..place + 2 { out.push(" ") }
+        out.push(s.what)
+        for _ in s.what.len()..10 { out.push(" ") }
+        match s.verdict {
+            .Locals(fields) => {
+                avoid += 1
+                let names: Vec<str> = []
+                for k in fields { names.push((if k.starts_with(".") { k[1..k.len()] } else { k }).clone()) }
+                out.push(if names.len() == 0 { "avoidable: nothing uses it" } else { "avoidable: local variables for ${std.text.join(names, ", ")}" })
+            }
+            .Once(to) => {
+                avoid += 1
+                out.push("avoidable: create it once, $to")
+            }
+            .Stays(why) => out.push("stays: $why")
+        }
+        out.push("\n")
+    }
+    let n = r.sites.len()
+    if n == 0 {
+        out.push("\nNothing in this file creates garbage in a loop or in a function that runs every frame.\n")
+    } else {
+        out.push("\n$n ${if n == 1 { "place creates" } else { "places create" }} garbage: $avoid avoidable, ${n - avoid} to stay.\n")
+    }
+    out.push("Functions outside of this file are not looked at.\n")
+    out
+}
+
+priv fn digit_of(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn bytes_of_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() / 2 { out.push(digit_of(s.byte(i * 2)) * 16 + digit_of(s.byte(i * 2 + 1))) }
+    out
+}
+
+test "garbage in a file from C Lua 5.5" {
+    // for i = 1, 3 do local a = { x = i } b = a.x c = { a.x } end
+    let data = bytes_of_hex("1b4c7561550019930d0a1a0a0488a9ffff04785634120888a9ffffffffffff0800000000002877c00100000001061100530000000100008081000180010100804a0005009301010054000000920100020e0203000f00010413024000540000008e0203004e0201000f0002044980050046000101030402780004026200040263000101000000000000000000")
+    let short: Vec<u8> = []
+    for i in 0..data.len() - 1 { short.push(data[i]) }
+    assert load_program(move short) is .Err(_)
+    match load_program(move data) {
+        .Err(_) => assert false
+        .Ok(g) => {
+            assert g.faults.len() == 0
+            let r = g.garbage([])
+            assert r.sites.len() == 2
+            assert r.sites[0].verdict is .Locals(_)
+            assert r.sites[1].verdict is .Stays(_)
+        }
+    }
+}

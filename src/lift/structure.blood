@@ -1,0 +1,683 @@
+namespace bloodmoon.lift
+
+// C Lua runs bytecode without looking at it first, so a bad file can crash it or read memory it should not.
+// This checks the rules that C Lua relies on. Later steps of the analysis rely on them too.
+
+/// An instruction with its fields taken apart. Which of them mean something depends on `op`.
+@derive(Copy)
+pub struct Ins {
+    pub op: bloodmoon.isa.OpCode
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub k: bool
+    pub vb: u64
+    pub vc: u64
+    pub bx: u64
+    pub sbx: i64
+    pub sb: i64
+    pub sc: i64
+    pub sj: i64
+    pub ax: u64
+}
+
+pub fn ins_of(inst: u32) -> Option<Ins> {
+    let .Some(op) = bloodmoon.isa.decode_op(inst) else { return .None }
+    .Some(Ins {
+        op
+        a: bloodmoon.isa.decode_a(inst).to_u64()
+        b: bloodmoon.isa.decode_b(inst).to_u64()
+        c: bloodmoon.isa.decode_c(inst).to_u64()
+        k: bloodmoon.isa.decode_k(inst)
+        vb: bloodmoon.isa.decode_vb(inst).to_u64()
+        vc: bloodmoon.isa.decode_vc(inst).to_u64()
+        bx: bloodmoon.isa.decode_bx(inst).to_u64()
+        sbx: bloodmoon.isa.decode_sbx(inst).to_i64()
+        sb: bloodmoon.isa.decode_sb(inst).to_i64()
+        sc: bloodmoon.isa.decode_sc(inst).to_i64()
+        sj: bloodmoon.isa.decode_sj(inst).to_i64()
+        ax: bloodmoon.isa.decode_ax(inst).to_u64()
+    })
+}
+
+/// The instruction at `pc`. One that is missing or unknown counts as `ExtraArg`, which nothing may run.
+pub fn ins_at(p: bloodmoon.isa.Proto, pc: u64) -> Ins {
+    let code: u32 = if pc < p.code.len() { p.code[pc] } else { ~0u32 }
+    ins_of(code) ?? Ins { op: .ExtraArg, a: 0, b: 0, c: 0, k: false, vb: 0, vc: 0, bx: 0, sbx: 0, sb: 0, sc: 0, sj: 0, ax: 0 }
+}
+
+/// Item numbers that still have to be looked at. One that is taken out can come back later.
+pub struct Queue {
+    items: Vec<u64> = []
+    waiting: std.BitSet = std.BitSet.new()
+}
+
+pub fn Queue.put(mut q: Queue, x: u64) {
+    if q.waiting.get(x) { return }
+    let _ = q.waiting.set(x)
+    q.items.push(x)
+}
+
+pub fn Queue.take(mut q: Queue) -> Option<u64> {
+    if q.items.len() == 0 { return .None }
+    let x = q.items.pop() ?? 0
+    let _ = q.waiting.clear(x)
+    .Some(x)
+}
+
+/// Something in a function that C Lua cannot run properly.
+pub struct Fault {
+    pub func: u32
+    pub pc: u64
+    pub text: str
+}
+
+/// A set of registers.
+@derive(Copy, Eq)
+pub struct Regs {
+    w0: u64 = 0
+    w1: u64 = 0
+    w2: u64 = 0
+    w3: u64 = 0
+}
+
+priv fn Regs.word(s: Regs, i: u64) -> u64 {
+    match i {
+        0 => s.w0
+        1 => s.w1
+        2 => s.w2
+        _ => s.w3
+    }
+}
+
+pub fn Regs.has(s: Regs, r: u64) -> bool {
+    r < 256 && ((s.word(r >> 6) >> (r & 63)) & 1) != 0
+}
+
+pub fn Regs.add(mut s: Regs, r: u64) {
+    let bit: u64 = 1u64 << (r & 63)
+    match r >> 6 {
+        0 => s.w0 = s.w0 | bit
+        1 => s.w1 = s.w1 | bit
+        2 => s.w2 = s.w2 | bit
+        _ => s.w3 = s.w3 | bit
+    }
+}
+
+/// Adds `n` registers from `from` on.
+pub fn Regs.add_range(mut s: Regs, from: u64, n: u64) {
+    for i in 0..n { s.add(from + i) }
+}
+
+/// The registers below `n`.
+pub fn regs_below(n: u64) -> Regs {
+    let s = Regs {}
+    for i in 0..4 {
+        let w: u64 = if n >= (i + 1) * 64 {
+            ~0u64
+        } else if n <= i * 64 {
+            0
+        } else {
+            (1u64 << (n - i * 64)) - 1
+        }
+        match i {
+            0 => s.w0 = w
+            1 => s.w1 = w
+            2 => s.w2 = w
+            _ => s.w3 = w
+        }
+    }
+    s
+}
+
+pub fn Regs.and(a: Regs, b: Regs) -> Regs {
+    Regs { w0: a.w0 & b.w0, w1: a.w1 & b.w1, w2: a.w2 & b.w2, w3: a.w3 & b.w3 }
+}
+
+pub fn Regs.or(a: Regs, b: Regs) -> Regs {
+    Regs { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 }
+}
+
+pub fn Regs.without(a: Regs, b: Regs) -> Regs {
+    Regs { w0: a.w0 & ~b.w0, w1: a.w1 & ~b.w1, w2: a.w2 & ~b.w2, w3: a.w3 & ~b.w3 }
+}
+
+pub fn Regs.is_empty(s: Regs) -> bool {
+    (s.w0 | s.w1 | s.w2 | s.w3) == 0
+}
+
+/// Whether some register from `r` on is in the set.
+pub fn Regs.any_from(s: Regs, r: u64) -> bool {
+    !s.without(regs_below(r)).is_empty()
+}
+
+/// What an instruction does to the registers.
+@derive(Copy)
+pub struct Effect {
+    pub reads: Regs = Regs {}
+    pub writes: Regs = Regs {}
+    /// From here on the registers hold leftovers afterwards, but for those in `writes`. 256 for none.
+    pub leftover: u64 = 256
+}
+
+/// Whether `inst` leaves an open number of values for the next instruction.
+pub fn gives_open(x: Ins) -> bool {
+    match x.op {
+        .Call | .VarArg => x.c == 0
+        _ => false
+    }
+}
+
+/// Whether `inst` takes an open number of values from the one before.
+pub fn takes_open(x: Ins) -> bool {
+    match x.op {
+        .Call | .TailCall | .Return => x.b == 0
+        .SetList => x.vb == 0
+        _ => false
+    }
+}
+
+/// The registers from `a` that `inst` takes, where `b` is their number, or 0 for up to the open values.
+priv fn args_from(mut e: Effect, p: bloodmoon.isa.Proto, pc: u64, a: u64, b: u64) {
+    if b > 0 {
+        e.reads.add_range(a, b)
+    } else {
+        let open_at = ins_at(p, pc - 1).a
+        if open_at > a { e.reads.add_range(a, open_at - a) }
+    }
+}
+
+/// The instruction must have passed `check_inst`.
+pub fn effect_of(p: bloodmoon.isa.Proto, pc: u64) -> Effect {
+    let x = ins_at(p, pc)
+    let e = Effect {}
+    let a = x.a
+    let b = x.b
+    let c = x.c
+    let k = x.k
+    match x.op {
+        .LoadI | .LoadF | .LoadK | .LoadKX | .LoadFalse | .LFalseSkip | .LoadTrue
+        | .GetUpval | .GetTabUp | .NewTable | .Closure => e.writes.add(a)
+        .Move | .GetI | .GetField | .AddI | .AddK | .SubK | .MulK | .ModK | .PowK | .DivK | .IDivK
+        | .BAndK | .BOrK | .BXorK | .ShlI | .ShrI | .Unm | .BNot | .Not | .Len => {
+            e.reads.add(b)
+            e.writes.add(a)
+        }
+        .GetTable | .Add | .Sub | .Mul | .Mod | .Pow | .Div | .IDiv | .BAnd | .BOr | .BXor | .Shl | .Shr => {
+            e.reads.add(b)
+            e.reads.add(c)
+            e.writes.add(a)
+        }
+        // The vararg parameter is not looked at: C Lua takes the hidden arguments.
+        .GetVArg => {
+            e.reads.add(c)
+            e.writes.add(a)
+        }
+        .LoadNil => e.writes.add_range(a, b + 1)
+        .SetUpval | .ErrNNil | .Tbc | .Test => e.reads.add(a)
+        .SetTabUp => if !k { e.reads.add(c) }
+        .SetTable => {
+            e.reads.add(a)
+            e.reads.add(b)
+            if !k { e.reads.add(c) }
+        }
+        .SetI | .SetField => {
+            e.reads.add(a)
+            if !k { e.reads.add(c) }
+        }
+        .OpSelf => {
+            e.reads.add(b)
+            e.writes.add_range(a, 2)
+        }
+        .Concat => {
+            e.reads.add_range(a, b)
+            e.writes.add(a)
+            e.leftover = a
+        }
+        .Eq | .Lt | .Le => {
+            e.reads.add(a)
+            e.reads.add(b)
+        }
+        .EqK | .EqI | .LtI | .LeI | .GtI | .GeI => e.reads.add(a)
+        // The write is on one of the two ways only: see `check_flow`.
+        .TestSet => e.reads.add(b)
+        .Call => {
+            args_from(mut e, p, pc, a, b)
+            e.leftover = a
+            if c > 1 { e.writes.add_range(a, c - 1) }
+        }
+        .TailCall => args_from(mut e, p, pc, a, b)
+        .Return => if b != 1 { args_from(mut e, p, pc, a, if b > 0 { b - 1 } else { 0 }) }
+        .Return1 => e.reads.add(a)
+        .ForLoop | .ForPrep => {
+            e.reads.add_range(a, 3)
+            e.writes.add_range(a, 3)
+        }
+        .TForPrep => {
+            e.reads.add_range(a, 4)
+            e.writes.add_range(a + 2, 2)
+        }
+        .TForCall => {
+            e.reads.add_range(a, 2)
+            e.reads.add(a + 3)
+            e.leftover = a + 3
+            e.writes.add_range(a + 3, c)
+        }
+        .TForLoop => e.reads.add(a + 3)
+        .SetList => {
+            let n = x.vb
+            e.reads.add(a)
+            if n > 0 { args_from(mut e, p, pc, a, n + 1) } else { args_from(mut e, p, pc, a, 0) }
+        }
+        .VarArg => {
+            if k { e.reads.add(b) }
+            e.leftover = if c == 0 { a } else { 256 }
+            if c > 1 { e.writes.add_range(a, c - 1) }
+        }
+        .VarArgPrep => e.writes.add(p.num_params.to_u64())
+        .MmBin | .MmBinI | .MmBinK | .Close | .Jmp | .Return0 | .ExtraArg => {}
+    }
+    e
+}
+
+pub fn is_arith(op: bloodmoon.isa.OpCode) -> bool {
+    match op {
+        .AddI | .AddK | .SubK | .MulK | .ModK | .PowK | .DivK | .IDivK | .BAndK | .BOrK | .BXorK | .ShlI | .ShrI
+        | .Add | .Sub | .Mul | .Mod | .Pow | .Div | .IDiv | .BAnd | .BOr | .BXor | .Shl | .Shr => true
+        _ => false
+    }
+}
+
+pub fn is_test(op: bloodmoon.isa.OpCode) -> bool {
+    match op {
+        .Eq | .Lt | .Le | .EqK | .EqI | .LtI | .LeI | .GtI | .GeI | .Test | .TestSet => true
+        _ => false
+    }
+}
+
+/// The instructions that can run after the one at `pc`, for a jump the target. Both ways of a test go first through
+/// the jump behind it, or over it. May point outside of the function in one that is not checked yet.
+priv fn next_of(p: bloodmoon.isa.Proto, pc: u64) -> Vec<i64> {
+    let x = ins_at(p, pc)
+    let op = x.op
+    let at = pc.to_i64()
+    if is_arith(op) || op == .LFalseSkip || op == .LoadKX || op == .NewTable { return [at + 2] }
+    if is_test(op) { return [at + 1, at + 2] }
+    match op {
+        .SetList => if x.k { [at + 2] } else { [at + 1] }
+        .Jmp => [at + 1 + x.sj]
+        .Return | .Return0 | .Return1 | .TailCall => []
+        .ForPrep => [at + 1, at + 2 + x.bx.to_i64()]
+        .ForLoop | .TForLoop => [at + 1, at + 1 - x.bx.to_i64()]
+        .TForPrep => [at + 1 + x.bx.to_i64()]
+        _ => [at + 1]
+    }
+}
+
+/// Whether the instruction only makes sense right behind another one.
+priv fn needs_the_one_before(x: Ins) -> bool {
+    if takes_open(x) { return true }
+    match x.op {
+        .MmBin | .MmBinI | .MmBinK | .ExtraArg | .TForLoop => true
+        _ => false
+    }
+}
+
+priv fn short_name(p: bloodmoon.isa.Proto, i: u64) -> bool {
+    if i >= p.consts.len() { return false }
+    match p.consts[i] {
+        .Str(s) => bloodmoon.runtime.bytes_of_text(std.bytes.of_str(s).view_of()).len() <= 40
+        _ => false
+    }
+}
+
+/// The metamethod instruction that has to follow the arithmetic one `inst`, which `mm` is.
+priv fn right_metamethod(x: Ins, mm: Ins) -> bool {
+    let op = x.op
+    let mop = mm.op
+    let event = mm.c
+    if mm.a != x.b { return false }
+    // The numbers are C Lua's for its metamethods, from 6 for `__add` to 17 for `__shr`.
+    match op {
+        .AddI => mop == .MmBinI && ((event == 6 && mm.sb == x.sc)
+            || (event == 7 && mm.sb == -x.sc && !mm.k))
+        .ShrI => mop == .MmBinI && !mm.k && ((event == 17 && mm.sb == x.sc)
+            || (event == 16 && mm.sb == -x.sc))
+        .ShlI => mop == .MmBinI && event == 16 && mm.sb == x.sc && mm.k
+        .AddK | .SubK | .MulK | .ModK | .PowK | .DivK | .IDivK | .BAndK | .BOrK | .BXorK => {
+            // Only those where the order of the operands does not matter can have them turned round.
+            let order_free = op == .AddK || op == .MulK || op == .BAndK || op == .BOrK || op == .BXorK
+            mop == .MmBinK && mm.b == x.c && event == op.to_u8().to_u64() - 22 + 6
+                && (order_free || !mm.k)
+        }
+        _ => mop == .MmBin && mm.b == x.c && event == op.to_u8().to_u64() - 34 + 6
+    }
+}
+
+/// What is wrong with the instruction at `pc` by itself and with those that belong to it. Empty if nothing.
+priv fn check_inst(protos: Vec<bloodmoon.isa.Proto>, p: bloodmoon.isa.Proto, pc: u64) -> str {
+    let x = ins_at(p, pc)
+    let size = p.code.len()
+    let top = p.max_stack.to_u64()
+    let nk = p.consts.len()
+    let a = x.a
+    let b = x.b
+    let c = x.c
+    let k = x.k
+    let bx = x.bx
+    let op = x.op
+    if op == .ExtraArg { return "unknown instruction" }
+
+    for to in next_of(p, pc) {
+        if to < 0 || to >= size.to_i64() { return "the code runs outside of the function" }
+    }
+    let next = ins_at(p, pc + 1)
+    let after = next.op
+    // `f(...)` has the function below its arguments, but `return ...` starts at them.
+    if gives_open(x) && (!takes_open(next) || next.a > a || (next.a == a && after != .Return)) {
+        return "a list of values that nothing takes"
+    }
+    if takes_open(x) && (pc == 0 || !gives_open(ins_at(p, pc - 1))) { return "takes a list of values that nothing gave" }
+
+    // The last register of those the instruction uses.
+    let last: u64 = match op {
+        .LoadNil => a + b
+        .Move | .Unm | .BNot | .Not | .Len | .GetI | .GetField | .AddI | .AddK | .SubK | .MulK | .ModK | .PowK
+        | .DivK | .IDivK | .BAndK | .BOrK | .BXorK | .ShlI | .ShrI | .Eq | .Lt | .Le | .TestSet => std.num.max(a, b)
+        .GetTable | .Add | .Sub | .Mul | .Mod | .Pow | .Div | .IDiv | .BAnd | .BOr | .BXor | .Shl | .Shr =>
+            std.num.max(a, std.num.max(b, c))
+        .GetVArg => std.num.max(a, c)
+        .SetTabUp => if k { 0 } else { c }
+        .SetTable => std.num.max(std.num.max(a, b), if k { 0 } else { c })
+        .SetI | .SetField => std.num.max(a, if k { 0 } else { c })
+        .OpSelf => std.num.max(a + 1, b)
+        .Concat => a + b - (if b > 0 { 1 } else { 0 })
+        .Call => a + std.num.max(1, std.num.max(b, if c > 0 { c - 1 } else { 0 })) - 1
+        .TailCall => a + std.num.max(1, b) - 1
+        .Return => if b > 1 { a + b - 2 } else { 0 }
+        .ForLoop | .ForPrep => a + 2
+        .TForPrep | .TForLoop => a + 3
+        .TForCall => a + std.num.max(5, c + 2)
+        .SetList => a + x.vb
+        .VarArg => std.num.max(if c > 1 { a + c - 2 } else { a }, if k { b } else { 0 })
+        .MmBin | .MmBinI | .MmBinK | .Close | .Jmp | .Return0 | .ExtraArg | .VarArgPrep => 0
+        _ => a
+    }
+    if last >= top { return "uses a register outside of the function's own" }
+
+    if is_test(op) && after != .Jmp { return "a test without its jump" }
+    if is_arith(op) && !right_metamethod(x, next) {
+        return "arithmetic without its metamethod step"
+    }
+
+    let const_ok = match op {
+        .LoadK => bx < nk
+        .LoadKX => after == .ExtraArg && next.ax < nk
+        .GetTabUp | .GetField | .OpSelf => short_name(p, c)
+        .SetTabUp | .SetField => short_name(p, b) && (!k || c < nk)
+        .SetTable | .SetI => !k || c < nk
+        .AddK | .SubK | .MulK | .ModK | .PowK | .DivK | .IDivK => c < nk && match p.consts[c] {
+            .Int(_) | .Float(_) => true
+            _ => false
+        }
+        .BAndK | .BOrK | .BXorK => c < nk && match p.consts[c] {
+            .Int(_) => true
+            _ => false
+        }
+        .EqK => b < nk
+        .ErrNNil => bx == 0 || (bx <= nk && match p.consts[bx - 1] {
+            .Str(_) => true
+            _ => false
+        })
+        _ => true
+    }
+    if !const_ok { return "uses a constant that is missing or of the wrong kind" }
+
+    match op {
+        .GetUpval | .SetUpval | .GetTabUp => if b >= p.upvals.len() { return "uses a captured variable that is missing" }
+        .SetTabUp => if a >= p.upvals.len() { return "uses a captured variable that is missing" }
+        .NewTable => if after != .ExtraArg { return "a table without its size" }
+        .SetList => if k && after != .ExtraArg { return "a list without its size" }
+        .Concat => if b < 2 { return "joins less than two values" }
+        .Closure => {
+            if bx >= p.protos.len() { return "creates a function that is missing" }
+            for u in protos[p.protos[bx].to_u64()].upvals {
+                if u.in_stack {
+                    if u.idx.to_u64() >= top { return "captures a register outside of the function's own" }
+                } else if u.idx.to_u64() >= p.upvals.len() {
+                    return "captures a variable that is missing"
+                }
+            }
+        }
+        .ForPrep => {
+            let end = pc + 1 + bx
+            let stop = ins_at(p, end)
+            if stop.op != .ForLoop || stop.a != a || stop.bx != end - pc {
+                return "the start and end of a loop do not match"
+            }
+        }
+        .ForLoop => {
+            let start = pc + 1 - bx
+            if start == 0 { return "the start and end of a loop do not match" }
+            let prep = ins_at(p, start - 1)
+            if prep.op != .ForPrep || prep.a != a || start + prep.bx != pc {
+                return "the start and end of a loop do not match"
+            }
+        }
+        .TForPrep => {
+            let end = pc + 1 + bx
+            let stop = ins_at(p, end)
+            if stop.op != .TForCall || stop.a != a {
+                return "the start and end of a loop do not match"
+            }
+        }
+        .TForCall => {
+            if after != .TForLoop || next.a != a || c == 0 {
+                return "the start and end of a loop do not match"
+            }
+        }
+        .TForLoop => {
+            let start = pc + 1 - bx
+            if start == 0 { return "the start and end of a loop do not match" }
+            let prep = ins_at(p, start - 1)
+            if prep.op != .TForPrep || prep.a != a || start + prep.bx + 1 != pc {
+                return "the start and end of a loop do not match"
+            }
+        }
+        .VarArgPrep => if pc != 0 || p.vararg_kind == 0 { return "prepares extra arguments in the wrong place" }
+        .GetVArg => if p.vararg_kind != 1 { return "uses extra arguments that the function does not have" }
+        .VarArg => {
+            if p.vararg_kind == 0 || k != (p.vararg_kind == 2) || (k && b != p.num_params.to_u64()) {
+                return "uses extra arguments that the function does not have"
+            }
+        }
+        .Return0 | .Return1 => if p.vararg_kind == 1 { return "returns without removing the extra arguments" }
+        .Return | .TailCall => {
+            let want: u64 = if p.vararg_kind == 1 { p.num_params.to_u64() + 1 } else { 0 }
+            if c != want { return "returns without removing the extra arguments" }
+        }
+        _ => {}
+    }
+    ""
+}
+
+/// The registers' state before an instruction.
+@derive(Copy, Eq)
+pub struct RegState {
+    /// They hold a value on every way here.
+    pub known: Regs
+    /// A function may have captured them and still share them.
+    pub open: Regs = Regs {}
+    /// They may have a value to close.
+    pub closing: Regs = Regs {}
+}
+
+priv fn RegState.join(a: RegState, b: RegState) -> RegState {
+    RegState { known: a.known.and(b.known), open: a.open.or(b.open), closing: a.closing.or(b.closing) }
+}
+
+/// The state after the instruction at `pc`, but for a test that also writes.
+pub fn state_after(protos: Vec<bloodmoon.isa.Proto>, p: bloodmoon.isa.Proto, pc: u64, before: RegState) -> RegState {
+    let s = before
+    let e = effect_of(p, pc)
+    s.known = s.known.and(regs_below(e.leftover)).or(e.writes)
+    let x = ins_at(p, pc)
+    let a = x.a
+    match x.op {
+        .Closure => {
+            for u in protos[p.protos[x.bx].to_u64()].upvals {
+                if u.in_stack { s.open.add(u.idx.to_u64()) }
+            }
+        }
+        .Close => {
+            s.open = s.open.and(regs_below(a))
+            s.closing = s.closing.and(regs_below(a))
+        }
+        .Tbc => s.closing.add(a)
+        .TForPrep => s.closing.add(a + 2)
+        _ => {}
+    }
+    s
+}
+
+priv fn check_state(protos: Vec<bloodmoon.isa.Proto>, p: bloodmoon.isa.Proto, pc: u64, s: RegState) -> str {
+    let x = ins_at(p, pc)
+    let e = effect_of(p, pc)
+    if !e.reads.without(s.known).is_empty() { return "reads a register that has no value yet" }
+    let a = x.a
+    let must_close = !s.open.is_empty() || !s.closing.is_empty()
+    match x.op {
+        .Closure => {
+            for u in protos[p.protos[x.bx].to_u64()].upvals {
+                let r = u.idx.to_u64()
+                // A local function may capture itself.
+                if u.in_stack && r != a && !s.known.has(r) { return "captures a register that has no value yet" }
+            }
+        }
+        .Return0 | .Return1 => if must_close { return "returns without closing captured variables" }
+        .Return => if must_close && !x.k { return "returns without closing captured variables" }
+        .TailCall => {
+            if !s.closing.is_empty() { return "leaves without closing a variable" }
+            if must_close && !x.k { return "returns without closing captured variables" }
+        }
+        .Tbc => if s.closing.any_from(a) { return "closes variables in the wrong order" }
+        .TForPrep => if s.closing.any_from(a + 2) { return "closes variables in the wrong order" }
+        .ForLoop => {
+            for r in a..a + 3 {
+                if s.open.has(r) { return "a loop counter that a function can change" }
+            }
+        }
+        _ => {}
+    }
+    if !s.closing.and(e.writes).is_empty() { return "overwrites a variable that still has to be closed" }
+    if e.leftover < 256 && (s.closing.any_from(e.leftover) || s.open.any_from(e.leftover)) {
+        return "a call overwrites a captured variable"
+    }
+    ""
+}
+
+/// The state before every instruction that can run. None for the others.
+pub struct Checked {
+    pub states: Vec<Option<RegState>> = []
+    pub faults: Vec<Fault> = []
+}
+
+/// Checks one function. With no faults, the states are complete.
+pub fn check_function(protos: Vec<bloodmoon.isa.Proto>, id: u32) -> Checked {
+    let p = protos[id.to_u64()]
+    let out = Checked {}
+    let size = p.code.len()
+    for _ in 0..size { out.states.push(.None) }
+    let fixed = p.num_params.to_u64()
+    let head = if size == 0 {
+        "a function without code"
+    } else if p.max_stack > 254 || fixed > p.max_stack.to_u64() || (p.vararg_kind != 0 && fixed >= p.max_stack.to_u64()) {
+        "a wrong number of registers"
+    } else if p.vararg_kind == 3 || (p.vararg_kind != 0) != (ins_at(p, 0).op == .VarArgPrep) {
+        "extra arguments that are not prepared"
+    } else {
+        ""
+    }
+    if !head.is_empty() {
+        out.faults.push(Fault { func: id, pc: 0, text: head })
+        return out
+    }
+
+    let good: Vec<bool> = []
+    for _ in 0..size { good.push(false) }
+    out.states[0] = .Some(RegState { known: regs_below(fixed) })
+    let work = Queue {}
+    work.put(0)
+    while work.take() is .Some(pc) {
+        let .Some(before) = out.states[pc] else { continue }
+        if !good[pc] {
+            let wrong = check_inst(protos, p, pc)
+            if !wrong.is_empty() {
+                out.faults.push(Fault { func: id, pc, text: wrong })
+                return out
+            }
+            good[pc] = true
+        }
+        let after = state_after(protos, p, pc, before)
+        let x = ins_at(p, pc)
+        let ways = next_of(p, pc)
+        for i in 0..ways.len() {
+            let to = ways[i].to_u64()
+            let s = after
+            // The first way of a test goes to its jump, and the value is copied on it.
+            if i == 0 && x.op == .TestSet { s.known.add(x.a) }
+            if needs_the_one_before(ins_at(p, to)) && to != pc + 1 {
+                out.faults.push(Fault { func: id, pc, text: "jumps into the middle of a step" })
+                return out
+            }
+            let joined = match out.states[to] {
+                .Some(old) => old.join(s)
+                .None => s
+            }
+            if out.states[to] != .Some(joined) {
+                out.states[to] = .Some(joined)
+                work.put(to)
+            }
+        }
+    }
+    for pc in 0..size {
+        let .Some(s) = out.states[pc] else { continue }
+        let wrong = check_state(protos, p, pc, s)
+        if !wrong.is_empty() {
+            out.faults.push(Fault { func: id, pc, text: wrong })
+            return out
+        }
+    }
+    out
+}
+
+/// The fault of a function with this code, 3 registers and one constant.
+priv fn fault_of(move code: Vec<u32>) -> str {
+    let p = bloodmoon.isa.Proto.new("t")
+    p.max_stack = 3
+    let _ = p.add_const(.Str("x"))
+    p.code = move code
+    let protos: Vec<bloodmoon.isa.Proto> = [move p]
+    let c = check_function(protos, 0)
+    if c.faults.len() > 0 { c.faults[0].text.clone() } else { "" }
+}
+
+test "structure check" {
+    let ret = bloodmoon.isa.encode_abc(.Return0, 0, 1, 0, false)
+    let one = bloodmoon.isa.encode_asbx(.LoadI, 0, 1)
+    let add = bloodmoon.isa.encode_abc(.Add, 1, 0, 0, false)
+    let step = bloodmoon.isa.encode_abc(.MmBin, 0, 0, 6, false)
+    assert fault_of([one, add, step, ret]) == ""
+    assert fault_of([]) == "a function without code"
+    assert fault_of([one]) == "the code runs outside of the function"
+    assert fault_of([one, add, ret, ret]) == "arithmetic without its metamethod step"
+    assert fault_of([add, step, ret]) == "reads a register that has no value yet"
+    assert fault_of([bloodmoon.isa.encode_asbx(.LoadI, 3, 1), ret]) == "uses a register outside of the function's own"
+    assert fault_of([bloodmoon.isa.encode_abx(.LoadK, 0, 1), ret]) == "uses a constant that is missing or of the wrong kind"
+    assert fault_of([bloodmoon.isa.encode_sj(.Jmp, 2), one, add, step, ret]) == "jumps into the middle of a step"
+    // A test that only one way gives register 1 a value.
+    let test_a = bloodmoon.isa.encode_abc(.Test, 0, 0, 0, false)
+    let copy = bloodmoon.isa.encode_abc(.Move, 2, 1, 0, false)
+    assert fault_of([one, test_a, bloodmoon.isa.encode_sj(.Jmp, 1), bloodmoon.isa.encode_asbx(.LoadI, 1, 5), copy, ret])
+        == "reads a register that has no value yet"
+}

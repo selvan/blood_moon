@@ -232,6 +232,29 @@ Before executing untrusted or plugin Lua scripts, Blood Moon lets you **statical
 
 Prints the full Lua 5.5 instruction listing, constants, and upvalue table for every prototype.
 
+### Finding Garbage in C Lua Bytecode (`garbage`)
+
+At 120 FPS, tables and functions that are created in every frame can cause stutter when they are collected. `garbage` reads a bytecode file for **C Lua 5.5**, as `string.dump` or `luac` writes it, and lists what is created in loops and in the functions that run every frame:
+
+```bash
+./bloodmoon garbage game.luac --frame update,draw
+```
+
+```text
+draw(): every frame
+  line 49  table     avoidable: local variables for x, y
+  line 50  string    stays: it joins texts
+  line 51  table     avoidable: create it once, outside of the function
+```
+
+- The program does not run. The file is checked first, and one that C Lua cannot run safely is refused.
+- `--frame` takes the names of the functions that the host calls every frame. What they call counts too.
+- Without debug information, the report has instruction numbers in place of lines.
+- It assumes that library functions such as `ipairs` are the original ones, unless the file itself changes them.
+- The exit status is 0 for a report and 1 for an error.
+
+`tests/lift/run.py` tests it with C Lua 5.5.
+
 ### 3. Pre-Execution Policy Verification & Runtime / Sandbox Controls
 
 You have fine-grained control over **which libraries**, **whether `s:spawn({ kind = "compute" }, ...)` worker VMs are allowed**, **how many workers a scope may spawn**, and **what libraries those workers receive** — both from the CLI and from Blood host code:
@@ -327,9 +350,11 @@ bloodmoon/
 │   ├── runtime/               # Value, Table, Closure, StringPool, UserData
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
 │   ├── vm/                    # Dispatch loop, coroutines, task, stdlib, convert
+│   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, garbage report
 │   ├── cli/                   # REPL & script runner
 │   └── wasm.blood             # Freestanding browser Wasm entry points
 ├── tests/
+│   ├── lift/                  # Tests of the analysis, with C Lua 5.5
 │   └── lua55_conformance.lua  # 77-check Lua 5.5 conformance suite
 ├── examples/
 │   └── showcase.lua           # Feature showcase

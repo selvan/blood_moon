@@ -39,6 +39,10 @@ pub struct Proto {
     pub num_params: u8 = 0
     pub is_vararg: bool = false
     pub max_stack: u8 = 2
+    /// From a chunk of C Lua: 1 if extra arguments are on the stack, 2 if in a table.
+    pub vararg_kind: u8 = 0
+    /// Where the function starts in the source, from a chunk of C Lua. 0 for the main function.
+    pub first_line: u32 = 0
 }
 
 pub fn Proto.new(name: str) -> Proto {
