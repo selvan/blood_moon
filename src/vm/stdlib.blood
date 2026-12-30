@@ -233,19 +233,24 @@ priv fn run_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
     res
 }
 
+/// Calls the function `id` that `coroutine.wrap` made.
+priv fn call_wrapped(mut vm: Vm, id: u32, move args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let idx = (id - WRAP_FN_BASE).to_u64()
+    if idx >= vm.wrapped_threads.len() {
+        fail vm_err(.RuntimeError, "invalid wrapped coroutine id $id", 0, 0)
+    }
+    let th_h = vm.wrapped_threads[idx]
+    let (ok, vals) = coroutine_run(mut vm, th_h, move args, id)?
+    if !ok {
+        fail vm.raise(arg_or_nil(vals, 0))
+    }
+    vals
+}
+
 priv fn call_library(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     if id >= NATIVE_CLOSURE_BASE { return call_native_closure(mut vm, (id - NATIVE_CLOSURE_BASE).to_u64(), args)? }
     if id >= WRAP_FN_BASE {
-        let idx = (id - WRAP_FN_BASE).to_u64()
-        if idx >= vm.wrapped_threads.len() {
-            fail vm_err(.RuntimeError, "invalid wrapped coroutine id $id", 0, 0)
-        }
-        let th_h = vm.wrapped_threads[idx]
-        let (ok, vals) = coroutine_run(mut vm, th_h, args, id)?
-        if !ok {
-            fail vm.raise(arg_or_nil(vals, 0))
-        }
-        return vals
+        return call_wrapped(mut vm, id, args.clone())?
     }
     if id >= HOST_FN_BASE {
         let idx = (id - HOST_FN_BASE).to_u64()

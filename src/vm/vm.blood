@@ -2220,8 +2220,7 @@ priv fn resume_thread(
     vm.native_depth -= 1
     vm.held.truncate(held)
 
-    let yielded = vm.yield_signal.clone()
-    vm.yield_signal = .None
+    let yielded = std.mem.replace(mut vm.yield_signal, .None)
     if vm.closes_itself {
         vm.closes_itself = false
         cancel_all_pending(mut vm)
@@ -2370,10 +2369,10 @@ pub fn unlocated(msg: str) -> VmError {
 priv fn coroutine_run(
     mut vm: Vm,
     th_h: bloodmoon.mem.Handle,
-    args: Vec<bloodmoon.runtime.Value>,
+    move args: Vec<bloodmoon.runtime.Value>,
     id: u32
 ) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
-    let (ok, vals) = resume_for(mut vm, th_h, args.clone(), .Wrap { id })?
+    let (ok, vals) = resume_for(mut vm, th_h, move args, .Wrap { id })?
     if !ok && vm.coroutine_status(th_h)? == "dead" {
         let (closed, err) = vm.coroutine_close(th_h)?
         if !closed { return (false, [err]) }
@@ -2470,6 +2469,12 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
         }
         vm.start_yield(move args)?
         return true
+    }
+    if callee is .NativeFn(id) && id >= WRAP_FN_BASE && id < NATIVE_CLOSURE_BASE && vm.hook.func is .Nil {
+        let res = call_wrapped(mut vm, id, move args) catch { e => fail vm.locate_native(id, e) }
+        safe_point_after(mut vm, res)
+        put_results(mut vm, func, c, res)
+        return false
     }
     let res = vm.call_value(callee, args)?
     safe_point_after(mut vm, res)
