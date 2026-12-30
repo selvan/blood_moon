@@ -188,7 +188,7 @@ Built-in trait implementations cover `i64`, `f64`, `bool`, `str`, `Option<T>` (`
 
 Blood Moon ships with two layers of automated verification:
 
-1. **Blood Unit & End-to-End Suite (`blood test` — 30 tests)**:
+1. **Blood Unit & End-to-End Suite (`blood test` — 122 tests)**:
    Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, static capability auditing, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
 2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 173 checks)**:
    Exercises end-to-end Lua 5.5 semantics across the entire language and standard library:
@@ -197,7 +197,15 @@ Blood Moon ships with two layers of automated verification:
    - Metamethods (`__index`, `__newindex`, `__call`, `__len`, `__eq`, `__lt`, `__concat`, `__tostring`, `__close`, `__gc`, weak `__mode`)
    - Coroutines (`create`, `resume`, `yield`, `wrap`, `isyieldable`, `close`, cross-coroutine upvalues)
    - Full pattern engine (`%bxy`, `%f[set]`, captures, `gsub`/`gmatch`), `string.format`, `string.pack`/`unpack`/`packsize`, `string.dump` / `load`
-   - `math.*`, `table.*`, `utf8.*`, `os.*`, `io.*`, `package.*`/`require`, `debug.sethook` (call/return/line/count)
+   - `math.*`, `table.*`, `utf8.*`, `os.*`, `io.*`, `package.*`/`require`, `debug.*` (`getinfo`, `getlocal`, upvalues, `traceback`, hooks)
+
+Known differences from C Lua 5.5:
+
+- `io`, `loadfile` and `dofile` work on files in memory only. A program can't read or write the disk.
+- Standard input reaches a program only when it is piped in, and output appears when the program ends.
+- `os.clock` counts elapsed time, not processor time.
+- `string.dump` has a format of its own. `load` reads chunks of C Lua, but C Lua doesn't read these.
+- A `__close` handler can't yield while an error is on its way.
 
 Run the full conformance suite:
 

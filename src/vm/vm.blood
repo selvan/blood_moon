@@ -1408,6 +1408,9 @@ priv fn run_finalizers(mut vm: Vm, targets: Vec<bloodmoon.mem.Handle>) {
     let no_yield = vm.no_yield
     let gc_depth = vm.gc_depth
     vm.gc_depth = depth
+    // Hooks don't see them.
+    let in_hook = vm.in_hook
+    vm.in_hook = true
     for th in targets {
         if (try vm.get_metamethod(.Table(th), TM_GC)).ok() is .Some(Some(mm)) {
             // An error in a handler doesn't reach the program.
@@ -1426,6 +1429,7 @@ priv fn run_finalizers(mut vm: Vm, targets: Vec<bloodmoon.mem.Handle>) {
             }
         }
     }
+    vm.in_hook = in_hook
     vm.gc_depth = gc_depth
     vm.no_yield = no_yield
     vm.overflow_room = room
