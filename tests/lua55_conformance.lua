@@ -77,6 +77,7 @@ end
 -- 4. Lua 5.5 Globals (`global`, `global *`, `global<const>`) & `<const>`
 -- ============================================================
 do
+    global *
     global conf_g1 = 123
     check(conf_g1 == 123, "global decl")
     local dup_ok = pcall(function() global conf_g1 = 456 end)
@@ -88,8 +89,8 @@ do
     local gc_err, _ = load("global<const> CG = 10\nCG = 20")
     check(gc_err == nil, "global<const> rejects reassignment")
 
-    local ga_err, _ = load("global *\nnot_declared = 1")
-    check(ga_err == nil, "global * rejects undeclared global")
+    local ga_err, _ = load("global known\nnot_declared = 1")
+    check(ga_err == nil, "global declaration rejects undeclared global")
 end
 
 -- ============================================================

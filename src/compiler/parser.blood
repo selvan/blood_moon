@@ -142,6 +142,7 @@ priv fn parse_table_ctor(mut p: Parser) -> u32 fails { CompileError } {
 
 priv fn parse_func_body(mut p: Parser, with_self: bool) -> u32 fails { CompileError } {
     if !(p.cur_kind() is .LParen) { fail compile_err("expected '(' in function definition", p.cur_line()) }
+    let line = p.cur_line()
     let _ = p.advance()
     let params: Vec<str> = []
     if with_self { params.push("self") }
@@ -171,7 +172,9 @@ priv fn parse_func_body(mut p: Parser, with_self: bool) -> u32 fails { CompileEr
     let body = parse_block(mut p)?
     if !(p.cur_kind() is .End) { fail compile_err("expected 'end' to close function", p.cur_line()) }
     let _ = p.advance()
-    p.ast.add_expr(.Func { params: move params, is_vararg, vararg_name: move vararg_name, body: move body })
+    let id = p.ast.add_expr(.Func { params: move params, is_vararg, vararg_name: move vararg_name, body: move body })
+    p.ast.func_lines.insert(id, (line, p.ast.at))
+    id
 }
 
 priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {

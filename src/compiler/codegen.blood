@@ -11,6 +11,25 @@ struct LocalSlot {
     captured: bool = false
     /// The variable that a `for` reads again for its next pass, so it must not be cleared.
     is_counter: bool = false
+    /// Its place in the function's `locals`.
+    info: u64 = 0
+}
+
+/// A `global` declaration in scope.
+struct GlobalDecl {
+    /// None for `global *`.
+    name: Option<str>
+    is_const: bool
+    depth: u32
+    /// How many locals were in scope before it.
+    level: u64
+}
+
+/// How the code reaches the table of globals, which is the variable `_ENV`.
+@derive(Copy)
+enum EnvPlace {
+    Local(u8)
+    Upval(u8)
 }
 
 struct LoopCtx {
@@ -28,6 +47,8 @@ struct GotoJump {
     depth: u32
     /// How many of the locals in scope at the `goto` are still open.
     level: u64
+    /// How many `global` declarations were in scope.
+    globals: u64
     close_reg: Option<u8> = .None
     target: Option<LabelInfo> = .None
 }
@@ -51,13 +72,12 @@ struct FuncCompiler {
     /// Labels of the scopes that are open.
     labels: Vec<LabelInfo> = []
     gotos: Vec<GotoJump> = []
-    strict_globals: bool = false
-    declared_globals: Set<str> = Set.new()
-    const_globals: Set<str> = Set.new()
+    globals: Vec<GlobalDecl> = []
 }
 
 priv fn FuncCompiler.new(name: str, is_chunk: bool) -> FuncCompiler {
     let fc = FuncCompiler { proto: bloodmoon.isa.Proto.new(name) }
+    fc.proto.has_all_locals = true
     if is_chunk {
         // Chunk's upvalue 0 is always _ENV
         fc.upvals.push(bloodmoon.isa.UpvalDesc { in_stack: true, idx: 0, kind: 0, name: "_ENV" })
@@ -160,9 +180,111 @@ priv fn FuncCompiler.find_local(fc: FuncCompiler, name: str) -> Option<u64> {
     let i = fc.locals.len()
     while i > 0 {
         i -= 1
-        if fc.locals[i].name == name { return .Some(i) }
+        if fc.locals[i].name == name {
+            return if fc.globals.len() > 0 && fc.declares_global(name, i) { .None } else { .Some(i) }
+        }
     }
     .None
+}
+
+/// Whether the function has a `global name` that is newer than its local number `after`.
+priv fn FuncCompiler.declares_global(fc: FuncCompiler, name: str, after: u64) -> bool {
+    for g in fc.globals {
+        if g.level > after && (g.name is .Some(n)) && n == name { return true }
+    }
+    false
+}
+
+/// Whether the innermost variable `name` of the function is a `global name`.
+priv fn FuncCompiler.has_global(fc: FuncCompiler, name: str) -> bool {
+    if fc.globals.len() == 0 { return false }
+    let found = false
+    for g in fc.globals {
+        if (g.name is .Some(n)) && n == name { found = true }
+    }
+    found && fc.find_local(name) is .None
+}
+
+/// Puts a local variable in scope from here on.
+priv fn FuncCompiler.declare(mut fc: FuncCompiler, move slot: LocalSlot) {
+    let own = move slot
+    own.info = fc.add_info(own.name, own.reg)
+    fc.locals.push(move own)
+}
+
+/// Notes a variable for messages, `debug` and the collector. `end_pc` is set when its scope ends.
+priv fn FuncCompiler.add_info(mut fc: FuncCompiler, name: str, reg: u8) -> u64 {
+    let pc = fc.proto.code.len()
+    fc.proto.locals.push(bloodmoon.isa.LocalVar { name: name.clone(), reg, start_pc: pc, end_pc: std.u32.MAX.to_u64() })
+    fc.proto.locals.len() - 1
+}
+
+/// Whether the global `name` is constant here. Fails if the `global` declarations in scope leave it out.
+priv fn check_global(stack: Vec<FuncCompiler>, name: str, line: u32) -> bool fails { CompileError } {
+    // Whether a `global *` is constant, for the innermost one that counts.
+    let all: Option<bool> = .None
+    // Whether there are declarations at all.
+    let strict = false
+    let level = stack.len()
+    while level > 0 {
+        level -= 1
+        let n = stack[level].globals.len()
+        for i in 0..n {
+            let g = stack[level].globals[n - 1 - i]
+            if g.name is .Some(own) {
+                if own == name { return g.is_const }
+                strict = true
+            } else if all is .None { all = .Some(g.is_const) }
+        }
+    }
+    if strict && all is .None { fail compile_err("variable '$name' not declared", line) }
+    all ?? false
+}
+
+/// Where `_ENV` is, for the global `name`.
+priv fn find_env(mut stack: Vec<FuncCompiler>, name: str, line: u32) -> EnvPlace fails { CompileError } {
+    let cur = stack.len() - 1
+    if stack[cur].resolve_local("_ENV") is .Some(l) { return .Local(stack[cur].locals[l].reg) }
+    if resolve_upval(mut stack, cur, "_ENV") is .Some(uv) { return .Upval(uv) }
+    fail compile_err("_ENV is global when accessing variable '$name'", line)
+}
+
+/// Loads the global `name`.
+priv fn emit_get_global(mut stack: Vec<FuncCompiler>, name: str, dst: u8, line: u32) fails { CompileError } {
+    let env = find_env(mut stack, name, line)?
+    let cur = stack.len() - 1
+    let k = stack[cur].add_str_const(name)
+    if k <= 255 {
+        let inst: u32 = match env {
+            .Local(r) => bloodmoon.isa.encode_abc(.GetField, dst, r, k.to_u8(), false)
+            .Upval(uv) => bloodmoon.isa.encode_abc(.GetTabUp, dst, uv, k.to_u8(), false)
+        }
+        let _ = stack[cur].proto.emit(inst, line)
+        return
+    }
+    let saved = stack[cur].free_reg
+    let kr = stack[cur].alloc_reg()
+    let er = match env {
+        .Local(r) => r
+        .Upval(uv) => {
+            let r = stack[cur].alloc_reg()
+            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetUpval, r, uv, 0, false), line)
+            r
+        }
+    }
+    emit_load_k(mut stack[cur], kr, k, line)
+    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, dst, er, kr, false), line)
+    stack[cur].free_reg = saved
+}
+
+priv fn global_place(mut stack: Vec<FuncCompiler>, name: str, line: u32) -> Place fails { CompileError } {
+    let env = find_env(mut stack, name, line)?
+    let cur = stack.len() - 1
+    let k = stack[cur].add_str_const(name)
+    match env {
+        .Local(r) => .Named { obj: r, name: k }
+        .Upval(uv) => .Global { env: uv, name: k }
+    }
 }
 
 priv fn FuncCompiler.add_upval(mut fc: FuncCompiler, in_stack: bool, idx: u8, name: str) -> u8 {
@@ -177,12 +299,14 @@ priv fn FuncCompiler.add_upval(mut fc: FuncCompiler, in_stack: bool, idx: u8, na
 }
 
 priv fn resolve_upval(mut stack: Vec<FuncCompiler>, level: u64, name: str) -> Option<u8> {
+    if stack[level].has_global(name) { return .None }
     if level == 0 {
         // Top-level chunk only has _ENV at upvalue 0
         if name == "_ENV" { return .Some(0) }
         return .None
     }
     let parent = level - 1
+    if stack[parent].has_global(name) { return .None }
     if stack[parent].resolve_local(name) is .Some(lidx) {
         let reg = stack[parent].locals[lidx].reg
         stack[parent].locals[lidx].captured = true
@@ -448,19 +572,8 @@ priv fn emit_expr(
             } else if resolve_upval(mut stack, cur, nm) is .Some(uv) {
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetUpval, dst, uv, 0, false), line)
             } else {
-                // Global lookup via _ENV upvalue
-                let env_uv = resolve_upval(mut stack, cur, "_ENV") ?? 0
-                let k = stack[cur].add_str_const(nm)
-                if k <= 255 {
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTabUp, dst, env_uv, k.to_u8(), false), line)
-                } else {
-                    let kr = stack[cur].alloc_reg()
-                    let er = stack[cur].alloc_reg()
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetUpval, er, env_uv, 0, false), line)
-                    emit_load_k(mut stack[cur], kr, k, line)
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTable, dst, er, kr, false), line)
-                    stack[cur].free_reg -= 2
-                }
+                let _ = check_global(stack, nm, line)?
+                emit_get_global(mut stack, nm, dst, line)?
             }
         }
         .Unary { op, expr } => {
@@ -636,7 +749,7 @@ priv fn emit_expr(
         .Call { .. } | .MethodCall { .. } => emit_multi(mut vm, ast, mut stack, eid, dst, 2)?
         .Paren(inner) => emit_expr(mut vm, ast, mut stack, inner, dst)?
         .Func { params, is_vararg, vararg_name, body } => {
-            let child_pid = compile_func(mut vm, ast, mut stack, "<fn>", params, is_vararg, vararg_name, body, line)?
+            let child_pid = compile_func(mut vm, ast, mut stack, "<fn>", params, is_vararg, vararg_name, body, ast.func_lines.lookup(eid) ?? (line, line))?
             let idx = stack[cur].proto.protos.len().to_u32()
             stack[cur].proto.protos.push(child_pid)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.Closure, dst, idx), line)
@@ -799,21 +912,11 @@ priv fn emit_scope_exit(mut fc: FuncCompiler, line: u32) {
     }
 }
 
-/// Notes which registers the variables in scope take from here on, for the collector.
-priv fn note_scope(mut fc: FuncCompiler) {
-    let n = fc.locals.len()
-    let pc = fc.proto.code.len().to_u32()
-    let top = if n > 0 { fc.locals[n - 1].reg + 1 } else { 0 }
-    let last = fc.proto.scopes.len()
-    if last > 0 && fc.proto.scopes[last - 1].pc == pc { fc.proto.scopes.truncate(last - 1) }
-    fc.proto.scopes.push(bloodmoon.isa.ScopeTop { pc, top })
-}
-
 /// Forgets the newest local. Every `goto` that leaves its scope must close it if a closure holds it.
 priv fn drop_local(mut fc: FuncCompiler) {
     let loc = fc.locals.pop() catch { _ => return }
     let idx = fc.locals.len()
-    note_scope(mut fc)
+    fc.proto.locals[loc.info].end_pc = fc.proto.code.len()
     for i in 0..fc.gotos.len() {
         if fc.gotos[i].level <= idx { continue }
         fc.gotos[i].level = idx
@@ -828,12 +931,17 @@ priv fn pop_scope(mut fc: FuncCompiler) {
         fc.free_reg = fc.locals[fc.locals.len() - 1].reg
         drop_local(mut fc)
     }
+    while fc.globals.len() > 0 && fc.globals[fc.globals.len() - 1].depth == fc.depth {
+        let left = fc.globals.len() - 1
+        fc.globals.truncate(left)
+    }
     while fc.labels.len() > 0 && fc.labels[fc.labels.len() - 1].depth == fc.depth {
         fc.labels.truncate(fc.labels.len() - 1)
     }
     fc.depth -= 1
     for i in 0..fc.gotos.len() {
         if fc.gotos[i].depth > fc.depth { fc.gotos[i].depth = fc.depth }
+        if fc.gotos[i].globals > fc.globals.len() { fc.gotos[i].globals = fc.globals.len() }
     }
 }
 
@@ -844,14 +952,21 @@ priv fn define_label(mut fc: FuncCompiler, name: str, ends_block: bool, line: u3
         if l.name == name { fail compile_err("label '$name' already defined", line) }
     }
     let count = fc.locals.len()
+    let globals = fc.globals.len()
     if ends_block {
         while count > 0 && fc.locals[count - 1].depth == fc.depth { count -= 1 }
+        while globals > 0 && fc.globals[globals - 1].depth == fc.depth { globals -= 1 }
     }
     let label = LabelInfo { name: name.clone(), pc: fc.proto.code.len(), depth: fc.depth, local_count: count }
     for i in 0..fc.gotos.len() {
         if !(fc.gotos[i].target is .None) || fc.gotos[i].depth != fc.depth || fc.gotos[i].name != name { continue }
-        if fc.gotos[i].level < count {
-            fail compile_err("goto '$name' jumps into the scope of a local variable", fc.gotos[i].line)
+        if fc.gotos[i].level < count || fc.gotos[i].globals < globals {
+            // Name the first declaration that it skips.
+            let g = fc.gotos[i].globals
+            let first = if g < globals && (fc.gotos[i].level >= count || fc.globals[g].level <= fc.gotos[i].level) {
+                fc.globals[g].name.clone() ?? "*"
+            } else { fc.locals[fc.gotos[i].level].name.clone() }
+            fail compile_err("<goto $name> at line ${fc.gotos[i].line} jumps into the scope of '$first'", line)
         }
         fc.gotos[i].target = .Some(label.clone())
     }
@@ -865,7 +980,7 @@ priv fn emit_goto(mut fc: FuncCompiler, name: str, line: u32) {
     for l in fc.labels {
         if l.name == name { target = .Some(l.clone()) }
     }
-    fc.gotos.push(GotoJump { name: name.clone(), pc, line, depth: fc.depth, level: fc.locals.len(), target: move target })
+    fc.gotos.push(GotoJump { name: name.clone(), pc, line, depth: fc.depth, level: fc.locals.len(), globals: fc.globals.len(), target: move target })
 }
 
 /// Writes the jumps, once it is known which of them leave the scope of a captured local.
@@ -905,12 +1020,6 @@ priv fn emit_stmts(
             emit_stmt(mut vm, ast, mut stack, stmts[i])?
         }
     }
-}
-
-/// Records the name of the variable that the instruction just made closes, for the error if it can't.
-priv fn name_closed(mut fc: FuncCompiler, name: str, reg: u8) {
-    let pc = fc.proto.code.len() - 1
-    fc.proto.locals.push(bloodmoon.isa.LocalVar { name: name.clone(), reg, start_pc: pc, end_pc: pc + 1 })
 }
 
 priv fn close_scope(mut fc: FuncCompiler, line: u32) {
@@ -965,14 +1074,8 @@ priv fn emit_place(
                 if const_outside(stack, cur, nm) { fail compile_err("attempt to assign to const variable '$nm'", line) }
                 return .Upval(uv)
             }
-            if stack[cur].const_globals.contains(nm) {
-                fail compile_err("attempt to assign to const global '$nm'", line)
-            }
-            if stack[cur].strict_globals && !stack[cur].declared_globals.contains(nm) {
-                fail compile_err("undeclared global '$nm' under 'global *'", line)
-            }
-            let env = resolve_upval(mut stack, cur, "_ENV") ?? 0
-            .Global { env, name: stack[cur].add_str_const(nm) }
+            if check_global(stack, nm, line)? { fail compile_err("attempt to assign to const variable '$nm'", line) }
+            global_place(mut stack, nm, line)?
         }
         .Field { obj, name } => {
             let or = emit_operand(mut vm, ast, mut stack, obj)?
@@ -1074,6 +1177,12 @@ priv fn emit_assign_one(
     }
 }
 
+priv fn declare_globals(mut fc: FuncCompiler, names: Vec<str>, attrs: Vec<LocalAttr>) {
+    for i in 0..names.len() {
+        fc.globals.push(GlobalDecl { name: .Some(names[i].clone()), is_const: attrs[i] == .Const, depth: fc.depth, level: fc.locals.len() })
+    }
+}
+
 priv fn emit_stmt(
     mut vm: bloodmoon.vm.Vm,
     ast: Ast,
@@ -1084,10 +1193,12 @@ priv fn emit_stmt(
     match ast.stmts[sid.to_u64()] {
         .Local { names, attrs, values, auto_close, line } => {
             // Special case: single `local function f()` -> bind `f` BEFORE compiling body for recursion!
-            if names.len() == 1 && values.len() == 1 && (ast.exprs[values[0].to_u64()] is .Func { .. }) {
+            // In `local f = function() end` it isn't in scope yet.
+            if names.len() == 1 && values.len() == 1 && (ast.exprs[values[0].to_u64()] is .Func { .. })
+                && ast.spans[values[0].to_u64()].0 == ast.stmt_spans[sid.to_u64()].0 + 1 {
                 let reg = stack[cur].alloc_reg()
                 let is_cl = attrs[0] == .Close || auto_close[0]
-                stack[cur].locals.push(LocalSlot {
+                stack[cur].declare(LocalSlot {
                     name: names[0].clone()
                     reg
                     depth: stack[cur].depth
@@ -1096,10 +1207,10 @@ priv fn emit_stmt(
                 })
                 emit_expr(mut vm, ast, mut stack, values[0], reg)?
                 // Only now, as the register had something else before.
-                note_scope(mut stack[cur])
+                let own = stack[cur].proto.locals.len() - 1
+                stack[cur].proto.locals[own].start_pc = stack[cur].proto.code.len()
                 if is_cl {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, reg, if attrs[0] == .Close { 1 } else { 0 }, 0, false), line)
-                    if attrs[0] == .Close { name_closed(mut stack[cur], names[0], reg) }
                 }
                 return
             }
@@ -1114,42 +1225,49 @@ priv fn emit_stmt(
             for i in 0..names.len() {
                 let r = (base_reg.to_u64() + i).to_u8()
                 let is_cl = attrs[i] == .Close || auto_close[i]
-                stack[cur].locals.push(LocalSlot {
+                stack[cur].declare(LocalSlot {
                     name: names[i].clone()
                     reg: r
                     depth: stack[cur].depth
                     is_const: attrs[i] == .Const
                     is_close: is_cl
                 })
-                note_scope(mut stack[cur])
                 if is_cl {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, if attrs[i] == .Close { 1 } else { 0 }, 0, false), line)
-                    if attrs[i] == .Close { name_closed(mut stack[cur], names[i], r) }
                 }
             }
         }
         .Global { names, attrs, values, line } => {
-            // Lua 5.5 global declaration: register in declared_globals/const_globals, check OP_ERRNNIL, assign into _ENV
-            let env_uv = resolve_upval(mut stack, cur, "_ENV") ?? 0
-            for i in 0..names.len() {
-                let _ = stack[cur].declared_globals.insert(names[i].clone())
-                if i < attrs.len() && attrs[i] == .Const {
-                    let _ = stack[cur].const_globals.insert(names[i].clone())
-                }
-                let k = stack[cur].add_str_const(names[i])
-                let check_r = stack[cur].alloc_reg()
-                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.GetTabUp, check_r, env_uv, k.to_u8(), false), line)
-                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ErrNNil, check_r, k + 1), line)
-                if i < values.len() {
-                    emit_expr(mut vm, ast, mut stack, values[i], check_r)?
-                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTabUp, env_uv, k.to_u8(), check_r, false), line)
-                }
-                stack[cur].free_reg -= 1
+            for at in attrs {
+                if at == .Close { fail compile_err("global variables cannot be to-be-closed", line) }
             }
+            // `global function f` can call itself, but `global x = x` reads the one from before.
+            let sp = ast.stmt_spans[sid.to_u64()].0
+            let is_function = values.len() == 1 && ast.exprs[values[0].to_u64()] is .Func { .. } && ast.spans[values[0].to_u64()].0 == sp + 1
+            if is_function { declare_globals(mut stack[cur], names, attrs) }
+            if values.len() > 0 {
+                let saved = stack[cur].free_reg
+                let base = saved
+                for _ in 0..names.len() { let _ = stack[cur].alloc_reg() }
+                emit_value_list(mut vm, ast, mut stack, values, base, names.len(), line)?
+                for i in 0..names.len() {
+                    let n = names.len() - 1 - i
+                    let k = stack[cur].add_str_const(names[n])
+                    let old = stack[cur].alloc_reg()
+                    emit_get_global(mut stack, names[n], old, line)?
+                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ErrNNil, old, k + 1), line)
+                    let place = global_place(mut stack, names[n], line)?
+                    emit_store(mut stack[cur], place, base + n.to_u8(), line)
+                    stack[cur].free_reg = old
+                }
+                stack[cur].free_reg = saved
+            }
+            if !is_function { declare_globals(mut stack[cur], names, attrs) }
         }
         .GlobalAll { is_const, .. } => {
-            let _ = is_const
-            stack[cur].strict_globals = true
+            let fc_depth = stack[cur].depth
+            let level = stack[cur].locals.len()
+            stack[cur].globals.push(GlobalDecl { name: .None, is_const, depth: fc_depth, level })
         }
         .Label { name, line } => define_label(mut stack[cur], name, false, line)?
         .Goto { name, line } => emit_goto(mut stack[cur], name, line)
@@ -1269,11 +1387,13 @@ priv fn emit_stmt(
                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_asbx(.LoadI, r_step, 1), line)
             }
 
+            let state = stack[cur].add_info("(for state)", r_init)
+            let _ = stack[cur].add_info("(for state)", r_lim)
             let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.ForPrep, r_init, 0), line)
             let body_start = stack[cur].proto.code.len()
             stack[cur].loops.push(LoopCtx { base_reg: r_var })
             stack[cur].depth += 1
-            stack[cur].locals.push(LocalSlot {
+            stack[cur].declare(LocalSlot {
                 name: var_name.clone()
                 reg: r_var
                 depth: stack[cur].depth
@@ -1281,7 +1401,6 @@ priv fn emit_stmt(
                 is_close: false
                 is_counter: true
             })
-            note_scope(mut stack[cur])
             emit_stmts(mut vm, ast, mut stack, body, false)?
             close_scope(mut stack[cur], line)
 
@@ -1292,6 +1411,7 @@ priv fn emit_stmt(
             stack[cur].proto.code[prep_pc] = bloodmoon.isa.encode_abx(.ForPrep, r_init, skip_delta)
 
             let end_pc = stack[cur].proto.code.len()
+            for i in state..state + 2 { stack[cur].proto.locals[i].end_pc = end_pc }
             let lctx = stack[cur].loops.pop() catch { _ => LoopCtx {} }
             for bj in lctx.break_jmps { stack[cur].proto.patch_jmp(bj, end_pc) }
             stack[cur].free_reg = base
@@ -1305,16 +1425,17 @@ priv fn emit_stmt(
             let var_base = base + 3
             for _ in 1..vars.len() { let _ = stack[cur].alloc_reg() }
 
+            let state = stack[cur].add_info("(for state)", base)
+            let _ = stack[cur].add_info("(for state)", base + 1)
+            stack[cur].depth += 1
+            stack[cur].declare(LocalSlot { name: "(for state)", reg: base + 2, depth: stack[cur].depth, is_const: true, is_close: true })
             let prep_pc = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.TForPrep, base, 0), line)
-            name_closed(mut stack[cur], "(for state)", base + 2)
             let body_start = stack[cur].proto.code.len()
             // `break` and `goto` out of the loop close the value to close.
             stack[cur].loops.push(LoopCtx { base_reg: base + 2 })
             stack[cur].depth += 1
-            stack[cur].locals.push(LocalSlot { name: "(for state)", reg: base + 2, depth: stack[cur].depth, is_const: true, is_close: true })
-            stack[cur].depth += 1
             for i in 0..vars.len() {
-                stack[cur].locals.push(LocalSlot {
+                stack[cur].declare(LocalSlot {
                     name: vars[i].clone()
                     reg: (var_base.to_u64() + i).to_u8()
                     depth: stack[cur].depth
@@ -1323,7 +1444,6 @@ priv fn emit_stmt(
                     is_counter: i == 0
                 })
             }
-            note_scope(mut stack[cur])
             emit_stmts(mut vm, ast, mut stack, body, false)?
             close_scope(mut stack[cur], line)
 
@@ -1333,6 +1453,7 @@ priv fn emit_stmt(
             let loop_pc = stack[cur].proto.code.len()
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abx(.TForLoop, base, (loop_pc + 1 - body_start).to_u32()), line)
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Close, base, 0, 0, false), line)
+            for i in state..state + 2 { stack[cur].proto.locals[i].end_pc = stack[cur].proto.code.len() }
             pop_scope(mut stack[cur])
 
             let end_pc = stack[cur].proto.code.len()
@@ -1399,30 +1520,31 @@ priv fn compile_func(
     is_vararg: bool,
     vararg_name: Option<str>,
     body: Vec<u32>,
-    line: u32
+    lines: (u32, u32)
 ) -> u32 fails { CompileError } {
+    let line = lines.0
     let fc = FuncCompiler.new(name, false)
+    fc.proto.first_line = lines.0
+    fc.proto.last_line = lines.1
     fc.proto.source = stack[0].proto.source.clone()
     fc.proto.num_params = params.len().to_u8()
     fc.proto.is_vararg = is_vararg
     for pname in params {
         let r = fc.alloc_reg()
-        fc.locals.push(LocalSlot { name: pname.clone(), reg: r, depth: 0, is_const: false, is_close: false })
+        fc.declare(LocalSlot { name: pname.clone(), reg: r, depth: 0, is_const: false, is_close: false })
     }
-    note_scope(mut fc)
     if is_vararg {
         let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.VarArgPrep, params.len().to_u8(), 0, 0, false), line)
     }
     if vararg_name is .Some(vname) {
         let r = fc.alloc_reg()
-        fc.locals.push(LocalSlot { name: vname.clone(), reg: r, depth: 0, is_const: true, is_close: false, is_vararg_param: true })
-        note_scope(mut fc)
+        fc.declare(LocalSlot { name: vname.clone(), reg: r, depth: 0, is_const: true, is_close: false, is_vararg_param: true })
     }
     stack.push(move fc)
     emit_stmts(mut vm, ast, mut stack, body, false)?
     let finished = stack.pop() catch { _ => fail compile_err("internal compiler stack underflow", line) }
+    let _ = finished.proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), lines.1)
     finish_gotos(mut finished)?
-    let _ = finished.proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), line)
     if finished.vararg_table { use_vararg_table(mut finished.proto) }
     finished.proto.upvals = move finished.upvals
     vm.add_proto(move finished.proto)
@@ -1451,8 +1573,8 @@ pub fn compile_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> u32 fails 
     stack[0].proto.source = name.clone()
     emit_stmts(mut vm, ast, mut stack, root_stmts, false)?
     let finished = stack.pop() catch { _ => fail compile_err("internal compiler error", 1) }
+    let _ = finished.proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), ast.at)
     finish_gotos(mut finished)?
-    let _ = finished.proto.emit(bloodmoon.isa.encode_abc(.Return0, 0, 0, 0, false), 1)
     finished.proto.upvals = move finished.upvals
     vm.add_proto(move finished.proto)
 }
@@ -1557,6 +1679,7 @@ test "e2e Tier 1 suspect tracer collects escaping loop tables and Dog.__index cy
 test "e2e Lua 5.5 global declaration (OP_ERRNNIL), named varargs (OP_GETVARG), and sandbox config" {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
     let src = """
+        global *
         global answer = 42
         local function sum_args(...args)
             local s = 0
@@ -1993,8 +2116,8 @@ test "e2e Stage 2: goto/labels, leveled strings, escapes, multi-return expansion
         local function tri() return 1, pair() end
         local a, b, c = tri()
 
-        -- 4. Lua 5.5 strict `global *` rejects undeclared global at compile time
-        local ok_bad, _ = load("global *\\nundeclared_x = 5")
+        -- 4. Lua 5.5 rejects an undeclared global after a `global` declaration at compile time
+        local ok_bad, _ = load("global known; undeclared_x = 5")
 
         return sum, ls, esc, t[1], t[2], t[3], a + b + c, ok_bad == nil
     """
@@ -2871,7 +2994,7 @@ test "errors say where they happened, as in C Lua" {
         t:14: said
         said
         t:17: attempt to perform arithmetic on a nil value
-        t:18: attempt to index a nil value
+        t:18: attempt to index a nil value (local 't')
         t:19: attempt to compare two table values
         t:20: bad 'for' limit (number expected, got string)
         t:21: co

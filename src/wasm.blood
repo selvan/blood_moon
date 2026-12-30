@@ -93,7 +93,7 @@ pub fn wasm_disasm(src: [u8], mut out: [u8]) -> i32 {
 }
 
 test "wasm_eval runs Lua 5.5 code and returns output" {
-    let (ok, out) = eval_to_string("global x = 21\nprint('hi', x * 2)\nreturn x", false)
+    let (ok, out) = eval_to_string("global *; global x = 21\nprint('hi', x * 2)\nreturn x", false)
     assert ok == true
     assert out.contains("hi\t42")
     assert out.contains("21")

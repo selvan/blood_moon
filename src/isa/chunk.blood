@@ -34,19 +34,18 @@ pub struct Proto {
     pub consts: Vec<ConstVal> = []
     pub protos: Vec<u32> = []
     pub upvals: Vec<UpvalDesc> = []
-    /// From source only the variables to close, where that is set up.
+    /// The local variables, in the order of their start.
     pub locals: Vec<LocalVar> = []
-    /// `locals` has every variable, as in a chunk of C Lua that isn't stripped.
+    /// `locals` has every variable, as from Lua source, or a chunk of C Lua that isn't stripped.
     pub has_all_locals: bool = false
-    /// From Lua source: how many registers the variables in scope take. Empty if that isn't known.
-    pub scopes: Vec<ScopeTop> = []
     pub num_params: u8 = 0
     pub is_vararg: bool = false
     pub max_stack: u8 = 2
     /// From a chunk of C Lua: 1 if extra arguments are on the stack, 2 if in a table.
     pub vararg_kind: u8 = 0
-    /// Where the function starts in the source, from a chunk of C Lua. 0 for the main function.
+    /// Where the function starts and ends in the source. 0 for the main function, or if that isn't known.
     pub first_line: u32 = 0
+    pub last_line: u32 = 0
 }
 
 pub fn Proto.new(name: str) -> Proto {

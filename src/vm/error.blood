@@ -12,6 +12,28 @@ pub enum VmErrorKind {
     RuntimeError
 }
 
+/// What an error of the interpreter is about. C Lua puts its name in the message.
+@derive(Copy)
+pub enum Culprit {
+    /// A library function raised the error.
+    Library
+    /// An operand of the current instruction.
+    Operand(bloodmoon.runtime.Value)
+    /// What the current instruction calls.
+    Callee
+    /// Something without a name.
+    Nameless
+}
+
+/// An argument that a library function refuses.
+@derive(Copy)
+pub struct BadArg {
+    /// From 0.
+    pub index: u64
+    /// Where the reason starts in the message.
+    pub why: u64
+}
+
 pub struct VmError {
     pub kind: VmErrorKind
     pub msg: str
@@ -21,10 +43,17 @@ pub struct VmError {
     pub value: Option<bloodmoon.runtime.Value> = .None
     /// The message has its final form: a position in front, or none on purpose.
     pub located: bool = false
+    pub about: Culprit = .Library
+    pub arg: Option<BadArg> = .None
 }
 
 pub fn vm_err(kind: VmErrorKind, msg: str, pc: u64, line: u32) -> VmError {
     VmError { kind, msg: msg.clone(), pc, line }
+}
+
+/// An error that the interpreter itself raises.
+pub fn run_err(about: Culprit, msg: str) -> VmError {
+    VmError { kind: .TypeError, msg: msg.clone(), about }
 }
 
 pub fn VmError.display(e: VmError) -> str {
@@ -59,17 +88,55 @@ pub fn Vm.raise(mut vm: Vm, v: bloodmoon.runtime.Value) -> VmError {
 }
 
 /// Puts the position that the active function has reached in front of the message, as in
-/// `main.lua:3: message`. For errors of an instruction, or of a native function it calls.
+/// `main.lua:3: message`. For errors of an instruction.
 pub fn Vm.locate(vm: Vm, e: VmError) -> VmError {
     if e.located || e.value is .Some(_) { return e.clone() }
     let n = vm.frames.len()
-    if n > 0 && calls_native(vm, n - 1) {
-        let out = vm.lib_error(e.msg)
-        out.kind = e.kind
-        return out
+    let msg = e.msg.clone()
+    if n > 0 {
+        let name: Option<ValueName> = match e.about {
+            .Operand(v) => vm.operand_name(v)
+            .Callee => vm.callee_name()
+            _ => .None
+        }
+        if name is .Some(who) {
+            let text = "(${who.kind} '${who.name}')"
+            msg = if msg.starts_with("number has") { "number $text${msg[6..msg.len()]}" } else { "$msg $text" }
+        }
+        if calls_native(vm, n - 1) && e.about is .Library {
+            let out = vm.lib_error(msg)
+            out.kind = e.kind
+            return out
+        }
     }
-    let out = vm_err(e.kind, "${vm.position(1)}${e.msg}", 0, 0)
+    let out = vm_err(e.kind, "${vm.position(1)}$msg", 0, 0)
     out.located = true
+    out
+}
+
+/// `locate` for an error that comes out of the native function `id`.
+pub fn Vm.locate_native(mut vm: Vm, id: u32, e: VmError) -> VmError {
+    if e.located || e.value is .Some(_) { return e.clone() }
+    let direct = calls_directly(vm, id)
+    let msg = e.msg.clone()
+    if e.arg is .Some(bad) {
+        let at = bad.index + 1
+        let why = msg[bad.why..msg.len()].clone()
+        let name: Option<str> = .None
+        if direct && (vm.callee_name() is .Some(who)) {
+            name = .Some(who.name.clone())
+            // With `x:f()`, the arguments count from the first one after `x`.
+            if who.kind == "method" { at -= 1 }
+        }
+        if name is .None { name = vm.library_name(.NativeFn(id)) }
+        if at == 0 {
+            msg = "calling '${name ?? "?"}' on bad self ($why)"
+        } else if name is .Some(own) { msg = "bad argument #$at to '$own' ($why)" }
+    }
+    // What the interpreter finds wrong in a library function has no position. Neither has the error of
+    // a function that another library function calls.
+    let out = if direct && (e.about is .Library || e.kind == .StackOverflow) { vm.lib_error(msg) } else { unlocated(msg) }
+    out.kind = e.kind
     out
 }
 

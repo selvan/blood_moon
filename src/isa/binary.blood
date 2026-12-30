@@ -7,7 +7,7 @@ pub const LUA_SIGNATURE_2: u8 = 'u'
 pub const LUA_SIGNATURE_3: u8 = 'a'
 pub const LUA_VERSION_55: u8 = 0x55
 /// The format byte of `string.dump`. C Lua has 0. Goes up when the instructions change.
-const DUMP_FORMAT: u8 = 1
+const DUMP_FORMAT: u8 = 2
 
 priv fn write_str(mut b: std.bytes.Bytes, s: str) {
     b.push_u32_le(s.len().to_u32())
@@ -62,7 +62,10 @@ priv fn dump_proto_into(mut b: std.bytes.Bytes, protos: Vec<Proto>, pid: u32) {
         write_str(mut b, u.name)
     }
 
-    // Names of the variables to close
+    // Names of the variables
+    b.push_byte(if p.has_all_locals { 1 } else { 0 })
+    b.push_u32_le(p.first_line)
+    b.push_u32_le(p.last_line)
     b.push_u32_le(p.locals.len().to_u32())
     for l in p.locals {
         write_str(mut b, l.name)
@@ -213,6 +216,12 @@ priv fn load_proto_from(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<
         p.upvals.push(UpvalDesc { in_stack: ins != 0, idx, kind, name: move uname })
     }
 
+    let .Some(all) = r.read_u8() else { return .None }
+    let .Some(first_line) = r.read_u32_le() else { return .None }
+    let .Some(last_line) = r.read_u32_le() else { return .None }
+    p.has_all_locals = all != 0
+    p.first_line = first_line
+    p.last_line = last_line
     let .Some(nlocals) = r.read_u32_le() else { return .None }
     for _ in 0..nlocals.to_u64() {
         let .Some(lname) = r.read_str() else { return .None }
@@ -388,7 +397,7 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
     p.lines = move lines
 
     let .Some(nlocals) = luac_read_varint(mut r) else { return .None }
-    p.has_all_locals = true
+    p.has_all_locals = nlocals > 0
     // Those in scope at the latest start, for a chunk that must be in order.
     let open: Vec<u64> = []
     let last_start: u64 = 0

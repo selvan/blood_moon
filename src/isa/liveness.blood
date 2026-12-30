@@ -3,13 +3,6 @@ namespace bloodmoon.isa
 // Which registers of a function may still be read. Other registers can hold values that the program is
 // done with, and a full collection must not keep those.
 
-/// From instruction `pc` on, the variables in scope take the registers below `top`.
-@derive(Copy)
-pub struct ScopeTop {
-    pub pc: u32
-    pub top: u8
-}
-
 /// The registers in use before each instruction, as sets of bits. Bit `max_stack` stands for values
 /// above the registers, which calls with an open number of results leave there.
 pub struct LiveRegs {
@@ -40,17 +33,7 @@ struct Step {
 priv fn scope_tops(p: Proto) -> Vec<u64> {
     let out: Vec<u64> = []
     let n = p.code.len()
-    if p.scopes.len() > 0 {
-        let i: u64 = 0
-        let top: u64 = 0
-        for pc in 0..n {
-            while i < p.scopes.len() && p.scopes[i].pc.to_u64() <= pc {
-                top = p.scopes[i].top.to_u64()
-                i += 1
-            }
-            out.push(top)
-        }
-    } else if p.has_all_locals && p.locals.len() > 0 {
+    if p.has_all_locals {
         for _ in 0..n { out.push(0) }
         for l in p.locals {
             let end = if l.end_pc < n { l.end_pc } else { n }
@@ -247,7 +230,7 @@ priv fn word_of(s: Span, w: u64, regs: u64) -> u64 {
 }
 
 test "a value that only a loop's condition used is not in use in the body" {
-    let p = Proto { max_stack: 4, scopes: [ScopeTop { pc: 0, top: 1 }] }
+    let p = Proto { max_stack: 4, has_all_locals: true, locals: [LocalVar { name: "x", reg: 0, start_pc: 0, end_pc: 6 }] }
     let _ = p.emit(encode_abc(.GetI, 1, 0, 1, false), 1)
     let _ = p.emit(encode_abc(.Test, 1, 0, 0, false), 1)
     let _ = p.emit(encode_sj(.Jmp, 2), 1)

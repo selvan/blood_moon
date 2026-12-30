@@ -1,0 +1,227 @@
+namespace bloodmoon.vm
+
+/// What a value is called in the code that uses it, as in `local 'x'` or `field 'y'`.
+pub struct ValueName {
+    pub kind: str
+    pub name: str
+}
+
+priv fn named(kind: str, name: str) -> Option<ValueName> {
+    .Some(ValueName { kind: kind.clone(), name: name.clone() })
+}
+
+/// The local variable that register `reg` holds at instruction `pc`.
+pub fn local_name(p: bloodmoon.isa.Proto, reg: u64, pc: u64) -> Option<str> {
+    if !p.has_all_locals { return .None }
+    for l in p.locals {
+        if l.start_pc > pc { break }
+        if l.reg.to_u64() == reg && pc < l.end_pc { return .Some(l.name.clone()) }
+    }
+    .None
+}
+
+pub fn upvalue_name(p: bloodmoon.isa.Proto, idx: u64) -> str {
+    if idx < p.upvals.len() && !p.upvals[idx].name.is_empty() { p.upvals[idx].name.clone() } else { "?" }
+}
+
+priv fn reg_a(inst: u32) -> u64 { ((inst >> 7) & 0xFF).to_u64() }
+
+/// Whether the opcode sets register A.
+priv fn sets_a(op: u32) -> bool {
+    match op {
+        10 | 15 | 16 | 17 | 18 | 46 | 47 | 48 => false
+        54 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 => false
+        70 | 71 | 72 | 75 | 76 | 78 | 82 | 84 => false
+        _ => true
+    }
+}
+
+/// The last instruction before `last` that set register `reg`, if it always runs.
+priv fn setter(p: bloodmoon.isa.Proto, last: u64, reg: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    // Instructions before this one may be jumped over.
+    let jump_to: u64 = 0
+    for pc in 0..last {
+        let inst = p.code[pc]
+        let op = inst & 0x7F
+        let a = reg_a(inst)
+        let changes = match op {
+            8 => a <= reg && reg <= a + bloodmoon.isa.decode_b(inst).to_u64()
+            76 => reg >= a + 2
+            68 | 69 => reg >= a
+            56 => {
+                let to = pc.to_i64() + 1 + bloodmoon.isa.decode_sj(inst).to_i64()
+                if to <= last.to_i64() && to > jump_to.to_i64() { jump_to = to.to_u64() }
+                false
+            }
+            _ => reg == a && sets_a(op)
+        }
+        if changes { found = if pc < jump_to { .None } else { .Some(pc) } }
+    }
+    found
+}
+
+priv fn const_name(p: bloodmoon.isa.Proto, k: u64) -> Option<str> {
+    if k < p.consts.len() && p.consts[k] is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+/// The name of register `reg` before instruction `pc`, other than one that a table access gives it.
+priv fn simple_name(p: bloodmoon.isa.Proto, pc: u64, reg: u64) -> Option<ValueName> {
+    if local_name(p, reg, pc) is .Some(name) { return named("local", name) }
+    let .Some(at) = setter(p, pc, reg) else { return .None }
+    let inst = p.code[at]
+    match inst & 0x7F {
+        0 => {
+            let from = bloodmoon.isa.decode_b(inst).to_u64()
+            if from < reg_a(inst) { simple_name(p, at, from) } else { .None }
+        }
+        9 => named("upvalue", upvalue_name(p, bloodmoon.isa.decode_b(inst).to_u64()))
+        3 | 4 => {
+            let k = if inst & 0x7F == 3 { (inst >> 15).to_u64() } else { bloodmoon.isa.decode_ax(p.code[at + 1]).to_u64() }
+            let .Some(text) = const_name(p, k) else { return .None }
+            named("constant", text)
+        }
+        _ => .None
+    }
+}
+
+/// `global` if the table in register `reg` is the variable `_ENV`, else `field`.
+priv fn access_kind(p: bloodmoon.isa.Proto, pc: u64, reg: u64) -> str {
+    if simple_name(p, pc, reg) is .Some(t) && t.name == "_ENV" && t.kind != "constant" { return "global" }
+    "field"
+}
+
+/// The name of register `reg` before instruction `pc`.
+pub fn register_name(p: bloodmoon.isa.Proto, pc: u64, reg: u64) -> Option<ValueName> {
+    if simple_name(p, pc, reg) is .Some(n) { return .Some(n) }
+    // As in C Lua, a copy of a register has the name it had before the copy only if that is simple.
+    let .Some(at) = setter(p, pc, reg) else { return .None }
+    let inst = p.code[at]
+    let b = bloodmoon.isa.decode_b(inst).to_u64()
+    let c = bloodmoon.isa.decode_c(inst).to_u64()
+    match inst & 0x7F {
+        11 => named(if upvalue_name(p, b) == "_ENV" { "global" } else { "field" }, const_name(p, c) ?? "?")
+        12 => {
+            let key: str = "?"
+            if simple_name(p, at, c) is .Some(k) && k.kind == "constant" { key = k.name.clone() }
+            named(access_kind(p, at, b), key)
+        }
+        13 => named("field", "integer index")
+        14 => named(access_kind(p, at, b), const_name(p, c) ?? "?")
+        20 => named("method", const_name(p, c) ?? "?")
+        _ => .None
+    }
+}
+
+/// What the instruction at `pc` calls: a function by its name, or a metamethod.
+pub fn called_name(p: bloodmoon.isa.Proto, pc: u64) -> Option<ValueName> {
+    if pc >= p.code.len() { return .None }
+    let inst = p.code[pc]
+    let op = inst & 0x7F
+    if op == 68 || op == 69 { return register_name(p, pc, reg_a(inst)) }
+    if op == 76 { return named("for iterator", "for iterator") }
+    let tag: u8 = match op {
+        11 | 12 | 13 | 14 | 20 => TM_INDEX
+        15 | 16 | 17 | 18 => TM_NEWINDEX
+        21 | 22 | 34 => TM_ADD
+        23 | 35 => TM_SUB
+        24 | 36 => TM_MUL
+        25 | 37 => TM_MOD
+        26 | 38 => TM_POW
+        27 | 39 => TM_DIV
+        28 | 40 => TM_IDIV
+        29 | 41 => TM_BAND
+        30 | 42 => TM_BOR
+        31 | 43 => TM_BXOR
+        32 | 44 => TM_SHL
+        33 | 45 => TM_SHR
+        46 | 47 | 48 => bloodmoon.isa.decode_c(inst)
+        49 => TM_UNM
+        50 => TM_BNOT
+        52 => TM_LEN
+        53 => TM_CONCAT
+        57 => TM_EQ
+        58 | 62 | 64 => TM_LT
+        59 | 63 | 65 => TM_LE
+        54 | 70 => TM_CLOSE
+        _ => return .None
+    }
+    // C Lua's arithmetic says here which metamethod it is.
+    if op >= 21 && op <= 45 && pc + 1 < p.code.len() {
+        let next = p.code[pc + 1]
+        if next & 0x7F >= 46 && next & 0x7F <= 48 { tag = bloodmoon.isa.decode_c(next) }
+    }
+    let name = tm_name(tag)
+    named("metamethod", name[2..name.len()].clone())
+}
+
+/// The registers that the instruction reads as operands, the one that is checked first in front.
+priv fn operands(inst: u32, concat: u64) -> Vec<u64> {
+    let a = reg_a(inst)
+    let b = bloodmoon.isa.decode_b(inst).to_u64()
+    let c = bloodmoon.isa.decode_c(inst).to_u64()
+    match inst & 0x7F {
+        12 | 13 | 14 | 20 => [b]
+        16 | 17 | 18 => [a]
+        op => {
+            if op >= 21 && op <= 33 || op >= 49 && op <= 52 { return [b] }
+            if op >= 34 && op <= 45 { return [b, c] }
+            if op == 53 { return [a + concat, a + concat + 1] }
+            []
+        }
+    }
+}
+
+priv fn same_value(a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool {
+    if a is .Float(x) && b is .Float(y) { return std.f64.to_bits(x) == std.f64.to_bits(y) }
+    bloodmoon.runtime.value_raw_eq(a, b)
+}
+
+/// What the active function calls `v`, an operand of its current instruction.
+pub fn Vm.operand_name(vm: Vm, v: bloodmoon.runtime.Value) -> Option<ValueName> {
+    let f = vm.frames[vm.frames.len() - 1]
+    let pid = f.proto_id.to_u64()
+    if f.pc == 0 || f.pc > vm.protos[pid].code.len() { return .None }
+    let inst = vm.protos[pid].code[f.pc - 1]
+    let op = inst & 0x7F
+    if op == 11 { return named("upvalue", upvalue_name(vm.protos[pid], bloodmoon.isa.decode_b(inst).to_u64())) }
+    if op == 15 { return named("upvalue", upvalue_name(vm.protos[pid], reg_a(inst))) }
+    for r in operands(inst, f.concat.to_u64()) {
+        let at = f.base + r
+        if at < vm.stack.len() && same_value(vm.stack[at], v) { return register_name(vm.protos[pid], f.pc - 1, r) }
+    }
+    .None
+}
+
+/// What the active function calls the function that its current instruction calls.
+pub fn Vm.callee_name(vm: Vm) -> Option<ValueName> {
+    if vm.frames.len() == 0 { return .None }
+    let f = vm.frames[vm.frames.len() - 1]
+    if f.pc == 0 { return .None }
+    called_name(vm.protos[f.proto_id.to_u64()], f.pc - 1)
+}
+
+/// Where the loaded libraries have `v`, as `string.rep`.
+pub fn Vm.library_name(mut vm: Vm, v: bloodmoon.runtime.Value) -> Option<str> {
+    if !vm.tables.is_alive(vm.pkg.loaded_tbl) { return .None }
+    let key: bloodmoon.runtime.Value = .Nil
+    while true {
+        let next = try vm.table_next(vm.pkg.loaded_tbl, key)
+        let .Ok((lib, lib_v)) = next else { return .None }
+        if lib is .Nil { return .None }
+        key = lib
+        let .Str(lh) = lib else { continue }
+        let lib_name = (try vm.get_str(lh)).ok() ?? ""
+        let prefix = if lib_name == "_G" { "" } else { "$lib_name." }
+        if same_value(lib_v, v) { return .Some(lib_name.to_owned()) }
+        let .Table(th) = lib_v else { continue }
+        let field: bloodmoon.runtime.Value = .Nil
+        while true {
+            let .Ok((fk, fv)) = try vm.table_next(th, field) else { break }
+            if fk is .Nil { break }
+            field = fk
+            if fk is .Str(fh) && same_value(fv, v) { return .Some("$prefix${(try vm.get_str(fh)).ok() ?? ""}") }
+        }
+    }
+    .None
+}

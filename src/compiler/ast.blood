@@ -125,6 +125,8 @@ pub struct Ast {
     /// The first and the last token of each expression. Parentheses around it do not count.
     pub spans: Vec<(u32, u32)> = []
     pub stmt_spans: Vec<(u32, u32)> = []
+    /// The first and the last line of each function, by its expression.
+    pub func_lines: Map<u32, (u32, u32)> = Map.new()
 }
 
 pub fn Ast.new() -> Ast {
@@ -320,7 +322,8 @@ pub fn analyze_escapes(mut ast: Ast, stmts: Vec<u32>) {
             .Local { names, attrs, values, auto_close, line } => {
                 let new_ac = auto_close.clone()
                 for k in 0..names.len() {
-                    if k < values.len() && attrs[k] != .Close {
+                    // Every global that the code names is read from a local `_ENV`.
+                    if k < values.len() && attrs[k] != .Close && names[k] != "_ENV" {
                         let is_alloc = match ast.exprs[values[k].to_u64()] {
                             .Table { .. } | .Func { .. } => true
                             _ => false

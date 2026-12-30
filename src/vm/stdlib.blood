@@ -352,7 +352,10 @@ pub fn int_arg_or(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, other:
 }
 
 pub fn bad_arg(i: u64, fname: str, why: str) -> VmError {
-    vm_err(.TypeError, "bad argument #${i + 1} to '$fname' ($why)", 0, 0)
+    let head = "bad argument #${i + 1} to '$fname' ("
+    let start = head.len()
+    // `locate_native` puts the name in that the program uses.
+    VmError { kind: .TypeError, msg: "$head$why)", arg: .Some(BadArg { index: i, why: start }) }
 }
 
 priv fn expect_num(args: Vec<bloodmoon.runtime.Value>, idx: u64, fname: str) -> f64 fails { VmError } {
@@ -429,6 +432,14 @@ priv fn protected_call(
 }
 
 pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try run_native(mut vm, id, args)
+    match move res {
+        .Ok(vals) => move vals
+        .Err(e) => fail vm.locate_native(id, e)
+    }
+}
+
+priv fn run_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     if id == NAT_PCALL {
         if args.len() == 0 { fail bad_arg(0, "pcall", "value expected") }
         return protected_call(mut vm, args, 1, .None)?

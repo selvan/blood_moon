@@ -497,6 +497,8 @@ pub fn Vm.get_metamethod(mut vm: Vm, v: bloodmoon.runtime.Value, tag: u8) -> Opt
 
 pub fn Vm.table_get_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
     let cur = obj
+    // Whether `cur` is still `obj`, and not what a metatable led to.
+    let first = true
     for _ in 0..64 {
         if cur is .Table(th) {
             let v = vm.table_raw_get(th, key)?
@@ -509,6 +511,7 @@ pub fn Vm.table_get_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon
                     }
                     _ => {
                         cur = mm
+                        first = false
                         continue
                     }
                 }
@@ -524,18 +527,21 @@ pub fn Vm.table_get_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon
                     }
                     _ => {
                         cur = mm
+                        first = false
                         continue
                     }
                 }
             }
         }
-        fail vm_err(.TypeError, "attempt to index a ${cur.type_name()} value", 0, 0)
+        fail run_err(if first { .Operand(cur) } else { .Nameless }, "attempt to index a ${vm.shown_type(cur)} value")
     }
-    fail vm_err(.RuntimeError, "'__index' chain too long; possible loop", 0, 0)
+    fail run_err(.Nameless, "'__index' chain too long; possible loop")
 }
 
 pub fn Vm.table_set_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.runtime.Value, val: bloodmoon.runtime.Value) fails { VmError } {
     let cur = obj
+    // Whether `cur` is still `obj`, and not what a metatable led to.
+    let first = true
     for _ in 0..64 {
         if cur is .Table(th) {
             let has_mt = vm.table_get_metatable(th)? is .Some(_)
@@ -556,6 +562,7 @@ pub fn Vm.table_set_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon
                     }
                     _ => {
                         cur = mm
+                        first = false
                         continue
                     }
                 }
@@ -563,9 +570,9 @@ pub fn Vm.table_set_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon
             vm.table_raw_set(th, key, val)?
             return
         }
-        fail vm_err(.TypeError, "attempt to index a ${cur.type_name()} value", 0, 0)
+        fail run_err(if first { .Operand(cur) } else { .Nameless }, "attempt to index a ${vm.shown_type(cur)} value")
     }
-    fail vm_err(.RuntimeError, "'__newindex' chain too long; possible loop", 0, 0)
+    fail run_err(.Nameless, "'__newindex' chain too long; possible loop")
 }
 
 /// The text of `v` as `tostring` gives it. Joining such texts and `intern_str` keep any stray bytes.
@@ -1465,11 +1472,11 @@ priv fn try_arith(op: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value
             TM_SUB => return .Some(.Int(x - y))
             TM_MUL => return .Some(.Int(x * y))
             TM_MOD => {
-                if y == 0 { fail vm_err(.DivisionByZero, "attempt to perform 'n%0'", 0, 0) }
+                if y == 0 { fail VmError { kind: .DivisionByZero, msg: "attempt to perform 'n%0'", about: .Nameless } }
                 return .Some(.Int(bloodmoon.runtime.lua_imod(x, y)))
             }
             TM_IDIV => {
-                if y == 0 { fail vm_err(.DivisionByZero, "attempt to divide by zero", 0, 0) }
+                if y == 0 { fail VmError { kind: .DivisionByZero, msg: "attempt to divide by zero", about: .Nameless } }
                 return .Some(.Int(bloodmoon.runtime.lua_idiv(x, y)))
             }
             TM_DIV => return .Some(.Float(x.to_f64() / y.to_f64()))
@@ -1542,7 +1549,7 @@ priv fn call_bin_mm(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoo
         let name = tm_name(tag)
         fail vm.lib_error("attempt to ${name[2..name.len()]} a '${a.type_name()}' with a '${b.type_name()}'")
     }
-    fail vm_err(.TypeError, operand_message(mut vm, tag, a, b), 0, 0)
+    fail operand_error(mut vm, tag, a, b)
 }
 
 /// The metamethod for arithmetic with a constant. C Lua turns `x - 1` into `x + -1` and `1 + x` into
@@ -1610,27 +1617,52 @@ priv fn not_closable(vm: Vm, pid: u32, reg: u64, pc: u64) -> VmError {
     for l in vm.protos[pid.to_u64()].locals {
         if l.reg.to_u64() == reg && l.start_pc <= pc && pc < l.end_pc { name = l.name.clone() }
     }
-    vm_err(.TypeError, "variable '$name' got a non-closable value", 0, 0)
+    run_err(.Nameless, "variable '$name' got a non-closable value")
 }
 
-/// What C Lua says about operands that an operator can't take, without the variable's name.
-priv fn operand_message(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> str {
-    let ta = a.type_name()
-    let tb = b.type_name()
+/// The error for operands that an operator can't take.
+pub fn operand_error(mut vm: Vm, tag: u8, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> VmError {
     let a_num = a is .Int(_) || a is .Float(_)
-    let b_num = b is .Int(_) || b is .Float(_)
-    match tag {
-        TM_LT | TM_LE => if ta == tb { "attempt to compare two $ta values" } else { "attempt to compare $ta with $tb" }
-        TM_LEN => "attempt to get length of a $ta value"
-        TM_CONCAT => "attempt to concatenate a ${if a_num || a is .Str(_) { tb } else { ta }} value"
+    if tag == TM_LT || tag == TM_LE {
+        let ta = vm.shown_type(a)
+        let tb = vm.shown_type(b)
+        return run_err(.Nameless, if ta == tb { "attempt to compare two $ta values" } else { "attempt to compare $ta with $tb" })
+    }
+    // The first operand that doesn't fit.
+    let bad = if tag == TM_CONCAT {
+        if a_num || a is .Str(_) { b } else { a }
+    } else if tag == TM_LEN { a } else if a_num { b } else { a }
+    let what = match tag {
+        TM_LEN => "get length of"
+        TM_CONCAT => "concatenate"
         TM_BAND | TM_BOR | TM_BXOR | TM_SHL | TM_SHR | TM_BNOT => {
-            if a_num && b_num { "number has no integer representation" } else { "attempt to perform bitwise operation on a ${if a_num { tb } else { ta }} value" }
+            if a_num && (b is .Int(_) || b is .Float(_)) {
+                return run_err(.Operand(if a.to_int() is .Some(_) { b } else { a }), "number has no integer representation")
+            }
+            "perform bitwise operation on"
         }
-        _ => {
-            let a_ok = a_num || (a is .Str(_) && ((try vm.to_number(a)).ok() ?? .None) is .Some(_))
-            "attempt to perform arithmetic on a ${if a_ok { tb } else { ta }} value"
+        _ => "perform arithmetic on"
+    }
+    run_err(.Operand(bad), "attempt to $what a ${vm.shown_type(bad)} value")
+}
+
+/// The type of `v` for a message. A metatable can give it another name with `__name`.
+pub fn Vm.shown_type(mut vm: Vm, v: bloodmoon.runtime.Value) -> str {
+    let mt: Option<bloodmoon.mem.Handle> = match v {
+        .Table(th) => (try vm.table_get_metatable(th)).ok() ?? .None
+        .UserData(uh) => {
+            let ud = vm.userdata.get_view(uh) catch { _ => return "userdata" }
+            ud.metatable
+        }
+        _ => .None
+    }
+    if mt is .Some(mth) {
+        let key: bloodmoon.runtime.Value = .Str(vm.intern_str("__name"))
+        if (try vm.table_raw_get(mth, key)).ok() is .Some(name) && name is .Str(h) {
+            if (try vm.get_str(h)).ok() is .Some(text) { return text.to_owned() }
         }
     }
+    v.type_name().clone()
 }
 
 pub fn Vm.val_eq(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bool fails { VmError } {
@@ -1694,7 +1726,7 @@ pub fn Vm.val_le(mut vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Va
         let res = vm.call_value(mm, [a, b])?
         return if res.len() > 0 { !res[0].is_falsy() } else { false }
     }
-    fail vm_err(.TypeError, operand_message(mut vm, TM_LE, a, b), 0, 0)
+    fail operand_error(mut vm, TM_LE, a, b)
 }
 
 // --- Execution & Call Dispatch ---
@@ -2110,7 +2142,7 @@ priv fn call_nested(mut vm: Vm, callee: bloodmoon.runtime.Value, args: Vec<blood
         for a in args { all_args.push(a) }
         return vm.call_value(mm, all_args)?
     }
-    fail vm_err(.TypeError, "attempt to call a ${callee.type_name()} value", 0, 0)
+    fail run_err(.Callee, "attempt to call a ${vm.shown_type(callee)} value")
 }
 
 /// Calls the function that `debug.sethook` set. Its errors don't reach the program.

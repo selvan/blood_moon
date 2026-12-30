@@ -45,11 +45,7 @@ def random_program(seed):
 
 def sources(args, work):
     """Names and paths of the valid programs."""
-    # C Lua wants the other globals declared too once a block declares one.
-    conformance = os.path.join(work, "conformance.lua")
-    with open(os.path.join(ROOT, "tests/lua55_conformance.lua")) as h, open(conformance, "w") as o:
-        o.write(h.read().replace("    global conf_g1 = 123", "    global * global conf_g1 = 123"))
-    out = [("conformance", conformance)]
+    out = [("conformance", os.path.join(ROOT, "tests/lua55_conformance.lua"))]
     for f in ("../lint/game.lua", "../lint/traps.lua", "../lint/syntax.lua", "check/plain.lua", "check/hidden.lua", "check/handed.lua", "check/clean.lua"):
         out.append((f, os.path.join(HERE, f)))
     cases = os.path.join(ROOT, "tests/lua_export/cases")
