@@ -10,6 +10,8 @@ pub struct CallFrame {
     pub ret_c: u8 = 0
     /// Called by native code or a metamethod, not by a call instruction of the frame below.
     pub nested: bool = false
+    /// The operand a `..` had reached when it called a metamethod.
+    pub concat: u8 = 0
     pub base: u64
     /// End of the registers. A callee starts here or later.
     pub limit: u64

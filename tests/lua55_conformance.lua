@@ -312,4 +312,113 @@ do
     check(weak.k == nil and gc_fired == 1, "weak table + __gc")
 end
 
+-- ============================================================
+-- 12. Yields Through Library Functions, Metamethods & Iterators
+-- ============================================================
+do
+    local yield = coroutine.yield
+    -- Runs `f` as a coroutine that gets 1, 2, 3, ... and lists what it yields and returns.
+    local function run(f)
+        local co, out, i = coroutine.create(f), {}, 0
+        repeat
+            i = i + 1
+            local r = table.pack(coroutine.resume(co, i))
+            for k = 2, r.n do out[#out + 1] = tostring(r[k]) end
+            if i % 2 == 0 then collectgarbage() end
+        until coroutine.status(co) == "dead"
+        return table.concat(out, " ")
+    end
+
+    check(run(function() return pcall(function(...) return yield("a"), ... end, "x") end) == "a true 2 x", "yield in pcall")
+    check(run(function() return pcall(pcall, yield, "a") end) == "a true true 2", "pcall(pcall, yield)")
+    check(run(function()
+        local ok, e = pcall(function()
+            local _, inner = pcall(function() yield("a") error("in", 0) end)
+            yield(inner)
+            error("out", 0)
+        end)
+        return e, yield("b")
+    end) == "a in b out 4", "errors after a yield in nested pcalls")
+    check(run(function()
+        return xpcall(function() yield("a") error("e", 0) end, function(m) return "<" .. m .. ">" end)
+    end) == "a false <e>", "yield in xpcall")
+
+    local mt = {}
+    for _, name in ipairs { "add", "sub", "idiv", "shl", "unm", "len", "index", "call" } do
+        mt["__" .. name] = function() return yield(name) end
+    end
+    local m = setmetatable({}, mt)
+    check(run(function() return m + 1, 5 - m, m // m, m << 2, -m, #m, m.x, (m(1)) end)
+        == "add sub idiv shl unm len index call 2 3 4 5 6 7 8 9", "yield in operators")
+    local text = setmetatable({}, { __concat = function(a, b)
+        yield("c")
+        return (type(a) == "table" and "T" or a) .. (type(b) == "table" and "T" or b)
+    end })
+    check(run(function() return "a" .. 1 .. text .. "b" .. text .. "c" end) == "c c a1TbTc", "yield in a long concat")
+    local set = setmetatable({}, { __newindex = function(t, k, v) rawset(t, k, v + yield(k)) end })
+    check(run(function() set.x = 5 return set.x end) == "x 7", "yield in __newindex")
+    local cmp = { __lt = function() return yield("lt") == 2 end, __le = function() return yield("le") == 2 end,
+        __eq = function() return yield("eq") == 4 end }
+    local p, q = setmetatable({}, cmp), setmetatable({}, cmp)
+    check(run(function() return p < q, p <= q, p == q, not (p > 1) end) == "lt le eq lt true false true true", "yield in comparisons")
+
+    check(run(function()
+        local sum = 0
+        for a, b in function(s) return yield(s), 10 end, "s" do
+            sum = sum + a * b
+            if a > 3 then break end
+        end
+        return sum
+    end) == "s s s 90", "yield in a for iterator")
+    check(run(function()
+        local a <close> = setmetatable({}, { __close = function() yield("a") end })
+        local b <close> = setmetatable({}, { __close = function() yield("b") yield("b2") end })
+        return "r1", "r2"
+    end) == "b b2 a r1 r2", "yield in __close")
+
+    local ok, e = coroutine.resume(coroutine.create(function() table.sort({ 3, 2, 1 }, function() yield() end) end))
+    check(not ok and e:find("attempt to yield across a C-call boundary", 1, true), "no yield in a sort function")
+    local able
+    coroutine.wrap(function() table.sort({ 2, 1 }, function() able = coroutine.isyieldable() return true end) end)()
+    check(able == false, "isyieldable in a sort function")
+end
+
+-- ============================================================
+-- 13. Sorting & Extreme Library Arguments
+-- ============================================================
+do
+    for _, f in ipairs { function(i) return i end, function(i) return -i end, function(i) return i % 3 end,
+        function(i) return i * 7919 % 10007 end, function() return 1 end } do
+        local t = {}
+        for i = 1, 20000 do t[i] = f(i) end
+        table.sort(t)
+        local sorted = #t == 20000
+        for i = 2, #t do sorted = sorted and t[i - 1] <= t[i] end
+        check(sorted, "sort 20000 numbers")
+    end
+    local t = {}
+    for i = 1, 12 do t[i] = { i % 3, i } end
+    table.sort(t, function(a, b) return a[1] < b[1] end)
+    local order = {}
+    for i = 1, 12 do order[i] = t[i][2] end
+    check(table.concat(order, " ") == "12 9 3 6 1 4 7 10 2 8 11 5", "equal values in C Lua's order")
+    check(not pcall(table.sort, { 1, 2, 3, 4, 5 }, function() return true end), "invalid order function")
+
+    local max, min = math.maxinteger, math.mininteger
+    local at = setmetatable({}, { __index = function(_, k) if k == max or k == min then return k end end })
+    local step = ipairs(at)
+    local i, v = step(at, max - 1)
+    check(i == max and v == max and step(at, max) == min, "ipairs at the largest integer")
+    check(table.unpack({ [max] = 7 }, max, max) == 7 and table.concat({ [max] = 7 }, "", max, max) == "7", "unpack/concat at the largest integer")
+    for name, f in pairs {
+        unpack = function() table.unpack({}, min, max) end, insert = function() table.insert({ 1 }, min, 1) end,
+        remove = function() table.remove({ 1 }, min) end, concat = function() table.concat({}, "", 1, max) end,
+        move = function() table.move({}, min, max, 1) end, create = function() table.create(1 << 40) end,
+        random = function() math.random(2, 1) end, fmod = function() math.fmod(1, 0) end, ult = function() math.ult(1) end,
+    } do check(not pcall(f), name .. " with impossible arguments") end
+    local r = math.random(min, max)
+    check(math.type(r) == "integer" and math.random(max, max) == max, "random over all integers")
+    check(math.fmod(-7, 3) == -1 and math.type(math.fmod(7, 3)) == "integer" and math.fmod(min, -1) == 0, "fmod of integers")
+end
+
 print("ALL LUA 5.5 CONFORMANCE CHECKS PASSED:", passed)

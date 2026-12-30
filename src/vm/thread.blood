@@ -17,6 +17,17 @@ pub fn ThreadStatus.name(s: ThreadStatus) -> str {
     }
 }
 
+/// A `pcall` or `xpcall` that hasn't returned. A coroutine that yields inside it leaves the native
+/// stack, so this is all that is left to finish the call with.
+@derive(Copy)
+pub struct PendingPcall {
+    /// The number of frames at the call, and `vm.top`.
+    pub depth: u64
+    pub top: u64
+    /// `xpcall`'s message handler.
+    pub handler: Option<bloodmoon.runtime.Value> = .None
+}
+
 pub struct Thread {
     pub stack: Vec<bloodmoon.runtime.Value> = []
     pub top: u64 = 0
@@ -26,8 +37,7 @@ pub struct Thread {
     pub status: ThreadStatus = .Suspended
     pub entry_closure: bloodmoon.mem.Handle
     pub started: bool = false
-    pub yield_a: u8 = 0
-    pub yield_c: u8 = 0
+    pub pcalls: Vec<PendingPcall> = []
     /// Why it died, until `coroutine.close` has closed its `<close>` variables.
     pub err: Option<bloodmoon.runtime.Value> = .None
 }

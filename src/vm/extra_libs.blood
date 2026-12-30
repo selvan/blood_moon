@@ -89,6 +89,14 @@ pub fn register_extra_libs(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
     }
 }
 
+/// The integer from `lo` to `hi` that the random bits `r` stand for.
+@overflow(wrap)
+priv fn int_between(lo: i64, hi: i64, r: u64) -> i64 {
+    let count = hi.to_u64() - lo.to_u64() + 1
+    // 0 stands for all 2^64 integers.
+    if count == 0 { r.to_i64() } else { (lo.to_u64() + r % count).to_i64() }
+}
+
 priv fn next_rand_u64(mut vm: Vm) -> u64 {
     // xorshift64* deterministic PRNG
     let x = vm.rng_state
@@ -152,6 +160,98 @@ pub fn decode_utf8(s: [u8], i: u64) -> Option<(i64, u64)> {
         2 => .Some((((c & 0x1F) << 6) | (s[i + 1] & 0x3F).to_i64(), 2))
         3 => .Some((((c & 0x0F) << 12) | ((s[i + 1] & 0x3F).to_i64() << 6) | (s[i + 2] & 0x3F).to_i64(), 3))
         _ => .Some((((c & 0x07) << 18) | ((s[i + 1] & 0x3F).to_i64() << 12) | ((s[i + 2] & 0x3F).to_i64() << 6) | (s[i + 3] & 0x3F).to_i64(), 4))
+    }
+}
+
+/// `table.create` only prepares for this many, as it can be asked for more than there is memory.
+const MAX_CREATE: i64 = 1048576
+
+/// Whether `a` goes before `b` in `table.sort`.
+priv fn sorts_before(
+    mut vm: Vm,
+    a: bloodmoon.runtime.Value,
+    b: bloodmoon.runtime.Value,
+    less: Option<bloodmoon.runtime.Value>
+) -> bool fails { VmError } {
+    if less is .Some(f) {
+        let r = vm.call_value(f, [a, b])?
+        return r.len() > 0 && !r[0].is_falsy()
+    }
+    let res: Result<bool, VmError> = try vm.val_lt(a, b)
+    match res {
+        .Ok(is_less) => is_less
+        // Like C Lua: no position for what `sort` itself does.
+        .Err(e) => {
+            let out = e.clone()
+            out.located = true
+            fail out
+        }
+    }
+}
+
+priv fn bad_order(vm: Vm) -> VmError {
+    let msg = "invalid order function for sorting"
+    if calls_directly(vm, NAT_TBL_SORT) { vm.lib_error(msg) } else { unlocated(msg) }
+}
+
+priv fn swap_held(mut vm: Vm, i: u64, j: u64) {
+    let v = vm.held[i]
+    vm.held[i] = vm.held[j]
+    vm.held[j] = v
+}
+
+/// Quicksort of `vm.held[from..=to]`. The same steps as C Lua's, so equal values end up in the same
+/// order. Only its random pivot for lopsided long parts isn't random here.
+priv fn sort_held(mut vm: Vm, from: u64, to: u64, less: Option<bloodmoon.runtime.Value>) fails { VmError } {
+    let lo = from
+    let up = to
+    let spread: u64 = 0
+    while lo < up {
+        if sorts_before(mut vm, vm.held[up], vm.held[lo], less)? { swap_held(mut vm, lo, up) }
+        if up - lo == 1 { return }
+        let p = lo + (up - lo) / 2
+        if up - lo >= 100 && spread > 0 {
+            let quarter = (up - lo) / 4
+            p = spread % (quarter * 2) + lo + quarter
+        }
+        if sorts_before(mut vm, vm.held[p], vm.held[lo], less)? {
+            swap_held(mut vm, p, lo)
+        } else if sorts_before(mut vm, vm.held[up], vm.held[p], less)? {
+            swap_held(mut vm, p, up)
+        }
+        if up - lo == 2 { return }
+        let pivot = vm.held[p]
+        swap_held(mut vm, p, up - 1)
+        let i = lo
+        let j = up - 1
+        while true {
+            i += 1
+            while sorts_before(mut vm, vm.held[i], pivot, less)? {
+                if i == up - 1 { fail bad_order(vm) }
+                i += 1
+            }
+            j -= 1
+            while sorts_before(mut vm, pivot, vm.held[j], less)? {
+                if j < i { fail bad_order(vm) }
+                j -= 1
+            }
+            if j < i { break }
+            swap_held(mut vm, i, j)
+        }
+        swap_held(mut vm, up - 1, i)
+        // The shorter part first, so that the calls don't nest deeply.
+        let short: u64 = 0
+        if i - lo < up - i {
+            sort_held(mut vm, lo, i - 1, less)?
+            short = i - lo
+            lo = i + 1
+        } else {
+            sort_held(mut vm, i + 1, up, less)?
+            short = up - i
+            up = i - 1
+        }
+        let size = if up > lo { up - lo } else { 0 }
+        if size / 128 > short { spread = (spread + size) * 7919 % 1000003 + 1 }
     }
 }
 
@@ -236,112 +336,81 @@ pub fn call_extra_native(
             let .Table(th) = args[0] else { fail vm_err(.TypeError, "table.sort expects table", 0, 0) }
             let has_comp = args.len() >= 2 && !(args[1] is .Nil)
             let n = vm.table_raw_len(th)?
-            // Insertion/shell sort using Lua comparator or `<`
-            let i: i64 = 2
-            // While it moves, `key` isn't in the table.
+            let less: Option<bloodmoon.runtime.Value> = if has_comp { .Some(args[1]) } else { .None }
+            // Sorted here, where the collector sees the values, and then put back.
             let held = vm.held.len()
-            vm.held.push(.Nil)
-            while i <= n {
-                let key = vm.table_raw_get(th, .Int(i))?
-                vm.held[held] = key
-                let j = i - 1
-                while j >= 1 {
-                    let cur = vm.table_raw_get(th, .Int(j))?
-                    let less = if has_comp {
-                        let r = vm.call_value(args[1], [key, cur])?
-                        r.len() > 0 && !r[0].is_falsy()
-                    } else {
-                        let less: Result<bool, VmError> = try vm.val_lt(key, cur)
-                        match less {
-                            .Ok(b) => b
-                            // Like C Lua: no position for what `sort` itself does.
-                            .Err(e) => {
-                                let out = e.clone()
-                                out.located = true
-                                fail out
-                            }
-                        }
-                    }
-                    if less {
-                        vm.table_raw_set(th, .Int(j + 1), cur)?
-                        j -= 1
-                    } else {
-                        break
-                    }
-                }
-                vm.table_raw_set(th, .Int(j + 1), key)?
-                i += 1
-            }
+            for i in 1..=n { vm.held.push(vm.table_raw_get(th, .Int(i))?) }
+            if n > 1 { sort_held(mut vm, held, held + n.to_u64() - 1, less)? }
+            for i in 1..=n { vm.table_raw_set(th, .Int(i), vm.held[held + i.to_u64() - 1])? }
             vm.held.truncate(held)
             []
         }
         NAT_TBL_MOVE => {
             if args.len() < 4 { fail vm_err(.ArityMismatch, "table.move expects (a1, f, e, t [, a2])", 0, 0) }
             let .Table(a1) = args[0] else { fail vm_err(.TypeError, "table.move expects table", 0, 0) }
-            let f = args[1].to_int() ?? 1
-            let e = args[2].to_int() ?? 0
-            let t = args[3].to_int() ?? 1
+            let f = int_arg(mut vm, args, 1, "move")?
+            let e = int_arg(mut vm, args, 2, "move")?
+            let t = int_arg(mut vm, args, 3, "move")?
             let a2 = if args.len() >= 5 && args[4] is .Table(t2) { t2 } else { a1 }
             if e >= f {
+                if f <= 0 && e >= std.i64.MAX + f { fail bad_arg(2, "move", "too many elements to move") }
                 let count = e - f + 1
-                if t > f && a1 == a2 {
-                    let k = count - 1
-                    while k >= 0 {
-                        let v = vm.table_raw_get(a1, .Int(f + k))?
-                        vm.table_raw_set(a2, .Int(t + k), v)?
-                        k -= 1
-                    }
-                } else {
-                    let k: i64 = 0
-                    while k < count {
-                        let v = vm.table_raw_get(a1, .Int(f + k))?
-                        vm.table_raw_set(a2, .Int(t + k), v)?
-                        k += 1
-                    }
+                if t > std.i64.MAX - count + 1 { fail bad_arg(3, "move", "destination wrap around") }
+                let k: i64 = 0
+                while k < count {
+                    // Backwards if a value would be overwritten before its turn.
+                    let at = if t > f && t <= e && a1 == a2 { count - 1 - k } else { k }
+                    let v = vm.table_raw_get(a1, .Int(f + at))?
+                    vm.table_raw_set(a2, .Int(t + at), v)?
+                    k += 1
                 }
             }
             [.Table(a2)]
         }
         NAT_TBL_CREATE => {
             // Lua 5.5 table.create(nseq [, nrec]): pre-allocates array/hash capacity
-            let nseq = if args.len() >= 1 { args[0].to_int() ?? 0 } else { 0 }
-            let nrec = if args.len() >= 2 { args[1].to_int() ?? 0 } else { 0 }
-            let arr_h: u64 = if nseq > 0 { nseq.to_u64() } else { 0 }
-            let hash_h: u64 = if nrec > 0 { nrec.to_u64() } else { 0 }
-            let th = vm.alloc_table_raw(arr_h, hash_h, .YoungSuspect)
-            [.Table(th)]
+            let nseq = int_arg(mut vm, args, 0, "create")?
+            let nrec = int_arg_or(mut vm, args, 1, 0, "create")?
+            if nseq < 0 || nseq > 2147483647 { fail bad_arg(0, "create", "out of range") }
+            if nrec < 0 || nrec > 2147483647 { fail bad_arg(1, "create", "out of range") }
+            let arr_h = if nseq < MAX_CREATE { nseq } else { MAX_CREATE }
+            let hash_h = if nrec < MAX_CREATE { nrec } else { MAX_CREATE }
+            [.Table(vm.alloc_table_raw(arr_h.to_u64(), hash_h.to_u64(), .YoungSuspect))]
         }
-        NAT_MATH_TAN => [.Float(std.f64.tan(args[0].to_float() ?? 0.0))]
-        NAT_MATH_ASIN => [.Float(std.f64.asin(args[0].to_float() ?? 0.0))]
-        NAT_MATH_ACOS => [.Float(std.f64.acos(args[0].to_float() ?? 0.0))]
+        NAT_MATH_TAN => [.Float(std.f64.tan(float_arg(mut vm, args, 0, "tan")?))]
+        NAT_MATH_ASIN => [.Float(std.f64.asin(float_arg(mut vm, args, 0, "asin")?))]
+        NAT_MATH_ACOS => [.Float(std.f64.acos(float_arg(mut vm, args, 0, "acos")?))]
         NAT_MATH_ATAN => {
-            let y = args[0].to_float() ?? 0.0
+            let y = float_arg(mut vm, args, 0, "atan")?
             if args.len() >= 2 && !(args[1] is .Nil) {
-                [.Float(std.f64.atan2(y, args[1].to_float() ?? 1.0))]
+                [.Float(std.f64.atan2(y, float_arg(mut vm, args, 1, "atan")?))]
             } else {
                 [.Float(std.f64.atan(y))]
             }
         }
-        NAT_MATH_EXP => [.Float(std.f64.exp(args[0].to_float() ?? 0.0))]
+        NAT_MATH_EXP => [.Float(std.f64.exp(float_arg(mut vm, args, 0, "exp")?))]
         NAT_MATH_LOG => {
-            let x = args[0].to_float() ?? 1.0
+            let x = float_arg(mut vm, args, 0, "log")?
             if args.len() >= 2 && !(args[1] is .Nil) {
-                let b = args[1].to_float() ?? 10.0
+                let b = float_arg(mut vm, args, 1, "log")?
                 [.Float(std.f64.ln(x) / std.f64.ln(b))]
             } else {
                 [.Float(std.f64.ln(x))]
             }
         }
-        NAT_MATH_DEG => [.Float((args[0].to_float() ?? 0.0) * (180.0 / std.f64.PI))]
-        NAT_MATH_RAD => [.Float((args[0].to_float() ?? 0.0) * (std.f64.PI / 180.0))]
+        NAT_MATH_DEG => [.Float(float_arg(mut vm, args, 0, "deg")? * (180.0 / std.f64.PI))]
+        NAT_MATH_RAD => [.Float(float_arg(mut vm, args, 0, "rad")? * (std.f64.PI / 180.0))]
         NAT_MATH_FMOD => {
-            let a = args[0].to_float() ?? 0.0
-            let b = args[1].to_float() ?? 1.0
-            let q = std.f64.trunc(a / b)
-            [.Float(a - q * b)]
+            let x = number_arg(mut vm, args, 0, "fmod")?
+            let y = number_arg(mut vm, args, 1, "fmod")?
+            if x is .Int(a) && y is .Int(b) {
+                if b == 0 { fail bad_arg(1, "fmod", "zero") }
+                return [.Int(if b == -1 { 0 } else { a % b })]
+            }
+            [.Float((x.to_float() ?? 0.0) % (y.to_float() ?? 0.0))]
         }
         NAT_MATH_MODF => {
-            let x = args[0].to_float() ?? 0.0
+            let x = float_arg(mut vm, args, 0, "modf")?
             let ip = std.f64.trunc(x)
             let fp = x - ip
             if bloodmoon.runtime.float_to_exact_int(ip) is .Some(ni) {
@@ -351,8 +420,8 @@ pub fn call_extra_native(
             }
         }
         NAT_MATH_ULT => {
-            let a = (args[0].to_int() ?? 0).to_u64()
-            let b = (args[1].to_int() ?? 0).to_u64()
+            let a = int_arg(mut vm, args, 0, "ult")?.to_u64()
+            let b = int_arg(mut vm, args, 1, "ult")?.to_u64()
             [.Bool(a < b)]
         }
         NAT_MATH_RANDOMSEED => {
@@ -366,15 +435,12 @@ pub fn call_extra_native(
                 let f = (r >> 11).to_f64() / 9007199254740992.0
                 return [.Float(f)]
             }
-            if args.len() == 1 {
-                let m = args[0].to_int() ?? 1
-                if m == 0 { return [.Int(r.to_i64())] }
-                return [.Int((r % m.to_u64()).to_i64() + 1)]
-            }
-            let lo = args[0].to_int() ?? 1
-            let hi = args[1].to_int() ?? 1
-            let span = (hi - lo + 1).to_u64()
-            [.Int(lo + (r % span).to_i64())]
+            if args.len() > 2 { fail vm_err(.ArityMismatch, "wrong number of arguments", 0, 0) }
+            let hi = int_arg(mut vm, args, args.len() - 1, "random")?
+            if args.len() == 1 && hi == 0 { return [.Int(r.to_i64())] }
+            let lo = if args.len() == 2 { int_arg(mut vm, args, 0, "random")? } else { 1 }
+            if lo > hi { fail bad_arg(0, "random", "interval is empty") }
+            [.Int(int_between(lo, hi, r))]
         }
         NAT_UTF8_LEN => {
             if args.len() == 0 { fail vm_err(.ArityMismatch, "utf8.len expects string", 0, 0) }

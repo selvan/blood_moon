@@ -289,9 +289,12 @@ pub fn register_stdlib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
 
 /// The longest result of `string.rep`, in bytes.
 const MAX_REP: f64 = 2147483648.0
+/// The most values that `table.unpack` returns. C Lua's stack has room for a million.
+const MAX_UNPACK: u64 = 999999
 
-/// Whether the active Lua function calls `error` itself, and not through another native function.
-priv fn calls_error(vm: Vm) -> bool {
+/// Whether the active Lua function calls the native function `native` itself, and not through another
+/// one, such as `pcall`.
+pub fn calls_directly(vm: Vm, native: u32) -> bool {
     if vm.frames.len() == 0 { return false }
     let f = vm.frames[vm.frames.len() - 1]
     let pid = f.proto_id.to_u64()
@@ -300,7 +303,7 @@ priv fn calls_error(vm: Vm) -> bool {
     let op = inst & 0x7F
     if op != 68 && op != 69 { return true }
     let at = f.base + ((inst >> 7) & 0xFF).to_u64()
-    if at < vm.stack.len() && vm.stack[at] is .NativeFn(id) { id == NAT_ERROR } else { false }
+    if at < vm.stack.len() && vm.stack[at] is .NativeFn(id) { id == native } else { false }
 }
 
 /// Adds to the output. Its last line stays open: what comes next goes on there.
@@ -320,6 +323,36 @@ priv fn slice_text(data: [u8], from: u64, to: u64) -> str {
 
 priv fn arg_or_nil(args: Vec<bloodmoon.runtime.Value>, idx: u64) -> bloodmoon.runtime.Value {
     if idx < args.len() { args[idx] } else { .Nil }
+}
+
+/// A number argument, which can also be the text of one.
+pub fn number_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, fname: str) -> bloodmoon.runtime.Value fails { VmError } {
+    let v = arg_or_nil(args, i)
+    if v is .Int(_) || v is .Float(_) { return v }
+    if v is .Str(_) && vm.to_number(v)? is .Some(n) { return n }
+    let got = if i < args.len() { v.type_name() } else { "no value" }
+    fail bad_arg(i, fname, "number expected, got $got")
+}
+
+pub fn float_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, fname: str) -> f64 fails { VmError } {
+    number_arg(mut vm, args, i, fname)?.to_float() ?? 0.0
+}
+
+pub fn int_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, fname: str) -> i64 fails { VmError } {
+    let .Some(n) = number_arg(mut vm, args, i, fname)?.to_int() else {
+        fail bad_arg(i, fname, "number has no integer representation")
+    }
+    n
+}
+
+/// `int_arg`, or `other` if the argument is missing or nil.
+pub fn int_arg_or(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, other: i64, fname: str) -> i64 fails { VmError } {
+    if arg_or_nil(args, i) is .Nil { return other }
+    int_arg(mut vm, args, i, fname)?
+}
+
+pub fn bad_arg(i: u64, fname: str, why: str) -> VmError {
+    vm_err(.TypeError, "bad argument #${i + 1} to '$fname' ($why)", 0, 0)
 }
 
 priv fn expect_num(args: Vec<bloodmoon.runtime.Value>, idx: u64, fname: str) -> f64 fails { VmError } {
@@ -356,7 +389,62 @@ priv fn ascii_lower(s: str) -> str {
     b.to_str() ?? s.clone()
 }
 
+/// `to - from`, which can be more than an `i64` holds.
+@overflow(wrap)
+priv fn distance(from: i64, to: i64) -> u64 {
+    to.to_u64() - from.to_u64()
+}
+
+/// `pcall(args[0], ...)`, whose arguments start at `skip`.
+priv fn protected_call(
+    mut vm: Vm,
+    args: Vec<bloodmoon.runtime.Value>,
+    skip: u64,
+    handler: Option<bloodmoon.runtime.Value>
+) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let call_args: Vec<bloodmoon.runtime.Value> = []
+    for i in skip..args.len() { call_args.push(args[i]) }
+    let this = PendingPcall { depth: vm.frames.len(), top: vm.top, handler }
+    let pending = vm.pcalls.len()
+    let held = vm.held.len()
+    let no_yield = vm.no_yield
+    vm.pcalls.push(this)
+    try {
+        let vals = vm.call_value(args[0], call_args)?
+        vm.pcalls.truncate(pending)
+        let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
+        for v in vals { out.push(v) }
+        out
+    } catch {
+        e => {
+            // After a yield, `coroutine_resume` finishes this call.
+            if vm.yield_signal is .Some(_) { fail e }
+            vm.pcalls.truncate(pending)
+            vm.no_yield = no_yield
+            let out = vm.catch_error(this, e)
+            vm.held.truncate(held)
+            out
+        }
+    }
+}
+
 pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    if id == NAT_PCALL {
+        if args.len() == 0 { fail bad_arg(0, "pcall", "value expected") }
+        return protected_call(mut vm, args, 1, .None)?
+    }
+    // These may be left by a yield, too. Whoever catches an error of the others resets the count.
+    if id == NAT_XPCALL || id == NAT_CO_YIELD || id == NAT_CO_ISYIELDABLE {
+        return call_library(mut vm, id, args)?
+    }
+    let no_yield = vm.no_yield
+    vm.no_yield = no_yield + 1
+    let res = call_library(mut vm, id, args)?
+    vm.no_yield = no_yield
+    res
+}
+
+priv fn call_library(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     if id >= WRAP_FN_BASE {
         let idx = (id - WRAP_FN_BASE).to_u64()
         if idx >= vm.wrapped_threads.len() {
@@ -436,60 +524,18 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             let level = arg_or_nil(args, 1).to_int() ?? 1
             let v = arg_or_nil(args, 0)
             // In `pcall(error, "x")`, level 1 is `pcall`, which has no position.
-            if calls_error(vm) { fail vm.raise_at(v, level) }
+            if calls_directly(vm, NAT_ERROR) { fail vm.raise_at(v, level) }
             fail vm.raise_at(v, if level > 0 { level - 1 } else { 0 })
-        }
-        NAT_PCALL => {
-            if args.len() == 0 {
-                fail vm_err(.ArityMismatch, "bad argument #1 to 'pcall' (value expected)", 0, 0)
-            }
-            let callee = args[0]
-            let call_args: Vec<bloodmoon.runtime.Value> = []
-            for i in 1..args.len() { call_args.push(args[i]) }
-            let saved_depth = vm.frames.len()
-            let saved_top = vm.top
-            let held = vm.held.len()
-            try {
-                let res = vm.call_value(callee, call_args)?
-                let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
-                for r in res { out.push(r) }
-                out
-            } catch {
-                first => {
-                    let e = vm.unwind_to_depth(saved_depth, saved_top, .Some(first.clone())) ?? first
-                    vm.held.truncate(held)
-                    [.Bool(false), vm.error_value(e)]
-                }
-            }
         }
         NAT_XPCALL => {
             if args.len() < 2 {
                 fail vm_err(.ArityMismatch, "xpcall requires function and message handler", 0, 0)
             }
-            let callee = args[0]
             let handler = args[1]
-            let call_args: Vec<bloodmoon.runtime.Value> = []
-            for i in 2..args.len() { call_args.push(args[i]) }
             if !(handler is .Closure(_) || handler is .NativeFn(_)) {
                 fail vm_err(.TypeError, "bad argument #2 to 'xpcall' (function expected, got ${handler.type_name()})", 0, 0)
             }
-            let saved_depth = vm.frames.len()
-            let saved_top = vm.top
-            let held = vm.held.len()
-            try {
-                let res = vm.call_value(callee, call_args)?
-                let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
-                for r in res { out.push(r) }
-                out
-            } catch {
-                raised => {
-                    // The handler runs where the error happened, before anything is closed.
-                    let first = vm.handle_error(raised, handler)
-                    let e = vm.unwind_with(saved_depth, saved_top, .Some(first.clone()), .Some(handler)) ?? first
-                    vm.held.truncate(held)
-                    [.Bool(false), vm.error_value(e)]
-                }
-            }
+            protected_call(mut vm, args, 2, .Some(handler))?
         }
         NAT_SELECT => {
             let first = arg_or_nil(args, 0)
@@ -523,7 +569,8 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             let .Some(i) = arg_or_nil(args, 1).to_int() else {
                 fail vm_err(.TypeError, "ipairs iterator expects integer index", 0, 0)
             }
-            let next_i = i + 1
+            // As in C Lua, the count goes on at the smallest integer after the largest.
+            let next_i = if i == std.i64.MAX { std.i64.MIN } else { i + 1 }
             let val = vm.table_get_val(t, .Int(next_i))?
             if val is .Nil { [.Nil] } else { [.Int(next_i), val] }
         }
@@ -736,8 +783,9 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             let n = vm.table_raw_len(th)?
             if args.len() == 2 {
                 vm.table_raw_set(th, .Int(n + 1), args[1])?
-            } else if args.len() >= 3 {
-                let .Some(pos) = args[1].to_int() else { fail vm_err(.TypeError, "table.insert pos must be int", 0, 0) }
+            } else if args.len() == 3 {
+                let pos = int_arg(mut vm, args, 1, "insert")?
+                if pos < 1 || pos - 1 > n { fail bad_arg(1, "insert", "position out of bounds") }
                 let idx = n + 1
                 while idx > pos {
                     let prev = vm.table_raw_get(th, .Int(idx - 1))?
@@ -745,35 +793,40 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
                     idx -= 1
                 }
                 vm.table_raw_set(th, .Int(pos), args[2])?
+            } else {
+                fail vm_err(.ArityMismatch, "wrong number of arguments to 'insert'", 0, 0)
             }
             []
         }
         NAT_TBL_REMOVE => {
             let .Table(th) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "table.remove expects table", 0, 0) }
             let n = vm.table_raw_len(th)?
-            if n == 0 { return [.Nil] }
-            let pos = if args.len() >= 2 { args[1].to_int() ?? n } else { n }
+            let pos = int_arg_or(mut vm, args, 1, n, "remove")?
+            if pos != n && (pos < 1 || pos - 1 > n) { fail bad_arg(1, "remove", "position out of bounds") }
             let removed = vm.table_raw_get(th, .Int(pos))?
-            let idx = pos
-            while idx < n {
-                let nxt = vm.table_raw_get(th, .Int(idx + 1))?
-                vm.table_raw_set(th, .Int(idx), nxt)?
-                idx += 1
+            while pos < n {
+                let nxt = vm.table_raw_get(th, .Int(pos + 1))?
+                vm.table_raw_set(th, .Int(pos), nxt)?
+                pos += 1
             }
-            vm.table_raw_set(th, .Int(n), .Nil)?
+            vm.table_raw_set(th, .Int(pos), .Nil)?
             [removed]
         }
         NAT_TBL_CONCAT => {
             let .Table(th) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "table.concat expects table", 0, 0) }
             let sep = if args.len() >= 2 && !(args[1] is .Nil) { vm.value_to_str(args[1])? } else { "" }
-            let i = if args.len() >= 3 { args[2].to_int() ?? 1 } else { 1 }
-            let j = if args.len() >= 4 { args[3].to_int() ?? vm.table_raw_len(th)? } else { vm.table_raw_len(th)? }
+            let cur = int_arg_or(mut vm, args, 2, 1, "concat")?
+            let last = int_arg_or(mut vm, args, 3, vm.table_raw_len(th)?, "concat")?
             let out: str = ""
-            let cur = i
-            while cur <= j {
-                if cur > i { out.push(sep) }
+            while cur <= last {
                 let v = vm.table_raw_get(th, .Int(cur))?
+                if !(v is .Str(_) || v is .Int(_) || v is .Float(_)) {
+                    fail vm_err(.TypeError, "invalid value (at index $cur) in table for 'concat'", 0, 0)
+                }
                 out.push(vm.value_to_str(v)?)
+                // Not one further: `last` can be the largest integer.
+                if cur == last { break }
+                out.push(sep)
                 cur += 1
             }
             [.Str(vm.intern_str(out))]
@@ -788,12 +841,16 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
         }
         NAT_TBL_UNPACK => {
             let .Table(th) = arg_or_nil(args, 0) else { fail vm_err(.TypeError, "table.unpack expects table", 0, 0) }
-            let i = if args.len() >= 2 { args[1].to_int() ?? 1 } else { 1 }
-            let j = if args.len() >= 3 { args[2].to_int() ?? vm.table_raw_len(th)? } else { vm.table_raw_len(th)? }
+            let cur = int_arg_or(mut vm, args, 1, 1, "unpack")?
+            let last = int_arg_or(mut vm, args, 2, vm.table_raw_len(th)?, "unpack")?
             let out: Vec<bloodmoon.runtime.Value> = []
-            let cur = i
-            while cur <= j {
+            if cur > last { return out }
+            if distance(cur, last) >= MAX_UNPACK {
+                fail vm_err(.RuntimeError, "too many results to unpack", 0, 0)
+            }
+            while true {
                 out.push(vm.table_raw_get(th, .Int(cur))?)
+                if cur == last { break }
                 cur += 1
             }
             out
@@ -874,7 +931,8 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             out
         }
         NAT_CO_YIELD => {
-            fail vm_err(.RuntimeError, "attempt to yield across a native/non-yieldable boundary", 0, 0)
+            vm.start_yield(args.clone())?
+            fail unlocated("yield")
         }
         NAT_CO_STATUS => {
             let .Thread(th_h) = arg_or_nil(args, 0) else {
@@ -894,11 +952,14 @@ pub fn call_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
             let .Thread(th_h) = arg_or_nil(args, 0) else {
                 fail vm_err(.TypeError, "bad argument #1 to 'coroutine.close' (thread expected)", 0, 0)
             }
+            if vm.coroutine_status(th_h)? == "normal" { fail vm_err(.RuntimeError, "cannot close a normal coroutine", 0, 0) }
+            if th_h == vm.main_thread { fail vm_err(.RuntimeError, "cannot close main thread", 0, 0) }
             let (ok, err) = vm.coroutine_close(th_h)?
             if ok { [.Bool(true)] } else { [.Bool(false), err] }
         }
         NAT_CO_ISYIELDABLE => {
-            [.Bool(vm.active_thread != vm.main_thread)]
+            if arg_or_nil(args, 0) is .Thread(th_h) && th_h != vm.active_thread { return [.Bool(th_h != vm.main_thread)] }
+            [.Bool(vm.active_thread != vm.main_thread && vm.no_yield == 0)]
         }
         NAT_CO_RUNNING => {
             let is_main = vm.active_thread == vm.main_thread

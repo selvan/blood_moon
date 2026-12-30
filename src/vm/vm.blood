@@ -38,8 +38,9 @@ pub struct Vm {
     pub active_thread: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
     pub main_thread: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
     pub yield_signal: Option<Vec<bloodmoon.runtime.Value>> = .None
-    pub yield_a: u8 = 0
-    pub yield_c: u8 = 0
+    pub pcalls: Vec<PendingPcall> = []
+    /// Above 0 while native code runs that can't be left and finished later, so a coroutine can't yield.
+    pub no_yield: u64 = 0
     pub wrapped_threads: Vec<bloodmoon.mem.Handle> = []
     pub task_meta: TaskMetatables = TaskMetatables {}
     pub pkg: PackageState = PackageState {}
@@ -245,6 +246,16 @@ priv fn make_scoped(mut vm: Vm, v: bloodmoon.runtime.Value) {
             vm.closures.set_tier(ch, .Scoped)
             vm.tracer.remember(.Closure, ch)
         }
+        _ => {}
+    }
+}
+
+/// Undoes `make_scoped`.
+priv fn leave_to_collector(mut vm: Vm, v: bloodmoon.runtime.Value) {
+    if val_tier(vm, v) != .Some(.Scoped) { return }
+    match v {
+        .Table(th) => vm.tables.set_tier(th, .Old)
+        .Closure(ch) => vm.closures.set_tier(ch, .Old)
         _ => {}
     }
 }
@@ -701,7 +712,12 @@ priv fn close_tbc_slots(mut vm: Vm, from: u64, err: bloodmoon.runtime.Value) fai
         let val = get_slot(vm, slot)
         if val.is_falsy() { continue }
         if vm.get_metamethod(val, TM_CLOSE)? is .Some(mm) {
-            let _ = vm.call_value(mm, [val, err])?
+            let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try vm.call_value(mm, [val, err])
+            if res is .Err(e) {
+                // Nothing comes back here to free the value.
+                if vm.yield_signal is .Some(_) { leave_to_collector(mut vm, val) }
+                fail e.clone()
+            }
         }
         match val {
             .Table(th) => {
@@ -735,6 +751,8 @@ pub fn Vm.handle_error(mut vm: Vm, err: VmError, handler: bloodmoon.runtime.Valu
     let held = vm.held.len()
     let room = vm.overflow_room
     vm.overflow_room = ERROR_ROOM
+    let no_yield = vm.no_yield
+    vm.no_yield = no_yield + 1
     // Unlike a caught error, the handler's can be nil.
     let val = err.value ?? vm.error_value(err)
     let out = vm_err(.StackOverflow, "C stack overflow", 0, 0)
@@ -748,7 +766,9 @@ pub fn Vm.handle_error(mut vm: Vm, err: VmError, handler: bloodmoon.runtime.Valu
             }
             .Err(e) => val = e.value ?? vm.error_value(e)
         }
+        vm.no_yield = no_yield + 1
     }
+    vm.no_yield = no_yield
     vm.overflow_room = room
     vm.held.truncate(held)
     out
@@ -765,6 +785,7 @@ pub fn Vm.unwind_with(
     let held = vm.held.len()
     let room = vm.overflow_room
     vm.overflow_room = ERROR_ROOM
+    let no_yield = vm.no_yield
     let last = err.clone()
     let val: bloodmoon.runtime.Value = .Nil
     if last is .Some(e) {
@@ -777,6 +798,7 @@ pub fn Vm.unwind_with(
         close_upvals_from(mut vm, base)
         // Each failure takes at least one slot off the list.
         while true {
+            vm.no_yield = no_yield + 1
             let res: Result<(), VmError> = try close_tbc_from(mut vm, base, val)
             match res {
                 .Ok(_) => break
@@ -793,6 +815,7 @@ pub fn Vm.unwind_with(
         vm.frames.truncate(depth - 1)
     }
     vm.top = target_top
+    vm.no_yield = no_yield
     vm.overflow_room = room
     vm.held.truncate(held)
     last
@@ -847,6 +870,7 @@ priv fn trace_thread(mut vm: Vm, i: u64, minor_only: bool) {
     if vm.threads.slots[i].state is .Occupied(th) {
         let entry_cl = th.entry_closure
         let th_err = th.err
+        let pcalls = th.pcalls.clone()
         let th_stk: Vec<bloodmoon.runtime.Value> = []
         for j in 0..live_slots(th.stack, th.top, th.frames) { th_stk.push(th.stack[j]) }
         let th_uvs = th.open_upvals.clone()
@@ -857,6 +881,7 @@ priv fn trace_thread(mut vm: Vm, i: u64, minor_only: bool) {
         for ch in th_fcls { mark_value(mut vm, .Closure(ch), minor_only) }
         for open in th_uvs { mark_upval(mut vm, open.upval, minor_only) }
         if th_err is .Some(v) { mark_value(mut vm, v, minor_only) }
+        for p in pcalls { if p.handler is .Some(v) { mark_value(mut vm, v, minor_only) } }
     }
 }
 
@@ -1019,6 +1044,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
         mark_value(mut vm, vm.stack[i], minor_only)
     }
     for i in 0..vm.held.len() { mark_value(mut vm, vm.held[i], minor_only) }
+    for i in 0..vm.pcalls.len() { if vm.pcalls[i].handler is .Some(v) { mark_value(mut vm, v, minor_only) } }
     // 2. Active CallFrame closures
     let f_closures: Vec<bloodmoon.mem.Handle> = []
     for f in vm.frames { f_closures.push(f.closure) }
@@ -1139,13 +1165,16 @@ priv fn run_finalizers(mut vm: Vm, targets: Vec<bloodmoon.mem.Handle>) {
     vm.overflow_room = ERROR_ROOM
     let depth = vm.frames.len()
     let top = vm.top
+    let no_yield = vm.no_yield
     for th in targets {
         if (try vm.get_metamethod(.Table(th), TM_GC)).ok() is .Some(Some(mm)) {
             // An error in a handler doesn't reach the program.
+            vm.no_yield = no_yield + 1
             let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try vm.call_value(mm, [.Table(th)])
             if res is .Err(e) { let _ = vm.unwind_to_depth(depth, top, .Some(e.clone())) }
         }
     }
+    vm.no_yield = no_yield
     vm.overflow_room = room
 }
 
@@ -1713,8 +1742,7 @@ priv fn park_thread(mut vm: Vm, status: ThreadStatus) {
         status
         entry_closure
         started: true
-        yield_a: vm.yield_a
-        yield_c: vm.yield_c
+        pcalls: std.mem.take(mut vm.pcalls)
     })
 }
 
@@ -1731,6 +1759,7 @@ priv fn enter_thread(mut vm: Vm, th_h: bloodmoon.mem.Handle) {
             vm.frames = std.mem.take(mut th.frames)
             vm.open_upvals = std.mem.take(mut th.open_upvals)
             vm.tbc_slots = std.mem.take(mut th.tbc_slots)
+            vm.pcalls = std.mem.take(mut th.pcalls)
         }
         .Free(_) => {}
     }
@@ -1780,10 +1809,9 @@ pub fn Vm.coroutine_resume(
     let status = th.status
     let started = th.started
     let entry = th.entry_closure
-    let ya = th.yield_a
-    let yc = th.yield_c
     if status != .Suspended {
-        return (false, [.Str(vm.intern_str("cannot resume ${status.name()} coroutine"))])
+        let what = if status == .Dead { "dead" } else { "non-suspended" }
+        return (false, [.Str(vm.intern_str("cannot resume $what coroutine"))])
     }
     if vm.native_depth >= vm.max_native_depth { return (false, [.Str(vm.intern_str("C stack overflow"))]) }
 
@@ -1793,15 +1821,42 @@ pub fn Vm.coroutine_resume(
     vm.yield_signal = .None
     vm.native_depth += 1
     let held = vm.held.len()
+    let no_yield = vm.no_yield
+    vm.no_yield = 0
     let run_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
         if !started {
             push_closure_frame(mut vm, entry, args, 0, 0)?
-        } else if vm.frames.len() > 0 {
-            let fbase = vm.frames[vm.frames.len() - 1].base
-            put_results(mut vm, fbase + ya.to_u64(), yc, args)
+            execute_loop(mut vm, 0)?
+        } else {
+            step_coroutine(mut vm, args)?
         }
-        execute_loop(mut vm, 0)?
     }
+    // Native code that a yield has left can't go on by itself. Its calls end here, one by one.
+    while vm.yield_signal is .None {
+        let next: Vec<bloodmoon.runtime.Value> = []
+        match move run_res {
+            .Ok(vals) => {
+                if vm.frames.len() == 0 {
+                    run_res = .Ok(move vals)
+                    break
+                }
+                next = move vals
+            }
+            .Err(e) => {
+                let n = vm.pcalls.len()
+                if n == 0 {
+                    run_res = .Err(move e)
+                    break
+                }
+                let p = vm.pcalls[n - 1]
+                vm.pcalls.truncate(n - 1)
+                vm.no_yield = 0
+                next = vm.catch_error(p, e)
+            }
+        }
+        run_res = try step_coroutine(mut vm, next)
+    }
+    vm.no_yield = no_yield
     vm.native_depth -= 1
     vm.held.truncate(held)
 
@@ -1822,6 +1877,7 @@ pub fn Vm.coroutine_resume(
             // As in C Lua, `<close>` variables wait for `coroutine.close`.
             let err = vm.error_value(first)
             close_upvals_from(mut vm, 0)
+            vm.pcalls.clear()
             park_thread(mut vm, .Dead)
             set_thread_error(mut vm, th_h, err)
             enter_thread(mut vm, caller)
@@ -1839,6 +1895,103 @@ priv fn set_thread_error(mut vm: Vm, th_h: bloodmoon.mem.Handle, err: bloodmoon.
         }
         .Free(_) => {}
     }
+}
+
+/// Goes on in the running coroutine with `vals`, the results of the call that its top frame waits for.
+/// Returns the results of the next call that native code made.
+priv fn step_coroutine(mut vm: Vm, vals: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let out = vals.clone()
+    let depth = vm.frames.len()
+    if depth == 0 { return out }
+    while vm.pcalls.len() > 0 && vm.pcalls[vm.pcalls.len() - 1].depth == depth {
+        vm.pcalls.truncate(vm.pcalls.len() - 1)
+        let with_ok: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
+        for v in out { with_ok.push(v) }
+        out = move with_ok
+    }
+    let res: Result<(), VmError> = try finish_instruction(mut vm, out)
+    if res is .Err(e) { fail vm.locate(e) }
+    let first = depth - 1
+    while first > 0 && !vm.frames[first].nested { first -= 1 }
+    execute_loop(mut vm, first)?
+}
+
+/// Ends the instruction of the top frame that called a function through native code, as the main loop
+/// would have done with the function's results `vals`.
+priv fn finish_instruction(mut vm: Vm, vals: Vec<bloodmoon.runtime.Value>) fails { VmError } {
+    let at = vm.frames.len() - 1
+    let f = vm.frames[at]
+    let pid = f.proto_id.to_u64()
+    let inst = vm.protos[pid].code[f.pc - 1]
+    let a = f.base + ((inst >> 7) & 0xFF).to_u64()
+    let val: bloodmoon.runtime.Value = if vals.len() > 0 { vals[0] } else { .Nil }
+    let op = inst & 0x7F
+    match op {
+        // Table reads, operators and `#`.
+        11 | 12 | 13 | 14 | 20 | 46 | 47 | 48 | 49 | 50 | 52 => vm.stack[a] = val
+        53 => concat_from(mut vm, at, a, f.concat.to_u64(), val)?
+        // `Close` and the returns go on with the next variable to close.
+        54 | 70 | 71 | 72 => vm.frames[at].pc = f.pc - 1
+        68 => put_results(mut vm, a, bloodmoon.isa.decode_c(inst), vals)
+        69 => put_results(mut vm, a, 0, vals)
+        76 => {
+            for i in 0..((inst >> 24) & 0xFF).to_u64() {
+                set_slot(mut vm, a + 3 + i, if i < vals.len() { vals[i] } else { .Nil })
+            }
+        }
+        _ => {
+            if op >= 21 && op <= 45 {
+                vm.stack[a] = val
+                let next = if f.pc < vm.protos[pid].code.len() { vm.protos[pid].code[f.pc] & 0x7F } else { 0 }
+                if next >= 46 && next <= 48 { vm.frames[at].pc = f.pc + 1 }
+            } else if op >= 57 && op <= 65 {
+                let k = ((inst >> 15) & 1) != 0
+                if !val.is_falsy() != k { vm.frames[at].pc = f.pc + 1 }
+            }
+            // Table writes have no result.
+        }
+    }
+}
+
+/// `..` in frame `fidx`: joins the operands before number `count` to `acc`, right to left.
+priv fn concat_from(mut vm: Vm, fidx: u64, first: u64, count: u64, acc: bloodmoon.runtime.Value) fails { VmError } {
+    let idx = count
+    let out = acc
+    while idx > 0 {
+        idx -= 1
+        let lhs = vm.stack[first + idx]
+        let lhs_ok = (lhs is .Str(_)) || (lhs is .Int(_)) || (lhs is .Float(_))
+        let rhs_ok = (out is .Str(_)) || (out is .Int(_)) || (out is .Float(_))
+        if lhs_ok && rhs_ok {
+            let s = vm.value_to_str(lhs)?
+            s.push(vm.value_to_str(out)?)
+            out = .Str(vm.intern_str(s))
+        } else {
+            vm.frames[fidx].concat = idx.to_u8()
+            out = call_bin_mm(mut vm, TM_CONCAT, lhs, out)?
+        }
+    }
+    vm.stack[first] = out
+}
+
+/// What `pcall` returns for the error `err`, after closing all that is above the call.
+pub fn Vm.catch_error(mut vm: Vm, p: PendingPcall, err: VmError) -> Vec<bloodmoon.runtime.Value> {
+    // The handler runs where the error happened, before anything is closed.
+    let first = if p.handler is .Some(h) { vm.handle_error(err, h) } else { err.clone() }
+    let e = vm.unwind_with(p.depth, p.top, .Some(first.clone()), p.handler) ?? first
+    [.Bool(false), vm.error_value(e)]
+}
+
+/// Lets the running coroutine yield `vals`.
+pub fn Vm.start_yield(mut vm: Vm, move vals: Vec<bloodmoon.runtime.Value>) fails { VmError } {
+    if vm.active_thread == vm.main_thread { fail unlocated("attempt to yield from outside a coroutine") }
+    if vm.no_yield > 0 { fail unlocated("attempt to yield across a C-call boundary") }
+    vm.yield_signal = .Some(move vals)
+}
+
+/// An error without a position, as some of C Lua's are. Also stands for a yield on its way to `resume`.
+pub fn unlocated(msg: str) -> VmError {
+    VmError { kind: .RuntimeError, msg: msg.clone(), located: true }
 }
 
 /// Resumes a coroutine that is closed at once if it fails, as `coroutine.wrap` does.
@@ -1871,7 +2024,9 @@ priv fn call_nested(mut vm: Vm, callee: bloodmoon.runtime.Value, args: Vec<blood
     if callee is .Closure(cl_h) {
         let stop_depth = vm.frames.len()
         push_closure_frame(mut vm, cl_h, args, 0, 0)?
-        return execute_loop(mut vm, stop_depth)?
+        let out = execute_loop(mut vm, stop_depth)?
+        if vm.yield_signal is .Some(_) { fail unlocated("yield") }
+        return out
     }
     if callee is .Table(_) && (vm.get_metamethod(callee, TM_CALL)? is .Some(mm)) {
         let all_args: Vec<bloodmoon.runtime.Value> = [callee]
@@ -1879,6 +2034,16 @@ priv fn call_nested(mut vm: Vm, callee: bloodmoon.runtime.Value, args: Vec<blood
         return vm.call_value(mm, all_args)?
     }
     fail vm_err(.TypeError, "attempt to call a ${callee.type_name()} value", 0, 0)
+}
+
+/// Calls the function that `debug.sethook` set. Its errors don't reach the program.
+priv fn run_hook(mut vm: Vm, hook: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) {
+    let no_yield = vm.no_yield
+    vm.no_yield = no_yield + 1
+    vm.in_hook = true
+    let _ = try vm.call_value(hook, args)
+    vm.in_hook = false
+    vm.no_yield = no_yield
 }
 
 /// How many arguments a call instruction passes from slot `first` on. `b` 0 means up to `vm.top`.
@@ -1900,12 +2065,7 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
     let args = copy_slots(vm, func + 1, nargs)
     // Special case 1: coroutine.yield(...) suspends active thread without popping Lua frames!
     if callee is .NativeFn(id) && id == NAT_CO_YIELD {
-        if vm.active_thread == vm.main_thread {
-            fail VmError { kind: .RuntimeError, msg: "attempt to yield from outside a coroutine", pc: 0, line: 0, located: true }
-        }
-        vm.yield_a = a
-        vm.yield_c = c
-        vm.yield_signal = .Some(move args)
+        vm.start_yield(move args)?
         return true
     }
     safe_point(mut vm)
@@ -1961,18 +2121,14 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         vm.hook_counter += 1
                         if vm.hook_counter >= vm.hook_count {
                             vm.hook_counter = 0
-                            vm.in_hook = true
-                            let _ = try vm.call_value(hfn, [.Str(vm.intern_str("count"))])
-                            vm.in_hook = false
+                            run_hook(mut vm, hfn, [.Str(vm.intern_str("count"))])
                         }
                     }
                     if vm.hook_mask.contains("l") {
                         let hline = pc_line(vm, pid, pc - 1)
                         if hline > 0 && hline != vm.last_hook_line {
                             vm.last_hook_line = hline
-                            vm.in_hook = true
-                            let _ = try vm.call_value(hfn, [.Str(vm.intern_str("line")), .Int(hline.to_i64())])
-                            vm.in_hook = false
+                            run_hook(mut vm, hfn, [.Str(vm.intern_str("line")), .Int(hline.to_i64())])
                         }
                     }
                     has_hook = (vm.hook_fn is .Some(_)) && !vm.in_hook
@@ -2407,21 +2563,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     vm.frames[fidx].pc = pc
                     safe_point(mut vm)
                     let acc = vm.stack[base + a + b - 1]
-                    let idx = b - 1
-                    while idx > 0 {
-                        idx -= 1
-                        let lhs = vm.stack[base + a + idx]
-                        let lhs_ok = (lhs is .Str(_)) || (lhs is .Int(_)) || (lhs is .Float(_))
-                        let rhs_ok = (acc is .Str(_)) || (acc is .Int(_)) || (acc is .Float(_))
-                        if lhs_ok && rhs_ok {
-                            let s = vm.value_to_str(lhs)?
-                            s.push(vm.value_to_str(acc)?)
-                            acc = .Str(vm.intern_str(s))
-                        } else {
-                            acc = call_bin_mm(mut vm, TM_CONCAT, lhs, acc)?
-                        }
-                    }
-                    vm.stack[base + a] = acc
+                    concat_from(mut vm, fidx, base + a, b - 1, acc)?
                 }
 
                 // --- TBC & Upvalue Close (54..55) ---
@@ -2569,9 +2711,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let c = bloodmoon.isa.decode_c(inst)
                     vm.frames[fidx].pc = pc
                     if has_hook && vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("c") {
-                        vm.in_hook = true
-                        let _ = try vm.call_value(hfn, [.Str(vm.intern_str("call"))])
-                        vm.in_hook = false
+                        run_hook(mut vm, hfn, [.Str(vm.intern_str("call"))])
                     }
                     if exec_call_in_frame(mut vm, base, a, b, c)? {
                         return []
@@ -2590,6 +2730,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         let popped = vm.frames.pop() catch { _ => return [] }
                         vm.top = popped.saved_top
                         push_closure_frame(mut vm, cl_h, args, popped.ret_a, popped.ret_c)?
+                        vm.frames[vm.frames.len() - 1].nested = popped.nested
                     } else if exec_call_in_frame(mut vm, base, a, b, 0)? {
                         return []
                     }
@@ -2599,9 +2740,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                 70 => { // Return
                     vm.frames[fidx].pc = pc
                     if has_hook && vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
-                        vm.in_hook = true
-                        let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
-                        vm.in_hook = false
+                        run_hook(mut vm, hfn, [.Str(vm.intern_str("return"))])
                     }
                     let a = bloodmoon.isa.decode_a(inst)
                     let b = bloodmoon.isa.decode_b(inst)
@@ -2616,9 +2755,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                 71 => { // Return0
                     vm.frames[fidx].pc = pc
                     if has_hook && vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
-                        vm.in_hook = true
-                        let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
-                        vm.in_hook = false
+                        run_hook(mut vm, hfn, [.Str(vm.intern_str("return"))])
                     }
                     close_upvals_from(mut vm, base)
                     close_tbc_from(mut vm, base, .Nil)?
@@ -2630,9 +2767,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                 72 => { // Return1
                     vm.frames[fidx].pc = pc
                     if has_hook && vm.hook_fn is .Some(hfn) && !vm.in_hook && vm.hook_mask.contains("r") {
-                        vm.in_hook = true
-                        let _ = try vm.call_value(hfn, [.Str(vm.intern_str("return"))])
-                        vm.in_hook = false
+                        run_hook(mut vm, hfn, [.Str(vm.intern_str("return"))])
                     }
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let v = vm.stack[base + a]
