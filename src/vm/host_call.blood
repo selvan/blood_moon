@@ -1,0 +1,390 @@
+namespace bloodmoon.vm
+
+// Calls that the program around the VM carries out. The VM has no access to the machine, so it can't
+// call C. Instead the Lua code that makes such a call waits, the program does the work whenever it
+// likes, and its answer becomes the results of the call.
+//
+// Only jobs can wait. A job is a coroutine that the program starts. A wait leaves the native stack as a
+// yield does. It passes through all coroutines between the call and the job, or the `task` function
+// that takes care of the coroutine.
+
+/// Host calls are native functions with the numbers from here to `HOST_FN_BASE`.
+pub const HOST_CALL_BASE: u32 = 9000
+const MAX_HOST_CALLS: u64 = 1000
+
+/// A call that waits for `Vm.answer` or `Vm.answer_error`. The arguments stay valid until then.
+pub struct HostCall {
+    pub id: u64
+    /// As in Lua: `draw`, or `engine.draw`.
+    pub name: str
+    pub args: Vec<bloodmoon.runtime.Value>
+}
+
+pub enum JobResult {
+    Done { vals: Vec<bloodmoon.runtime.Value> }
+    Failed { err: VmError }
+}
+
+priv struct Job {
+    id: u64
+    thread: bloodmoon.mem.Handle
+    /// Until it runs for the first time.
+    args: Vec<bloodmoon.runtime.Value> = []
+    result: Option<JobResult> = .None
+}
+
+/// How the outcome of a coroutine goes to the one that waits for it.
+@derive(Copy)
+priv enum Outlet {
+    /// As the results of `coroutine.resume`.
+    Resume
+    /// As those of the function that `coroutine.wrap` made, which has this number.
+    Wrap { id: u32 }
+}
+
+@derive(Copy)
+priv struct Link {
+    thread: bloodmoon.mem.Handle
+    outlet: Outlet
+}
+
+/// What a waiting call gets: results, or an error that the native function `id` raises.
+priv enum Input {
+    Values { vals: Vec<bloodmoon.runtime.Value> }
+    Failure { err: VmError, id: u32 }
+}
+
+priv struct Wait {
+    id: u64
+    job: u64
+    /// The host call, or 0 for a `task` function that waits until any answer comes.
+    native: u32
+    args: Vec<bloodmoon.runtime.Value>
+    /// The coroutine that waits, the one that resumed it, and so on. The last one belongs to the job or
+    /// to a `task` function.
+    chain: Vec<Link> = []
+    answer: Option<Input> = .None
+}
+
+pub struct HostCalls {
+    names: Vec<str> = []
+    jobs: Vec<Job> = []
+    /// By increasing number.
+    waits: Vec<Wait> = []
+    last_id: u64 = 0
+    /// The job that runs, or 0.
+    running: u64 = 0
+    /// The wait that is on its way out of the native stack, or 0.
+    pausing: u64 = 0
+    /// A native function that can't be left waits for one of the coroutines around the running one.
+    blocked: bool = false
+    /// Calls that `run_jobs` hasn't returned yet.
+    fresh: Vec<HostCall> = []
+}
+
+/// How a coroutine stopped.
+priv enum Stop {
+    Returned { vals: Vec<bloodmoon.runtime.Value> }
+    Yielded { vals: Vec<bloodmoon.runtime.Value> }
+    Failed { err: bloodmoon.runtime.Value }
+    /// It waits. The wait has its number.
+    Waits { id: u64 }
+}
+
+// --- For the program ---
+
+/// Makes `module.name` a host call. An empty `module` stands for a global function.
+pub fn Vm.register_host_call(mut vm: Vm, module: str, name: str) fails { VmError } {
+    let at = vm.calls.names.len()
+    if at >= MAX_HOST_CALLS { fail vm_err(.RuntimeError, "too many host calls", 0, 0) }
+    vm.calls.names.push(if module.is_empty() { name.clone() } else { "$module.$name" })
+    let f: bloodmoon.runtime.Value = .NativeFn(HOST_CALL_BASE + at.to_u32())
+    if module.is_empty() {
+        vm.set_global(name, f)?
+    } else {
+        vm.table_raw_set_str(module_table(mut vm, module)?, name, f)?
+    }
+}
+
+/// Makes a job that calls the Lua function `f`. It starts with the next `run_jobs`.
+pub fn Vm.start_job(mut vm: Vm, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> u64 fails { VmError } {
+    if !(f is .Closure(_) || f is .NativeFn(_)) { fail vm_err(.TypeError, "a job needs a function", 0, 0) }
+    let thread = vm.coroutine_create(coroutine_body(mut vm, f))
+    vm.calls.last_id += 1
+    vm.calls.jobs.push(Job { id: vm.calls.last_id, thread, args: args.clone() })
+    vm.calls.last_id
+}
+
+/// Makes a job of a compiled program.
+pub fn Vm.start_main_job(mut vm: Vm, proto_id: u32, args: Vec<bloodmoon.runtime.Value>) -> u64 fails { VmError } {
+    let env_uv = vm.alloc_upvalue_raw(.Closed(.Table(vm.env)), .Pinned)
+    vm.start_job(.Closure(vm.alloc_closure_raw(proto_id, [env_uv], .YoungSuspect)), args)?
+}
+
+/// Runs each job until it ends, waits for an answer or yields, and returns the new host calls. A job
+/// that yields goes on in the next `run_jobs`. This fails only if a job calls `os.exit`.
+pub fn Vm.run_jobs(mut vm: Vm) -> Vec<HostCall> fails { VmError } {
+    if vm.calls.running != 0 { fail vm_err(.RuntimeError, "jobs are running already", 0, 0) }
+    let blocked = vm.calls.blocked
+    let no_yield = vm.no_yield
+    vm.calls.blocked = false
+    vm.no_yield = 0
+    let i: u64 = 0
+    while i < vm.calls.jobs.len() && vm.exit is .None {
+        vm.calls.running = vm.calls.jobs[i].id
+        run_job(mut vm, i)
+        i += 1
+    }
+    vm.calls.running = 0
+    vm.calls.blocked = blocked
+    vm.no_yield = no_yield
+    if vm.exit is .Some(_) { fail unlocated("os.exit") }
+    std.mem.take(mut vm.calls.fresh)
+}
+
+/// Gives a host call its results. False if nobody waits for it: it has an answer, or its job is gone.
+pub fn Vm.answer(mut vm: Vm, id: u64, vals: Vec<bloodmoon.runtime.Value>) -> bool {
+    give_answer(mut vm, id, .Values { vals: vals.clone() })
+}
+
+/// Lets a host call raise an error.
+pub fn Vm.answer_error(mut vm: Vm, id: u64, msg: str) -> bool {
+    let .Some(at) = wait_place(vm, id) else { return false }
+    let native = vm.calls.waits[at].native
+    give_answer(mut vm, id, .Failure { err: vm_err(.RuntimeError, msg, 0, 0), id: native })
+}
+
+/// How the job ended. It is forgotten with this. None if it goes on, or if there is no such job.
+pub fn Vm.job_result(mut vm: Vm, job: u64) -> Option<JobResult> {
+    let .Some(i) = job_place(vm, job) else { return .None }
+    if vm.calls.jobs[i].result is .None || vm.calls.running != 0 { return .None }
+    let out: Option<JobResult> = .None
+    std.mem.swap(mut out, mut vm.calls.jobs[i].result)
+    let _ = try vm.calls.jobs.remove(i)
+    move out
+}
+
+/// Ends a job and closes its `<close>` variables. Its calls take no answer any more. False if there is
+/// no such job, or jobs are running.
+pub fn Vm.cancel_job(mut vm: Vm, job: u64) -> bool {
+    let .Some(i) = job_place(vm, job) else { return false }
+    if vm.calls.running != 0 { return false }
+    let th = vm.calls.jobs[i].thread
+    if vm.calls.jobs[i].result is .None { let _ = cancel_thread(mut vm, th) }
+    let _ = try vm.calls.jobs.remove(i)
+    true
+}
+
+/// How many jobs haven't ended.
+pub fn Vm.open_jobs(vm: Vm) -> u64 {
+    let n: u64 = 0
+    for i in 0..vm.calls.jobs.len() { if vm.calls.jobs[i].result is .None { n += 1 } }
+    n
+}
+
+// --- Jobs ---
+
+priv fn job_place(vm: Vm, job: u64) -> Option<u64> {
+    for i in 0..vm.calls.jobs.len() { if vm.calls.jobs[i].id == job { return .Some(i) } }
+    .None
+}
+
+priv fn run_job(mut vm: Vm, i: u64) {
+    if vm.calls.jobs[i].result is .Some(_) { return }
+    let th = vm.calls.jobs[i].thread
+    let args = std.mem.take(mut vm.calls.jobs[i].args)
+    let .Some(stop) = run_ready(mut vm, th, args) else { return }
+    match move stop {
+        .Returned { vals } => vm.calls.jobs[i].result = .Some(.Done { vals: move vals })
+        .Failed { err } => {
+            vm.calls.jobs[i].result = .Some(.Failed { err: vm.raise(err) })
+            let _ = try vm.coroutine_close(th)
+        }
+        _ => {}
+    }
+}
+
+/// Lets the coroutine go on that a job or a `task` function takes care of. None if it can't yet.
+priv fn run_ready(mut vm: Vm, th: bloodmoon.mem.Handle, args: Vec<bloodmoon.runtime.Value>) -> Option<Stop> {
+    let id = wait_of(vm, th)
+    if id == 0 {
+        if (try vm.coroutine_status(th)).ok() != .Some("suspended") { return .None }
+        return .Some(note_wait(mut vm, th, resume_thread(mut vm, th, .Values { vals: args.clone() })))
+    }
+    if !has_answer(vm, id) { return .None }
+    .Some(run_answered(mut vm, th, id))
+}
+
+/// Gives the answer of wait `id` to the innermost coroutine, and what that returns to the next one.
+priv fn run_answered(mut vm: Vm, th: bloodmoon.mem.Handle, id: u64) -> Stop {
+    let .Some(at) = wait_place(vm, id) else { return .Yielded { vals: [] } }
+    let w = vm.calls.waits.remove(at) catch { _ => return .Yielded { vals: [] } }
+    let input = w.answer ?? .Values { vals: [] }
+    for i in 0..w.chain.len() {
+        let link = w.chain[i]
+        let stop = resume_thread(mut vm, link.thread, move input)
+        // After `os.exit`, nothing goes on.
+        if i + 1 == w.chain.len() || vm.exit is .Some(_) { return note_wait(mut vm, th, move stop) }
+        input = match move stop {
+            .Waits { id: next } => {
+                // The coroutines around it now wait for that one.
+                for j in i..w.chain.len() { add_link(mut vm, next, w.chain[j].thread, w.chain[j].outlet) }
+                return note_wait(mut vm, th, .Waits { id: next })
+            }
+            .Failed { err } => match link.outlet {
+                .Resume => .Values { vals: [.Bool(false), err] }
+                .Wrap { id: native } => .Failure { err: vm.raise(closed_error(mut vm, link.thread, err)), id: native }
+            }
+            .Returned { vals } | .Yielded { vals } => .Values { vals: if link.outlet is .Resume { with_true(vals) } else { move vals } }
+        }
+    }
+    .Yielded { vals: [] }
+}
+
+/// The error of a coroutine that `coroutine.wrap` made. That is closed at once, which can replace it.
+priv fn closed_error(mut vm: Vm, th: bloodmoon.mem.Handle, err: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value {
+    if (try vm.coroutine_close(th)).ok() is .Some((false, e)) { e } else { err }
+}
+
+priv fn with_true(vals: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> {
+    let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
+    for v in vals { out.push(v) }
+    out
+}
+
+// --- Waiting ---
+
+/// The host call `id`, which leaves the native stack.
+priv fn wait_for_host(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let name = vm.calls.names[(id - HOST_CALL_BASE).to_u64()].clone()
+    let wait = start_wait(mut vm, id, args, name)?
+    vm.calls.fresh.push(HostCall { id: wait, name, args: args.clone() })
+    fail unlocated("wait")
+}
+
+/// Lets a `task` function wait until its job gets any answer.
+priv fn wait_for_any(mut vm: Vm) fails { VmError } {
+    let _ = start_wait(mut vm, 0, [], "a task")?
+    fail unlocated("wait")
+}
+
+priv fn start_wait(mut vm: Vm, native: u32, args: Vec<bloodmoon.runtime.Value>, name: str) -> u64 fails { VmError } {
+    if vm.calls.running == 0 { fail vm_err(.RuntimeError, "attempt to wait for '$name' outside a job", 0, 0) }
+    if vm.calls.blocked || vm.no_yield > 0 {
+        fail vm_err(.RuntimeError, "attempt to wait for '$name' across a C-call boundary", 0, 0)
+    }
+    vm.calls.last_id += 1
+    let id = vm.calls.last_id
+    vm.calls.waits.push(Wait { id, job: vm.calls.running, native, args: args.clone() })
+    vm.calls.pausing = id
+    vm.yield_signal = .Some([])
+    id
+}
+
+/// Adds a coroutine that the wait on its way out has left.
+priv fn add_link(mut vm: Vm, id: u64, thread: bloodmoon.mem.Handle, outlet: Outlet) {
+    if wait_place(vm, id) is .Some(at) { vm.calls.waits[at].chain.push(Link { thread, outlet }) }
+}
+
+/// Remembers that `th`, the last coroutine of its chain, waits.
+priv fn note_wait(mut vm: Vm, th: bloodmoon.mem.Handle, move stop: Stop) -> Stop {
+    if stop is .Waits { id } {
+        let complete = false
+        if wait_place(vm, id) is .Some(at) {
+            let n = vm.calls.waits[at].chain.len()
+            complete = n > 0 && vm.calls.waits[at].chain[n - 1].thread == th
+        }
+        if !complete { add_link(mut vm, id, th, .Resume) }
+        set_waiting(mut vm, th, .Normal, id)
+    }
+    move stop
+}
+
+priv fn wait_place(vm: Vm, id: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = vm.calls.waits.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if vm.calls.waits[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < vm.calls.waits.len() && vm.calls.waits[lo].id == id { .Some(lo) } else { .None }
+}
+
+priv fn set_waiting(mut vm: Vm, th: bloodmoon.mem.Handle, status: ThreadStatus, wait: u64) {
+    if !vm.threads.is_alive(th) { return }
+    let at = th.index.to_u64()
+    match std.mem.replace(mut vm.threads.slots[at].state, .Free(.None)) {
+        .Occupied(t) => {
+            t.status = status
+            t.wait = wait
+            vm.threads.slots[at].state = .Occupied(move t)
+        }
+        .Free(_) => {}
+    }
+}
+
+/// What `th` waits for, or 0.
+priv fn wait_of(vm: Vm, th: bloodmoon.mem.Handle) -> u64 {
+    let t = vm.threads.get_view(th) catch { _ => return 0 }
+    t.wait
+}
+
+priv fn has_answer(vm: Vm, id: u64) -> bool {
+    let .Some(at) = wait_place(vm, id) else { return false }
+    vm.calls.waits[at].answer is .Some(_)
+}
+
+priv fn give_answer(mut vm: Vm, id: u64, move input: Input) -> bool {
+    let .Some(at) = wait_place(vm, id) else { return false }
+    if vm.calls.waits[at].native == 0 || vm.calls.waits[at].answer is .Some(_) { return false }
+    vm.calls.waits[at].answer = .Some(move input)
+    vm.calls.waits[at].args.clear()
+    wake_tasks(mut vm, vm.calls.waits[at].job)
+    true
+}
+
+/// Lets the `task` functions of a job look again which of their tasks can go on.
+priv fn wake_tasks(mut vm: Vm, job: u64) {
+    for i in 0..vm.calls.waits.len() {
+        if vm.calls.waits[i].job != job || vm.calls.waits[i].native != 0 { continue }
+        if vm.calls.waits[i].answer is .None { vm.calls.waits[i].answer = .Some(.Values { vals: [] }) }
+    }
+}
+
+/// Closes a coroutine that a job or a `task` function takes care of, and all that it waits for.
+priv fn cancel_thread(mut vm: Vm, th: bloodmoon.mem.Handle) -> bool {
+    let id = wait_of(vm, th)
+    if wait_place(vm, id) is .Some(at) {
+        let w = vm.calls.waits.remove(at) catch { _ => return false }
+        for link in w.chain {
+            set_waiting(mut vm, link.thread, .Suspended, 0)
+            if link.thread != th { let _ = try vm.coroutine_close(link.thread) }
+        }
+        // A `task` function may have waited for this one only.
+        wake_tasks(mut vm, w.job)
+    }
+    if (try vm.coroutine_close(th)).ok() is .Some((ok, _)) { ok } else { false }
+}
+
+/// What the collector must keep for jobs and waits. Coroutines that wait count as in use anyway.
+priv fn mark_host_calls(mut vm: Vm, minor_only: bool) {
+    let vals: Vec<bloodmoon.runtime.Value> = []
+    for i in 0..vm.calls.jobs.len() {
+        vals.push(.Thread(vm.calls.jobs[i].thread))
+        for v in vm.calls.jobs[i].args { vals.push(v) }
+        match vm.calls.jobs[i].result {
+            .Some(.Done { vals: done }) => for v in done { vals.push(v) }
+            .Some(.Failed { err }) => if err.value is .Some(v) { vals.push(v) }
+            .None => {}
+        }
+    }
+    for i in 0..vm.calls.waits.len() {
+        for v in vm.calls.waits[i].args { vals.push(v) }
+        match vm.calls.waits[i].answer {
+            .Some(.Values { vals: given }) => for v in given { vals.push(v) }
+            .Some(.Failure { err, .. }) => if err.value is .Some(v) { vals.push(v) }
+            .None => {}
+        }
+    }
+    for v in vals { mark_value(mut vm, v, minor_only) }
+}

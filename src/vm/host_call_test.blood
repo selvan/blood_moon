@@ -1,0 +1,241 @@
+namespace bloodmoon.vm
+
+// Runs programs with host calls that are answered at once, late or in another order. They must print
+// the same as with Lua functions in place of the calls.
+
+/// When the program answers.
+@derive(Copy, Eq)
+priv enum Pace { AtOnce, Late, NewestFirst }
+
+priv const AS_LUA: str = """
+engine = {}
+function engine.add(a, b) return a + b end
+function engine.load(name) return "<" .. name .. ">", #name end
+function engine.none() end
+function engine.fail(msg) error(msg, 2) end
+"""
+
+priv fn answer_call(mut vm: Vm, c: HostCall) {
+    let ok = match c.name {
+        "engine.add" => vm.answer(c.id, [(try vm.add(c.args[0], c.args[1])).ok() ?? .Nil])
+        "engine.load" => {
+            let name = (try vm.value_to_str(c.args[0])).ok() ?? "?"
+            vm.answer(c.id, [.Str(vm.intern_str("<$name>")), .Int(name.len().to_i64())])
+        }
+        "engine.fail" => vm.answer_error(c.id, (try vm.value_to_str(c.args[0])).ok() ?? "?")
+        _ => vm.answer(c.id, [])
+    }
+    assert ok
+}
+
+priv fn Vm.add(vm: Vm, a: bloodmoon.runtime.Value, b: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
+    let (.Int(x), .Int(y)) = (a, b) else { fail vm_err(.TypeError, "not numbers", 0, 0) }
+    .Int(x + y)
+}
+
+priv fn host_vm() -> Vm fails { VmError } {
+    let vm = Vm.new(StdlibConfig.full())?
+    for name in ["add", "load", "none", "fail"] { vm.register_host_call("engine", name)? }
+    vm
+}
+
+priv fn job_of(mut vm: Vm, src: str) -> u64 fails { VmError } {
+    let pid = bloodmoon.compiler.compile_chunk(mut vm, src, "test") catch { e => fail vm_err(.RuntimeError, e.msg, 0, 0) }
+    vm.start_main_job(pid, [])?
+}
+
+/// Runs all jobs to their end. `frames` limits how long that takes.
+priv fn drive(mut vm: Vm, pace: Pace) fails { VmError } {
+    let open: Vec<HostCall> = []
+    for frame in 0..2000 {
+        for c in vm.run_jobs()? { open.push(HostCall { id: c.id, name: c.name.clone(), args: c.args.clone() }) }
+        if vm.open_jobs() == 0 { return }
+        if open.len() == 0 { continue }
+        match pace {
+            .AtOnce => {
+                for c in open { answer_call(mut vm, c) }
+                open.clear()
+            }
+            .Late => if frame % 3 == 2 { answer_call(mut vm, open.remove(0) catch { _ => return }) }
+            .NewestFirst => answer_call(mut vm, open.pop() catch { _ => return })
+        }
+    }
+    fail vm_err(.RuntimeError, "the jobs don't end", 0, 0)
+}
+
+priv fn printed(vm: Vm) -> str { std.text.join(vm.output, "\n") }
+
+priv fn outcome(mut vm: Vm, job: u64) -> str {
+    match vm.job_result(job) {
+        .Some(.Done { vals }) => "done ${vals.len()}"
+        .Some(.Failed { err }) => "failed ${vm.error_text(err)}"
+        .None => "open"
+    }
+}
+
+/// What `src` prints, and how it ends, at each pace. They must agree with `src` on Lua functions.
+priv fn check_same(name: str, src: str) fails { VmError } {
+    let plain = Vm.new(StdlibConfig.full())?
+    // In a job of its own, so that both have the same coroutines.
+    let defs = bloodmoon.compiler.compile_chunk(mut plain, AS_LUA, "defs") catch { e => fail vm_err(.RuntimeError, e.msg, 0, 0) }
+    let _ = plain.run_proto(defs)?
+    let want_job = job_of(mut plain, src)?
+    drive(mut plain, .AtOnce)?
+    let want = "${printed(plain)}\n${outcome(mut plain, want_job)}"
+    for pace in [Pace.AtOnce, Pace.Late, Pace.NewestFirst] {
+        let vm = host_vm()?
+        let job = job_of(mut vm, src)?
+        drive(mut vm, pace)?
+        let got = "${printed(vm)}\n${outcome(mut vm, job)}"
+        if got != want { fail vm_err(.RuntimeError, "$name:\n$got\ninstead of:\n$want", 0, 0) }
+        assert vm.calls.waits.len() == 0
+    }
+}
+
+test "host calls give the same results at any pace" {
+    check_same("results", """
+        local function f(...) return select('#', ...), ... end
+        print(engine.add(1, 2), engine.load("a"))
+        print(f(engine.load("bc"))) print(f(engine.none())) print((engine.load("x")))
+        local t = {engine.load("one"), engine.load("two")} print(#t, t[1], t[2], t[3])
+        for i = 1, engine.add(1, 2) do print(i, engine.add(i, i)) end
+        return engine.load("end")
+    """)?
+    check_same("errors", """
+        print(pcall(engine.fail, "direct"))
+        print(pcall(function() engine.fail("inside") end))
+        print(xpcall(function() local x <close> = setmetatable({}, {__close = function(_, e) print("closed", e) end}) engine.fail("x") end,
+            function(m) return "handled " .. m end))
+        print(pcall(function() engine.load("a") error({}) end))
+        print(select(2, pcall(function() engine.load("a") local n = nil; n.x = 1 end)))
+        engine.fail("the end")
+    """)?
+    check_same("metamethods and iterators", """
+        local v = setmetatable({}, {
+            __index = function(_, k) return (engine.load(k)) end, __newindex = function(_, k, x) print("set", k, engine.add(x, 1)) end,
+            __add = function(_, b) return engine.add(b, 10) end, __concat = function(_, b) return "c" .. engine.load(tostring(b)) end,
+            __eq = function() return engine.add(1, 1) == 2 end, __lt = function() return engine.add(1, 1) == 3 end,
+            __le = function() return engine.add(1, 1) == 2 end, __len = function() return engine.add(5, 6) end,
+            __unm = function() return engine.add(-1, 0) end, __call = function(_, a) return engine.add(a, 100) end,
+        })
+        print(v.name, v + 1, v .. "x", 'a' .. "b" .. #v, v == setmetatable({}, getmetatable(v)), v < v, v <= v, #v, -v, v(1))
+        v.x = 5
+        if v < v then print("no") else print("yes") end
+        for a, b in function(_, i) i = engine.add(i or 0, 1) if i < 4 then return i, i * 2 end end do print(a, b) end
+        for k, x in pairs(setmetatable({}, {__pairs = function() engine.none() return next, {z = 1} end})) do print(k, x) end
+        do local c <close> = setmetatable({}, {__close = function() print("close", engine.add(3, 4)) end}) print("body") end
+        local function tail(n) if n == 0 then return engine.load("tail") end return tail(n - 1) end
+        print(tail(50))
+    """)?
+    check_same("coroutines", """
+        local co = coroutine.create(function(a)
+            print("in", a, engine.add(a, 1))
+            local b = coroutine.yield(engine.add(a, 2))
+            print("again", b, coroutine.isyieldable(), engine.load("b"))
+            return "r", engine.add(b, b)
+        end)
+        print(coroutine.resume(co, 1)) print(coroutine.status(co)) print(coroutine.resume(co, 5)) print(coroutine.status(co)) print(coroutine.resume(co))
+        local gen = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i, engine.add(i, 10)) end end)
+        for i, x in gen do print(i, x) end
+        local bad = coroutine.wrap(function() local c <close> = setmetatable({}, {__close = function(_, e) print("closing", e) end}) engine.none() engine.fail("oops") end)
+        print(pcall(bad))
+        print(pcall(coroutine.wrap(function() engine.none() error({}) end)))
+        local dead = coroutine.create(function() engine.fail("dead") end)
+        print(coroutine.resume(dead)) print(coroutine.status(dead), coroutine.close(dead))
+        local deep = coroutine.wrap(function()
+            local inner = coroutine.wrap(function() local c = coroutine.create(function() return engine.load("deep") end) print(coroutine.resume(c)) coroutine.yield(engine.add(1, 1)) return engine.add(2, 2) end)
+            print(inner()) coroutine.yield(engine.load("mid")) print(pcall(inner)) print(pcall(inner))
+        end)
+        print(deep()) print(deep())
+        print(coroutine.resume(coroutine.create(function() return pcall(function() engine.fail("caught") end) end)))
+        local me = coroutine.create(function() print(engine.add(1, 1)) coroutine.close() end)
+        print(coroutine.resume(me)) print(coroutine.status(me))
+    """)?
+    check_same("yields of the job itself", """
+        for i = 1, 3 do print("frame", i, engine.add(i, 0)) coroutine.yield() end
+        print(coroutine.running() ~= nil, coroutine.isyieldable())
+    """)?
+    check_same("garbage while waiting", """
+        local keep = {}
+        for i = 1, 20 do
+            local name = "n" .. i
+            keep[i] = {engine.load(name .. name), coroutine.wrap(function(t) t.x = engine.load("k" .. i) collectgarbage() return t end)({i})}
+            for j = 1, 50 do local waste = {j, {}} end
+            collectgarbage(i % 2 == 0 and "collect" or "step")
+        end
+        for i = 1, 20 do print(keep[i][1], keep[i][2][1], keep[i][2].x) end
+    """)?
+}
+
+test "host calls say where they can't wait" {
+    let vm = host_vm()?
+    let job = job_of(mut vm, """
+        print(pcall(table.sort, {2, 1, 3}, function(a, b) return engine.add(a, 0) < b end))
+        print(pcall(string.gsub, "a", "a", function() engine.none() end))
+        print(pcall(function() for _ in coroutine.wrap(function() table.sort({1, 2}, function() coroutine.wrap(engine.none)() end) end) do end end))
+        setmetatable({}, {__gc = function() print("gc", pcall(engine.none)) end}) collectgarbage()
+        print("then", engine.add(1, 1))
+    """)?
+    drive(mut vm, .Late)?
+    assert outcome(mut vm, job) == "done 0"
+    let out = printed(vm)
+    let where = "across a C-call boundary"
+    // Each `coroutine.wrap` adds a position, as in C Lua.
+    assert out == "false\ttest:1: attempt to wait for 'engine.add' $where\nfalse\ttest:2: attempt to wait for 'engine.none' $where\nfalse\ttest:3: test:3: attempt to wait for 'engine.none' $where\ngc\tfalse\tattempt to wait for 'engine.none' $where\nthen\t2"
+
+    let pid = bloodmoon.compiler.compile_chunk(mut vm, "engine.none()", "main")?
+    let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try vm.run_proto(pid)
+    let .Err(e) = res else { assert false; return }
+    assert e.msg == "main:1: attempt to wait for 'engine.none' outside a job"
+}
+
+test "several jobs wait for their own calls" {
+    let vm = host_vm()?
+    let slow = job_of(mut vm, "print('slow starts') local d = engine.load('map') print('slow has', d) return d")?
+    let quick = job_of(mut vm, "for i = 1, 3 do print('frame', i, engine.add(i, 1)) coroutine.yield() end")?
+    let held: u64 = 0
+    for _ in 0..8 {
+        for c in vm.run_jobs()? { if c.name == "engine.load" { held = c.id } else { answer_call(mut vm, c) } }
+    }
+    assert outcome(mut vm, quick) == "done 0"
+    assert outcome(mut vm, slow) == "open"
+    assert vm.answer(held, [.Int(7)])
+    // One answer is enough, and unknown numbers do nothing.
+    assert !vm.answer(held, [.Int(8)]) && !vm.answer_error(held, "late") && !vm.answer(12345, [])
+    assert vm.run_jobs()?.len() == 0
+    assert outcome(mut vm, slow) == "done 1"
+    // The result is given once.
+    assert outcome(mut vm, slow) == "open" && vm.open_jobs() == 0
+    assert printed(vm) == "slow starts\nframe\t1\t2\nframe\t2\t3\nframe\t3\t4\nslow has\t7"
+}
+
+test "a job can be cancelled while it waits" {
+    let vm = host_vm()?
+    let job = job_of(mut vm, """
+        local function closing(name) return setmetatable({}, {__close = function(_, e) print("closed", name, e) end}) end
+        local a <close> = closing("a")
+        local co = coroutine.wrap(function() local b <close> = closing("b") engine.none() print("never") end)
+        pcall(co)
+        print("never")
+    """)?
+    let calls = vm.run_jobs()?
+    assert calls.len() == 1
+    let id = calls[0].id
+    assert vm.cancel_job(job) && !vm.cancel_job(job)
+    assert !vm.answer(id, [])
+    assert vm.run_jobs()?.len() == 0 && vm.open_jobs() == 0 && vm.calls.waits.len() == 0
+    assert printed(vm) == "closed\tb\tnil\nclosed\ta\tnil"
+    // Nothing keeps the coroutines.
+    let _ = vm.tracer_collect_major()
+    assert vm.threads.live_count == 1
+}
+
+test "os.exit in a job stops the jobs" {
+    let vm = host_vm()?
+    let _ = job_of(mut vm, "engine.none() coroutine.wrap(function() engine.none() os.exit(4) end)() print('never')")?
+    let _ = job_of(mut vm, "engine.none() engine.none() engine.none() print('never')")?
+    let res: Result<(), VmError> = try drive(mut vm, .AtOnce)
+    assert res is .Err(_)
+    assert (vm.exit is .Some(x)) && x.code == 4
+    assert vm.output.len() == 0
+}

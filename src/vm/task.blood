@@ -103,7 +103,7 @@ priv fn pump_io_round(mut vm: Vm, scope_h: bloodmoon.mem.Handle) -> bool fails {
                                 }
                             }
                         }
-                        let (ok, vals) = vm.coroutine_run(th_h, init_args)?
+                        let (ok, vals) = coroutine_run(mut vm, th_h, init_args, 0)?
                         if !ok {
                             vm.table_raw_set_str(hh, "_done", .Bool(true))?
                             vm.table_raw_set_str(hh, "_ok", .Bool(false))?
@@ -405,7 +405,7 @@ pub fn call_task_native(
                     let th_h = threads[idx]
                     if vm.coroutine_status(th_h)? == "suspended" {
                         progressed = true
-                        let (ok, vals) = vm.coroutine_run(th_h, [])?
+                        let (ok, vals) = coroutine_run(mut vm, th_h, [], 0)?
                         if !ok {
                             winner_err = .Some(if vals.len() > 0 { vals[0] } else { .Nil })
                             break

@@ -41,6 +41,8 @@ pub struct Thread {
     /// Why it died, until `coroutine.close` has closed its `<close>` variables.
     pub err: Option<bloodmoon.runtime.Value> = .None
     pub hook: Hook = Hook {}
+    /// What it waits for in `HostCalls.waits`, if a job or a `task` function takes care of it. Else 0.
+    pub wait: u64 = 0
 }
 
 pub fn Thread.new(entry_closure: bloodmoon.mem.Handle) -> Thread {

@@ -56,6 +56,7 @@ pub struct Vm {
     /// The state of `math.random`.
     pub rng_state: Vec<u64> = [0x9E37_79B9_7F4A_7C15, 0xFF, 0x1234_5678_9ABC_DEF1, 0]
     pub host: Host = Host {}
+    pub calls: HostCalls = HostCalls {}
     pub disk: Disk = Disk {}
     pub os_io: OsIoState = OsIoState {}
     pub string_mt: Option<bloodmoon.mem.Handle> = .None
@@ -371,16 +372,15 @@ pub fn Vm.register_module_fn(
 ) fails { VmError } {
     let id = HOST_FN_BASE + vm.host_fns.len().to_u32()
     vm.host_fns.push(f)
-    let existing = vm.get_global(mod_name)?
-    let mod_tbl = match existing {
-        .Table(th) => th
-        _ => {
-            let th = vm.alloc_table_raw(0, 8, .Pinned)
-            vm.set_global(mod_name, .Table(th))?
-            th
-        }
-    }
-    vm.table_raw_set_str(mod_tbl, fn_name, .NativeFn(id))?
+    vm.table_raw_set_str(module_table(mut vm, mod_name)?, fn_name, .NativeFn(id))?
+}
+
+/// The global table `name`, which is made if there is none.
+priv fn module_table(mut vm: Vm, name: str) -> bloodmoon.mem.Handle fails { VmError } {
+    if vm.get_global(name)? is .Table(th) { return th }
+    let th = vm.alloc_table_raw(0, 8, .Pinned)
+    vm.set_global(name, .Table(th))?
+    th
 }
 
 pub fn Vm.table_raw_get(vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
@@ -1281,6 +1281,7 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     }
     for i in 0..vm.held.len() { mark_value(mut vm, vm.held[i], minor_only) }
     for i in 0..vm.pcalls.len() { if vm.pcalls[i].handler is .Some(v) { mark_value(mut vm, v, minor_only) } }
+    mark_host_calls(mut vm, minor_only)
     // 2. Active CallFrame closures
     let f_closures: Vec<bloodmoon.mem.Handle> = []
     for f in vm.frames { f_closures.push(f.closure) }
@@ -2110,18 +2111,52 @@ pub fn Vm.coroutine_resume(
     th_h: bloodmoon.mem.Handle,
     args: Vec<bloodmoon.runtime.Value>
 ) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
+    resume_for(mut vm, th_h, args, .Resume)?
+}
+
+/// `coroutine_resume` for a native function that passes the outcome on as `outlet` says.
+priv fn resume_for(
+    mut vm: Vm,
+    th_h: bloodmoon.mem.Handle,
+    args: Vec<bloodmoon.runtime.Value>,
+    outlet: Outlet
+) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
     let th = vm.threads.get_view(th_h) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     let status = th.status
-    let started = th.started
-    let entry = th.entry_closure
     if status != .Suspended {
         let what = if status == .Dead { "dead" } else { "non-suspended" }
         return (false, [.Str(vm.intern_str("cannot resume $what coroutine"))])
     }
     if vm.native_depth >= vm.max_native_depth { return (false, [.Str(vm.intern_str("C stack overflow"))]) }
+    match resume_thread(mut vm, th_h, .Values { vals: args.clone() }) {
+        .Returned { vals } | .Yielded { vals } => {
+            if vm.exit is .Some(_) {
+                vm.yield_signal = .Some([])
+                fail unlocated("os.exit")
+            }
+            (true, move vals)
+        }
+        .Failed { err } => (false, [err])
+        .Waits { id } => {
+            // The wait goes on through the coroutine that called this.
+            add_link(mut vm, id, th_h, outlet)
+            vm.calls.pausing = id
+            vm.yield_signal = .Some([])
+            fail unlocated("wait")
+        }
+    }
+}
 
+/// Runs a coroutine that doesn't run until it stops, and goes back to the running one.
+priv fn resume_thread(mut vm: Vm, th_h: bloodmoon.mem.Handle, move input: Input) -> Stop {
+    let started = false
+    let entry = th_h
+    if (try vm.threads.get_view(th_h)).ok() is .Some(th) {
+        started = th.started
+        entry = th.entry_closure
+    }
     let caller = vm.active_thread
     park_thread(mut vm, .Normal)
     enter_thread(mut vm, th_h)
@@ -2129,14 +2164,20 @@ pub fn Vm.coroutine_resume(
     vm.native_depth += 1
     let held = vm.held.len()
     let no_yield = vm.no_yield
+    let blocked = vm.calls.blocked
+    vm.calls.blocked = blocked || no_yield > 0
     vm.no_yield = 0
-    let run_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
-        if !started {
-            push_closure_frame(mut vm, entry, args, 0, 0)?
-            execute_loop(mut vm, 0)?
-        } else {
-            step_coroutine(mut vm, args)?
+    let run_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = match move input {
+        .Values { vals: args } => try {
+            if !started {
+                push_closure_frame(mut vm, entry, args, 0, 0)?
+                execute_loop(mut vm, 0)?
+            } else {
+                step_coroutine(mut vm, args)?
+            }
         }
+        // As if the native function had raised it now.
+        .Failure { err, id } => .Err(vm.locate(vm.locate_native(id, err)))
     }
     // Native code that a yield has left can't go on by itself. Its calls end here, one by one.
     while vm.yield_signal is .None {
@@ -2164,6 +2205,7 @@ pub fn Vm.coroutine_resume(
         run_res = try step_coroutine(mut vm, next)
     }
     vm.no_yield = no_yield
+    vm.calls.blocked = blocked
     vm.native_depth -= 1
     vm.held.truncate(held)
 
@@ -2173,22 +2215,21 @@ pub fn Vm.coroutine_resume(
         vm.closes_itself = false
         let close_err = vm.unwind_to_depth(0, 0, .None)
         finish_thread(mut vm, caller)
-        return if close_err is .Some(e) { (false, [vm.error_value(e)]) } else { (true, []) }
+        return if close_err is .Some(e) { .Failed { err: vm.error_value(e) } } else { .Returned { vals: [] } }
     }
     if yielded is .Some(vals) {
-        park_thread(mut vm, .Suspended)
+        let wait = vm.calls.pausing
+        vm.calls.pausing = 0
+        // Nobody but the answer can resume a coroutine that waits.
+        park_thread(mut vm, if wait != 0 { .Normal } else { .Suspended })
         enter_thread(mut vm, caller)
-        if vm.exit is .Some(_) {
-            vm.yield_signal = .Some([])
-            fail unlocated("os.exit")
-        }
-        return (true, move vals)
+        return if wait != 0 { .Waits { id: wait } } else { .Yielded { vals: move vals } }
     }
     match move run_res {
         .Ok(vals) => {
             let _ = vm.unwind_to_depth(0, 0, .None)
             finish_thread(mut vm, caller)
-            (true, move vals)
+            .Returned { vals: move vals }
         }
         .Err(first) => {
             // As in C Lua, `<close>` variables wait for `coroutine.close`.
@@ -2198,7 +2239,7 @@ pub fn Vm.coroutine_resume(
             park_thread(mut vm, .Dead)
             set_thread_error(mut vm, th_h, err)
             enter_thread(mut vm, caller)
-            (false, [err])
+            .Failed { err }
         }
     }
 }
@@ -2314,13 +2355,14 @@ pub fn unlocated(msg: str) -> VmError {
     VmError { kind: .RuntimeError, msg: msg.clone(), located: true }
 }
 
-/// Resumes a coroutine that is closed at once if it fails, as `coroutine.wrap` does.
-pub fn Vm.coroutine_run(
+/// Resumes a coroutine that is closed at once if it fails, for the function `id` that `coroutine.wrap` made.
+priv fn coroutine_run(
     mut vm: Vm,
     th_h: bloodmoon.mem.Handle,
-    args: Vec<bloodmoon.runtime.Value>
+    args: Vec<bloodmoon.runtime.Value>,
+    id: u32
 ) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
-    let (ok, vals) = vm.coroutine_resume(th_h, args)?
+    let (ok, vals) = resume_for(mut vm, th_h, args, .Wrap { id })?
     if !ok && vm.coroutine_status(th_h)? == "dead" {
         let (closed, err) = vm.coroutine_close(th_h)?
         if !closed { return (false, [err]) }
