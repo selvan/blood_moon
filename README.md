@@ -35,7 +35,7 @@
 ### Build & Run (Native)
 
 ```bash
-# Type-check & run all 131 Blood unit/e2e tests
+# Type-check & run all 132 Blood unit/e2e tests
 blood check
 blood test
 
@@ -231,9 +231,9 @@ There is no `lua.h` API: modules written in C for C Lua can't be loaded.
 
 Blood Moon ships with two layers of automated verification:
 
-1. **Blood Unit & End-to-End Suite (`blood test` — 131 tests)**:
+1. **Blood Unit & End-to-End Suite (`blood test` — 132 tests)**:
    Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, static capability auditing, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
-2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 173 checks)**:
+2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 175 checks)**:
    Exercises end-to-end Lua 5.5 semantics across the entire language and standard library:
    - Lua 5.5 `global`, `global *`, `global<const>`, named varargs (`...args`), `table.create`
    - Numeric/generic `for`, `goto`/`::label::`, `<close>` LIFO unwinding, closures & upvalues
@@ -254,7 +254,7 @@ Run the full conformance suite:
 
 ```bash
 ./bloodmoon run tests/lua55_conformance.lua
-# ALL LUA 5.5 CONFORMANCE CHECKS PASSED: 173
+# ALL LUA 5.5 CONFORMANCE CHECKS PASSED: 175
 ```
 
 ---
@@ -461,7 +461,7 @@ bloodmoon/
 │   ├── disk/                  # Tests of `--read` and `--write`
 │   ├── lift/                  # Tests of `check`, with C Lua 5.5
 │   ├── lint/                  # Tests of `lint`, with C Lua 5.5
-│   └── lua55_conformance.lua  # 173-check Lua 5.5 conformance suite
+│   └── lua55_conformance.lua  # 175-check Lua 5.5 conformance suite
 ├── examples/
 │   ├── host_calls/            # A Blood program whose Lua code calls C, at once and in the background
 │   └── showcase.lua           # Feature showcase

@@ -580,6 +580,16 @@ do
     end
     check(debug.getmetatable("").__index == string, "getmetatable")
 
+    do
+        local calls = 0
+        debug.sethook(function() calls = calls + 1 end, "c")
+        local a = math.abs(-1)
+        local b = type(a)
+        debug.sethook()
+        check(calls == 3, "hooks see calls of built-in functions")
+    end
+    check(select("#", string.byte("ab", 0)) == 0, "byte at 0")
+
     -- Closing variables
     local log = {}
     local function closer(id, err) return setmetatable({}, { __close = function(_, m) log[#log + 1] = id .. "=" .. tostring(m) if err then error(err, 0) end end }) end

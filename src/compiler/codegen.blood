@@ -695,16 +695,22 @@ priv fn emit_expr(
             stack[cur].free_reg = saved
         }
         .Table { entries } => {
-            let list_count: u16 = 0
-            let hash_count: u8 = 0
+            let list_count: u64 = 0
+            let hash_count: u64 = 0
             for ent in entries {
                 if ent is .List(_) { list_count += 1 } else { hash_count += 1 }
             }
-            let vb: u8 = if hash_count > 63 { 63 } else { hash_count }
-            let vc: u16 = if list_count > 1023 { 1023 } else { list_count }
+            // Room for the named fields, as a power of 2 plus 1.
+            let vb: u8 = if hash_count > 0 { 1 } else { 0 }
+            let room: u64 = 1
+            while room < hash_count {
+                room *= 2
+                vb += 1
+            }
+            let vc: u16 = if list_count > 1023 { 1023 } else { list_count.to_u16() }
             let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.NewTable, dst, vb, vc, false), (ast.func_lines.lookup(eid) ?? (line, line)).0)
 
-            let list_idx: u16 = 0
+            let list_idx: u64 = 0
             for e_i in 0..entries.len() {
                 let is_last_ent = e_i + 1 == entries.len()
                 // C Lua stores the last values at the end.
@@ -717,7 +723,9 @@ priv fn emit_expr(
                             stack[cur].set_free(dst + 1)
                             let _ = stack[cur].alloc_reg()?
                             emit_multi(mut vm, ast, mut stack, ve, dst + 1, 0)?
-                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.SetList, dst, 0, list_idx, false), line)
+                            let more = (list_idx / 1024).to_u32()
+                            let _ = stack[cur].proto.emit(bloodmoon.isa.encode_vabc(.SetList, dst, 0, (list_idx % 1024).to_u16(), more > 0), line)
+                            if more > 0 { let _ = stack[cur].proto.emit(bloodmoon.isa.encode_ax(.ExtraArg, more), line) }
                             stack[cur].free_reg = saved_fr
                         } else {
                             list_idx += 1
@@ -727,7 +735,12 @@ priv fn emit_expr(
                                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetI, dst, list_idx.to_u8(), vr, false), line)
                             } else {
                                 let kr = stack[cur].alloc_reg()?
-                                let _ = stack[cur].proto.emit(bloodmoon.isa.encode_asbx(.LoadI, kr, list_idx.to_i32()), line)
+                                if list_idx <= 65535 {
+                                    let _ = stack[cur].proto.emit(bloodmoon.isa.encode_asbx(.LoadI, kr, list_idx.to_i32()), line)
+                                } else {
+                                    let k = stack[cur].add_const(.Int(list_idx.to_i64()))
+                                    emit_load_k(mut stack[cur], kr, k, line)
+                                }
                                 let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.SetTable, dst, kr, vr, false), line)
                             }
                             stack[cur].free_reg = saved
@@ -3219,4 +3232,30 @@ test "io.write goes on in the same line" {
     std.testing.assert_eq_str("first line", vm.output[0], "a1bc")
     std.testing.assert_eq_str("second line", vm.output[1], "d")
     assert vm.output_open
+}
+
+test "big table constructors" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let src = """
+        local function build(n, item, last)
+            local parts = {}
+            for i = 1, n do parts[i] = item:gsub("N", i) end
+            parts[n + 1] = last
+            return load("local function two() return 'x', 'y' end return {" .. table.concat(parts, ",") .. "}")()
+        end
+        local ok = true
+        for _, n in ipairs({ 1, 28, 64, 300 }) do
+            local t, count = build(n, "kN = N"), 0
+            for k, v in pairs(t) do count = count + (k == "k" .. v and 1 or 0) end
+            ok = ok and count == n
+        end
+        for _, n in ipairs({ 3, 1023, 1024, 3000 }) do
+            local t = build(n, "N", "two()")
+            ok = ok and #t == n + 2 and t[1] == 1 and t[n] == n and t[n + 1] == "x" and t[n + 2] == "y"
+        end
+        local big = build(66000, "N")
+        return ok and #big == 66000 and big[65536] == 65536 and big[66000] == 66000
+        """
+    let res = vm.run_proto(compile_chunk(mut vm, src, "big")?)?
+    assert res[0] is .Bool(true)
 }
