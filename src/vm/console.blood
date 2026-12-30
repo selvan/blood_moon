@@ -1,0 +1,132 @@
+namespace bloodmoon.vm
+
+// The way from a program to the terminal while it runs. The VM has no access to the machine. It asks,
+// and the program that runs it answers from a thread of its own (`src/cli/console.blood`). Without
+// that, output is collected in `Vm.output` and input is what `set_input` gave.
+
+/// What the VM asks of the program that runs it. They are answered in this order.
+pub enum HostAsk {
+    /// For the standard output and error. These have no answer.
+    Out { bytes: Vec<u8> }
+    Err { bytes: Vec<u8> }
+    /// Tells when all output so far is written.
+    Sync
+    /// More of the standard input. No bytes mean that it ended.
+    Read
+    /// The processor time this process has used.
+    CpuTime
+}
+
+pub enum HostReply {
+    Synced
+    Input { bytes: Vec<u8> }
+    CpuTime { us: i64 }
+}
+
+linear struct Console {
+    asks: std.sync.Sink<HostAsk>
+    replies: std.sync.Channel<HostReply>
+}
+
+/// When output that no `print` or flush sent goes out.
+@derive(Copy)
+pub enum OutMode { Unbuffered, Lines, Full }
+
+/// Output that waits for more, at most.
+const OUT_BUFFER: u64 = 8192
+
+priv fn free_console(move c: Console) {
+    let Console { asks, replies } = move c
+    std.sync.Sink.release(move asks)
+    std.sync.Channel.release(move replies)
+}
+
+/// Lets `vm` use the console from now on, until `disconnect_console`.
+pub fn Vm.connect_console(
+    mut vm: Vm,
+    move asks: std.sync.Sink<HostAsk>,
+    move replies: std.sync.Channel<HostReply>,
+    mode: OutMode
+) {
+    let c = Console { asks: move asks, replies: move replies }
+    match std.hot.try_box_new<Console>(move c) {
+        .Ok(h) => {
+            vm.host.console = h
+            vm.host.out_mode = mode
+        }
+        .Err(back) => free_console(move back)
+    }
+}
+
+pub fn Vm.disconnect_console(mut vm: Vm) {
+    vm.flush_output()
+    if std.hot.try_box_take<Console>(vm.host.console) is .Some(c) { free_console(move c) }
+    vm.host.console = 0
+}
+
+/// In a browser there is no thread that could answer. This also keeps the channels out of that build.
+priv fn has_console(vm: Vm) -> bool { if std.os.target() is .Wasm { false } else { vm.host.console != 0 } }
+
+/// Asks for something, and waits for the answer if `waits`.
+priv fn ask_host(vm: Vm, move ask: HostAsk, waits: bool) -> Option<HostReply> {
+    if std.os.target() is .Wasm { return .None }
+    let .Some(c) = std.hot.try_box_take<Console>(vm.host.console) else { return .None }
+    let out: Option<HostReply> = .None
+    if c.asks.send(move ask) is .Ok(_) && waits { out = (try c.replies.recv()).ok() }
+    match std.hot.try_box_put(vm.host.console, move c) {
+        .None => {}
+        .Some(back) => free_console(move back)
+    }
+    move out
+}
+
+/// Sends the output that waited for more.
+pub fn Vm.flush_output(mut vm: Vm) {
+    if vm.host.out_waits.len() == 0 { return }
+    let bytes: Vec<u8> = []
+    std.mem.swap(mut bytes, mut vm.host.out_waits)
+    let _ = ask_host(vm, .Out { bytes: move bytes }, false)
+}
+
+/// Returns when all output is written.
+pub fn Vm.sync_output(mut vm: Vm) {
+    vm.flush_output()
+    if has_console(vm) { let _ = ask_host(vm, .Sync, true) }
+}
+
+priv fn console_write(mut vm: Vm, text: str) {
+    vm.host.out_waits.push_bytes(bloodmoon.runtime.bytes_of_text(text).view_of())
+    let due = match vm.host.out_mode {
+        .Unbuffered => true
+        .Lines => text.contains("\n")
+        .Full => false
+    }
+    if due || vm.host.out_waits.len() >= OUT_BUFFER { vm.flush_output() }
+}
+
+/// Writes to the standard error, after the output so far.
+priv fn write_error(mut vm: Vm, text: str) {
+    if !has_console(vm) {
+        vm.os_io.err_text.push(text)
+        return
+    }
+    vm.flush_output()
+    let _ = ask_host(vm, .Err { bytes: bloodmoon.runtime.bytes_of_text(text) }, false)
+}
+
+/// Replaces the standard input that was read by what comes next. False at the end.
+priv fn more_input(mut vm: Vm) -> bool {
+    if !has_console(vm) || vm.host.in_ended { return false }
+    vm.flush_output()
+    let .Some(.Input { bytes }) = ask_host(vm, .Read, true) else { return false }
+    vm.host.in_ended = bytes.len() == 0
+    vm.os_io.files[STDIN].data = move bytes
+    vm.os_io.files[STDIN].cursor = 0
+    !vm.host.in_ended
+}
+
+/// Microseconds of processor time, if the host tells it.
+priv fn cpu_time_us(vm: Vm) -> Option<i64> {
+    if !has_console(vm) { return .None }
+    if ask_host(vm, .CpuTime, true) is .Some(.CpuTime { us }) { .Some(us) } else { .None }
+}

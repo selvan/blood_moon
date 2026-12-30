@@ -1,18 +1,5 @@
 namespace bloodmoon.cli
 
-priv fn flush_output(mut vm: bloodmoon.vm.Vm) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    for i in 0..vm.output.len() {
-        std.sys.Stdio.write_out(bloodmoon.runtime.bytes_of_text(vm.output[i]).view_of())?
-        if !vm.output_open || i + 1 < vm.output.len() { std.sys.Stdio.write_out("\n")? }
-    }
-    vm.output.clear()
-    vm.output_open = false
-    if vm.os_io.err_text.len() > 0 {
-        std.sys.Stdio.write_err_bytes(bloodmoon.runtime.bytes_of_text(vm.os_io.err_text).view_of())?
-        vm.os_io.err_text = ""
-    }
-}
-
 /// The changes of the local clock from about 1995 to 2055.
 priv fn local_zones() -> Vec<bloodmoon.vm.ZoneSpan> needs { std.sys.Clock } {
     let quarter: i64 = 7889238
@@ -54,44 +41,18 @@ priv fn connect_host(mut vm: bloodmoon.vm.Vm, cfg: bloodmoon.vm.StdlibConfig) ne
     }
 }
 
-/// Whether `text` has `call`, and not only a longer name that starts with it, such as `io.readText`.
-priv fn mentions(text: str, call: str) -> bool {
-    let parts = text.split(call)
-    for i in 1..parts.len() {
-        if parts[i].is_empty() { return true }
-        let c = parts[i].byte(0)
-        let goes_on = (c | 0x20) >= 'a' && (c | 0x20) <= 'z' || c >= '0' && c <= '9' || c == '_'
-        if !goes_on || !call.ends_with("read") { return true }
-    }
-    false
-}
-
-/// Gives a program that reads its standard input all of it. The VM can't wait for more, so what is typed
-/// at a terminal doesn't reach the program.
-priv fn connect_input(mut vm: bloodmoon.vm.Vm, src: str) needs { std.sys.Stdio } {
-    // Reading takes until the input ends, so only programs that would wait for it anyway do.
-    let reads = false
-    for call in ["io.read", "io.lines()", "io.stdin:read", "io.stdin:lines", "io.input():", "debug.debug("] {
-        if mentions(src, call) { reads = true }
-    }
-    if !reads || std.sys.Stdio.is_tty(0) { return }
-    let buf = std.bytes.Bytes.with_capacity(65536)
-    while ((try std.sys.Stdio.read_in(mut buf)).ok() ?? 0) > 0 { buf.reserve(65536) }
-    vm.set_input(buf.into_vec())
-}
-
 /// Shows an error that ended the program, unless that was `os.exit`, and returns the exit code.
 @overflow(wrap)
 priv fn end_with_error(mut vm: bloodmoon.vm.Vm, e: bloodmoon.vm.VmError) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if vm.exit is .Some(x) {
         vm.yield_signal = .None
         if x.close { vm.finish() } else { vm.save_files() }
-        flush_output(mut vm)?
+        vm.sync_output()
         return (x.code & 0xFF).to_u8()
     }
     let text = vm.error_text(e)
     vm.finish()
-    flush_output(mut vm)?
+    vm.sync_output()
     std.sys.Stdio.eprintln("Runtime error: ${bloodmoon.runtime.shown_text(text)}")
     1
 }
@@ -105,20 +66,16 @@ priv fn seed_host_env(mut vm: bloodmoon.vm.Vm) needs { std.sys.Env } {
     }
 }
 
-pub fn eval_source(src: str, name: str, sandbox: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn eval_source(src: str, name: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
     let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
     eval_source_cfg(src, name, cfg)?
 }
 
-pub fn eval_pls_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let vm = bloodmoon.vm.Vm.new(cfg) catch {
-        bloodmoon.vm.VmError { msg, .. } => {
-            std.sys.Stdio.eprintln("VM init error: $msg")
-            return 1
-        }
-    }
-    connect_host(mut vm, cfg)
-    if cfg.io { connect_input(mut vm, src) }
+pub fn eval_pls_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
+    run_with_console(.EvalPls { src: src.clone(), name: name.clone() }, cfg)?
+}
+
+priv fn eval_pls(mut vm: bloodmoon.vm.Vm, src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (pid, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, src, name) catch {
         e => {
             std.sys.Stdio.eprintln("PulseScript compile error ($name): ${e.display()}")
@@ -135,7 +92,7 @@ pub fn eval_pls_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) 
     let res = vm.run_proto(pid) catch {
         e => return end_with_error(mut vm, e)?
     }
-    flush_output(mut vm)?
+    vm.sync_output()
     if res.len() > 0 && name == "<eval>" {
         let out: str = ""
         for i in 0..res.len() {
@@ -148,15 +105,11 @@ pub fn eval_pls_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) 
     0
 }
 
-pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let vm = bloodmoon.vm.Vm.new(cfg) catch {
-        bloodmoon.vm.VmError { msg, .. } => {
-            std.sys.Stdio.eprintln("VM init error: $msg")
-            return 1
-        }
-    }
-    connect_host(mut vm, cfg)
-    if cfg.io { connect_input(mut vm, src) }
+pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
+    run_with_console(.Eval { src: src.clone(), name: name.clone() }, cfg)?
+}
+
+priv fn eval_lua(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let pid = bloodmoon.compiler.compile_chunk(mut vm, src, name) catch {
         bloodmoon.compiler.CompileError { msg, line } => {
             std.sys.Stdio.eprintln("Compile error ($name:$line): $msg")
@@ -166,7 +119,7 @@ pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u
     let res = vm.run_proto(pid) catch {
         e => return end_with_error(mut vm, e)?
     }
-    flush_output(mut vm)?
+    vm.sync_output()
     if res.len() > 0 && name == "<eval>" {
         let out: str = ""
         for i in 0..res.len() {
@@ -177,11 +130,11 @@ pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u
         std.sys.Stdio.write_out("$out\n")?
     }
     vm.finish()
-    flush_output(mut vm)?
+    vm.sync_output()
     0
 }
 
-pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn run_script_file(path: str, sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
     let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
     run_script_file_cfg(path, [], cfg, [])?
 }
@@ -242,7 +195,11 @@ priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
     bloodmoon.runtime.text_of_bytes(std.sys.Fs.read(path)?.view_of())
 }
 
-pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibConfig, grants: Vec<FolderGrant>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibConfig, grants: Vec<FolderGrant>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
+    run_with_console(.Script { path: path.clone(), args: args.clone(), grants: grants.clone() }, cfg)?
+}
+
+priv fn run_script(mut vm: bloodmoon.vm.Vm, path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibConfig, grants: Vec<FolderGrant>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let src = read_source(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Failed to read file: $path")
@@ -253,14 +210,6 @@ pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibCo
             return 1
         }
     }
-    let vm = bloodmoon.vm.Vm.new(cfg) catch {
-        bloodmoon.vm.VmError { msg, .. } => {
-            std.sys.Stdio.eprintln("VM init error: $msg")
-            return 1
-        }
-    }
-    connect_host(mut vm, cfg)
-    if cfg.io { connect_input(mut vm, src) }
     if cfg.io || cfg.package {
         // Load sibling `.lua` and `.pls` modules in script directory so `require` / `import` work on disk!
         let dir = script_dir(path)
@@ -318,7 +267,7 @@ pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibCo
         }
     }
     vm.finish()
-    flush_output(mut vm)?
+    vm.sync_output()
     if save_folders(vm, snap) { 0 } else { 1 }
 }
 
@@ -473,18 +422,16 @@ pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     0
 }
 
-pub fn run_repl(sandbox: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_repl(sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
     let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
     run_repl_cfg(cfg)?
 }
 
-pub fn run_repl_cfg(cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let vm = bloodmoon.vm.Vm.new(cfg) catch {
-        bloodmoon.vm.VmError { msg, .. } => {
-            std.sys.Stdio.eprintln("VM init error: $msg")
-            return 1
-        }
-    }
+pub fn run_repl_cfg(cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
+    run_with_console(.Repl, cfg)?
+}
+
+priv fn repl_loop(mut vm: bloodmoon.vm.Vm) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("Blood Moon — Lua 5.5 VM (Two-Tier Zero-GC + Incremental Suspect Tracer)\n")?
     std.sys.Stdio.write_out("Commands: :stats | :tracer on|off | :disasm <code> | :quit\n")?
 
@@ -538,12 +485,12 @@ pub fn run_repl_cfg(cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio 
         }
         let res = vm.run_proto(pid) catch {
             e => {
-                flush_output(mut vm)?
+                vm.sync_output()
                 std.sys.Stdio.eprintln("Runtime error: ${bloodmoon.runtime.shown_text(vm.error_text(e))}")
                 continue
             }
         }
-        flush_output(mut vm)?
+        vm.sync_output()
         if res.len() > 0 {
             let out: str = ""
             for i in 0..res.len() {

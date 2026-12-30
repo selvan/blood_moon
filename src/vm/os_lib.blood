@@ -24,6 +24,13 @@ pub struct Host {
     pub zones: Vec<ZoneSpan> = []
     /// What goes to the standard error is kept apart from the output.
     pub splits_err: bool = false
+    /// The [[Console]], as `std.hot` keeps it. 0 without one.
+    pub console: u64 = 0
+    pub out_mode: OutMode = .Full
+    /// Output that wasn't sent yet.
+    pub out_waits: Vec<u8> = []
+    /// The standard input ended, at least for the call that reads now.
+    pub in_ended: bool = false
 }
 
 /// From `from` on, in seconds since 1970, local time is `ahead` seconds ahead of UTC.
@@ -350,7 +357,7 @@ priv fn has_byte(set: str, c: u8) -> bool {
 pub fn call_os_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     match id {
         NAT_OS_CLOCK => {
-            // The VM can't ask for the processor time, but it is busy almost all the time.
+            if cpu_time_us(vm) is .Some(us) { return [.Float(us.to_f64() / 1000000.0)] }
             if vm.host.wall_start is .Some(_) { return [.Float((vm.elapsed_ns() / 1000).to_f64() / 1000000.0)] }
             vm.os_io.clock_ticks += 1
             [.Float(vm.os_io.clock_ticks.to_f64() * 0.001)]

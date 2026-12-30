@@ -202,10 +202,10 @@ Blood Moon ships with two layers of automated verification:
 Known differences from C Lua 5.5:
 
 - `io`, `loadfile` and `dofile` work on files in memory. A program gets files of the disk only from folders that you name (see [Files on the disk](#files-on-the-disk)).
-- Standard input reaches a program only when it is piped in, and output appears when the program ends.
-- `os.clock` counts elapsed time, not processor time.
 - `string.dump` has a format of its own. `load` reads chunks of C Lua, but C Lua doesn't read these.
 - A `__close` handler can't yield while an error is on its way.
+
+Output, typed or piped input and processor time (`os.clock`) work as in C Lua. The VM itself still has no access to the machine: `run`, `-e` and `repl` answer what it asks for from a thread of their own, so one `os.clock` call takes about 10 µs. A VM that you create in Blood collects its output in `Vm.output`, unless you call `Vm.connect_console`. `tests/io/run.py` tests this with C Lua 5.5.
 
 Run the full conformance suite:
 

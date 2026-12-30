@@ -645,7 +645,10 @@ priv fn run_hook(mut vm: Vm, event: str, line: i64, transfer: Transfer, native: 
 
 /// Reads commands from the standard input and runs them, until the line `cont`.
 priv fn debug_prompt(mut vm: Vm) fails { VmError } {
-    while vm.os_io.files.len() > STDIN && (read_line(mut vm, STDIN, true) is .Some(line)) {
+    vm.host.in_ended = false
+    while vm.os_io.files.len() > STDIN {
+        if vm.host.splits_err { write_error(mut vm, "lua_debug> ") }
+        let .Some(line) = read_line(mut vm, STDIN, true) else { return }
         let text = bloodmoon.runtime.text_of_bytes(line.view_of())
         if text == "cont\n" { return }
         let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
@@ -656,7 +659,8 @@ priv fn debug_prompt(mut vm: Vm) fails { VmError } {
         if res is .Err(e) {
             if vm.yield_signal is .Some(_) { fail e.clone() }
             let v = vm.error_value(e)
-            write_output(mut vm, "${vm.value_to_str(v)?}\n")
+            let text = "${vm.value_to_str(v)?}\n"
+            if vm.host.splits_err { write_error(mut vm, text) } else { write_output(mut vm, text) }
         }
     }
 }

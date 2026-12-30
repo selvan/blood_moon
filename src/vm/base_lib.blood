@@ -47,6 +47,10 @@ pub fn register_base_lib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
 
 /// Adds to the output. Its last line stays open: what comes next goes on there.
 pub fn write_output(mut vm: Vm, text: str) {
+    if has_console(vm) {
+        console_write(mut vm, text)
+        return
+    }
     if vm.output_open {
         vm.output[vm.output.len() - 1].push(text)
     } else {
@@ -155,7 +159,7 @@ priv fn collect_garbage(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> Vec<b
 
 pub fn Vm.add_warning(mut vm: Vm, msg: str) {
     vm.os_io.warnings.push(msg.clone())
-    if vm.host.splits_err { vm.os_io.err_text.push("Lua warning: $msg\n") }
+    if vm.host.splits_err { write_error(mut vm, "Lua warning: $msg\n") }
 }
 
 priv fn warn(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) fails { VmError } {
@@ -176,6 +180,12 @@ pub fn call_base_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>)
             for i in 0..args.len() {
                 if i > 0 { line.push("\t") }
                 line.push(vm.value_to_str(args[i])?)
+            }
+            if has_console(vm) {
+                line.push("\n")
+                console_write(mut vm, line)
+                vm.flush_output()
+                return []
             }
             write_output(mut vm, line)
             vm.output_open = false

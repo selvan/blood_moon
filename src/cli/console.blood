@@ -1,0 +1,114 @@
+namespace bloodmoon.cli
+
+/// C's processor time of this process. It is safe to call from any thread.
+pub shareable extern service ProcessClock {
+    fn clock() -> i64 = "clock"
+}
+
+/// `clock` as the processor time in microseconds. Windows counts in milliseconds.
+priv fn cpu_us() -> i64 needs { ProcessClock } {
+    let t = ProcessClock.clock()
+    if std.os.target() is .Windows { t * 1000 } else { t }
+}
+
+/// Output of several asks is written at once, up to about this size.
+const WRITE_SIZE: u64 = 65536
+/// So many asks may wait. Then the program waits too.
+const MAX_WAITING: u64 = 256
+
+/// Writes what is in `out`, unless an earlier write failed.
+priv fn write_waiting(mut out: Vec<u8>, mut failed: Option<std.sys.IoError>) needs { std.sys.Stdio } {
+    if out.len() > 0 && failed is .None && (try std.sys.Stdio.write_out(out.view_of())) is .Err(e) { failed = .Some(e) }
+    out.clear()
+}
+
+/// Does what the VM asks for, until `asks` is closed. Returns the first failed write.
+priv fn serve_console(
+    asks: std.sync.Channel<bloodmoon.vm.HostAsk>,
+    replies: std.sync.Sink<bloodmoon.vm.HostReply>
+) -> Option<std.sys.IoError> needs { std.sys.Stdio, ProcessClock } {
+    let out: Vec<u8> = []
+    let failed: Option<std.sys.IoError> = .None
+    while (try asks.recv()).ok() is .Some(first) {
+        let next: Option<bloodmoon.vm.HostAsk> = .Some(move first)
+        while next is .Some(ask) {
+            match ask {
+                .Out { bytes } => {
+                    out.push_bytes(bytes.view_of())
+                    if out.len() >= WRITE_SIZE { write_waiting(mut out, mut failed) }
+                }
+                .Err { bytes } => {
+                    write_waiting(mut out, mut failed)
+                    let _ = try std.sys.Stdio.write_err_bytes(bytes.view_of())
+                }
+                .Sync => {
+                    write_waiting(mut out, mut failed)
+                    let _ = replies.send(.Synced)
+                }
+                .Read => {
+                    write_waiting(mut out, mut failed)
+                    let buf = std.bytes.Bytes.with_capacity(65536)
+                    // A failed read counts as the end.
+                    let _ = try std.sys.Stdio.read_in(mut buf)
+                    let _ = replies.send(.Input { bytes: buf.into_vec() })
+                }
+                .CpuTime => { let _ = replies.send(.CpuTime { us: cpu_us() }) }
+            }
+            next = asks.try_recv().ok()
+        }
+        write_waiting(mut out, mut failed)
+    }
+    move failed
+}
+
+/// What to run with a console.
+priv enum Job {
+    Eval { src: str, name: str }
+    EvalPls { src: str, name: str }
+    Script { path: str, args: Vec<str>, grants: Vec<FolderGrant> }
+    Repl
+}
+
+priv fn run_job(mut vm: bloodmoon.vm.Vm, job: Job, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock
+} fails { std.sys.IoError } {
+    match job {
+        .Eval { src, name } => eval_lua(mut vm, src, name)?
+        .EvalPls { src, name } => eval_pls(mut vm, src, name, cfg)?
+        .Script { path, args, grants } => run_script(mut vm, path, args, cfg, grants)?
+        .Repl => repl_loop(mut vm)?
+    }
+}
+
+/// Runs `job` in a new VM and serves its console meanwhile. Returns the exit code.
+priv fn run_with_console(job: Job, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock
+} fails { std.sys.IoError } {
+    let vm = bloodmoon.vm.Vm.new(cfg) catch {
+        bloodmoon.vm.VmError { msg, .. } => {
+            std.sys.Stdio.eprintln("VM init error: $msg")
+            return 1
+        }
+    }
+    connect_host(mut vm, cfg)
+    let asks: std.sync.Channel<bloodmoon.vm.HostAsk> = std.sync.Channel.new(MAX_WAITING)
+    let replies: std.sync.Channel<bloodmoon.vm.HostReply> = std.sync.Channel.new(0)
+    let answers = replies.sink()
+    vm.connect_console(
+        asks.sink(), move replies,
+        if std.sys.Stdio.is_tty(1) { .Lines } else { .Full }
+    )
+    let failed: Option<std.sys.IoError> = .None
+    let code: Result<u8, std.sys.IoError> = .Ok(1)
+    scope {
+        let server = fork { serve_console(asks, answers) }
+        code = try run_job(mut vm, job, cfg)
+        vm.disconnect_console()
+        std.sync.Channel.close(asks)
+        failed = std.tasks.Task.join_ok(move server)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+    if failed is .Some(e) { fail e }
+    code?
+}

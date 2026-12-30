@@ -112,7 +112,7 @@ priv fn parse_runtime_args(args: Vec<str>, start: u64) -> Result<(bloodmoon.vm.S
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmoon.cli.ProcessClock } {
         let args = std.os.args()
         if args.len() == 0 {
             print_usage()?
