@@ -8,6 +8,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  bloodmoon run [options] <file.lua|file.pls>  Compile and execute Lua 5.5 or PulseScript\n")?
     std.sys.Stdio.write_out("  bloodmoon disasm <file.lua|file.pls>         Disassemble bytecode\n")?
     std.sys.Stdio.write_out("  bloodmoon export-lua <in.pls> <out.lua>  Write PulseScript as Lua source for C Lua 5.5\n")?
+    std.sys.Stdio.write_out("  bloodmoon check <in.luac> [--allow <os,io.write>]  List suspicious code; exit status 2 if there is any\n")?
     std.sys.Stdio.write_out("  bloodmoon lint <file.lua> [--frame <a,b>] [--fix [--in-place]]  Suggest changes to Lua source that create less garbage\n")?
     std.sys.Stdio.write_out("  bloodmoon caps <file.lua|file.pls>           Inspect static capabilities before running\n")?
     std.sys.Stdio.write_out("  bloodmoon -e [options] [--lang pls] <code>   Evaluate inline code\n")?
@@ -129,6 +130,28 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 return 1
             }
             return bloodmoon.cli.export_lua_file(args[1].clone(), args[2].clone())?
+        }
+        if cmd == "check" {
+            let allowed: Vec<str> = []
+            let files: Vec<str> = []
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--allow" && i + 1 < args.len() {
+                    for raw in std.text.split(args[i + 1], ",") {
+                        let name = raw.trim()
+                        if !name.is_empty() { allowed.push(name.clone()) }
+                    }
+                    i += 2
+                } else {
+                    files.push(args[i].clone())
+                    i += 1
+                }
+            }
+            if files.len() != 1 || files[0].starts_with("--") {
+                print_usage()?
+                return 1
+            }
+            return bloodmoon.cli.check_file(files[0], move allowed)?
         }
         if cmd == "lint" {
             let fix = false

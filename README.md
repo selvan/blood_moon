@@ -232,6 +232,35 @@ Before executing untrusted or plugin Lua scripts, Blood Moon lets you **statical
 
 Prints the full Lua 5.5 instruction listing, constants, and upvalue table for every prototype.
 
+### Finding Suspicious Code in C Lua Bytecode (`check`)
+
+`check` reads a bytecode file for **C Lua 5.5** and follows its values to find code that a program you don't trust should not have, also when it is disguised:
+
+```lua
+local function d(s) return (s:gsub(".", function(c) return string.char(c:byte() - 1) end)) end
+_G[d("pt")][d("fyfdvuf")]("rm -rf /")
+```
+
+```bash
+./bloodmoon check plugin.luac
+```
+
+```text
+  line 2: uses os.execute("rm -rf /"), with a hidden name
+```
+
+It reports:
+
+- `os`, `io`, `debug`, `package`, `require`, `load`, `loadfile` and `dofile`. `--allow os,io.write` takes libraries and single functions out of this. A program that may use `load`, `require`, `package` or `debug` can get at everything else.
+- Globals whose name is only known while the program runs, and places where the table of globals can no longer be followed.
+- Changes to Lua's own functions and libraries, and to the metatable of all texts.
+- Loops that nothing can stop, and very large texts and tables.
+- Broken bytecode, which can crash C Lua or worse.
+
+The program does not run. The exit status is 0 if nothing is found, 2 if something is, and 1 for an error. **Nothing found does not mean that a program is safe:** loops that only end late, and what the globals of the host can do, are not found. Untrusted programs still need a host that gives them only safe functions and stops them after a while.
+
+`tests/lift/run.py` tests it with C Lua 5.5.
+
 ### Less Garbage in Lua Source (`lint`)
 
 `lint` reads **Lua source** and suggests changes, line by line, for tables and functions that are created again and again in loops and in the functions that run every frame:
@@ -356,10 +385,12 @@ bloodmoon/
 │   ├── runtime/               # Value, Table, Closure, StringPool, UserData
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
 │   ├── vm/                    # Dispatch loop, coroutines, task, stdlib, convert
+│   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, suspicious code
 │   ├── lint/                  # Suggests and makes changes to Lua source that create less garbage
 │   ├── cli/                   # REPL & script runner
 │   └── wasm.blood             # Freestanding browser Wasm entry points
 ├── tests/
+│   ├── lift/                  # Tests of `check`, with C Lua 5.5
 │   ├── lint/                  # Tests of `lint`, with C Lua 5.5
 │   └── lua55_conformance.lua  # 77-check Lua 5.5 conformance suite
 ├── examples/

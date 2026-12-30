@@ -1,0 +1,896 @@
+namespace bloodmoon.lift
+
+// Follows values through a whole file: between functions, and through captured variables, globals and tables.
+
+/// What is known about a value.
+@derive(Copy, Eq)
+pub enum Fact {
+    /// Nothing reached it yet. At the end this counts as `Any`.
+    Unset
+    Any
+    /// A constant: its place in `Program.values`.
+    Const(u32)
+    /// The table of globals.
+    Env
+    /// Something of C Lua's own library, such as `string.rep`. The number is its place in `Program.libs`.
+    Lib(u32)
+    /// A function of the file.
+    Func(u32)
+    /// A table that this node makes, each time it runs.
+    Table(Place)
+}
+
+/// A node of a function.
+@derive(Copy, Eq)
+pub struct Place {
+    pub func: u32
+    pub node: u32
+}
+
+/// Where a captured variable lives.
+@derive(Copy, Eq)
+pub enum Origin {
+    /// Given to the whole file from outside. The first is the table of globals.
+    Outside(u32)
+    /// The shared variable `cell` of the function `func`.
+    Cell { func: u32, cell: u32 }
+}
+
+/// Something that is written in one place and read in another.
+struct Slot {
+    fact: Fact = .Unset
+    readers: Vec<Place> = []
+    known: Set<u64> = Set.new()
+}
+
+/// What is known about the fields of a table, the globals or a library.
+struct Fields {
+    /// The keys that are written, and the slot of each.
+    keys: Vec<bloodmoon.isa.ConstVal> = []
+    at: Vec<u64> = []
+    /// Code that is not followed can have it, or what is in it.
+    lost: bool = false
+    lost_inside: bool = false
+}
+
+pub struct Program {
+    pub protos: Vec<bloodmoon.isa.Proto> = []
+    pub root: u32 = 0
+    /// By number of the function. One that nothing creates has no blocks.
+    pub funcs: Vec<Func> = []
+    /// What is wrong with the file. If there is anything, the rest is not complete.
+    pub faults: Vec<Fault> = []
+    pub origins: Vec<Vec<Origin>> = []
+    pub libs: Vec<str> = []
+    lib_at: Map<str, u32> = Map.new()
+    /// By number of the function, as people know it, such as `love.update`. Empty if it has no name.
+    pub names: Vec<str> = []
+    /// By function and value.
+    facts: Vec<Vec<Fact>> = []
+    slots: Vec<Slot> = []
+    slot_at: Map<str, u32> = Map.new()
+    /// Slots of fields that something writes.
+    slot_seen: Set<u64> = Set.new()
+    /// Shared variables that a nested function writes.
+    child_writes: Vec<Origin> = []
+    pub values: Vec<bloodmoon.isa.ConstVal> = []
+    value_at: Map<str, u32> = Map.new()
+    /// By table, with the place of each in `fields_at`.
+    fields: Vec<Fields> = []
+    fields_at: Map<str, u32> = Map.new()
+    /// Nothing more will become known by itself.
+    pub settled: bool = false
+    /// Calls to functions of the file wait until everything else is known.
+    calls_now: bool = false
+    /// Steps that are left for working out values.
+    fuel: u64 = FILE_FUEL
+}
+
+priv fn place(func: u32, node: u32) -> Place {
+    Place { func, node }
+}
+
+/// Reads a C Lua 5.5 file and analyses it. The error is for a file that is not one.
+pub fn load_program(move data: Vec<u8>) -> Result<Program, str> {
+    let g = Program {}
+    match bloodmoon.isa.load_c_lua_chunk(move data, mut g.protos) {
+        .Ok(id) => g.root = id
+        .Err(e) => return .Err(e.clone())
+    }
+    let n = g.protos.len()
+    for i in 0..n {
+        g.funcs.push(Func { id: i.to_u32() })
+        g.origins.push([])
+        g.facts.push([])
+    }
+    let first: Vec<Origin> = []
+    for i in 0..g.protos[g.root.to_u64()].upvals.len() { first.push(.Outside(i.to_u32())) }
+    g.origins[g.root.to_u64()] = move first
+    let work: Vec<u32> = [g.root]
+    while work.len() > 0 {
+        let id = work.pop() ?? 0
+        let i = id.to_u64()
+        if g.funcs[i].blocks.len() > 0 { continue }
+        let checked = check_function(g.protos, id)
+        if checked.faults.len() > 0 {
+            for x in checked.faults { g.faults.push(x.clone()) }
+            continue
+        }
+        match build_ssa(g.protos, id, move checked) {
+            .Ok(f) => g.funcs[i] = f.clone()
+            .Err(x) => {
+                g.faults.push(x.clone())
+                continue
+            }
+        }
+        for nd in 0..g.funcs[i].nodes.len() {
+            if g.funcs[i].nodes[nd].kind != .Closure { continue }
+            let child = g.funcs[i].nodes[nd].n
+            let from: Vec<Origin> = []
+            for j in 0..g.protos[child.to_u64()].upvals.len() {
+                let u = g.protos[child.to_u64()].upvals[j]
+                if u.in_stack {
+                    from.push(.Cell { func: id, cell: g.funcs[i].nodes[nd].cells[j] })
+                } else {
+                    from.push(g.origins[i][u.idx.to_u64()])
+                }
+            }
+            g.origins[child.to_u64()] = move from
+            work.push(child)
+        }
+    }
+    if g.faults.len() > 0 { return .Ok(g) }
+    g.note_child_writes()
+    g.check_sources()
+    if g.faults.len() == 0 {
+        g.follow()
+        g.name_functions()
+    }
+    .Ok(g)
+}
+
+priv fn Program.note_child_writes(mut g: Program) {
+    for i in 0..g.funcs.len() {
+        for x in g.funcs[i].nodes {
+            if x.kind == .SetUpval { g.child_writes.push(g.origins[i][x.n.to_u64()]) }
+        }
+    }
+}
+
+/// Whether every way the value `v` can come from ends in a node that `good` takes. Gives false when in doubt.
+priv fn Program.comes_from(g: Program, func: u32, v: u32, kind: Kind, also: Kind, at: u32) -> bool {
+    let f = g.funcs[func.to_u64()]
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [v]
+    while work.len() > 0 {
+        let v1 = work.pop() ?? 0
+        if !seen.insert(v1) { continue }
+        let x = f.nodes[f.node_of(v1).to_u64()]
+        match x.kind {
+            .Copy | .Phi => { for q in x.args { work.push(q) } }
+            .GetCell => {
+                for w in g.child_writes {
+                    if w == (Origin.Cell { func, cell: x.cells[0] }) { return false }
+                }
+                for y in f.nodes {
+                    if y.kind == .SetCell && y.cells[0] == x.cells[0] { work.push(y.args[0]) }
+                }
+            }
+            _ => if (x.kind != kind && x.kind != also) || v1 - x.first != at { return false }
+        }
+    }
+    true
+}
+
+/// C Lua takes some registers for what they should be without looking: loop counters and tables that get a list.
+priv fn Program.check_sources(mut g: Program) {
+    let found: Vec<Fault> = []
+    for i in 0..g.funcs.len() {
+        let id = i.to_u32()
+        for x in g.funcs[i].nodes {
+            let wrong = match x.kind {
+                .ForStep => {
+                    let bad = false
+                    for a in 0..3 {
+                        if !g.comes_from(id, x.args[a], .ForInit, .ForStep, a.to_u32()) { bad = true }
+                    }
+                    if bad { "a loop counter that the loop changes" } else { "" }
+                }
+                .SetList => if g.comes_from(id, x.args[0], .NewTable, .NewTable, 0) { "" } else { "a list put into something that may not be a table" }
+                .Varargs => {
+                    if x.args.len() == 0 || g.comes_from(id, x.args[0], .VarargTable, .VarargTable, 0) {
+                        ""
+                    } else {
+                        "extra arguments from something that may not be their table"
+                    }
+                }
+                _ => ""
+            }
+            if !wrong.is_empty() { found.push(Fault { func: id, pc: x.pc.to_u64(), text: wrong }) }
+        }
+    }
+    for x in found { g.faults.push(x.clone()) }
+}
+
+/// What is known about the value `v` of the function `func`.
+pub fn Program.fact(g: Program, func: u32, v: u32) -> Fact {
+    let x = g.facts[func.to_u64()][v.to_u64()]
+    if x == .Unset { .Any } else { x }
+}
+
+/// The constant that `v` always is, if it is one.
+pub fn Program.constant(g: Program, func: u32, v: u32) -> Option<bloodmoon.isa.ConstVal> {
+    match g.fact(func, v) {
+        .Const(i) => .Some(g.values[i.to_u64()].clone())
+        _ => .None
+    }
+}
+
+/// The fact for a constant.
+pub fn Program.known(mut g: Program, move c: bloodmoon.isa.ConstVal) -> Fact {
+    let name = match c {
+        .Nil => "nil"
+        .Bool(b) => "$b"
+        .Int(n) => "$n"
+        .Float(x) => "float ${std.f64.to_bits(x)}"
+        .Str(s) => "'$s"
+    }
+    if g.value_at.lookup_str(name) is .Some(i) { return .Const(i) }
+    let i = g.values.len().to_u32()
+    g.value_at.insert(name.clone(), i)
+    g.values.push(move c)
+    .Const(i)
+}
+
+/// The library name of `v`, such as `string.rep`, or an empty text.
+pub fn Program.lib_name(g: Program, func: u32, v: u32) -> str {
+    match g.fact(func, v) {
+        .Lib(i) => g.libs[i.to_u64()].clone()
+        _ => ""
+    }
+}
+
+/// A table key as text, the same for keys that Lua takes as the same. None for one that no table can have.
+pub fn key_text(c: bloodmoon.isa.ConstVal) -> Option<str> {
+    match c {
+        .Str(s) => .Some(".$s")
+        .Int(n) => .Some("[$n]")
+        .Bool(b) => .Some("[$b]")
+        .Float(x) => {
+            if x != x { return .None }
+            if x >= -9007199254740992.0 && x <= 9007199254740992.0 && x.to_i64().to_f64() == x { return .Some("[${x.to_i64()}]") }
+            .Some("[float ${std.f64.to_bits(x)}]")
+        }
+        .Nil => .None
+    }
+}
+
+priv fn Program.slot(mut g: Program, name: str) -> u64 {
+    if g.slot_at.lookup_str(name) is .Some(i) { return i.to_u64() }
+    let i = g.slots.len()
+    g.slots.push(Slot {})
+    g.slot_at.insert(name.clone(), i.to_u32())
+    i
+}
+
+pub fn Program.lib(mut g: Program, name: str) -> Fact {
+    if g.lib_at.lookup_str(name) is .Some(i) { return .Lib(i) }
+    g.lib_at.insert(name.clone(), g.libs.len().to_u32())
+    g.libs.push(name.clone())
+    .Lib((g.libs.len() - 1).to_u32())
+}
+
+priv fn join_facts(a: Fact, b: Fact) -> Fact {
+    if a == .Unset || a == b { return b }
+    if b == .Unset { a } else { .Any }
+}
+
+/// The names of C Lua 5.5's own globals.
+pub fn is_std_global(name: str) -> bool {
+    match name {
+        "assert" | "collectgarbage" | "dofile" | "error" | "getmetatable" | "ipairs" | "load" | "loadfile" | "next"
+        | "pairs" | "pcall" | "print" | "rawequal" | "rawget" | "rawlen" | "rawset" | "require" | "select"
+        | "setmetatable" | "tonumber" | "tostring" | "type" | "warn" | "xpcall" | "_VERSION" => true
+        _ => is_std_table(name)
+    }
+}
+
+pub fn is_std_table(name: str) -> bool {
+    match name {
+        "string" | "table" | "math" | "os" | "io" | "debug" | "coroutine" | "utf8" | "package" => true
+        _ => false
+    }
+}
+
+/// Work that is left, as one number for each place.
+struct Todo {
+    queue: Queue = Queue {}
+    calls: Queue = Queue {}
+    /// The first number of each function.
+    from: Vec<u64> = []
+}
+
+priv fn Todo.put(mut t: Todo, at: Place) {
+    t.queue.put(t.from[at.func.to_u64()] + at.node.to_u64())
+}
+
+/// Works out the facts, until nothing changes any more.
+priv fn Program.follow(mut g: Program) {
+    let todo = Todo {}
+    let total: u64 = 0
+    let owner: Vec<Place> = []
+    for i in 0..g.funcs.len() {
+        todo.from.push(total)
+        total += g.funcs[i].nodes.len()
+        for _ in 0..g.funcs[i].vals.len() { g.facts[i].push(.Unset) }
+        for nd in 0..g.funcs[i].nodes.len() { owner.push(place(i.to_u32(), nd.to_u32())) }
+    }
+    for i in 0..owner.len() { todo.queue.put(owner.len() - 1 - i) }
+    while true {
+        if todo.queue.take() is .Some(at) {
+            g.step(owner[at], mut todo)
+            continue
+        }
+        if todo.calls.take() is .Some(at) {
+            g.calls_now = true
+            g.step(owner[at], mut todo)
+            g.calls_now = false
+            continue
+        }
+        if g.settled { break }
+        // What is still open waits for something that never comes, such as a global of the host.
+        g.settled = true
+        for i in 0..owner.len() {
+            let f = owner[i].func.to_u64()
+            let x = g.funcs[f].nodes[owner[i].node.to_u64()]
+            let open = false
+            for a in x.args {
+                if g.facts[f][a.to_u64()] == .Unset { open = true }
+            }
+            for v in x.first..x.first + x.count {
+                if g.facts[f][v.to_u64()] == .Unset { open = true }
+            }
+            if open { todo.queue.put(i) }
+        }
+    }
+}
+
+/// What is known about a value so far. `Unset` if it is worth waiting for.
+priv fn Program.sees(g: Program, func: u32, v: u32) -> Fact {
+    let x = g.facts[func.to_u64()][v.to_u64()]
+    if x == .Unset && g.settled { .Any } else { x }
+}
+
+/// Adds what is known about a value. Its users are looked at again if that is new.
+priv fn Program.learn(mut g: Program, func: u32, v: u32, new_fact: Fact, mut todo: Todo) {
+    let i = func.to_u64()
+    let fact: Fact = if new_fact == .Unset && g.settled { .Any } else { new_fact }
+    let old = g.facts[i][v.to_u64()]
+    let new = join_facts(old, fact)
+    if new == .Any && old != .Any { g.lose(old, mut todo) }
+    if new == .Any { g.lose(fact, mut todo) }
+    if new == old { return }
+    g.facts[i][v.to_u64()] = new
+    for u in g.funcs[i].vals[v.to_u64()].uses { todo.put(place(func, u)) }
+}
+
+priv fn Program.fields_place(mut g: Program, base: str) -> u64 {
+    if g.fields_at.lookup_str(base) is .Some(i) { return i.to_u64() }
+    let i = g.fields.len()
+    g.fields.push(Fields {})
+    g.fields_at.insert(base.clone(), i.to_u32())
+    i
+}
+
+/// Code that is not followed gets the table `t`, and may change it.
+priv fn Program.lose(mut g: Program, t: Fact, mut todo: Todo) {
+    let .Table(_) = t else { return }
+    let base = g.fields_of(t)
+    let f = g.fields_place(base)
+    if g.fields[f].lost { return }
+    g.fields[f].lost = true
+    g.lose_inside(t, mut todo)
+    g.put_field(base, .None, .Any, mut todo)
+}
+
+/// The same for the tables in `t`, but not for `t` itself.
+priv fn Program.lose_inside(mut g: Program, t: Fact, mut todo: Todo) {
+    let .Table(_) = t else { return }
+    let base = g.fields_of(t)
+    let f = g.fields_place(base)
+    if g.fields[f].lost_inside { return }
+    g.fields[f].lost_inside = true
+    for i in g.fields[f].at.clone() {
+        let inner = g.slots[i].fact
+        g.lose(inner, mut todo)
+    }
+}
+
+/// Something writes the field `key` of the table with these slot names, or a field that is not known.
+priv fn Program.put_field(mut g: Program, base: str, key: Option<bloodmoon.isa.ConstVal>, fact: Fact, mut todo: Todo) {
+    let name = match key {
+        .Some(c) => key_text(c) ?? " *"
+        .None => " *"
+    }
+    let f = g.fields_place(base)
+    let i = g.slot("$base$name")
+    if name == " *" {
+        g.lose(fact, mut todo)
+        g.put_slot("$base *", .Any, mut todo)
+        return
+    }
+    if g.slot_seen.insert(i) {
+        if key is .Some(c) { g.fields[f].keys.push(c.clone()) }
+        g.fields[f].at.push(i)
+        // Who looked for all keys has to look again.
+        let all = g.slot("$base +")
+        for q in g.slots[all].readers { todo.put(q) }
+    }
+    if g.fields[f].lost || g.fields[f].lost_inside { g.lose(fact, mut todo) }
+    g.put_slot("$base$name", fact, mut todo)
+}
+
+/// Whether anything writes this field, or may write it.
+pub fn Program.has_field(mut g: Program, t: Fact, key: bloodmoon.isa.ConstVal, at: Place) -> bool {
+    let base = g.fields_of(t)
+    let _ = g.get_slot("$base +", at)
+    if g.get_slot("$base *", at) != .Unset { return true }
+    let .Some(k) = key_text(key) else { return true }
+    match g.slot_at.lookup_str("$base$k") {
+        .Some(i) => g.slot_seen.contains(i.to_u64())
+        .None => false
+    }
+}
+
+/// How many of the keys are whole numbers from 1 on.
+pub fn Program.list_keys(g: Program, t: Fact) -> u64 {
+    let n: u64 = 0
+    let .Some(f) = g.fields_at.lookup_str(g.fields_of(t)) else { return 0 }
+    for k in g.fields[f.to_u64()].keys {
+        if k is .Int(i) && i > 0 { n += 1 }
+    }
+    n
+}
+
+priv fn Program.put_slot(mut g: Program, name: str, fact: Fact, mut todo: Todo) {
+    let i = g.slot(name)
+    let old = g.slots[i].fact
+    let new = join_facts(old, fact)
+    if new == .Any && old != .Any { g.lose(old, mut todo) }
+    if new == .Any { g.lose(fact, mut todo) }
+    if new == old { return }
+    g.slots[i].fact = new
+    for r in g.slots[i].readers { todo.put(r) }
+}
+
+priv fn Program.get_slot(mut g: Program, name: str, reader: Place) -> Fact {
+    let i = g.slot(name)
+    if g.slots[i].known.insert((reader.func.to_u64() << 32) | reader.node.to_u64()) { g.slots[i].readers.push(reader) }
+    g.slots[i].fact
+}
+
+priv fn origin_name(o: Origin) -> str {
+    match o {
+        .Outside(i) => "outside $i"
+        .Cell { func, cell } => "cell $func $cell"
+    }
+}
+
+/// The start of the slot names for the fields of what `t` is. Empty if that is not known.
+priv fn Program.fields_of(g: Program, t: Fact) -> str {
+    match t {
+        .Env => "global"
+        .Lib(i) => if is_std_table(g.libs[i.to_u64()]) { "lib ${g.libs[i.to_u64()]}" } else { "" }
+        .Table(at) => "table ${at.func} ${at.node}"
+        _ => ""
+    }
+}
+
+/// What the field `c` of `t` is.
+pub fn Program.field(mut g: Program, t: Fact, c: bloodmoon.isa.ConstVal, at: Place) -> Fact {
+    if t is .Const(i) {
+        // The methods of texts.
+        if g.values[i.to_u64()] is .Str(_) {
+            let strings = g.lib("string")
+            return g.field(strings, c, at)
+        }
+    }
+    let base = g.fields_of(t)
+    if base.is_empty() { return .Any }
+    let .Some(k) = key_text(c) else { return .Any }
+    // A write whose key is not known may have changed it.
+    let own = g.get_slot("$base$k", at)
+    let written = join_facts(own, g.get_slot("$base *", at))
+    let name = match c {
+        .Str(s) => s.clone()
+        _ => return written
+    }
+    match t {
+        .Env => {
+            // `check` reports a write to one of these, and goes on as if it had not happened.
+            if name == "_G" { return .Env }
+            if is_std_global(name) {
+                return g.lib(name)
+            }
+            written
+        }
+        .Lib(i) => {
+            let full = "${g.libs[i.to_u64()]}.$name"
+            if full == "package.loaded" { return .Any }
+            match full {
+                "math.huge" => g.known(.Float(std.f64.INFINITY))
+                "math.maxinteger" => g.known(.Int(9223372036854775807))
+                "math.mininteger" => g.known(.Int(-9223372036854775807 - 1))
+                _ => g.lib(full)
+            }
+        }
+        _ => written
+    }
+}
+
+/// The captured variable that lives at `o`.
+pub fn Program.upvalue(mut g: Program, o: Origin, at: Place) -> Fact {
+    let known = g.get_slot(origin_name(o), at)
+    match o {
+        .Outside(0) => .Env
+        .Outside(_) => .Any
+        _ => known
+    }
+}
+
+/// What is known about the captured variable that lives at `o`.
+pub fn Program.origin_fact(g: Program, o: Origin) -> Fact {
+    match g.slot_at.lookup_str(origin_name(o)) {
+        .Some(i) => g.slots[i.to_u64()].fact
+        .None => .Any
+    }
+}
+
+/// What the file itself puts into a global. `Any` if something else may write it too.
+pub fn Program.global_fact(g: Program, name: str) -> Fact {
+    if g.slot_at.lookup_str("global *") is .Some(i) {
+        if g.slots[i.to_u64()].fact != .Unset { return .Any }
+    }
+    match g.slot_at.lookup_str("global.$name") {
+        .Some(i) => g.slots[i.to_u64()].fact
+        .None => .Any
+    }
+}
+
+pub fn Program.writes_global(g: Program, name: str) -> bool {
+    match g.slot_at.lookup_str("global.$name") {
+        .Some(i) => g.slot_seen.contains(i.to_u64())
+        .None => false
+    }
+}
+
+/// The key `v` if it is known. `wait` if it may become known.
+priv fn Program.key_of(g: Program, func: u32, v: u32) -> (Option<bloodmoon.isa.ConstVal>, bool) {
+    match g.sees(func, v) {
+        .Unset => (.None, true)
+        .Const(i) => (.Some(g.values[i.to_u64()].clone()), false)
+        _ => (.None, false)
+    }
+}
+
+/// Learns the results of a node that is worked out. False if that is not possible.
+priv fn Program.work_out(mut g: Program, at: Place, x: Node, mut todo: Todo) -> bool {
+    let r = Run { at }
+    r.fuel = std.num.min(r.fuel, g.fuel)
+    let start = r.fuel
+    let i = at.func.to_u64()
+    let done: Option<Vec<Ev>> = .None
+    let args: Vec<Ev> = []
+    let ok = true
+    for a in x.args {
+        match g.value_of(mut r, g.sees(at.func, a)) {
+            .Some(e) => args.push(e)
+            .None => {
+                ok = false
+                break
+            }
+        }
+    }
+    // A list is only known if it has one value.
+    if x.takes_list && args.len() > 0 {
+        if args[args.len() - 1] is .Gone { ok = false }
+    }
+    if ok {
+        let a = if args.len() > 0 { args[0] } else { Ev.Gone }
+        let b = if args.len() > 1 { args[1] } else { Ev.Gone }
+        done = match x.kind {
+            .Bin => r.bin(x.n, a, b).map({ move e => [e] })
+            .Un => g.un(mut r, x.n, a).map({ move e => [e] })
+            .Concat => r.concat(args).map({ move e => [e] })
+            _ => g.call(mut r, a, args[1..args.len()].to_vec())
+        }
+    }
+    g.fuel -= start - r.fuel
+    match done {
+        .Some(out) => {
+            if x.kind == .TailCall {
+                let fact: Fact = if out.len() == 1 { g.fact_of(r, out[0]) } else { .Any }
+                g.put_slot("result ${at.func}", fact, mut todo)
+                return true
+            }
+            if x.open {
+                let fact: Fact = if out.len() == 1 { g.fact_of(r, out[0]) } else { .Any }
+                g.learn(at.func, x.first, fact, mut todo)
+                return true
+            }
+            for j in 0..x.count.to_u64() {
+                let fact = if j < out.len() { g.fact_of(r, out[j]) } else { g.known(.Nil) }
+                g.learn(at.func, x.first + j.to_u32(), fact, mut todo)
+            }
+            true
+        }
+        .None => r.waits
+    }
+}
+
+/// Looks at one node again.
+priv fn Program.step(mut g: Program, at: Place, mut todo: Todo) {
+    let i = at.func.to_u64()
+    let x = g.funcs[i].nodes[at.node.to_u64()].clone()
+    match x.kind {
+        .Const => {
+            let c = g.known(g.funcs[i].consts[x.n.to_u64()].clone())
+            g.learn(at.func, x.first, c, mut todo)
+        }
+        .NewTable => g.learn(at.func, x.first, .Table(at), mut todo)
+        .VarargTable => {
+            g.put_field(g.fields_of(.Table(at)), .None, .Any, mut todo)
+            g.learn(at.func, x.first, .Table(at), mut todo)
+        }
+        .Closure => g.learn(at.func, x.first, .Func(x.n), mut todo)
+        .Copy | .Phi => {
+            for a in x.args { g.learn(at.func, x.first, g.sees(at.func, a), mut todo) }
+        }
+        .GetUpval => {
+            let fact = g.upvalue(g.origins[i][x.n.to_u64()], at)
+            g.learn(at.func, x.first, fact, mut todo)
+        }
+        .SetUpval => g.put_slot(origin_name(g.origins[i][x.n.to_u64()]), g.sees(at.func, x.args[0]), mut todo)
+        .GetCell => {
+            let known = g.get_slot(origin_name(.Cell { func: at.func, cell: x.cells[0] }), at)
+            g.learn(at.func, x.first, known, mut todo)
+        }
+        .SetCell => g.put_slot(origin_name(.Cell { func: at.func, cell: x.cells[0] }), g.sees(at.func, x.args[0]), mut todo)
+        .Index | .Method => {
+            let t = g.sees(at.func, x.args[0])
+            if t == .Unset { return }
+            if x.kind == .Method { g.learn(at.func, x.first + 1, t, mut todo) }
+            let (key, wait) = g.key_of(at.func, x.args[1])
+            if wait { return }
+            let fact = match key {
+                .Some(c) => g.field(t, c, at)
+                .None => {
+                    g.lose_inside(t, mut todo)
+                    Fact.Any
+                }
+            }
+            g.learn(at.func, x.first, fact, mut todo)
+        }
+        .SetIndex => {
+            let t = g.sees(at.func, x.args[0])
+            let (key, wait) = g.key_of(at.func, x.args[1])
+            if t == .Unset || wait { return }
+            let v = g.sees(at.func, x.args[2])
+            g.lose(g.sees(at.func, x.args[1]), mut todo)
+            let base = g.fields_of(t)
+            if base.is_empty() {
+                g.lose(v, mut todo)
+            } else {
+                g.put_field(base, key, v, mut todo)
+            }
+        }
+        .SetList => {
+            let t = g.sees(at.func, x.args[0])
+            if t == .Unset { return }
+            let base = g.fields_of(t)
+            for a in 1..x.args.len() {
+                let v = g.sees(at.func, x.args[a])
+                if base.is_empty() {
+                    g.lose(v, mut todo)
+                } else if x.takes_list && a + 1 == x.args.len() && !(v is .Const(_)) {
+                    if v == .Any { g.put_field(base, .None, .Any, mut todo) }
+                } else {
+                    g.put_field(base, .Some(.Int((x.n.to_u64() + a).to_i64())), v, mut todo)
+                }
+            }
+        }
+        .Return => {
+            for a in x.args {
+                if at.func != g.root { g.lose(g.sees(at.func, a), mut todo) }
+            }
+            if x.args.len() == 0 {
+                let none = g.known(.Nil)
+                g.put_slot("result ${at.func}", none, mut todo)
+            } else if x.takes_list && x.args.len() == 1 && !(g.sees(at.func, x.args[0]) is .Const(_)) {
+                if g.sees(at.func, x.args[0]) == .Any { g.put_slot("result ${at.func}", .Any, mut todo) }
+            } else {
+                g.put_slot("result ${at.func}", g.sees(at.func, x.args[0]), mut todo)
+            }
+        }
+        .Bin | .Un | .Concat => {
+            if g.work_out(at, x, mut todo) { return }
+            // A metamethod can get them.
+            for a in x.args { g.lose(g.sees(at.func, a), mut todo) }
+            g.learn(at.func, x.first, .Any, mut todo)
+        }
+        .Call | .TailCall => g.step_call(at, x, mut todo)
+        _ => {
+            for a in x.args {
+                let v = g.sees(at.func, a)
+                g.lose_inside(v, mut todo)
+                if x.kind == .EachCall && !(g.sees(at.func, x.args[0]) is .Lib(_)) { g.lose(v, mut todo) }
+            }
+            for v in x.first..x.first + x.count { g.learn(at.func, v, .Any, mut todo) }
+        }
+    }
+}
+
+priv fn Program.step_call(mut g: Program, at: Place, x: Node, mut todo: Todo) {
+    for a in x.args {
+        if g.sees(at.func, a) == .Unset { return }
+    }
+    let callee = g.sees(at.func, x.args[0])
+    let name = match callee {
+        .Lib(l) => g.libs[l.to_u64()].clone()
+        _ => ""
+    }
+    if callee is .Func(_) || is_pure_lib(name) {
+        // The fields of a table and the variables around a function may not all be known yet.
+        let plain = !(callee is .Func(_))
+        for a in x.args {
+            if g.sees(at.func, a) is .Table(_) { plain = false }
+        }
+        if !plain && !g.calls_now {
+            todo.calls.put(todo.from[at.func.to_u64()] + at.node.to_u64())
+            return
+        }
+        if g.work_out(at, x, mut todo) { return }
+    }
+    for a in 1..x.args.len() {
+        let v = g.sees(at.func, x.args[a])
+        // A function that gets a table of the library or the globals could change it.
+        if !only_reads(name) {
+            match v {
+                // `setmetatable(_G, ...)` changes nothing that is there already.
+                .Env => if name != "setmetatable" && name != "rawset" { g.put_slot("global *", .Any, mut todo) }
+                .Lib(l) => {
+                    if is_std_table(g.libs[l.to_u64()]) { g.put_slot("lib ${g.libs[l.to_u64()]} *", .Any, mut todo) }
+                }
+                _ => {}
+            }
+            if name != "rawset" || a != 1 { g.lose(v, mut todo) }
+        }
+        g.lose_inside(v, mut todo)
+    }
+    if name == "rawset" && x.args.len() == 4 && !x.takes_list {
+        let base = g.fields_of(g.sees(at.func, x.args[1]))
+        let (key, _) = g.key_of(at.func, x.args[2])
+        if !base.is_empty() { g.put_field(base, key, g.sees(at.func, x.args[3]), mut todo) }
+    }
+    if x.kind == .TailCall {
+        g.put_slot("result ${at.func}", .Any, mut todo)
+        return
+    }
+    let direct = x.args.len() > 1 && !(x.takes_list && x.args.len() == 2)
+    for v in x.first..x.first + x.count {
+        let fact: Fact = if x.open {
+            .Any
+        } else if v == x.first + 1 && direct && (name == "pairs" || name == "ipairs") {
+            g.sees(at.func, x.args[1])
+        } else if v != x.first {
+            .Any
+        } else if (name == "setmetatable" || name == "rawset") && direct {
+            g.sees(at.func, x.args[1])
+        } else if name == "rawget" && x.args.len() == 3 && !x.takes_list {
+            let (key, _) = g.key_of(at.func, x.args[2])
+            match key {
+                .Some(c) => g.field(g.sees(at.func, x.args[1]), c, at)
+                .None => .Any
+            }
+        } else if callee is .Func(id) {
+            g.get_slot("result $id", at)
+        } else {
+            .Any
+        }
+        g.learn(at.func, v, fact, mut todo)
+    }
+}
+
+/// Whether the library function only looks at its arguments and keeps none of them.
+pub fn only_reads(name: str) -> bool {
+    match name {
+        "type" | "ipairs" | "pairs" | "next" | "print" | "tostring" | "tonumber" | "rawget" | "rawlen"
+        | "table.unpack" | "table.concat" => true
+        _ => name.starts_with("math.") || name.starts_with("string.") && name != "string.gsub"
+    }
+}
+
+/// Finds the functions' names.
+priv fn Program.name_functions(mut g: Program) {
+    for _ in 0..g.funcs.len() { g.names.push("") }
+    for i in 0..g.funcs.len() {
+        for nd in 0..g.funcs[i].nodes.len() {
+            if g.funcs[i].nodes[nd].kind != .Closure { continue }
+            let id = g.funcs[i].nodes[nd].n.to_u64()
+            let name = g.name_from_uses(g.funcs[i], g.funcs[i].nodes[nd])
+            if g.names[id].is_empty() { g.names[id] = name.clone() }
+        }
+    }
+}
+
+/// The function in words.
+pub fn Program.func_name(g: Program, id: u32) -> str {
+    if id == g.root { return "the main program" }
+    if !g.names[id.to_u64()].is_empty() { return "${g.names[id.to_u64()]}()" }
+    "the function at line ${g.protos[id.to_u64()].first_line}"
+}
+
+priv fn Program.name_from_uses(g: Program, f: Func, x: Node) -> str {
+    let named = g.var_name(f, x.first, x.pc.to_u64() + 1)
+    if !named.is_empty() { return named }
+    for u in f.vals[x.first.to_u64()].uses {
+        let y = f.nodes[u.to_u64()]
+        if y.kind != .SetIndex || y.args[2] != x.first { continue }
+        if g.constant(f.id, y.args[1]) is .Some(.Str(key)) {
+            let table = g.path_of(f, y.args[0], y.pc.to_u64())
+            return if table.is_empty() { key.clone() } else { "$table.$key" }
+        }
+    }
+    ""
+}
+
+/// The name of the local variable that holds `v` at `pc`. Empty without debug information.
+pub fn Program.var_name(g: Program, f: Func, v: u32, pc: u64) -> str {
+    let x = f.nodes[f.node_of(v).to_u64()]
+    let reg = if x.kind == .GetCell { x.n } else { f.vals[v.to_u64()].reg }
+    for l in g.protos[f.id.to_u64()].locals {
+        if l.reg.to_u32() == reg && l.start_pc <= pc && pc < l.end_pc && !l.name.starts_with("(") {
+            return l.name.clone()
+        }
+    }
+    ""
+}
+
+/// How the source got at `v`, for a variable or a field of one. Empty for the table of globals or if not known.
+pub fn Program.path_of(g: Program, f: Func, v: u32, pc: u64) -> str {
+    if g.fact(f.id, v) == .Env { return "" }
+    let x = f.nodes[f.node_of(v).to_u64()]
+    match x.kind {
+        .Index => {
+            let .Some(.Str(key)) = g.constant(f.id, x.args[1]) else { return "" }
+            let up = g.path_of(f, x.args[0], x.pc.to_u64())
+            if up.is_empty() { key.clone() } else { "$up.$key" }
+        }
+        .GetUpval => {
+            let name = g.protos[f.id.to_u64()].upvals[x.n.to_u64()].name
+            if name.starts_with("(") { "" } else { name.clone() }
+        }
+        .Copy => g.path_of(f, x.args[0], pc)
+        _ => g.var_name(f, v, pc)
+    }
+}
+
+/// The line of an instruction, or 0.
+pub fn Program.line(g: Program, func: u32, pc: u32) -> u32 {
+    let lines = g.protos[func.to_u64()].lines
+    if pc.to_u64() < lines.len() { lines[pc.to_u64()] } else { 0 }
+}
+
+/// The name of the source that the file was made from, or `path` if the file does not say.
+pub fn Program.source_name(g: Program, path: str) -> str {
+    let s = g.protos[g.root.to_u64()].source
+    if s.is_empty() || s == "?" || s == "=?" { path.clone() } else { s.clone() }
+}
+
+/// A fault with its place in words.
+pub fn Program.fault_text(g: Program, x: Fault) -> str {
+    let line = g.line(x.func, x.pc.to_u32())
+    let who = if x.func == g.root { "the main program" } else { "the function at line ${g.protos[x.func.to_u64()].first_line}" }
+    let at = if line > 0 { "line $line" } else { "instruction ${x.pc + 1}" }
+    "$who, $at: ${x.text}"
+}

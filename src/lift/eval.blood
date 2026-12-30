@@ -1,0 +1,1281 @@
+namespace bloodmoon.lift
+
+// Works out values that a program always computes the same, such as a hidden name that a function of the file decodes.
+// It does not run the program: at the first step that could have an effect, or depends on something unknown, it gives up.
+
+/// The longest text that is worked out, in bytes.
+const MAX_TEXT: u64 = 262144
+const MAX_CALLS: u64 = 40
+/// Steps for one call, and for a whole file.
+const CALL_FUEL: u64 = 300000
+pub const FILE_FUEL: u64 = 10000000
+
+/// A value while it is worked out.
+@derive(Copy)
+pub enum Ev {
+    /// Not known. Nothing can be done with it but passing it on.
+    Gone
+    Nil
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    /// Its place in `Run.texts`.
+    Text(u32)
+    /// A table that was made on the way: its place in `Run.tables`.
+    Table(u32)
+    /// A function that was made on the way.
+    Closure(u32)
+    /// A list of values of any length.
+    List(u32)
+    /// What `string.gmatch` gives.
+    Words(u32)
+    /// What `ipairs` gives.
+    NextItem
+    /// Something of the program outside. Not a constant.
+    Known(Fact)
+}
+
+/// A captured variable.
+@derive(Copy)
+pub enum Ref {
+    Box(u32)
+    Outer(Origin)
+}
+
+pub struct Items {
+    list: Vec<Ev> = []
+    other: Map<str, Ev> = Map.new()
+}
+
+pub struct Made {
+    id: u32
+    refs: Vec<Ref> = []
+}
+
+pub struct Words {
+    text: u32
+    pattern: u32
+    pos: u64 = 0
+    last: Option<u64> = .None
+}
+
+pub struct Run {
+    pub at: Place
+    texts: Vec<Vec<u8>> = []
+    tables: Vec<Items> = []
+    closures: Vec<Made> = []
+    lists: Vec<Vec<Ev>> = []
+    words: Vec<Words> = []
+    boxes: Vec<Ev> = []
+    pub fuel: u64 = CALL_FUEL
+    calls: u64 = 0
+    /// It stopped at something that may become known.
+    pub waits: bool = false
+}
+
+priv fn Run.spend(mut r: Run, n: u64) -> bool {
+    if r.fuel < n {
+        r.fuel = 0
+        return false
+    }
+    r.fuel -= n
+    true
+}
+
+priv fn Run.text(mut r: Run, move s: Vec<u8>) -> Option<Ev> {
+    if s.len() > MAX_TEXT || !r.spend(s.len() / 8 + 1) { return .None }
+    r.texts.push(move s)
+    .Some(.Text((r.texts.len() - 1).to_u32()))
+}
+
+priv fn Run.list(mut r: Run, move xs: Vec<Ev>) -> Ev {
+    r.lists.push(move xs)
+    .List((r.lists.len() - 1).to_u32())
+}
+
+/// A fact as a value to work with.
+pub fn Program.value_of(mut g: Program, mut r: Run, fact: Fact) -> Option<Ev> {
+    match fact {
+        .Any => .Some(.Gone)
+        .Unset => {
+            if g.settled { return .Some(.Gone) }
+            r.waits = true
+            .None
+        }
+        .Const(i) => match g.values[i.to_u64()].clone() {
+            .Nil => .Some(.Nil)
+            .Bool(b) => .Some(.Bool(b))
+            .Int(n) => .Some(.Int(n))
+            .Float(x) => .Some(.Float(x))
+            .Str(s) => r.text(bloodmoon.runtime.bytes_of_text(std.bytes.of_str(s).view_of()))
+        }
+        _ => .Some(.Known(fact))
+    }
+}
+
+/// What is known about a value that was worked out.
+pub fn Program.fact_of(mut g: Program, r: Run, e: Ev) -> Fact {
+    match e {
+        .Nil => g.known(.Nil)
+        .Bool(b) => g.known(.Bool(b))
+        .Int(n) => g.known(.Int(n))
+        .Float(x) => g.known(.Float(x))
+        .Text(i) => g.known(.Str(bloodmoon.runtime.text_of_bytes(r.texts[i.to_u64()].view_of())))
+        .Known(f) => f
+        _ => .Any
+    }
+}
+
+priv fn number_text(e: Ev) -> Option<str> {
+    match e {
+        .Int(n) => .Some("$n")
+        // How it is written depends on the machine.
+        .Float(x) => if std.f64.is_nan(x) { .None } else { .Some(bloodmoon.vm.float_to_str(x)) }
+        _ => .None
+    }
+}
+
+/// The bytes of a text or of a number as text.
+priv fn Run.bytes(r: Run, e: Ev) -> Option<Vec<u8>> {
+    if e is .Text(i) { return .Some(r.texts[i.to_u64()].clone()) }
+    let .Some(s) = number_text(e) else { return .None }
+    .Some(std.bytes.of_str(s).view_of().to_vec())
+}
+
+/// A number, or a text as one.
+priv fn Run.number(r: Run, e: Ev) -> Option<Ev> {
+    match e {
+        .Int(_) | .Float(_) => .Some(e)
+        .Text(i) => match bloodmoon.vm.parse_number(bloodmoon.runtime.text_of_bytes(r.texts[i.to_u64()].view_of())) {
+            .Some(.Int(n)) => .Some(.Int(n))
+            .Some(.Float(x)) => .Some(.Float(x))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn Run.int(r: Run, e: Ev) -> Option<i64> {
+    match r.number(e) {
+        .Some(.Int(n)) => .Some(n)
+        .Some(.Float(x)) => bloodmoon.runtime.float_to_exact_int(x)
+        _ => .None
+    }
+}
+
+priv fn float_of(e: Ev) -> f64 {
+    match e {
+        .Int(n) => n.to_f64()
+        .Float(x) => x
+        _ => 0.0
+    }
+}
+
+@overflow(wrap)
+priv fn int_op(event: u32, a: i64, b: i64) -> Option<i64> {
+    match event {
+        6 => .Some(a + b)
+        7 => .Some(a - b)
+        8 => .Some(a * b)
+        9 => if b == 0 { .None } else { .Some(bloodmoon.runtime.lua_imod(a, b)) }
+        12 => if b == 0 { .None } else { .Some(bloodmoon.runtime.lua_idiv(a, b)) }
+        13 => .Some(a & b)
+        14 => .Some(a | b)
+        15 => .Some(a ^ b)
+        16 => .Some(bloodmoon.runtime.lua_shl(a, b))
+        17 => .Some(bloodmoon.runtime.lua_shr(a, b))
+        _ => .None
+    }
+}
+
+/// An operator between two values, by C Lua's number of its metamethod.
+pub fn Run.bin(r: Run, event: u32, a: Ev, b: Ev) -> Option<Ev> {
+    if event >= 13 {
+        let .Some(x) = r.int(a) else { return .None }
+        let .Some(y) = r.int(b) else { return .None }
+        return int_op(event, x, y).map({ move n => Ev.Int(n) })
+    }
+    let .Some(p) = r.number(a) else { return .None }
+    let .Some(q) = r.number(b) else { return .None }
+    if p is .Int(x) && q is .Int(y) && event != 10 && event != 11 { return int_op(event, x, y).map({ move n => Ev.Int(n) }) }
+    let x = float_of(p)
+    let y = float_of(q)
+    match event {
+        6 => .Some(.Float(x + y))
+        7 => .Some(.Float(x - y))
+        8 => .Some(.Float(x * y))
+        9 => .Some(.Float(bloodmoon.runtime.lua_fmod(x, y)))
+        11 => .Some(.Float(x / y))
+        12 => .Some(.Float(std.f64.floor(x / y)))
+        10 => power(x, y).map({ move z => Ev.Float(z) })
+        _ => .None
+    }
+}
+
+/// A power, if it is a whole number that a float holds. For others the last digits depend on the machine.
+priv fn power(x: f64, y: f64) -> Option<f64> {
+    if y < 0.0 || y > 64.0 || std.f64.floor(y) != y || std.f64.floor(x) != x { return .None }
+    let out = 1.0
+    for _ in 0..y.to_i64() { out = out * x }
+    if std.f64.abs(out) > 9007199254740992.0 { .None } else { .Some(out) }
+}
+
+/// Whether the value counts as true.
+priv fn truth(e: Ev) -> Option<bool> {
+    match e {
+        .Gone | .List(_) => .None
+        .Nil => .Some(false)
+        .Bool(b) => .Some(b)
+        _ => .Some(true)
+    }
+}
+
+@overflow(wrap)
+pub fn Program.un(mut g: Program, mut r: Run, event: u32, a: Ev) -> Option<Ev> {
+    match event {
+        0 => truth(a).map({ move b => Ev.Bool(!b) })
+        18 => match r.number(a) {
+            .Some(.Int(n)) => .Some(.Int(0 - n))
+            .Some(.Float(x)) => .Some(.Float(-x))
+            _ => .None
+        }
+        19 => r.int(a).map({ move n => Ev.Int(-1 - n) })
+        4 => match a {
+            .Text(i) => .Some(.Int(r.texts[i.to_u64()].len().to_i64()))
+            .Table(_) | .Known(_) => g.length(mut r, a).map({ move n => Ev.Int(n) })
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// The length of a table without gaps.
+priv fn Program.length(mut g: Program, mut r: Run, t: Ev) -> Option<i64> {
+    match t {
+        .Table(i) => {
+            for x in r.tables[i.to_u64()].list {
+                if x is .Nil { return .None }
+            }
+            .Some(r.tables[i.to_u64()].list.len().to_i64())
+        }
+        .Known(.Table(at)) => {
+            let n: i64 = 0
+            while true {
+                if !r.spend(1) { return .None }
+                let .Some(x) = g.item(mut r, t, .Int(n + 1)) else { return .None }
+                if x is .Gone { return .None }
+                if x is .Nil { break }
+                n += 1
+            }
+            // With gaps it depends on how C Lua made the table.
+            if n.to_u64() < g.list_keys(.Table(at)) { return .None }
+            .Some(n)
+        }
+        _ => .None
+    }
+}
+
+/// The key of a table made on the way, the same for keys that Lua takes as the same.
+priv fn Run.key(r: Run, k: Ev) -> Option<str> {
+    match k {
+        .Text(i) => .Some("s${bloodmoon.runtime.text_of_bytes(r.texts[i.to_u64()].view_of())}")
+        .Int(n) => .Some("i$n")
+        .Bool(b) => .Some("b$b")
+        .Float(x) => match bloodmoon.runtime.float_to_exact_int(x) {
+            .Some(n) => .Some("i$n")
+            .None => if std.f64.is_nan(x) { .None } else { .Some("f${std.f64.to_bits(x)}") }
+        }
+        _ => .None
+    }
+}
+
+/// The field `k` of `t`.
+priv fn Program.item(mut g: Program, mut r: Run, t: Ev, k: Ev) -> Option<Ev> {
+    match t {
+        .Table(i) => {
+            if r.key(k) is .None { return if k is .Nil { .Some(.Nil) } else { .None } }
+            if k is .Text(_) {} else if r.int(k) is .Some(n) {
+                let list = r.tables[i.to_u64()].list
+                if n >= 1 && n.to_u64() <= list.len() { return .Some(list[n.to_u64() - 1]) }
+            }
+            let name = r.key(k) ?? ""
+            .Some(r.tables[i.to_u64()].other.lookup_str(name) ?? Ev.Nil)
+        }
+        .Text(_) => {
+            let lib = g.lib("string")
+            g.item(mut r, .Known(lib), k)
+        }
+        .Known(f) => {
+            // Every look is remembered, in case the field changes.
+            if !r.spend(20) { return .None }
+            let key = g.fact_of(r, k)
+            let .Const(c) = key else { return .None }
+            let c1 = g.values[c.to_u64()].clone()
+            if f is .Table(_) && !g.has_field(f, c1, r.at) { return .Some(.Nil) }
+            let x = g.field(f, c1, r.at)
+            g.value_of(mut r, x)
+        }
+        _ => .None
+    }
+}
+
+priv fn Run.set_item(mut r: Run, t: Ev, k: Ev, v: Ev) -> bool {
+    let .Table(i) = t else { return false }
+    let .Some(name) = r.key(k) else { return false }
+    let at = i.to_u64()
+    if k is .Text(_) {} else if r.int(k) is .Some(n) {
+        let len = r.tables[at].list.len()
+        if n >= 1 && n.to_u64() <= len {
+            if v is .Nil && n.to_u64() == len {
+                let _ = r.tables[at].list.pop() ?? Ev.Nil
+            } else {
+                r.tables[at].list[n.to_u64() - 1] = v
+            }
+            return true
+        }
+        if n.to_u64() == len + 1 {
+            if v is .Nil { return true }
+            r.tables[at].list.push(v)
+            return true
+        }
+        // A list that is not filled in order.
+        return false
+    }
+    r.tables[at].other.insert(name.clone(), v)
+    true
+}
+
+/// Compares by one of the CMP numbers.
+pub fn Run.compare(r: Run, cmp: u32, a: Ev, b: Ev) -> Option<bool> {
+    if cmp == CMP_TRUE { return truth(a) }
+    if cmp == CMP_EQ {
+        match a {
+            .Gone | .List(_) | .Words(_) | .Closure(_) | .NextItem => return .None
+            .Nil => return if b is .Gone { .None } else { .Some(b is .Nil) }
+            .Bool(x) => match b {
+                .Bool(y) => return .Some(x == y)
+                .Gone => return .None
+                _ => return .Some(false)
+            }
+            .Table(x) => match b {
+                .Table(y) => return .Some(x == y)
+                .Gone => return .None
+                _ => return .Some(false)
+            }
+            .Known(x) => match b {
+                .Known(y) => return if x == y && !(x is .Table(_)) && !(x is .Func(_)) { .Some(true) } else { .None }
+                .Gone => return .None
+                _ => return .Some(false)
+            }
+            .Text(x) => match b {
+                .Text(y) => return .Some(r.texts[x.to_u64()] == r.texts[y.to_u64()])
+                .Gone => return .None
+                _ => return .Some(false)
+            }
+            _ => match b {
+                .Int(_) | .Float(_) => {}
+                .Gone => return .None
+                _ => return .Some(false)
+            }
+        }
+    }
+    if a is .Text(x) && b is .Text(y) {
+        // Only for plain characters: C Lua goes by the language of the machine.
+        let p = r.texts[x.to_u64()]
+        let q = r.texts[y.to_u64()]
+        let n = std.num.min(p.len(), q.len())
+        let order: i64 = p.len().to_i64() - q.len().to_i64()
+        for i in 0..n {
+            if p[i] != q[i] {
+                order = p[i].to_i64() - q[i].to_i64()
+                break
+            }
+        }
+        return match cmp {
+            CMP_LT => .Some(order < 0)
+            CMP_LE => .Some(order <= 0)
+            CMP_GT => .Some(order > 0)
+            _ => .Some(order >= 0)
+        }
+    }
+    let ints = a is .Int(_) && b is .Int(_)
+    let numbers = (ints || a is .Int(_) || a is .Float(_)) && (b is .Int(_) || b is .Float(_))
+    if !numbers { return .None }
+    if a is .Int(x) && b is .Int(y) {
+        return match cmp {
+            CMP_EQ => .Some(x == y)
+            CMP_LT => .Some(x < y)
+            CMP_LE => .Some(x <= y)
+            CMP_GT => .Some(x > y)
+            _ => .Some(x >= y)
+        }
+    }
+    let x = float_of(a)
+    let y = float_of(b)
+    // Beyond this an integer has no exact float.
+    if std.f64.abs(x) > 9007199254740992.0 && a is .Int(_) || std.f64.abs(y) > 9007199254740992.0 && b is .Int(_) { return .None }
+    match cmp {
+        CMP_EQ => .Some(x == y)
+        CMP_LT => .Some(x < y)
+        CMP_LE => .Some(x <= y)
+        CMP_GT => .Some(x > y)
+        _ => .Some(x >= y)
+    }
+}
+
+pub fn Run.concat(mut r: Run, parts: Vec<Ev>) -> Option<Ev> {
+    let out: Vec<u8> = []
+    for p in parts {
+        let .Some(s) = r.bytes(p) else { return .None }
+        if out.len() + s.len() > MAX_TEXT { return .None }
+        out.append_copy(s)
+    }
+    r.text(move out)
+}
+
+/// The number of rounds of an integer loop, or none for a loop that is not entered.
+@overflow(wrap)
+pub fn rounds(start: i64, limit: Ev, step: i64) -> Option<u64> {
+    let last: i64 = match limit {
+        .Int(n) => n
+        .Float(x) => {
+            if std.f64.is_nan(x) { return .None }
+            let y = if step > 0 { std.f64.floor(x) } else { std.f64.ceil(x) }
+            match bloodmoon.runtime.float_to_exact_int(y) {
+                .Some(n) => n
+                .None => if x > 0.0 { 9223372036854775807 } else { -9223372036854775807 - 1 }
+            }
+        }
+        _ => return .None
+    }
+    if (step > 0 && start > last) || (step < 0 && start < last) { return .None }
+    if step > 0 { return .Some((last - start).to_u64() / step.to_u64()) }
+    .Some((start - last).to_u64() / ((0 - (step + 1)).to_u64() + 1))
+}
+
+/// The arguments of a node from the place `from` on, with the list at the end taken apart.
+priv fn Program.arguments(g: Program, r: Run, i: u64, nd: u64, from: u64, vals: Vec<Ev>) -> Option<Vec<Ev>> {
+    let x = g.funcs[i].nodes[nd]
+    let out: Vec<Ev> = []
+    for k in from..x.args.len() {
+        let v = vals[x.args[k].to_u64()]
+        if x.takes_list && k + 1 == x.args.len() {
+            let .List(l) = v else { return .None }
+            for y in r.lists[l.to_u64()] { out.push(y) }
+        } else {
+            out.push(v)
+        }
+    }
+    .Some(move out)
+}
+
+/// Goes through a function of the file with these arguments. None if that is not possible without effects.
+priv fn Program.go(mut g: Program, mut r: Run, id: u32, refs: Vec<Ref>, args: Vec<Ev>) -> Option<Vec<Ev>> {
+    let i = id.to_u64()
+    let size = g.funcs[i].vals.len()
+    if r.calls >= MAX_CALLS || g.funcs[i].blocks.len() == 0 || !r.spend(size / 8 + 1) { return .None }
+    r.calls += 1
+    let vals: Vec<Ev> = Vec.filled(size, Ev.Gone)
+    // The shared variable in each register.
+    let shared: Map<u32, u32> = Map.new()
+    let params = g.protos[i].num_params.to_u64()
+    let b: u64 = 0
+    let from: u32 = 0
+    while true {
+        let next = g.funcs[i].blocks[b].succs.clone()
+        let to: Option<u64> = if next.len() > 0 { .Some(0) } else { .None }
+        // All of these change at the same time.
+        let joined: Vec<(u64, Ev)> = []
+        for k in 0..g.funcs[i].blocks[b].nodes.len() {
+            let nd = g.funcs[i].blocks[b].nodes[k].to_u64()
+            if g.funcs[i].nodes[nd].kind != .Phi { continue }
+            for p in 0..g.funcs[i].blocks[b].preds.len() {
+                if g.funcs[i].blocks[b].preds[p] == from {
+                    joined.push((g.funcs[i].nodes[nd].first.to_u64(), vals[g.funcs[i].nodes[nd].args[p].to_u64()]))
+                    break
+                }
+            }
+        }
+        for (v, e) in joined { vals[v] = e }
+        for k in 0..g.funcs[i].blocks[b].nodes.len() {
+            if !r.spend(1) { return .None }
+            let nd = g.funcs[i].blocks[b].nodes[k].to_u64()
+            let kind = g.funcs[i].nodes[nd].kind
+            let n = g.funcs[i].nodes[nd].n
+            let first = g.funcs[i].nodes[nd].first.to_u64()
+            let count = g.funcs[i].nodes[nd].count.to_u64()
+            let many = g.funcs[i].nodes[nd].args.len()
+            let a = if many > 0 { vals[g.funcs[i].nodes[nd].args[0].to_u64()] } else { Ev.Gone }
+            let a1 = if many > 1 { vals[g.funcs[i].nodes[nd].args[1].to_u64()] } else { Ev.Gone }
+            let a2 = if many > 2 { vals[g.funcs[i].nodes[nd].args[2].to_u64()] } else { Ev.Gone }
+            match kind {
+                .Phi => {}
+                .Param => vals[first] = if n.to_u64() < args.len() { args[n.to_u64()] } else { Ev.Nil }
+                .Const => {
+                    let c = g.funcs[i].consts[n.to_u64()].clone()
+                    let f = g.known(move c)
+                    let .Some(e) = g.value_of(mut r, f) else { return .None }
+                    vals[first] = e
+                }
+                .Copy => vals[first] = a
+                .GetUpval => match refs[n.to_u64()] {
+                    .Box(x) => vals[first] = r.boxes[x.to_u64()]
+                    .Outer(o) => {
+                        let f = g.upvalue(o, r.at)
+                        let .Some(e) = g.value_of(mut r, f) else { return .None }
+                        vals[first] = e
+                    }
+                }
+                .SetUpval => match refs[n.to_u64()] {
+                    .Box(x) => r.boxes[x.to_u64()] = a
+                    .Outer(_) => return .None
+                }
+                .GetCell => {
+                    let .Some(x) = shared.lookup(n) else { return .None }
+                    vals[first] = r.boxes[x.to_u64()]
+                }
+                .SetCell => {
+                    match shared.lookup(n) {
+                        .Some(x) => r.boxes[x.to_u64()] = a
+                        .None => {
+                            shared.insert(n, r.boxes.len().to_u32())
+                            r.boxes.push(a)
+                        }
+                    }
+                }
+                .Close => {
+                    for reg in n..NO_REG { let _ = shared.remove(reg) }
+                }
+                .Index | .Method => {
+                    let .Some(e) = g.item(mut r, a, a1) else { return .None }
+                    vals[first] = e
+                    if kind == .Method { vals[first + 1] = a }
+                }
+                .SetIndex => if !r.set_item(a, a1, a2) { return .None }
+                .NewTable => {
+                    vals[first] = .Table(r.tables.len().to_u32())
+                    r.tables.push(Items {})
+                }
+                .SetList => {
+                    let .Some(xs) = g.arguments(r, i, nd, 1, vals) else { return .None }
+                    for j in 0..xs.len() {
+                        // A gap at the end makes the length depend on C Lua.
+                        if xs[j] is .Nil || !r.set_item(a, .Int((n.to_u64() + j + 1).to_i64()), xs[j]) { return .None }
+                    }
+                }
+                .Bin => {
+                    let .Some(e) = r.bin(n, a, a1) else { return .None }
+                    vals[first] = e
+                }
+                .Un => {
+                    let .Some(e) = g.un(mut r, n, a) else { return .None }
+                    vals[first] = e
+                }
+                .Concat => {
+                    let .Some(xs) = g.arguments(r, i, nd, 0, vals) else { return .None }
+                    let .Some(e) = r.concat(xs) else { return .None }
+                    vals[first] = e
+                }
+                .Closure => {
+                    let made = Made { id: n }
+                    for j in 0..g.protos[n.to_u64()].upvals.len() {
+                        let u = g.protos[n.to_u64()].upvals[j]
+                        if !u.in_stack {
+                            made.refs.push(refs[u.idx.to_u64()])
+                            continue
+                        }
+                        let reg = u.idx.to_u32()
+                        if shared.lookup(reg) is .None {
+                            shared.insert(reg, r.boxes.len().to_u32())
+                            r.boxes.push(.Nil)
+                        }
+                        made.refs.push(.Box(shared.lookup(reg) ?? 0))
+                    }
+                    vals[first] = .Closure(r.closures.len().to_u32())
+                    r.closures.push(move made)
+                }
+                .Call | .EachCall | .TailCall => {
+                    let .Some(xs) = g.arguments(r, i, nd, 1, vals) else { return .None }
+                    let .Some(ys) = g.call(mut r, a, xs) else { return .None }
+                    if kind == .TailCall {
+                        r.calls -= 1
+                        return .Some(ys.clone())
+                    }
+                    if g.funcs[i].nodes[nd].open {
+                        vals[first] = r.list(ys.clone())
+                    } else {
+                        for j in 0..count { vals[first + j] = if j < ys.len() { ys[j] } else { Ev.Nil } }
+                    }
+                }
+                .Varargs => {
+                    let extra: Vec<Ev> = []
+                    for j in params..args.len() { extra.push(args[j]) }
+                    if g.funcs[i].nodes[nd].open {
+                        vals[first] = r.list(move extra)
+                    } else {
+                        for j in 0..count { vals[first + j] = if j < extra.len() { extra[j] } else { Ev.Nil } }
+                    }
+                }
+                .Jump => {}
+                .If => {
+                    let .Some(yes) = r.compare(n, a, a1) else { return .None }
+                    to = .Some(if yes { 0 } else { 1 })
+                }
+                .Return => {
+                    r.calls -= 1
+                    return g.arguments(r, i, nd, 0, vals)
+                }
+                .ForInit => {
+                    let enter = false
+                    if a is .Int(start) && a2 is .Int(step) {
+                        if step == 0 { return .None }
+                        if !(a1 is .Int(_)) && !(a1 is .Float(_)) { return .None }
+                        if rounds(start, a1, step) is .Some(left) {
+                            vals[first] = .Int(left.to_i64())
+                            enter = true
+                        }
+                    } else {
+                        for e in [a, a1, a2] {
+                            if !(e is .Int(_)) && !(e is .Float(_)) { return .None }
+                        }
+                        let step = float_of(a2)
+                        if step == 0.0 { return .None }
+                        vals[first] = .Float(float_of(a1))
+                        enter = if step > 0.0 { float_of(a) <= float_of(a1) } else { float_of(a1) <= float_of(a) }
+                        a = .Float(float_of(a))
+                        a2 = .Float(step)
+                    }
+                    vals[first + 1] = a2
+                    vals[first + 2] = a
+                    to = .Some(if enter { 0 } else { 1 })
+                }
+                .ForStep => {
+                    // Rounds that are left or the limit, step, control.
+                    let more = false
+                    vals[first + 1] = a1
+                    if a1 is .Int(step) && a is .Int(left) {
+                        if left != 0 {
+                            vals[first] = .Int(left - 1)
+                            let .Some(e) = r.bin(6, a2, a1) else { return .None }
+                            vals[first + 2] = e
+                            more = true
+                        }
+                    } else {
+                        let e = float_of(a2) + float_of(a1)
+                        vals[first] = a
+                        vals[first + 2] = .Float(e)
+                        more = if float_of(a1) > 0.0 { e <= float_of(a) } else { float_of(a) <= e }
+                    }
+                    to = .Some(if more { 0 } else { 1 })
+                }
+                .EachInit => {
+                    let closing = vals[g.funcs[i].nodes[nd].args[3].to_u64()]
+                    if !(closing is .Nil) { return .None }
+                    vals[first] = .Nil
+                    vals[first + 1] = a2
+                }
+                .EachStep => {
+                    if a is .Gone { return .None }
+                    to = .Some(if a is .Nil { 1 } else { 0 })
+                }
+                _ => return .None
+            }
+        }
+        let .Some(way) = to else { return .None }
+        from = b.to_u32()
+        if way >= next.len() { return .None }
+        b = next[way].to_u64()
+    }
+    .None
+}
+
+pub fn Program.call(mut g: Program, mut r: Run, f: Ev, args: Vec<Ev>) -> Option<Vec<Ev>> {
+    if !r.spend(1) { return .None }
+    match f {
+        .Known(.Func(id)) => {
+            let refs: Vec<Ref> = []
+            for o in g.origins[id.to_u64()] { refs.push(.Outer(o)) }
+            g.go(mut r, id, refs, args)
+        }
+        .Closure(c) => {
+            let made = r.closures[c.to_u64()].id
+            let refs = r.closures[c.to_u64()].refs.clone()
+            g.go(mut r, made, refs, args)
+        }
+        .Known(.Lib(l)) => {
+            let name = g.libs[l.to_u64()].clone()
+            g.call_lib(mut r, name, args)
+        }
+        .NextItem => {
+            if args.len() < 2 { return .None }
+            let .Int(n) = args[1] else { return .None }
+            let .Some(e) = g.item(mut r, args[0], .Int(n + 1)) else { return .None }
+            if e is .Gone { return .None }
+            if e is .Nil { .Some([.Nil]) } else { .Some([.Int(n + 1), e]) }
+        }
+        .Words(w) => r.next_word(w.to_u64())
+        _ => .None
+    }
+}
+
+priv fn Run.next_word(mut r: Run, w: u64) -> Option<Vec<Ev>> {
+    let s = r.texts[r.words[w].text.to_u64()].clone()
+    let pattern = r.texts[r.words[w].pattern.to_u64()].clone()
+    let pos = r.words[w].pos
+    while pos <= s.len() {
+        let m = Matcher { fuel: r.fuel }
+        let end = m.at(s.view_of(), pos, pattern.view_of(), 0)
+        r.fuel = m.fuel
+        if m.failed { return .None }
+        if end is .Some(e) && r.words[w].last != .Some(e) {
+            r.words[w].pos = e
+            r.words[w].last = .Some(e)
+            return r.captured(s.view_of(), pos, e, m)
+        }
+        pos += 1
+    }
+    r.words[w].pos = pos
+    .Some([.Nil])
+}
+
+/// Matches a pattern as C Lua does, with a limit on the work: some patterns would take years.
+struct Matcher {
+    /// Start and end, or one of the CAP numbers.
+    caps: Vec<(u64, u64)> = []
+    fuel: u64
+    failed: bool = false
+}
+
+const CAP_OPEN: u64 = 0xFFFFFFFFFFFFFFFF
+const CAP_PLACE: u64 = 0xFFFFFFFFFFFFFFFE
+
+/// Where the match of the pattern from `p` on ends that starts at `i`.
+priv fn Matcher.at(mut m: Matcher, s: [u8], i0: u64, pat: [u8], p0: u64) -> Option<u64> {
+    let i = i0
+    let p = p0
+    while p < pat.len() {
+        if m.fuel < 4 {
+            m.fuel = 0
+            m.failed = true
+        }
+        if m.failed { return .None }
+        m.fuel -= 1
+        let c = pat[p]
+        if c == '(' {
+            let place = p + 1 < pat.len() && pat[p + 1] == ')'
+            m.caps.push((i, if place { CAP_PLACE } else { CAP_OPEN }))
+            let end = m.at(s, i, pat, p + if place { 2 } else { 1 })
+            if end is .None { let _ = m.caps.pop() ?? (0, 0) }
+            return end
+        }
+        if c == ')' {
+            let k = m.caps.len()
+            while k > 0 && m.caps[k - 1].1 != CAP_OPEN { k -= 1 }
+            if k == 0 {
+                m.failed = true
+                return .None
+            }
+            let from = m.caps[k - 1].0
+            m.caps[k - 1] = (from, i)
+            let end = m.at(s, i, pat, p + 1)
+            if end is .None { m.caps[k - 1] = (from, CAP_OPEN) }
+            return end
+        }
+        if c == '$' && p + 1 == pat.len() { return if i == s.len() { .Some(i) } else { .None } }
+        // `%b`, `%f` and `%1` are rare enough to leave alone.
+        if c == '%' && (p + 1 >= pat.len() || pat[p + 1] == 'b' || pat[p + 1] == 'f' || pat[p + 1] >= '0' && pat[p + 1] <= '9') {
+            m.failed = true
+            return .None
+        }
+        let next = bloodmoon.vm.class_end(pat, p)
+        if c == '[' && pat[next - 1] != ']' {
+            m.failed = true
+            return .None
+        }
+        let how = if next < pat.len() { pat[next] } else { 0 }
+        let fits = i < s.len() && bloodmoon.vm.single_match(s[i], pat, p, next)
+        if how == '?' {
+            if fits {
+                if m.at(s, i + 1, pat, next + 1) is .Some(e) { return .Some(e) }
+            }
+            p = next + 1
+        } else if how == '*' || how == '+' {
+            if how == '+' && !fits { return .None }
+            let most: u64 = 0
+            while i + most < s.len() && bloodmoon.vm.single_match(s[i + most], pat, p, next) { most += 1 }
+            m.fuel = if m.fuel > most { m.fuel - most } else { 0 }
+            let least: u64 = if how == '+' { 1 } else { 0 }
+            let k = most + 1
+            while k > least {
+                k -= 1
+                if m.at(s, i + k, pat, next + 1) is .Some(e) { return .Some(e) }
+                if m.failed { return .None }
+            }
+            return .None
+        } else if how == '-' {
+            let k = i
+            while true {
+                if m.at(s, k, pat, next + 1) is .Some(e) { return .Some(e) }
+                if m.failed || k >= s.len() || !bloodmoon.vm.single_match(s[k], pat, p, next) { return .None }
+                k += 1
+            }
+        } else {
+            if !fits { return .None }
+            i += 1
+            p = next
+        }
+    }
+    .Some(i)
+}
+
+/// The captures of a match, or all of it if there are none.
+priv fn Run.captured(mut r: Run, s: [u8], from: u64, to: u64, m: Matcher) -> Option<Vec<Ev>> {
+    let out: Vec<Ev> = []
+    if m.caps.len() == 0 {
+        let .Some(e) = r.text(s[from..to].to_vec()) else { return .None }
+        out.push(e)
+    }
+    for (a, b) in m.caps {
+        if b == CAP_OPEN { return .None }
+        if b == CAP_PLACE {
+            out.push(.Int((a + 1).to_i64()))
+            continue
+        }
+        let .Some(e) = r.text(s[a..b].to_vec()) else { return .None }
+        out.push(e)
+    }
+    .Some(move out)
+}
+
+priv fn Program.replace_all(mut g: Program, mut r: Run, args: Vec<Ev>) -> Option<Vec<Ev>> {
+    if args.len() != 3 { return .None }
+    let .Some(s) = r.bytes(args[0]) else { return .None }
+    let .Some(pattern) = r.bytes(args[1]) else { return .None }
+    let start: u64 = if pattern.len() > 0 && pattern[0] == '^' { 1 } else { 0 }
+    let out: Vec<u8> = []
+    let count: i64 = 0
+    let i: u64 = 0
+    let last: Option<u64> = .None
+    while true {
+        if !r.spend(1) || out.len() > MAX_TEXT { return .None }
+        let m = Matcher { fuel: r.fuel }
+        let end = m.at(s.view_of(), i, pattern.view_of(), start)
+        r.fuel = m.fuel
+        if m.failed { return .None }
+        if end is .Some(e) && last != .Some(e) {
+            count += 1
+            let .Some(caps) = r.captured(s.view_of(), i, e, m) else { return .None }
+            let with: Ev = match args[2] {
+                .Text(_) | .Int(_) | .Float(_) => {
+                    let .Some(t) = r.bytes(args[2]) else { return .None }
+                    let j: u64 = 0
+                    while j < t.len() {
+                        if t[j] != '%' {
+                            out.push(t[j])
+                        } else {
+                            j += 1
+                            if j >= t.len() { return .None }
+                            if t[j] == '%' {
+                                out.push('%')
+                            } else if t[j] == '0' {
+                                out.append_copy(s[i..e].to_vec())
+                            } else if t[j] >= '1' && t[j] <= '9' && (t[j] - '1').to_u64() < caps.len() {
+                                let .Some(x) = r.bytes(caps[(t[j] - '1').to_u64()]) else { return .None }
+                                out.append_copy(x)
+                            } else {
+                                return .None
+                            }
+                        }
+                        j += 1
+                    }
+                    .Gone
+                }
+                .Table(_) | .Known(.Table(_)) => {
+                    let .Some(x) = g.item(mut r, args[2], caps[0]) else { return .None }
+                    if x is .Gone { return .None }
+                    x
+                }
+                _ => {
+                    let .Some(xs) = g.call(mut r, args[2], caps) else { return .None }
+                    let x = if xs.len() > 0 { xs[0] } else { Ev.Nil }
+                    if x is .Gone { return .None }
+                    x
+                }
+            }
+            match with {
+                .Gone => {}
+                .Nil | .Bool(false) => out.append_copy(s[i..e].to_vec())
+                _ => {
+                    let .Some(x) = r.bytes(with) else { return .None }
+                    out.append_copy(x)
+                }
+            }
+            i = e
+            last = .Some(e)
+        } else if i < s.len() {
+            out.push(s[i])
+            i += 1
+        } else {
+            break
+        }
+        if start == 1 { break }
+    }
+    if i < s.len() { out.append_copy(s[i..s.len()].to_vec()) }
+    let .Some(e) = r.text(move out) else { return .None }
+    .Some([e, .Int(count)])
+}
+
+/// `string.format` for the plain cases.
+priv fn Run.format(mut r: Run, args: Vec<Ev>) -> Option<Ev> {
+    let .Text(f) = args[0] else { return .None }
+    let t = r.texts[f.to_u64()].clone()
+    let out: Vec<u8> = []
+    let next: u64 = 1
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] != '%' {
+            out.push(t[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i < t.len() && t[i] == '%' {
+            out.push('%')
+            i += 1
+            continue
+        }
+        let zeros = i < t.len() && t[i] == '0'
+        let width: u64 = 0
+        while i < t.len() && t[i] >= '0' && t[i] <= '9' && width < 100 {
+            width = width * 10 + (t[i] - '0').to_u64()
+            i += 1
+        }
+        if i >= t.len() || next >= args.len() || width > 99 { return .None }
+        let arg = args[next]
+        next += 1
+        let body: Vec<u8> = []
+        match t[i] {
+            's' => {
+                if zeros { return .None }
+                let .Some(s) = r.bytes(arg) else { return .None }
+                body = move s
+            }
+            'c' => {
+                let .Some(n) = r.int(arg) else { return .None }
+                if width > 0 || n < 0 || n > 255 { return .None }
+                body.push(n.to_u8())
+            }
+            'd' | 'i' => {
+                let .Some(n) = r.int(arg) else { return .None }
+                if n < 0 && zeros { return .None }
+                body = std.bytes.of_str("$n").view_of().to_vec()
+            }
+            'x' | 'X' => {
+                let .Some(n) = r.int(arg) else { return .None }
+                let v = n.to_u64()
+                let digits = if t[i] == 'x' { "0123456789abcdef" } else { "0123456789ABCDEF" }
+                let shift: u64 = 64
+                while shift > 0 {
+                    shift -= 4
+                    let d = (v >> shift) & 15
+                    if d != 0 || body.len() > 0 || shift == 0 { body.push(digits.byte(d)) }
+                }
+            }
+            _ => return .None
+        }
+        for _ in body.len()..std.num.max(width, body.len()) { out.push(if zeros { '0' } else { ' ' }) }
+        out.append_copy(body)
+        if out.len() > MAX_TEXT { return .None }
+        i += 1
+    }
+    r.text(move out)
+}
+
+/// The library functions that are worked out.
+pub fn is_pure_lib(name: str) -> bool {
+    match name {
+        "string.char" | "string.byte" | "string.sub" | "string.reverse" | "string.rep" | "string.upper" | "string.lower"
+        | "string.len" | "string.format" | "string.gsub" | "string.find" | "string.match" | "string.gmatch" | "utf8.char"
+        | "table.concat" | "table.unpack" | "table.insert" | "tostring" | "tonumber" | "type" | "select" | "ipairs"
+        | "assert" | "math.floor" | "math.ceil" | "math.abs" | "math.max" | "math.min" | "math.tointeger" | "rawget"
+        | "rawlen" | "rawequal" => true
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn Program.call_lib(mut g: Program, mut r: Run, name: str, args: Vec<Ev>) -> Option<Vec<Ev>> {
+    let n = args.len()
+    let a = if n > 0 { args[0] } else { Ev.Nil }
+    let b = if n > 1 { args[1] } else { Ev.Nil }
+    let c = if n > 2 { args[2] } else { Ev.Nil }
+    let one: Option<Ev> = match name {
+        "string.char" => {
+            let out: Vec<u8> = []
+            for x in args {
+                let .Some(k) = r.int(x) else { return .None }
+                if k < 0 || k > 255 { return .None }
+                out.push(k.to_u8())
+            }
+            r.text(move out)
+        }
+        "utf8.char" => {
+            let out = std.bytes.Bytes.new()
+            for x in args {
+                let .Some(k) = r.int(x) else { return .None }
+                if k < 0 || k > 0x10FFFF || (k >= 0xD800 && k <= 0xDFFF) { return .None }
+                bloodmoon.vm.push_utf8_cp(mut out, k.to_u32())
+            }
+            r.text(out.view_of().to_vec())
+        }
+        "string.byte" | "string.sub" => {
+            let .Some(s) = r.bytes(a) else { return .None }
+            let len = s.len().to_i64()
+            let from: Option<i64> = if b is .Nil && name == "string.byte" { .Some(1) } else { r.int(b) }
+            let .Some(i0) = from else { return .None }
+            let to: Option<i64> = if c is .Nil { if name == "string.byte" { .Some(i0) } else { .Some(-1) } } else { r.int(c) }
+            let .Some(j0) = to else { return .None }
+            let i = if i0 > 0 { i0 } else if i0 == 0 { 1 } else if i0 < 0 - len { 1 } else { len + i0 + 1 }
+            let j = if j0 > len { len } else if j0 >= 0 { j0 } else if j0 < 0 - len { 0 } else { len + j0 + 1 }
+            let part: Vec<u8> = if i <= j { s[(i - 1).to_u64()..j.to_u64()].to_vec() } else { [] }
+            if name == "string.byte" {
+                if part.len() > 250 || !r.spend(part.len()) { return .None }
+                let out: Vec<Ev> = []
+                for x in part { out.push(.Int(x.to_i64())) }
+                return .Some(move out)
+            }
+            r.text(move part)
+        }
+        "string.reverse" => {
+            let .Some(s) = r.bytes(a) else { return .None }
+            let out: Vec<u8> = []
+            for i in 0..s.len() { out.push(s[s.len() - 1 - i]) }
+            r.text(move out)
+        }
+        "string.upper" | "string.lower" => {
+            let .Some(s) = r.bytes(a) else { return .None }
+            let out: Vec<u8> = []
+            for x in s {
+                let y = if name == "string.upper" && x >= 'a' && x <= 'z' { x - 32 } else if name == "string.lower" && x >= 'A' && x <= 'Z' { x + 32 } else { x }
+                out.push(y)
+            }
+            r.text(move out)
+        }
+        "string.len" => r.bytes(a).map({ move s => Ev.Int(s.len().to_i64()) })
+        "string.rep" => {
+            let .Some(s) = r.bytes(a) else { return .None }
+            let .Some(k) = r.int(b) else { return .None }
+            let sep: Vec<u8> = []
+            if !(c is .Nil) {
+                let .Some(x) = r.bytes(c) else { return .None }
+                sep = move x
+            }
+            if k > 0 && (k.to_u64() > MAX_TEXT || (s.len() + sep.len()) * k.to_u64() > MAX_TEXT) { return .None }
+            let out: Vec<u8> = []
+            for i in 0..std.num.max(k, 0) {
+                if i > 0 { out.append_copy(sep) }
+                out.append_copy(s)
+            }
+            r.text(move out)
+        }
+        "string.format" => if n == 0 { .None } else { r.format(args) }
+        "string.gsub" => return g.replace_all(mut r, args)
+        "string.gmatch" => {
+            if n != 2 || !(a is .Text(_)) || !(b is .Text(_)) { return .None }
+            let .Text(s) = a else { return .None }
+            let .Text(p) = b else { return .None }
+            // There `^` is a plain character.
+            if r.texts[p.to_u64()].len() > 0 && r.texts[p.to_u64()][0] == '^' { return .None }
+            r.words.push(Words { text: s, pattern: p })
+            .Some(.Words((r.words.len() - 1).to_u32()))
+        }
+        "string.find" | "string.match" => {
+            if n != 2 && !(name == "string.find" && n == 4) { return .None }
+            let .Some(s) = r.bytes(a) else { return .None }
+            let .Some(p) = r.bytes(b) else { return .None }
+            if n == 4 {
+                // Only from the start, and as plain text.
+                let plain = c is .Int(1) && truth(args[3]) == .Some(true)
+                if !plain || !r.spend(s.len()) { return .None }
+                let at: u64 = 0
+                while at + p.len() <= s.len() {
+                    if s[at..at + p.len()].to_vec() == p { return .Some([.Int((at + 1).to_i64()), .Int((at + p.len()).to_i64())]) }
+                    if !r.spend(p.len() / 8 + 1) { return .None }
+                    at += 1
+                }
+                return .Some([.Nil])
+            }
+            let start: u64 = if p.len() > 0 && p[0] == '^' { 1 } else { 0 }
+            let i: u64 = 0
+            while i <= s.len() {
+                let m = Matcher { fuel: r.fuel }
+                let end = m.at(s.view_of(), i, p.view_of(), start)
+                r.fuel = m.fuel
+                if m.failed { return .None }
+                if end is .Some(e) {
+                    if name == "string.match" { return r.captured(s.view_of(), i, e, m) }
+                    let out: Vec<Ev> = [.Int((i + 1).to_i64()), .Int(e.to_i64())]
+                    if m.caps.len() > 0 {
+                        let .Some(caps) = r.captured(s.view_of(), i, e, m) else { return .None }
+                        for x in caps { out.push(x) }
+                    }
+                    return .Some(move out)
+                }
+                if start == 1 { break }
+                i += 1
+            }
+            .Some(.Nil)
+        }
+        "table.concat" => {
+            if n > 2 { return .None }
+            let .Some(len) = g.length(mut r, a) else { return .None }
+            let sep: Vec<u8> = []
+            if !(b is .Nil) {
+                let .Some(x) = r.bytes(b) else { return .None }
+                sep = move x
+            }
+            let out: Vec<u8> = []
+            for i in 0..len {
+                let .Some(x) = g.item(mut r, a, .Int(i + 1)) else { return .None }
+                let .Some(s) = r.bytes(x) else { return .None }
+                if i > 0 { out.append_copy(sep) }
+                out.append_copy(s)
+                if out.len() > MAX_TEXT || !r.spend(1) { return .None }
+            }
+            r.text(move out)
+        }
+        "table.unpack" => {
+            if n != 1 { return .None }
+            let .Some(len) = g.length(mut r, a) else { return .None }
+            if len > 250 { return .None }
+            let out: Vec<Ev> = []
+            for i in 0..len {
+                let .Some(x) = g.item(mut r, a, .Int(i + 1)) else { return .None }
+                out.push(x)
+            }
+            return .Some(move out)
+        }
+        "table.insert" => {
+            if n != 2 || !(a is .Table(_)) || b is .Nil { return .None }
+            let .Some(len) = g.length(mut r, a) else { return .None }
+            if !r.set_item(a, .Int(len + 1), b) { return .None }
+            return .Some([])
+        }
+        "tostring" => match a {
+            .Nil => r.text(std.bytes.of_str("nil").view_of().to_vec())
+            .Bool(x) => r.text(std.bytes.of_str("$x").view_of().to_vec())
+            .Text(_) => .Some(a)
+            _ => {
+                let .Some(s) = r.bytes(a) else { return .None }
+                r.text(move s)
+            }
+        }
+        "tonumber" => {
+            if n == 1 {
+                if a is .Gone { return .None }
+                .Some(r.number(a) ?? Ev.Nil)
+            } else {
+                if !(a is .Text(_)) { return .None }
+                let .Some(s) = r.bytes(a) else { return .None }
+                let .Some(base) = r.int(b) else { return .None }
+                if base < 2 || base > 36 || s.len() == 0 { return .None }
+                let v: i64 = 0
+                for x in s {
+                    let d = if x >= '0' && x <= '9' { x - '0' } else if x >= 'a' && x <= 'z' { x - 'a' + 10 } else if x >= 'A' && x <= 'Z' { x - 'A' + 10 } else { 99 }
+                    // It could still be a number with spaces or a sign.
+                    if d.to_i64() >= base { return .None }
+                    v = v * base + d.to_i64()
+                }
+                .Some(.Int(v))
+            }
+        }
+        "type" => {
+            if n == 0 { return .None }
+            let t = match a {
+                .Gone | .List(_) => return .None
+                .Nil => "nil"
+                .Bool(_) => "boolean"
+                .Int(_) | .Float(_) => "number"
+                .Text(_) => "string"
+                .Table(_) | .Known(.Table(_)) | .Known(.Env) => "table"
+                .Known(.Lib(l)) => if is_std_table(g.libs[l.to_u64()]) { "table" } else { return .None }
+                _ => "function"
+            }
+            r.text(std.bytes.of_str(t).view_of().to_vec())
+        }
+        "select" => {
+            if a is .Text(t) {
+                if r.texts[t.to_u64()] == [35] { return .Some([.Int((n - 1).to_i64())]) }
+            }
+            let .Some(k) = r.int(a) else { return .None }
+            if k < 1 { return .None }
+            let out: Vec<Ev> = []
+            for i in 1..n {
+                if i.to_i64() >= k { out.push(args[i]) }
+            }
+            return .Some(move out)
+        }
+        "ipairs" => {
+            if !(a is .Table(_)) && !(a is .Known(.Table(_))) { return .None }
+            return .Some([.NextItem, a, .Int(0)])
+        }
+        "assert" => {
+            if truth(a) != .Some(true) { return .None }
+            return .Some(args.clone())
+        }
+        "math.floor" | "math.ceil" => match r.number(a) {
+            .Some(.Int(x)) => .Some(.Int(x))
+            .Some(.Float(x)) => {
+                let y = if name == "math.floor" { std.f64.floor(x) } else { std.f64.ceil(x) }
+                .Some(match bloodmoon.runtime.float_to_exact_int(y) {
+                    .Some(k) => Ev.Int(k)
+                    .None => Ev.Float(y)
+                })
+            }
+            _ => .None
+        }
+        "math.abs" => match r.number(a) {
+            .Some(.Int(x)) => .Some(.Int(if x < 0 { 0 - x } else { x }))
+            .Some(.Float(x)) => .Some(.Float(std.f64.abs(x)))
+            _ => .None
+        }
+        "math.max" | "math.min" => {
+            if n == 0 { return .None }
+            let best = a
+            for x in args {
+                if !(x is .Int(_)) && !(x is .Float(_)) { return .None }
+                let .Some(better) = r.compare(if name == "math.max" { CMP_GT } else { CMP_LT }, x, best) else { return .None }
+                if better { best = x }
+            }
+            .Some(best)
+        }
+        "math.tointeger" => match a {
+            .Int(_) => .Some(a)
+            .Float(x) => .Some(match bloodmoon.runtime.float_to_exact_int(x) {
+                .Some(k) => Ev.Int(k)
+                .None => Ev.Nil
+            })
+            _ => .None
+        }
+        "rawget" => g.item(mut r, a, b)
+        "rawlen" => match a {
+            .Text(_) | .Table(_) | .Known(.Table(_)) => g.un(mut r, 4, a)
+            _ => .None
+        }
+        "rawequal" => r.compare(CMP_EQ, a, b).map({ move x => Ev.Bool(x) })
+        _ => .None
+    }
+    one.map({ move e => [e] })
+}
+
+test "patterns with a limit" {
+    let s = std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let hard = std.bytes.of_str("a*a*a*a*a*a*a*b")
+    let m = Matcher { fuel: 10000 }
+    assert m.at(s.view_of(), 0, hard.view_of(), 0) is .None
+    assert m.failed
+    let easy = std.bytes.of_str("(a+)()$")
+    let k = Matcher { fuel: 10000 }
+    assert k.at(s.view_of(), 0, easy.view_of(), 0) == .Some(50)
+    assert !k.failed && k.caps.len() == 2 && k.caps[0].1 == 50
+}

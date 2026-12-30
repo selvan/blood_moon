@@ -1,0 +1,1024 @@
+namespace bloodmoon.lift
+
+// A function as blocks of nodes in SSA form: every value has one place that makes it, and knows its uses.
+// Registers that a nested function shares are kept apart as cells, because any call may change them.
+
+/// A register number that no register has.
+pub const NO_REG: u32 = 256
+/// Blocks times registers in one function.
+const MAX_SIZE: u64 = 60000000
+/// For a variable that comes from further out.
+pub const NO_CELL: u32 = 0xFFFFFFFF
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// `n` is the number of the parameter.
+    Param
+    /// `n` is its place in `Func.consts`.
+    Const
+    Copy
+    /// One argument for each block before.
+    Phi
+    /// `n` is the number of the captured variable, also for the next one.
+    GetUpval
+    SetUpval
+    /// Reads or writes the register `n` while a nested function shares it. `cells` has the number of the variable.
+    GetCell
+    SetCell
+    /// Table, key.
+    Index
+    /// Table, key, value.
+    SetIndex
+    NewTable
+    /// Object, name. Makes the function and the object.
+    Method
+    /// `n` is C Lua's number of the metamethod.
+    Bin
+    /// The same, but 0 for `not`.
+    Un
+    Concat
+    /// Function, arguments. `open` if it gives all its results as one list.
+    Call
+    /// All extra arguments, as one list if `open`.
+    Varargs
+    /// One extra argument. The argument is the key.
+    VarargAt
+    VarargTable
+    /// `n` is the function's number.
+    Closure
+    /// Table, values from the place `n` + 1 on.
+    SetList
+    /// Variables from the register `n` on are no longer shared, and are closed.
+    Close
+    Tbc
+    /// Raises an error if the global exists already.
+    CheckNil
+    /// Function, state, control. Makes what the next round starts with.
+    EachCall
+    // Only as the last one of a block.
+    Jump
+    /// Compares its arguments by `n`, one of the CMP numbers. The first way is for true.
+    If
+    Return
+    TailCall
+    /// Start, limit, step. Makes the loop's three registers. The first way is into the loop, also for the next ones.
+    ForInit
+    ForStep
+    /// Function, state, control, closing value. Makes the closing value and the control.
+    EachInit
+    EachStep
+}
+
+pub const CMP_TRUE: u32 = 0
+pub const CMP_EQ: u32 = 1
+pub const CMP_LT: u32 = 2
+pub const CMP_LE: u32 = 3
+pub const CMP_GT: u32 = 4
+pub const CMP_GE: u32 = 5
+
+pub struct Node {
+    pub kind: Kind
+    pub pc: u32
+    pub block: u32
+    pub n: u32 = 0
+    pub args: Vec<u32> = []
+    /// Its values are `first` and the `count - 1` after it.
+    pub first: u32 = 0
+    pub count: u32 = 0
+    /// The last value is a list of any length.
+    pub open: bool = false
+    /// The last argument is one.
+    pub takes_list: bool = false
+    /// Numbers of shared variables. For a new function one for each that it captures, or `NO_CELL`.
+    pub cells: Vec<u32> = []
+}
+
+pub struct Val {
+    pub node: u32
+    pub reg: u32
+    /// Numbers of the nodes that use it.
+    pub uses: Vec<u32> = []
+}
+
+/// Block 0 only leads to the function's first instruction.
+pub struct Block {
+    pub start: u64
+    pub last: u64
+    pub nodes: Vec<u32> = []
+    pub succs: Vec<u32> = []
+    pub preds: Vec<u32> = []
+    /// The nearest block that every way here goes through.
+    pub idom: u32 = 0
+    /// Its innermost loop.
+    pub inner: Option<u32> = .None
+    /// In a loop that can be entered at more than one place.
+    pub odd_loop: bool = false
+}
+
+pub struct Loop {
+    pub header: u32
+    pub parent: Option<u32> = .None
+    /// Blocks that lead back to the header.
+    pub latches: Vec<u32> = []
+}
+
+pub struct Func {
+    pub id: u32
+    pub blocks: Vec<Block> = []
+    pub nodes: Vec<Node> = []
+    pub vals: Vec<Val> = []
+    pub consts: Vec<bloodmoon.isa.ConstVal> = []
+    pub loops: Vec<Loop> = []
+    /// Blocks in an order where a block comes after its `idom`.
+    pub order: Vec<u32> = []
+    /// State of the registers before each instruction.
+    pub states: Vec<Option<RegState>> = []
+    /// For each instruction that makes a function, the registers it shares that were not shared before.
+    shares: Map<u64, Regs> = Map.new()
+    /// Where a block's place in the tree of `idom` starts and ends.
+    tree_in: Vec<u32> = []
+    tree_out: Vec<u32> = []
+}
+
+/// Whether every way to block `b` goes through `a`.
+pub fn Func.dominates(f: Func, a: u32, b: u32) -> bool {
+    f.tree_in[a.to_u64()] <= f.tree_in[b.to_u64()] && f.tree_out[b.to_u64()] <= f.tree_out[a.to_u64()]
+}
+
+/// Whether block `b` is in the loop `l`, also in one inside it.
+pub fn Func.in_loop(f: Func, b: u32, l: u32) -> bool {
+    let at = f.blocks[b.to_u64()].inner
+    while at is .Some(x) {
+        if x == l { return true }
+        at = f.loops[x.to_u64()].parent
+    }
+    false
+}
+
+pub fn Func.node_of(f: Func, v: u32) -> u32 {
+    f.vals[v.to_u64()].node
+}
+
+priv fn ends_block(op: bloodmoon.isa.OpCode) -> bool {
+    match op {
+        .Jmp | .Return | .Return0 | .Return1 | .TailCall | .ForPrep | .ForLoop | .TForPrep | .TForLoop => true
+        _ => is_test(op)
+    }
+}
+
+/// Splits the code that can run into blocks.
+priv fn make_blocks(mut f: Func, p: bloodmoon.isa.Proto) {
+    let size = p.code.len()
+    let ways_in: Vec<u8> = []
+    for _ in 0..size { ways_in.push(0) }
+    ways_in[0] = 2
+    for pc in 0..size {
+        if f.states[pc] is .None { continue }
+        let ways = next_of(p, pc)
+        // Whatever follows the end of a block starts one.
+        let add: u8 = if ends_block(ins_at(p, pc).op) { 2 } else { 1 }
+        for to in ways {
+            let t = to.to_u64()
+            ways_in[t] = std.num.min(ways_in[t] + add, 2)
+        }
+    }
+    f.blocks.push(Block { start: 0, last: 0 })
+    let block_at: Vec<u32> = []
+    for _ in 0..size { block_at.push(0) }
+    for pc in 0..size {
+        if f.states[pc] is .None || ways_in[pc] < 2 { continue }
+        let last = pc
+        while !ends_block(ins_at(p, last).op) {
+            let to = next_of(p, last)[0].to_u64()
+            if ways_in[to] >= 2 { break }
+            last = to
+        }
+        block_at[pc] = f.blocks.len().to_u32()
+        f.blocks.push(Block { start: pc, last })
+    }
+    f.blocks[0].succs.push(1)
+    let real = f.blocks.len()
+    for b in 1..real {
+        let last = f.blocks[b].last
+        let ways = next_of(p, last)
+        let x = ins_at(p, last)
+        let to: Vec<u32> = []
+        for w in ways { to.push(block_at[w.to_u64()]) }
+        if x.op == .TestSet {
+            // The copy of the value gets a block of its own.
+            let extra = f.blocks.len().to_u32()
+            f.blocks.push(Block { start: last, last, succs: [to[0]] })
+            to[0] = extra
+        }
+        // The first way is the one for true.
+        if is_test(x.op) && !x.k { to = [to[1], to[0]] }
+        if x.op == .ForLoop || x.op == .TForLoop { to = [to[1], to[0]] }
+        f.blocks[b].succs = move to
+    }
+    for b in 0..f.blocks.len() {
+        for s in f.blocks[b].succs.clone() { f.blocks[s.to_u64()].preds.push(b.to_u32()) }
+    }
+}
+
+/// The order of the blocks, the tree of `idom`, and the loops.
+priv fn make_tree(mut f: Func) {
+    let n = f.blocks.len()
+    // Depth first, without calling itself: the code may be very long.
+    let seen: Vec<bool> = []
+    let place: Vec<u32> = []
+    for _ in 0..n {
+        seen.push(false)
+        place.push(0)
+    }
+    let post: Vec<u32> = []
+    let stack: Vec<(u32, u64)> = [(0u32, 0u64)]
+    seen[0] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (b, i) = stack[top]
+        if i < f.blocks[b.to_u64()].succs.len() {
+            stack[top] = (b, i + 1)
+            let s = f.blocks[b.to_u64()].succs[i]
+            if !seen[s.to_u64()] {
+                seen[s.to_u64()] = true
+                stack.push((s, 0u64))
+            }
+        } else {
+            post.push(b)
+            stack.truncate(top)
+        }
+    }
+    for i in 0..post.len() { f.order.push(post[post.len() - 1 - i]) }
+    for i in 0..f.order.len() { place[f.order[i].to_u64()] = i.to_u32() }
+
+    // Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm".
+    let none = n.to_u32()
+    for b in 1..n { f.blocks[b].idom = none }
+    let changed = true
+    while changed {
+        changed = false
+        for b in f.order {
+            if b == 0 { continue }
+            let best = none
+            for q in f.blocks[b.to_u64()].preds {
+                if f.blocks[q.to_u64()].idom == none { continue }
+                if best == none {
+                    best = q
+                    continue
+                }
+                let x = q
+                while x != best {
+                    while place[x.to_u64()] > place[best.to_u64()] { x = f.blocks[x.to_u64()].idom }
+                    while place[best.to_u64()] > place[x.to_u64()] { best = f.blocks[best.to_u64()].idom }
+                }
+            }
+            if f.blocks[b.to_u64()].idom != best {
+                f.blocks[b.to_u64()].idom = best
+                changed = true
+            }
+        }
+    }
+
+    // Numbers for `dominates`.
+    let kids: Vec<Vec<u32>> = []
+    for _ in 0..n {
+        kids.push([])
+        f.tree_in.push(0)
+        f.tree_out.push(0)
+    }
+    for b in f.order {
+        if b != 0 { kids[f.blocks[b.to_u64()].idom.to_u64()].push(b) }
+    }
+    let clock: u32 = 0
+    stack = [(0u32, 0u64)]
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (b, i) = stack[top]
+        if i == 0 {
+            clock += 1
+            f.tree_in[b.to_u64()] = clock
+        }
+        if i < kids[b.to_u64()].len() {
+            stack[top] = (b, i + 1)
+            stack.push((kids[b.to_u64()][i], 0u64))
+        } else {
+            clock += 1
+            f.tree_out[b.to_u64()] = clock
+            stack.truncate(top)
+        }
+    }
+
+    // Loops, the inner ones first.
+    for i in 0..f.order.len() {
+        let h = f.order[f.order.len() - 1 - i]
+        let latches: Vec<u32> = []
+        for q in f.blocks[h.to_u64()].preds.clone() {
+            if f.dominates(h, q) {
+                latches.push(q)
+            } else if place[q.to_u64()] >= place[h.to_u64()] {
+                mark_odd_loop(mut f, h, q)
+            }
+        }
+        if latches.len() == 0 { continue }
+        let l = f.loops.len().to_u32()
+        let work = latches.clone()
+        f.loops.push(Loop { header: h, latches: move latches })
+        while work.len() > 0 {
+            let b = work.pop() ?? 0
+            let from = b
+            match outermost(f, b) {
+                .None => {
+                    f.blocks[b.to_u64()].inner = .Some(l)
+                }
+                .Some(o) => {
+                    if o == l { continue }
+                    f.loops[o.to_u64()].parent = .Some(l)
+                    from = f.loops[o.to_u64()].header
+                }
+            }
+            if from == h { continue }
+            for q in f.blocks[from.to_u64()].preds { work.push(q) }
+        }
+        // A header whose only block is its latch, and one that no way back passed.
+        if f.blocks[h.to_u64()].inner is .None { f.blocks[h.to_u64()].inner = .Some(l) }
+    }
+}
+
+priv fn outermost(f: Func, b: u32) -> Option<u32> {
+    let at = f.blocks[b.to_u64()].inner
+    while at is .Some(x) {
+        let up = f.loops[x.to_u64()].parent
+        if up is .None { return .Some(x) }
+        at = up
+    }
+    .None
+}
+
+/// Marks the blocks on a way from `h` to `q`, which leads back to `h`.
+priv fn mark_odd_loop(mut f: Func, h: u32, q: u32) {
+    let ahead = reach(f, h, false)
+    let behind = reach(f, q, true)
+    for b in 0..f.blocks.len() {
+        if ahead[b] && behind[b] { f.blocks[b].odd_loop = true }
+    }
+}
+
+priv fn reach(f: Func, from: u32, back: bool) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..f.blocks.len() { out.push(false) }
+    out[from.to_u64()] = true
+    let work: Vec<u32> = [from]
+    while work.len() > 0 {
+        let b = work.pop() ?? 0
+        for i in 0..(if back { f.blocks[b.to_u64()].preds.len() } else { f.blocks[b.to_u64()].succs.len() }) {
+            let to = if back { f.blocks[b.to_u64()].preds[i] } else { f.blocks[b.to_u64()].succs[i] }
+            if !out[to.to_u64()] {
+                out[to.to_u64()] = true
+                work.push(to)
+            }
+        }
+    }
+    out
+}
+
+/// Whether block `b` only holds the copy of a `TestSet`.
+priv fn is_copy_block(f: Func, p: bloodmoon.isa.Proto, b: u64) -> bool {
+    b != 0 && f.blocks[b].start == f.blocks[b].last && f.blocks[b].succs.len() == 1
+        && ins_at(p, f.blocks[b].start).op == .TestSet
+}
+
+/// The registers that the instruction at `pc` gives a new value.
+priv fn written(p: bloodmoon.isa.Proto, pc: u64, s: RegState) -> Regs {
+    let w = effect_of(p, pc).writes
+    let x = ins_at(p, pc)
+    // A shared register is read back when it is no longer shared.
+    if x.op == .Close { w = w.or(s.open.without(regs_below(x.a))) }
+    w
+}
+
+/// For each block the registers that need a node to join their values.
+priv fn joins(f: Func, p: bloodmoon.isa.Proto) -> Vec<Regs> {
+    let n = f.blocks.len()
+    let gen: Vec<Regs> = []
+    let kill: Vec<Regs> = []
+    for b in 0..n {
+        let need = Regs {}
+        let set = Regs {}
+        if b == 0 {
+            set = regs_below(p.num_params.to_u64())
+        } else if is_copy_block(f, p, b) {
+            let x = ins_at(p, f.blocks[b].start)
+            need.add(x.b)
+            set.add(x.a)
+        } else {
+            let pc = f.blocks[b].start
+            while true {
+                let e = effect_of(p, pc)
+                let s = f.states[pc] ?? RegState { known: Regs {} }
+                let reads = e.reads
+                if ins_at(p, pc).op == .Closure { reads = reads.or(s.known.and(f.captures(pc))) }
+                need = need.or(reads.without(set))
+                set = set.or(written(p, pc, s))
+                if pc == f.blocks[b].last { break }
+                pc = next_of(p, pc)[0].to_u64()
+            }
+        }
+        gen.push(need)
+        kill.push(set)
+    }
+    let live = gen.clone()
+    let work = Queue {}
+    for b in f.order { work.put(b.to_u64()) }
+    while work.take() is .Some(b) {
+        for q in f.blocks[b].preds {
+            let i = q.to_u64()
+            let more = live[i].or(live[b].without(kill[i]))
+            if more != live[i] {
+                live[i] = more
+                work.put(i)
+            }
+        }
+    }
+
+    // Where the ways of blocks meet that they do not dominate.
+    let front: Vec<Vec<u32>> = []
+    let out: Vec<Regs> = []
+    for _ in 0..n {
+        front.push([])
+        out.push(Regs {})
+    }
+    for b in 0..n {
+        if f.blocks[b].preds.len() < 2 { continue }
+        for q in f.blocks[b].preds {
+            let at = q
+            while at != f.blocks[b].idom {
+                let i = at.to_u64()
+                if front[i].len() == 0 || front[i][front[i].len() - 1] != b.to_u32() { front[i].push(b.to_u32()) }
+                if at == 0 { break }
+                at = f.blocks[i].idom
+            }
+        }
+    }
+    for b in 0..n { work.put(b) }
+    while work.take() is .Some(b) {
+        let defs = kill[b].or(out[b])
+        for t in front[b] {
+            let i = t.to_u64()
+            let more = out[i].or(defs.and(live[i]))
+            if more != out[i] {
+                out[i] = more
+                work.put(i)
+            }
+        }
+    }
+    out
+}
+
+priv fn Func.captures(f: Func, pc: u64) -> Regs {
+    f.shares.lookup(pc) ?? Regs {}
+}
+
+priv fn Func.note_captures(mut f: Func, protos: Vec<bloodmoon.isa.Proto>, p: bloodmoon.isa.Proto) {
+    for pc in 0..p.code.len() {
+        let x = ins_at(p, pc)
+        if x.op != .Closure { continue }
+        let .Some(s) = f.states[pc] else { continue }
+        let more = Regs {}
+        for u in protos[p.protos[x.bx].to_u64()].upvals {
+            if u.in_stack && !s.open.has(u.idx.to_u64()) { more.add(u.idx.to_u64()) }
+        }
+        f.shares.insert(pc, more)
+    }
+}
+
+/// What building needs along the way.
+struct Builder {
+    f: Func
+    /// The value of each register at the end of each block that is done.
+    ends: Vec<Vec<u32>> = []
+    /// The value of each register now.
+    cur: Vec<u32> = []
+    block: u32 = 0
+    pc: u32 = 0
+    open: Regs = Regs {}
+    /// The shared variable in each register now. Two numbers can turn out to be the same variable.
+    cell: Vec<u32> = []
+    /// For each number an older one of the same variable, or itself.
+    same: Vec<u32> = []
+    /// The shared variables at the start of a block, by block and register.
+    entry: Map<u64, u32> = Map.new()
+}
+
+priv fn Builder.new_cell(mut g: Builder) -> u32 {
+    let n = g.same.len().to_u32()
+    g.same.push(n)
+    n
+}
+
+priv fn Builder.find(mut g: Builder, c: u32) -> u32 {
+    let x = c
+    while g.same[x.to_u64()] != x {
+        g.same[x.to_u64()] = g.same[g.same[x.to_u64()].to_u64()]
+        x = g.same[x.to_u64()]
+    }
+    x
+}
+
+priv fn Builder.unite(mut g: Builder, a: u32, b: u32) {
+    let x = g.find(a)
+    let y = g.find(b)
+    if x < y { g.same[y.to_u64()] = x } else { g.same[x.to_u64()] = y }
+}
+
+priv fn Builder.entry_cell(mut g: Builder, b: u32, r: u64) -> u32 {
+    let key = b.to_u64() * 256 + r
+    if g.entry.lookup(key) is .Some(c) { return c }
+    let c = g.new_cell()
+    g.entry.insert(key, c)
+    c
+}
+
+/// The registers that are shared at the start of a block.
+priv fn Builder.shared_at(g: Builder, b: u32) -> Regs {
+    if b == 0 { return Regs {} }
+    (g.f.states[g.f.blocks[b.to_u64()].start] ?? RegState { known: Regs {} }).open
+}
+
+priv fn Builder.get_cell(mut g: Builder, r: u64) -> u32 {
+    let v = g.make(.GetCell, r.to_u32(), [])
+    let nd = g.f.vals[v.to_u64()].node.to_u64()
+    g.f.nodes[nd].cells.push(g.cell[r])
+    v
+}
+
+priv fn Builder.set_cell(mut g: Builder, r: u64, v: u32) {
+    let nd = g.node(.SetCell, r.to_u32(), [v]).to_u64()
+    g.f.nodes[nd].cells.push(g.cell[r])
+}
+
+priv fn Builder.node(mut g: Builder, kind: Kind, n: u32, move args: Vec<u32>) -> u32 {
+    let id = g.f.nodes.len().to_u32()
+    g.f.nodes.push(Node { kind, pc: g.pc, block: g.block, n, args: move args, first: g.f.vals.len().to_u32() })
+    g.f.blocks[g.block.to_u64()].nodes.push(id)
+    id
+}
+
+/// Gives the last node one more value.
+priv fn Builder.value(mut g: Builder, reg: u32) -> u32 {
+    let id = g.f.nodes.len() - 1
+    let v = g.f.vals.len().to_u32()
+    g.f.vals.push(Val { node: id.to_u32(), reg })
+    g.f.nodes[id].count += 1
+    v
+}
+
+priv fn Builder.make(mut g: Builder, kind: Kind, n: u32, move args: Vec<u32>) -> u32 {
+    let _ = g.node(kind, n, move args)
+    g.value(NO_REG)
+}
+
+priv fn Builder.constant(mut g: Builder, move c: bloodmoon.isa.ConstVal) -> u32 {
+    let n = g.f.consts.len().to_u32()
+    g.f.consts.push(move c)
+    g.make(.Const, n, [])
+}
+
+priv fn Builder.read(mut g: Builder, r: u64) -> u32 {
+    if g.open.has(r) { return g.get_cell(r) }
+    g.cur[r]
+}
+
+/// Puts the value `v` into the register `r`.
+priv fn Builder.write(mut g: Builder, r: u64, v: u32) {
+    if g.f.vals[v.to_u64()].reg == NO_REG { g.f.vals[v.to_u64()].reg = r.to_u32() }
+    g.cur[r] = v
+    if g.open.has(r) { g.set_cell(r, v) }
+}
+
+priv fn Builder.key(mut g: Builder, p: bloodmoon.isa.Proto, i: u64) -> u32 {
+    g.constant(p.consts[i].clone())
+}
+
+priv fn Builder.reg_or_const(mut g: Builder, p: bloodmoon.isa.Proto, x: Ins) -> u32 {
+    if x.k { g.key(p, x.c) } else { g.read(x.c) }
+}
+
+/// Arguments in the registers from `a`: `b` of them, or 0 for up to the open list.
+priv fn Builder.args(mut g: Builder, p: bloodmoon.isa.Proto, pc: u64, a: u64, b: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if b > 0 {
+        for r in a..a + b { out.push(g.read(r)) }
+        return out
+    }
+    let before = ins_at(p, pc - 1)
+    for r in a..before.a { out.push(g.read(r)) }
+    // The list is the last value there is: nothing came after it.
+    let list: u32 = 0
+    for i in 0..g.f.nodes.len() {
+        let nd = g.f.nodes.len() - 1 - i
+        if g.f.nodes[nd].open {
+            list = g.f.nodes[nd].first
+            break
+        }
+    }
+    out.push(list)
+    out
+}
+
+/// Builds the nodes for the instruction at `pc`.
+priv fn Builder.instruction(mut g: Builder, protos: Vec<bloodmoon.isa.Proto>, p: bloodmoon.isa.Proto, pc: u64) {
+    let x = ins_at(p, pc)
+    g.pc = pc.to_u32()
+    g.open = (g.f.states[pc] ?? RegState { known: Regs {} }).open
+    let a = x.a
+    match x.op {
+        .Move => {
+            let v = g.read(x.b)
+            let c = g.make(.Copy, 0, [v])
+            g.write(a, c)
+        }
+        .LoadI => {
+            let v = g.constant(.Int(x.sbx))
+            g.write(a, v)
+        }
+        .LoadF => {
+            let v = g.constant(.Float(x.sbx.to_f64()))
+            g.write(a, v)
+        }
+        .LoadK => {
+            let v = g.key(p, x.bx)
+            g.write(a, v)
+        }
+        .LoadKX => {
+            let v = g.key(p, ins_at(p, pc + 1).ax)
+            g.write(a, v)
+        }
+        .LoadFalse | .LFalseSkip => {
+            let v = g.constant(.Bool(false))
+            g.write(a, v)
+        }
+        .LoadTrue => {
+            let v = g.constant(.Bool(true))
+            g.write(a, v)
+        }
+        .LoadNil => {
+            for r in a..a + x.b + 1 {
+                let v = g.constant(.Nil)
+                g.write(r, v)
+            }
+        }
+        .GetUpval => {
+            let v = g.make(.GetUpval, x.b.to_u32(), [])
+            g.write(a, v)
+        }
+        .SetUpval => {
+            let v = g.read(a)
+            let _ = g.node(.SetUpval, x.b.to_u32(), [v])
+        }
+        .GetTabUp => {
+            let t = g.make(.GetUpval, x.b.to_u32(), [])
+            let k = g.key(p, x.c)
+            let v = g.make(.Index, 0, [t, k])
+            g.write(a, v)
+        }
+        .GetTable | .GetI | .GetField => {
+            let t = g.read(x.b)
+            let k = match x.op {
+                .GetTable => g.read(x.c)
+                .GetI => g.constant(.Int(x.c.to_i64()))
+                _ => g.key(p, x.c)
+            }
+            let v = g.make(.Index, 0, [t, k])
+            g.write(a, v)
+        }
+        .SetTabUp => {
+            let t = g.make(.GetUpval, a.to_u32(), [])
+            let k = g.key(p, x.b)
+            let v = g.reg_or_const(p, x)
+            let _ = g.node(.SetIndex, 0, [t, k, v])
+        }
+        .SetTable | .SetI | .SetField => {
+            let t = g.read(a)
+            let k = match x.op {
+                .SetTable => g.read(x.b)
+                .SetI => g.constant(.Int(x.b.to_i64()))
+                _ => g.key(p, x.b)
+            }
+            let v = g.reg_or_const(p, x)
+            let _ = g.node(.SetIndex, 0, [t, k, v])
+        }
+        .NewTable => {
+            let v = g.make(.NewTable, 0, [])
+            g.write(a, v)
+        }
+        .OpSelf => {
+            let t = g.read(x.b)
+            let k = g.key(p, x.c)
+            let func = g.make(.Method, 0, [t, k])
+            let obj = g.value(NO_REG)
+            g.write(a + 1, obj)
+            g.write(a, func)
+        }
+        .AddI | .AddK | .SubK | .MulK | .ModK | .PowK | .DivK | .IDivK | .BAndK | .BOrK | .BXorK | .ShlI | .ShrI
+        | .Add | .Sub | .Mul | .Mod | .Pow | .Div | .IDiv | .BAnd | .BOr | .BXor | .Shl | .Shr => {
+            // The metamethod step behind it says what the source had: `a - 1` is an addition of -1.
+            let m = ins_at(p, pc + 1)
+            let l = g.read(m.a)
+            let r = match m.op {
+                .MmBin => g.read(m.b)
+                .MmBinI => g.constant(.Int(m.sb))
+                _ => g.key(p, m.b)
+            }
+            let v = g.make(.Bin, m.c.to_u32(), if m.k && m.op != .MmBin { [r, l] } else { [l, r] })
+            g.write(a, v)
+        }
+        .Unm | .BNot | .Not | .Len => {
+            let o = g.read(x.b)
+            let event: u32 = match x.op {
+                .Unm => 18
+                .BNot => 19
+                .Len => 4
+                _ => 0
+            }
+            let v = g.make(.Un, event, [o])
+            g.write(a, v)
+        }
+        .Concat => {
+            let parts = g.args(p, pc, a, x.b)
+            let v = g.make(.Concat, 0, move parts)
+            g.write(a, v)
+        }
+        .Close => {
+            let shared = g.open
+            let _ = g.node(.Close, a.to_u32(), [])
+            for r in a..p.max_stack.to_u64() {
+                if shared.has(r) {
+                    let v = g.get_cell(r)
+                    g.f.vals[v.to_u64()].reg = r.to_u32()
+                    g.cur[r] = v
+                }
+            }
+            g.open = g.open.and(regs_below(a))
+        }
+        .Tbc => {
+            let v = g.read(a)
+            let _ = g.node(.Tbc, a.to_u32(), [v])
+        }
+        .Jmp => { let _ = g.node(.Jump, 0, []) }
+        .Test | .TestSet => {
+            let v = g.read(if x.op == .Test { a } else { x.b })
+            let _ = g.node(.If, CMP_TRUE, [v])
+        }
+        .Eq | .Lt | .Le | .EqK | .EqI | .LtI | .LeI | .GtI | .GeI => {
+            let l = g.read(a)
+            let r = match x.op {
+                .Eq | .Lt | .Le => g.read(x.b)
+                .EqK => g.key(p, x.b)
+                _ => g.constant(if x.c != 0 { .Float(x.sb.to_f64()) } else { .Int(x.sb) })
+            }
+            let cmp = match x.op {
+                .Eq | .EqK | .EqI => CMP_EQ
+                .Lt | .LtI => CMP_LT
+                .Le | .LeI => CMP_LE
+                .GtI => CMP_GT
+                _ => CMP_GE
+            }
+            let _ = g.node(.If, cmp, [l, r])
+        }
+        .Call => {
+            let args = g.args(p, pc, a, x.b)
+            let id = g.node(.Call, 0, move args).to_u64()
+            g.f.nodes[id].takes_list = x.b == 0
+            if x.c == 0 {
+                g.f.nodes[id].open = true
+                let _ = g.value(NO_REG)
+            } else {
+                g.results(a, x.c - 1)
+            }
+        }
+        .TailCall => {
+            let args = g.args(p, pc, a, x.b)
+            let id = g.node(.TailCall, 0, move args).to_u64()
+            g.f.nodes[id].takes_list = x.b == 0
+        }
+        .Return => {
+            let args = if x.b == 1 { [] } else { g.args(p, pc, a, if x.b > 0 { x.b - 1 } else { 0 }) }
+            let id = g.node(.Return, 0, move args).to_u64()
+            g.f.nodes[id].takes_list = x.b == 0
+        }
+        .Return0 => { let _ = g.node(.Return, 0, []) }
+        .Return1 => {
+            let v = g.read(a)
+            let _ = g.node(.Return, 0, [v])
+        }
+        .ForPrep | .ForLoop => {
+            let args = g.args(p, pc, a, 3)
+            let _ = g.node(if x.op == .ForPrep { .ForInit } else { .ForStep }, 0, move args)
+            g.results(a, 3)
+        }
+        .TForPrep => {
+            let args = g.args(p, pc, a, 4)
+            let _ = g.node(.EachInit, 0, move args)
+            g.results(a + 2, 2)
+        }
+        .TForCall => {
+            let args = g.args(p, pc, a, 2)
+            args.push(g.read(a + 3))
+            let _ = g.node(.EachCall, 0, move args)
+            g.results(a + 3, x.c)
+        }
+        .TForLoop => {
+            let v = g.read(a + 3)
+            let _ = g.node(.EachStep, 0, [v])
+        }
+        .SetList => {
+            let args = g.args(p, pc, a, if x.vb > 0 { x.vb + 1 } else { 0 })
+            let first = x.vc + if x.k { ins_at(p, pc + 1).ax * 1024 } else { 0 }
+            let id = g.node(.SetList, first.to_u32(), move args).to_u64()
+            g.f.nodes[id].takes_list = x.vb == 0
+        }
+        .Closure => {
+            let child = p.protos[x.bx]
+            // From here on the function shares these registers.
+            let shared = g.f.captures(pc)
+            for r in 0..p.max_stack.to_u64() {
+                if !shared.has(r) { continue }
+                g.cell[r] = g.new_cell()
+                if r != a { g.set_cell(r, g.cur[r]) }
+            }
+            g.open = g.open.or(shared)
+            let v = g.make(.Closure, child, [])
+            let nd = g.f.vals[v.to_u64()].node.to_u64()
+            for u in protos[child.to_u64()].upvals {
+                g.f.nodes[nd].cells.push(if u.in_stack { g.cell[u.idx.to_u64()] } else { NO_CELL })
+            }
+            g.write(a, v)
+        }
+        .VarArg => {
+            let args: Vec<u32> = if x.k { [g.read(x.b)] } else { [] }
+            let id = g.node(.Varargs, 0, move args).to_u64()
+            if x.c == 0 {
+                g.f.nodes[id].open = true
+                let _ = g.value(NO_REG)
+            } else {
+                g.results(a, x.c - 1)
+            }
+        }
+        .GetVArg => {
+            let k = g.read(x.c)
+            let v = g.make(.VarargAt, 0, [k])
+            g.write(a, v)
+        }
+        .ErrNNil => {
+            let v = g.read(a)
+            let _ = g.node(.CheckNil, x.bx.to_u32(), [v])
+        }
+        .VarArgPrep => {
+            let r = p.num_params.to_u64()
+            let v = if p.vararg_kind == 2 { g.make(.VarargTable, 0, []) } else { g.constant(.Nil) }
+            g.write(r, v)
+        }
+        .MmBin | .MmBinI | .MmBinK | .ExtraArg => {}
+    }
+}
+
+/// Gives the last node `n` values, in the registers from `a` on.
+priv fn Builder.results(mut g: Builder, a: u64, n: u64) {
+    let made: Vec<u32> = []
+    for i in 0..n { made.push(g.value((a + i).to_u32())) }
+    for i in 0..n { g.write(a + i, made[i]) }
+}
+
+/// Gives every shared variable one number, .
+priv fn Builder.finish_cells(mut g: Builder) {
+    // A function that is created in two places has the same variables in both, as far as the analysis goes.
+    let first: Map<u32, u64> = Map.new()
+    for nd in 0..g.f.nodes.len() {
+        if g.f.nodes[nd].kind != .Closure { continue }
+        let child = g.f.nodes[nd].n
+        match first.lookup(child) {
+            .None => first.insert(child, nd)
+            .Some(other) => {
+                for i in 0..g.f.nodes[nd].cells.len() {
+                    if g.f.nodes[nd].cells[i] != NO_CELL { g.unite(g.f.nodes[nd].cells[i], g.f.nodes[other].cells[i]) }
+                }
+            }
+        }
+    }
+    for nd in 0..g.f.nodes.len() {
+        for i in 0..g.f.nodes[nd].cells.len() {
+            if g.f.nodes[nd].cells[i] != NO_CELL { g.f.nodes[nd].cells[i] = g.find(g.f.nodes[nd].cells[i]) }
+        }
+    }
+}
+
+/// The function `id` in SSA form. It must have passed `check_function`.
+pub fn build_ssa(protos: Vec<bloodmoon.isa.Proto>, id: u32, move checked: Checked) -> Result<Func, Fault> {
+    let p = protos[id.to_u64()]
+    let f = Func { id, states: move checked.states }
+    f.note_captures(protos, p)
+    make_blocks(mut f, p)
+    let n = f.blocks.len()
+    if n * (p.max_stack.to_u64() + 1) > MAX_SIZE {
+        return .Err(Fault { func: id, pc: 0, text: "a function that is too large to analyse" })
+    }
+    make_tree(mut f)
+    let phis = joins(f, p)
+    let g = Builder { f: move f }
+    for _ in 0..n { g.ends.push([]) }
+    let top = p.max_stack.to_u64()
+    for b in g.f.order.clone() {
+        let i = b.to_u64()
+        g.block = b
+        g.pc = g.f.blocks[i].start.to_u32()
+        g.open = g.shared_at(b)
+        for r in 0..top {
+            if b == 0 { g.cell.push(NO_CELL) }
+            if g.open.has(r) { g.cell[r] = g.entry_cell(b, r) }
+        }
+        if b == 0 {
+            for _ in 0..top { g.cur.push(0) }
+            for r in 0..p.num_params.to_u64() {
+                let v = g.make(.Param, r.to_u32(), [])
+                g.cur[r] = v
+                g.f.vals[v.to_u64()].reg = r.to_u32()
+            }
+            let _ = g.node(.Jump, 0, [])
+        } else {
+            g.cur = g.ends[g.f.blocks[i].idom.to_u64()].clone()
+            for r in 0..top {
+                if phis[i].has(r) {
+                    let v = g.make(.Phi, r.to_u32(), [])
+                    g.f.vals[v.to_u64()].reg = r.to_u32()
+                    g.cur[r] = v
+                }
+            }
+            if is_copy_block(g.f, p, i) {
+                let x = ins_at(p, g.f.blocks[i].start)
+                let v = g.read(x.b)
+                let c = g.make(.Copy, 0, [v])
+                g.write(x.a, c)
+                let _ = g.node(.Jump, 0, [])
+            } else {
+                let pc = g.f.blocks[i].start
+                while true {
+                    g.instruction(protos, p, pc)
+                    if pc == g.f.blocks[i].last { break }
+                    pc = next_of(p, pc)[0].to_u64()
+                }
+                if !ends_block(ins_at(p, pc).op) { let _ = g.node(.Jump, 0, []) }
+            }
+        }
+        g.ends[i] = g.cur.clone()
+        for s in g.f.blocks[i].succs.clone() {
+            let shared = g.shared_at(s)
+            if shared.is_empty() { continue }
+            for r in 0..top {
+                if g.open.has(r) && shared.has(r) {
+                    let c = g.entry_cell(s, r)
+                    g.unite(g.cell[r], c)
+                }
+            }
+        }
+    }
+    g.finish_cells()
+    for b in 0..n {
+        for nd in g.f.blocks[b].nodes.clone() {
+            if g.f.nodes[nd.to_u64()].kind != .Phi { break }
+            for q in g.f.blocks[b].preds.clone() {
+                let v = g.ends[q.to_u64()][g.f.nodes[nd.to_u64()].n.to_u64()]
+                g.f.nodes[nd.to_u64()].args.push(v)
+            }
+        }
+    }
+    for nd in 0..g.f.nodes.len() {
+        for v in g.f.nodes[nd].args.clone() { g.f.vals[v.to_u64()].uses.push(nd.to_u32()) }
+    }
+    let wrong = check_ssa(g.f)
+    if !wrong.is_empty() { return .Err(Fault { func: id, pc: 0, text: "the analysis went wrong: $wrong" }) }
+    .Ok(g.f)
+}
+
+/// Checks this step's own work: every value is made before it is used, on every way.
+priv fn check_ssa(f: Func) -> str {
+    for b in 0..f.blocks.len() {
+        let done = f.blocks[b].nodes.len()
+        if done == 0 { return "block $b is empty" }
+        for nd in f.blocks[b].nodes {
+            let x = f.nodes[nd.to_u64()]
+            for i in 0..x.args.len() {
+                let from = f.vals[x.args[i].to_u64()].node
+                let at = f.nodes[from.to_u64()].block
+                let good = if x.kind == .Phi {
+                    f.dominates(at, f.blocks[b].preds[i])
+                } else if at == b.to_u32() {
+                    from < nd
+                } else {
+                    f.dominates(at, b.to_u32())
+                }
+                if !good { return "a value in block $b at instruction ${x.pc} is used before it is made" }
+            }
+        }
+    }
+    ""
+}

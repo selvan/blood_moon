@@ -104,7 +104,18 @@ struct BinReader {
     pos: u64 = 0
     /// The strings that a chunk of C Lua had so far.
     strings: Vec<str> = []
+    /// Keep C Lua's instructions as they are, and refuse what its own files never have.
+    exact: bool = false
+    /// Functions around the one being read.
+    depth: u64 = 0
+    /// Bytes of all texts so far. One text can be used many times.
+    text_bytes: u64 = 0
 }
+
+/// Functions inside functions. C Lua's compiler stops at 200.
+const MAX_NESTING: u64 = 200
+/// Much more than any real program has, and it still fits in memory.
+const MAX_TEXT_BYTES: u64 = 268435456
 
 struct LuacStr {
     text: Option<str> = .None
@@ -281,6 +292,8 @@ priv fn luac_read_str(mut r: BinReader) -> Option<LuacStr> {
         let .Some(idx) = luac_read_varint(mut r) else { return .None }
         if idx == 0 { return .Some(LuacStr {}) }
         if idx > r.strings.len() { return .None }
+        r.text_bytes += r.strings[idx - 1].len()
+        if r.exact && r.text_bytes > MAX_TEXT_BYTES { return .None }
         return .Some(LuacStr { text: .Some(r.strings[idx - 1].clone()) })
     }
     // A zero byte follows the text.
@@ -306,6 +319,7 @@ priv fn from_c_lua(inst: u32, vararg_table: bool) -> u32 {
 }
 
 priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<u32> {
+    if r.depth > MAX_NESTING { return .None }
     let .Some(first_line) = luac_read_varint(mut r) else { return .None }
     let .Some(_) = luac_read_varint(mut r) else { return .None } // last line
     let .Some(num_params) = r.read_u8() else { return .None }
@@ -317,12 +331,15 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
     // Bit 1: extra arguments on the stack. Bit 2: in a table.
     p.is_vararg = (flags & 3) != 0
     p.max_stack = max_stk
+    p.vararg_kind = flags & 3
+    if first_line > 0x7FFFFFFF { return .None }
+    p.first_line = first_line.to_u32()
 
     let .Some(ncode) = luac_read_varint(mut r) else { return .None }
     luac_read_align(mut r, 4)
     for _ in 0..ncode {
         let .Some(inst) = r.read_u32_le() else { return .None }
-        p.code.push(from_c_lua(inst, (flags & 2) != 0))
+        p.code.push(if r.exact { inst } else { from_c_lua(inst, (flags & 2) != 0) })
     }
 
     let .Some(nconsts) = luac_read_varint(mut r) else { return .None }
@@ -358,10 +375,12 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
     }
 
     let .Some(nprotos) = luac_read_varint(mut r) else { return .None }
+    r.depth += 1
     for _ in 0..nprotos {
         let .Some(cpid) = load_luac55_proto(mut r, mut out_protos) else { return .None }
         p.protos.push(cpid)
     }
+    r.depth -= 1
 
     let .Some(source) = luac_read_str(mut r) else { return .None }
     if source.text is .Some(name) { p.name = name.clone() }
@@ -369,14 +388,30 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
     p.lines = move lines
 
     let .Some(nlocals) = luac_read_varint(mut r) else { return .None }
+    // Those in scope at the latest start, for a chunk that must be in order.
+    let open: Vec<u64> = []
+    let last_start: u64 = 0
     for _ in 0..nlocals {
         let .Some(name) = luac_read_str(mut r) else { return .None }
         let .Some(start_pc) = luac_read_varint(mut r) else { return .None }
         let .Some(end_pc) = luac_read_varint(mut r) else { return .None }
         // They come in the order of their start, and a new one gets the register after those in scope.
         let reg: u64 = 0
-        for l in p.locals {
-            if l.start_pc <= start_pc && start_pc < l.end_pc { reg += 1 }
+        if r.exact {
+            if start_pc < last_start || end_pc < start_pc || end_pc > ncode { return .None }
+            last_start = start_pc
+            let still: Vec<u64> = []
+            for e in open {
+                if start_pc < e { still.push(e) }
+            }
+            open = move still
+            reg = open.len()
+            if reg >= max_stk.to_u64() { return .None }
+            open.push(end_pc)
+        } else {
+            for l in p.locals {
+                if l.start_pc <= start_pc && start_pc < l.end_pc { reg += 1 }
+            }
         }
         p.locals.push(LocalVar { name: name.text ?? "?", reg: (reg & 0xFF).to_u8(), start_pc, end_pc })
     }
@@ -396,6 +431,8 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
 /// difference to the line before, or 0x80 if the line is in the table of (instruction, line) pairs.
 priv fn luac_read_lines(mut r: BinReader, ncode: u64, first_line: u64) -> Option<Vec<u32>> {
     let .Some(ndeltas) = luac_read_varint(mut r) else { return .None }
+    // C Lua would read past the end.
+    if r.exact && ndeltas != 0 && ndeltas != ncode { return .None }
     let deltas: Vec<u8> = []
     for _ in 0..ndeltas {
         let .Some(d) = r.read_u8() else { return .None }
@@ -465,6 +502,37 @@ priv fn read_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Res
     match load_proto_from(mut r, mut out_protos) {
         .Some(pid) => .Ok(pid)
         .None => .Err("corrupt Lua 5.5 binary chunk")
+    }
+}
+
+/// Bytes 4 to 39 of every chunk that C Lua 5.5 writes on a usual 64-bit machine: version, format, and samples
+/// of its number types. In hexadecimal.
+const LUAC55_HEADER: str = "550019930D0A1A0A0488A9FFFF04785634120888A9FFFFFFFFFFFF0800000000002877C0"
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= 'A' { c - 'A' + 10 } else { c - '0' }
+}
+
+/// Adds the functions of a file from C Lua 5.5 with the instructions as they are in it. Returns the main one.
+/// The Blood Moon VM needs `load_binary_chunk` instead.
+pub fn load_c_lua_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Result<u32, str> {
+    if !is_binary_chunk(data.view_of()) { return .Err("this is not Lua bytecode") }
+    if data[4] != LUA_VERSION_55 { return .Err("this bytecode is not from Lua 5.5") }
+    if !is_upstream_luac55(data.view_of()) { return .Err("this bytecode is not from C Lua") }
+    if data.len() < 41 { return .Err("the file is cut off") }
+    for i in 0..36 {
+        if data[i + 4] != hex_digit(LUAC55_HEADER.byte(i * 2)) * 16 + hex_digit(LUAC55_HEADER.byte(i * 2 + 1)) { return .Err("this bytecode is for another kind of machine, or damaged") }
+    }
+    let captured = data[40].to_u64()
+    let r = BinReader { data: move data, pos: 41, exact: true }
+    match load_luac55_proto(mut r, mut out_protos) {
+        .Some(pid) => {
+            if out_protos[pid.to_u64()].upvals.len() != captured { return .Err("the file is damaged") }
+            let name = out_protos[pid.to_u64()].name.clone()
+            out_protos[pid.to_u64()].source = if name == "=?" { "" } else { chunk_id(name).clone() }
+            .Ok(pid)
+        }
+        .None => .Err("the file is damaged or cut off")
     }
 }
 
