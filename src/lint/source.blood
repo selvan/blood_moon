@@ -249,7 +249,7 @@ pub fn reindent(text: str, old: str, new: str) -> str {
 pub fn Source.fresh(mut s: Source, base: str) -> str {
     let name = base.clone()
     let n: u32 = 2
-    while s.names.contains(name) || !bloodmoon.pls.is_lua_name(name) {
+    while s.names.contains(name) || !bloodmoon.compiler.is_lua_name(name) {
         name = "${base}_$n"
         n += 1
     }

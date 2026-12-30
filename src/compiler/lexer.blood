@@ -45,6 +45,15 @@ priv fn keyword_or_ident(s: str) -> TokenKind {
     }
 }
 
+/// Whether `s` can be the name of a variable or a field.
+pub fn is_lua_name(s: str) -> bool {
+    if s.is_empty() || !is_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        if !is_alnum(s.byte(i)) { return false }
+    }
+    keyword_or_ident(s) is .Ident(_)
+}
+
 priv fn parse_hex_i64(s: str) -> i64 {
     let acc: u64 = 0
     for i in 2..s.len() {
@@ -433,4 +442,9 @@ test "lexer tokenizes Lua 5.5 syntax" {
     let toks = tokenize("global x = 10 // 3\nlocal t <close> = { 1, 2 }\n-- comment\nreturn x .. 'a'")?
     assert toks.len() > 10
     assert toks[0].kind is .Global
+}
+
+test "names in Lua" {
+    for s in ["a1", "_", "ends", "End"] { assert is_lua_name(s) }
+    for s in ["", "1a", "end", "global", "a-b", "é", "a b"] { assert !is_lua_name(s) }
 }

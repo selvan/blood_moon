@@ -55,7 +55,7 @@ pub fn Source.is_fixed(s: Source, e: u32) -> bool {
 /// A key that is written out, as text.
 pub fn Source.key_text(s: Source, e: u32) -> str {
     match s.ast.exprs[e.to_u64()] {
-        .Str(x) => if bloodmoon.pls.is_lua_name(x) { x.clone() } else { "" }
+        .Str(x) => if bloodmoon.compiler.is_lua_name(x) { x.clone() } else { "" }
         .Int(n) => "$n"
         _ => ""
     }

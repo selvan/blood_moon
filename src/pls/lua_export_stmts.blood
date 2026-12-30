@@ -1075,7 +1075,7 @@ priv fn export_lua(
             x.line("$name = $text")
         } else {
             let text = x.function_text(prog, name, params, fd.body, .None, fd.fails.len() > 0, fd.line)?
-            let is_local = is_lua_name(name) && !early_fns.contains(fd.name)
+            let is_local = bloodmoon.compiler.is_lua_name(name) && !early_fns.contains(fd.name)
             x.line(if is_local { "local $text" } else { text })
         }
         if !is_script && split_method(prog, fd.name) is .None && !is_private_name(fd.name) {

@@ -100,23 +100,6 @@ pub struct LuaExport {
 
 // --- Text helpers ---
 
-priv fn is_lua_keyword(s: str) -> bool {
-    has_str([
-        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto", "if", "in",
-        "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
-    ], s)
-}
-
-pub fn is_lua_name(s: str) -> bool {
-    if s.is_empty() || is_lua_keyword(s) { return false }
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-        if !letter && !(i > 0 && c >= '0' && c <= '9') { return false }
-    }
-    true
-}
-
 /// Names that exported code reads as globals. A local never takes one of them.
 priv fn is_lua_global(s: str) -> bool {
     has_str([
@@ -175,11 +158,11 @@ priv fn lua_int(n: i64) -> LuaEx {
 }
 
 priv fn field_of(obj: str, field: str) -> str {
-    if is_lua_name(field) { "$obj.$field" } else { "$obj[${lua_string(field)}]" }
+    if bloodmoon.compiler.is_lua_name(field) { "$obj.$field" } else { "$obj[${lua_string(field)}]" }
 }
 
 priv fn table_key(field: str) -> str {
-    if is_lua_name(field) { field.clone() } else { "[${lua_string(field)}]" }
+    if bloodmoon.compiler.is_lua_name(field) { field.clone() } else { "[${lua_string(field)}]" }
 }
 
 /// `e` where Lua needs a name, call or parenthesis, as in `e.x`.
@@ -248,7 +231,7 @@ priv fn lines_to_text(lines: Vec<LuaLine>) -> str {
 // --- Names ---
 
 fn LuaExporter.name_taken(x: LuaExporter, name: str, scratch: bool) -> bool {
-    if !is_lua_name(name) || is_lua_global(name) { return true }
+    if !bloodmoon.compiler.is_lua_name(name) || is_lua_global(name) { return true }
     for n in x.names {
         if n.name == name && !(scratch && n.scratch) { return true }
     }
@@ -414,7 +397,7 @@ fn LuaExporter.operands(mut x: LuaExporter, prog: PlsProgram, ids: Vec<u32>) -> 
 
 /// An expression whose result is read more than once: kept in a local unless it already is a fixed name.
 fn LuaExporter.named(mut x: LuaExporter, e: LuaEx, wanted: str) -> str {
-    if e.stable && is_lua_name(e.text) { return e.text.clone() }
+    if e.stable && bloodmoon.compiler.is_lua_name(e.text) { return e.text.clone() }
     let tmp = x.new_name(wanted, false)
     x.line("local $tmp = ${e.text}")
     tmp
@@ -475,7 +458,7 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
             if x.find_var(name) is .Some(v) {
                 return LuaEx { text: v.lua, stable: !v.is_mut || !x.changed.contains(name) }
             }
-            LuaEx { text: if is_lua_name(name) { name.clone() } else { "_G[${lua_string(name)}]" }, stable: true }
+            LuaEx { text: if bloodmoon.compiler.is_lua_name(name) { name.clone() } else { "_G[${lua_string(name)}]" }, stable: true }
         }
         .Unary { op, expr, .. } => {
             let e = x.expr(prog, expr)?
@@ -511,7 +494,7 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
         .OptMember { obj, field, line } => {
             let ty = x.type_of(obj)
             let e = x.expr(prog, obj)?
-            if never_false(prog, ty) && is_lua_name(e.text) {
+            if never_false(prog, ty) && bloodmoon.compiler.is_lua_name(e.text) {
                 return LuaEx { text: "${e.text} and ${field_path(prog, e.text, ty, field)}", prec: prec_and() }
             }
             let res = x.result_name(want, "value")
@@ -532,7 +515,7 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
         }
         .NonNullAssert { expr, line } => {
             let e = x.expr(prog, expr)?
-            let name = if want is .None && e.stable && is_lua_name(e.text) { e.text.clone() } else {
+            let name = if want is .None && e.stable && bloodmoon.compiler.is_lua_name(e.text) { e.text.clone() } else {
                 let res = x.result_name(want, "value")
                 x.line("local $res = ${e.text}")
                 res
@@ -964,7 +947,7 @@ priv fn returns_from_catch(prog: PlsProgram, eid: u32) -> bool {
 /// Handlers live in a global, so a module can `perform` what its caller handles.
 priv fn handler_global(effect_name: str) -> str {
     let name = "__pls_h_$effect_name"
-    if is_lua_name(name) { name } else { "_G[${lua_string(name)}]" }
+    if bloodmoon.compiler.is_lua_name(name) { name } else { "_G[${lua_string(name)}]" }
 }
 
 /// Puts back the handlers that were active when `depth` of them were installed.

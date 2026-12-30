@@ -202,7 +202,7 @@ priv fn Source.fixed_text(s: Source, e: u32) -> str {
 priv fn Copying.name(mut c: Copying, base: str) -> str {
     let name = base.clone()
     let n: u32 = 2
-    while c.used.contains(name) || !bloodmoon.pls.is_lua_name(name) {
+    while c.used.contains(name) || !bloodmoon.compiler.is_lua_name(name) {
         name = "${base}_$n"
         n += 1
     }
@@ -324,7 +324,7 @@ priv fn Source.expand(s: Source, mut c: Copying, costs: Vec<u32>, call: u32, env
         if !fixed && s.is_steady(args[i]) {
             // It can stand for a constant by now.
             let text = s.filled(args[i], env)
-            if !s.is_prefix(b) || bloodmoon.pls.is_lua_name(text) {
+            if !s.is_prefix(b) || bloodmoon.compiler.is_lua_name(text) {
                 new.insert(b, text)
                 continue
             }
