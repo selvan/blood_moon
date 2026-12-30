@@ -55,7 +55,7 @@ pub fn call_coroutine_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Va
             let th = thread_arg(mut vm, args, 0)?
             let given: Vec<bloodmoon.runtime.Value> = []
             for i in 1..args.len() { given.push(args[i]) }
-            let (ok, vals) = vm.coroutine_resume(th, given)?
+            let (ok, vals) = resume_for(mut vm, th, move given, .Resume)?
             let out: Vec<bloodmoon.runtime.Value> = [.Bool(ok)]
             for v in vals { out.push(v) }
             out

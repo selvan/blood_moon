@@ -239,3 +239,98 @@ test "os.exit in a job stops the jobs" {
     assert (vm.exit is .Some(x)) && x.code == 4
     assert vm.output.len() == 0
 }
+
+// Tasks print in the order in which their answers come, so these print only at the end.
+test "tasks wait for host calls at any pace" {
+    check_same("scope and await", """
+        print(task.scope(function(s)
+            local hs = {}
+            for i = 1, 5 do hs[i] = s:spawn(function(a) local x = engine.add(a, 1) task.yield() return x, (engine.load("t" .. x)) end, i) end
+            local own = engine.load("own")
+            for i = 5, 1, -1 do print(i, hs[i]:await()) end
+            return own, engine.add(1, 1)
+        end))
+        local log = {}
+        print(select('#', task.scope(function(s) for i = 1, 4 do s:spawn(function() log[i] = engine.add(i, i) end) end end)))
+        print(table.concat(log, " "))
+        print(pcall(task.scope, function(s) local h = s:spawn(function() engine.fail("in task") end) h:await() end))
+        print(pcall(task.scope, function(s) engine.none() error("body") end))
+        print(pcall(function() return pcall(task.scope, function(s) return s:spawn(function() return pcall(engine.fail, "deep") end):await() end) end))
+    """)?
+    check_same("scopes in scopes", """
+        local function sum(depth)
+            if depth == 0 then return engine.add(1, 0) end
+            return task.scope(function(s)
+                local a, b = s:spawn(sum, depth - 1), s:spawn(function() return coroutine.wrap(sum)(depth - 1) end)
+                return a:await() + b:await()
+            end)
+        end
+        print(sum(4))
+        print(task.scope(function(s)
+            local first = s:spawn(function() return engine.load("first") end)
+            local second = s:spawn(function() return "after " .. first:await() end)
+            return second:await()
+        end))
+        local done = false
+        task.scope(function(s)
+            s:spawn(function() while not done do task.yield() end end)
+            s:spawn(function() engine.none() engine.none() done = true end)
+        end)
+        print(done)
+    """)?
+    check_same("garbage in tasks", """
+        print(task.scope(function(s)
+            local hs, n = {}, 0
+            for i = 1, 30 do hs[i] = s:spawn(function() local t = {engine.load("a" .. i)} collectgarbage() local u = {(engine.load("b" .. i))} return {t[1], u[1]} end) end
+            collectgarbage()
+            for i = 1, 30 do local r = hs[i]:await() n = n + #r[1] + #r[2] end
+            return n
+        end))
+    """)?
+}
+
+test "a race of host calls takes the first answer and closes the rest" {
+    let vm = host_vm()?
+    let job = job_of(mut vm, """
+        local function wait(name) return function()
+            local c <close> = setmetatable({}, {__close = function() print("closed", name) end})
+            return coroutine.wrap(function() return (engine.load(name)) end)()
+        end end
+        print(task.race({wait("a"), wait("b"), function() task.scope(function(s) s:spawn(wait("c")) end) end}))
+        print(pcall(task.race, {wait("d"), function() engine.fail("e") end}))
+    """)?
+    let first = vm.run_jobs()?
+    assert first.len() == 3
+    answer_call(mut vm, first[1])
+    let next = vm.run_jobs()?
+    // The calls of the closed ones take no answer any more.
+    assert !vm.answer(first[0].id, []) && !vm.answer(first[2].id, [])
+    assert next.len() == 2
+    answer_call(mut vm, next[1])
+    assert vm.run_jobs()?.len() == 0
+    assert outcome(mut vm, job) == "done 0" && vm.calls.waits.len() == 0
+    assert printed(vm) == "closed\tb\nclosed\ta\nclosed\tc\n<b>\nclosed\td\nfalse\ttest:6: e"
+}
+
+test "tasks can be cancelled while they wait, alone or with their job" {
+    let vm = host_vm()?
+    let src = """
+        local function task1(name) local c <close> = setmetatable({}, {__close = function() print("closed", name) end}) engine.none() print("never", name) end
+        task.scope(function(s)
+            local a, b = s:spawn(task1, "a"), s:spawn(task1, "b")
+            local c = s:spawn(function() print("cancel", a:cancel()) engine.none() task1("c") end)
+            c:await()
+        end)
+    """
+    let job = job_of(mut vm, src)?
+    // `b` keeps waiting, `c` cancels `a` and gets its answer.
+    let calls = vm.run_jobs()?
+    assert calls.len() == 3
+    assert !vm.answer(calls[0].id, []) && vm.answer(calls[2].id, [])
+    assert vm.run_jobs()?.len() == 1
+    assert vm.cancel_job(job)
+    assert printed(vm) == "closed\ta\ncancel\ttrue\nclosed\tb\nclosed\tc" || printed(vm) == "closed\ta\ncancel\ttrue\nclosed\tc\nclosed\tb"
+    assert vm.calls.waits.len() == 0
+    let _ = vm.tracer_collect_major()
+    assert vm.threads.live_count == 1
+}

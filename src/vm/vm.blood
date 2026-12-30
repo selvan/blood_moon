@@ -2099,6 +2099,7 @@ pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, bloo
     let caller = vm.active_thread
     park_thread(mut vm, .Normal)
     enter_thread(mut vm, th_h)
+    cancel_all_pending(mut vm)
     let first: Option<VmError> = if died_of is .Some(v) { .Some(vm.raise(v)) } else { .None }
     let close_err = vm.unwind_to_depth(0, 0, first)
     finish_thread(mut vm, caller)
@@ -2111,14 +2112,14 @@ pub fn Vm.coroutine_resume(
     th_h: bloodmoon.mem.Handle,
     args: Vec<bloodmoon.runtime.Value>
 ) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
-    resume_for(mut vm, th_h, args, .Resume)?
+    resume_for(mut vm, th_h, args.clone(), .Resume)?
 }
 
 /// `coroutine_resume` for a native function that passes the outcome on as `outlet` says.
 priv fn resume_for(
     mut vm: Vm,
     th_h: bloodmoon.mem.Handle,
-    args: Vec<bloodmoon.runtime.Value>,
+    move args: Vec<bloodmoon.runtime.Value>,
     outlet: Outlet
 ) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
     let th = vm.threads.get_view(th_h) catch {
@@ -2130,7 +2131,7 @@ priv fn resume_for(
         return (false, [.Str(vm.intern_str("cannot resume $what coroutine"))])
     }
     if vm.native_depth >= vm.max_native_depth { return (false, [.Str(vm.intern_str("C stack overflow"))]) }
-    match resume_thread(mut vm, th_h, .Values { vals: args.clone() }) {
+    match resume_thread(mut vm, th_h, move args, 0) {
         .Returned { vals } | .Yielded { vals } => {
             if vm.exit is .Some(_) {
                 vm.yield_signal = .Some([])
@@ -2149,8 +2150,14 @@ priv fn resume_for(
     }
 }
 
-/// Runs a coroutine that doesn't run until it stops, and goes back to the running one.
-priv fn resume_thread(mut vm: Vm, th_h: bloodmoon.mem.Handle, move input: Input) -> Stop {
+/// Runs a coroutine that doesn't run until it stops, and goes back to the running one. `vals` are the
+/// results of the call it stopped in. With `raised_by`, they are the error that this native function raises.
+priv fn resume_thread(
+    mut vm: Vm,
+    th_h: bloodmoon.mem.Handle,
+    move vals: Vec<bloodmoon.runtime.Value>,
+    raised_by: u32
+) -> Stop {
     let started = false
     let entry = th_h
     if (try vm.threads.get_view(th_h)).ok() is .Some(th) {
@@ -2167,17 +2174,15 @@ priv fn resume_thread(mut vm: Vm, th_h: bloodmoon.mem.Handle, move input: Input)
     let blocked = vm.calls.blocked
     vm.calls.blocked = blocked || no_yield > 0
     vm.no_yield = 0
-    let run_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = match move input {
-        .Values { vals: args } => try {
-            if !started {
-                push_closure_frame(mut vm, entry, args, 0, 0)?
-                execute_loop(mut vm, 0)?
-            } else {
-                step_coroutine(mut vm, args)?
-            }
+    let run_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
+        if raised_by != 0 {
+            fail vm.locate(vm.locate_native(raised_by, vm.raise(arg_or_nil(vals, 0))))
+        } else if started {
+            step_coroutine(mut vm, move vals)?
+        } else {
+            push_closure_frame(mut vm, entry, vals, 0, 0)?
+            execute_loop(mut vm, 0)?
         }
-        // As if the native function had raised it now.
-        .Failure { err, id } => .Err(vm.locate(vm.locate_native(id, err)))
     }
     // Native code that a yield has left can't go on by itself. Its calls end here, one by one.
     while vm.yield_signal is .None {
@@ -2199,10 +2204,16 @@ priv fn resume_thread(mut vm: Vm, th_h: bloodmoon.mem.Handle, move input: Input)
                 let p = vm.pcalls[n - 1]
                 vm.pcalls.truncate(n - 1)
                 vm.no_yield = 0
+                if p.kind != .Pcall {
+                    if e.value is .Some(v) { vm.held.push(v) }
+                    cancel_pending(mut vm, p)
+                    run_res = .Err(move e)
+                    continue
+                }
                 next = vm.catch_error(p, e)
             }
         }
-        run_res = try step_coroutine(mut vm, next)
+        run_res = try step_coroutine(mut vm, move next)
     }
     vm.no_yield = no_yield
     vm.calls.blocked = blocked
@@ -2213,6 +2224,7 @@ priv fn resume_thread(mut vm: Vm, th_h: bloodmoon.mem.Handle, move input: Input)
     vm.yield_signal = .None
     if vm.closes_itself {
         vm.closes_itself = false
+        cancel_all_pending(mut vm)
         let close_err = vm.unwind_to_depth(0, 0, .None)
         finish_thread(mut vm, caller)
         return if close_err is .Some(e) { .Failed { err: vm.error_value(e) } } else { .Returned { vals: [] } }
@@ -2257,18 +2269,17 @@ priv fn set_thread_error(mut vm: Vm, th_h: bloodmoon.mem.Handle, err: bloodmoon.
 
 /// Goes on in the running coroutine with `vals`, the results of the call that its top frame waits for.
 /// Returns the results of the next call that native code made.
-priv fn step_coroutine(mut vm: Vm, vals: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
-    let out = vals.clone()
+priv fn step_coroutine(mut vm: Vm, move vals: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let out = move vals
     let depth = vm.frames.len()
     if depth == 0 { return out }
     if vm.hook.on_return && !vm.in_hook && calls_directly(vm, NAT_CO_YIELD) {
-        run_hook(mut vm, "return", 0, Transfer { first: 1, count: vals.len().to_i64() }, .Some(NAT_CO_YIELD))?
+        run_hook(mut vm, "return", 0, Transfer { first: 1, count: out.len().to_i64() }, .Some(NAT_CO_YIELD))?
     }
     while vm.pcalls.len() > 0 && vm.pcalls[vm.pcalls.len() - 1].depth == depth {
+        let p = vm.pcalls[vm.pcalls.len() - 1]
         vm.pcalls.truncate(vm.pcalls.len() - 1)
-        let with_ok: Vec<bloodmoon.runtime.Value> = [.Bool(true)]
-        for v in out { with_ok.push(v) }
-        out = move with_ok
+        out = if p.kind == .Pcall { with_true(out) } else { finish_task_call(mut vm, p, out)? }
     }
     let res: Result<(), VmError> = try finish_instruction(mut vm, out)
     if res is .Err(e) { fail vm.locate(e) }
@@ -2362,7 +2373,7 @@ priv fn coroutine_run(
     args: Vec<bloodmoon.runtime.Value>,
     id: u32
 ) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
-    let (ok, vals) = resume_for(mut vm, th_h, args, .Wrap { id })?
+    let (ok, vals) = resume_for(mut vm, th_h, args.clone(), .Wrap { id })?
     if !ok && vm.coroutine_status(th_h)? == "dead" {
         let (closed, err) = vm.coroutine_close(th_h)?
         if !closed { return (false, [err]) }

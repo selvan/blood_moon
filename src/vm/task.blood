@@ -65,7 +65,7 @@ priv fn cancel_all_in_scope(mut vm: Vm, scope_h: bloodmoon.mem.Handle) fails { V
         if hv is .Table(hh) {
             let th_val = vm.table_raw_get(hh, .Str(vm.intern_str("_thread")))?
             if th_val is .Thread(th_h) {
-                let _ = vm.coroutine_close(th_h)?
+                let _ = cancel_thread(mut vm, th_h)
                 vm.table_raw_set_str(hh, "_done", .Bool(true))?
             }
         }
@@ -73,12 +73,29 @@ priv fn cancel_all_in_scope(mut vm: Vm, scope_h: bloodmoon.mem.Handle) fails { V
     }
 }
 
+/// What a round over some tasks did.
+priv struct Round {
+    /// A task ran.
+    ran: bool = false
+    /// One of them ended or began to wait, so another may be able to go on.
+    moved: bool = false
+    /// A task waits for an answer of the program.
+    waiting: bool = false
+}
+
+/// `os.exit` in a task ends all that is around it.
+priv fn check_exit(mut vm: Vm) fails { VmError } {
+    if vm.exit is .None { return }
+    vm.yield_signal = .Some([])
+    fail unlocated("os.exit")
+}
+
 /// Steps one cooperative round across all unfinished `io` tasks in `scope_h`.
-priv fn pump_io_round(mut vm: Vm, scope_h: bloodmoon.mem.Handle) -> bool fails { VmError } {
+priv fn pump_io_round(mut vm: Vm, scope_h: bloodmoon.mem.Handle) -> Round fails { VmError } {
+    let round = Round {}
     let tasks_val = vm.table_raw_get(scope_h, .Str(vm.intern_str("_tasks")))?
-    let .Table(tasks_h) = tasks_val else { return false }
+    let .Table(tasks_h) = tasks_val else { return round }
     let n = vm.table_raw_len(tasks_h)?
-    let any_ran = false
     let i: i64 = 1
     while i <= n {
         let hv = vm.table_raw_get(tasks_h, .Int(i))?
@@ -87,45 +104,197 @@ priv fn pump_io_round(mut vm: Vm, scope_h: bloodmoon.mem.Handle) -> bool fails {
             if done_v.is_falsy() {
                 let th_val = vm.table_raw_get(hh, .Str(vm.intern_str("_thread")))?
                 if th_val is .Thread(th_h) {
-                    if vm.coroutine_status(th_h)? == "suspended" {
-                        any_ran = true
-                        let init_args: Vec<bloodmoon.runtime.Value> = []
-                        let started_v = vm.table_raw_get(hh, .Str(vm.intern_str("_started")))?
-                        if started_v.is_falsy() {
-                            vm.table_raw_set_str(hh, "_started", .Bool(true))?
-                            let args_v = vm.table_raw_get(hh, .Str(vm.intern_str("_args")))?
-                            if args_v is .Table(ah) {
-                                let alen = vm.table_raw_len(ah)?
-                                let k: i64 = 1
-                                while k <= alen {
-                                    init_args.push(vm.table_raw_get(ah, .Int(k))?)
-                                    k += 1
-                                }
+                    let init_args: Vec<bloodmoon.runtime.Value> = []
+                    let started_v = vm.table_raw_get(hh, .Str(vm.intern_str("_started")))?
+                    if started_v.is_falsy() {
+                        vm.table_raw_set_str(hh, "_started", .Bool(true))?
+                        let args_v = vm.table_raw_get(hh, .Str(vm.intern_str("_args")))?
+                        if args_v is .Table(ah) {
+                            let alen = vm.table_raw_len(ah)?
+                            let k: i64 = 1
+                            while k <= alen {
+                                init_args.push(vm.table_raw_get(ah, .Int(k))?)
+                                k += 1
                             }
-                        }
-                        let (ok, vals) = coroutine_run(mut vm, th_h, init_args, 0)?
-                        if !ok {
-                            vm.table_raw_set_str(hh, "_done", .Bool(true))?
-                            vm.table_raw_set_str(hh, "_ok", .Bool(false))?
-                            let err_v: bloodmoon.runtime.Value = if vals.len() > 0 { vals[0] } else { .Str(vm.intern_str("task error")) }
-                            vm.table_raw_set_str(hh, "_err", err_v)?
-                        } else if vm.coroutine_status(th_h)? == "dead" {
-                            vm.table_raw_set_str(hh, "_done", .Bool(true))?
-                            vm.table_raw_set_str(hh, "_ok", .Bool(true))?
-                            let res_tbl = vm.alloc_table_raw(vals.len(), 0, .YoungSuspect)
-                            for r_i in 0..vals.len() {
-                                vm.table_raw_set(res_tbl, .Int((r_i + 1).to_i64()), vals[r_i])?
-                            }
-                            vm.table_raw_set_str(hh, "_res", .Table(res_tbl))?
-                            vm.table_raw_set_str(hh, "_nres", .Int(vals.len().to_i64()))?
                         }
                     }
+                    let stop = run_ready(mut vm, th_h, init_args)
+                    check_exit(mut vm)?
+                    if stop is .Some(_) { round.ran = true }
+                    match move stop {
+                        .Some(.Returned { vals }) => {
+                            round.moved = true
+                            vm.table_raw_set_str(hh, "_done", .Bool(true))?
+                            vm.table_raw_set_str(hh, "_ok", .Bool(true))?
+                            store_results(mut vm, hh, vals)?
+                        }
+                        .Some(.Failed { err }) => {
+                            round.moved = true
+                            vm.table_raw_set_str(hh, "_done", .Bool(true))?
+                            vm.table_raw_set_str(hh, "_ok", .Bool(false))?
+                            vm.table_raw_set_str(hh, "_err", err)?
+                            vm.table_raw_set_str(hh, "_err", closed_error(mut vm, th_h, err))?
+                        }
+                        .Some(.Waits { .. }) => round.moved = true
+                        _ => {}
+                    }
+                    if is_waiting(vm, th_h) { round.waiting = true }
                 }
             }
         }
         i += 1
     }
-    any_ran
+    round
+}
+
+/// Keeps `vals` in the table of a task or scope.
+priv fn store_results(mut vm: Vm, h: bloodmoon.mem.Handle, vals: Vec<bloodmoon.runtime.Value>) fails { VmError } {
+    let t = vm.alloc_table_raw(vals.len(), 0, .YoungSuspect)
+    for i in 0..vals.len() { vm.table_raw_set(t, .Int((i + 1).to_i64()), vals[i])? }
+    vm.table_raw_set_str(h, "_res", .Table(t))?
+    vm.table_raw_set_str(h, "_nres", .Int(vals.len().to_i64()))?
+}
+
+priv fn stored_results(mut vm: Vm, h: bloodmoon.mem.Handle) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let nres = vm.table_raw_get(h, .Str(vm.intern_str("_nres")))?.to_int() ?? 0
+    let res_v = vm.table_raw_get(h, .Str(vm.intern_str("_res")))?
+    let out: Vec<bloodmoon.runtime.Value> = []
+    if res_v is .Table(rt) { for i in 1..=nres { out.push(vm.table_raw_get(rt, .Int(i))?) } }
+    out
+}
+
+/// The place that a `task` function goes on from after a wait.
+priv fn pending_task(vm: Vm, kind: PendingKind, state: bloodmoon.mem.Handle) -> PendingPcall {
+    PendingPcall { depth: vm.frames.len(), top: vm.top, handler: .Some(.Table(state)), kind }
+}
+
+/// Goes on with a `task` function after a wait. `vals` are the results of `task.scope`'s function, if
+/// that waited.
+priv fn finish_task_call(mut vm: Vm, p: PendingPcall, vals: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let .Some(.Table(h)) = p.handler else { return [] }
+    let id = match p.kind {
+        .Await => NAT_TASK_AWAIT
+        .Race => NAT_TASK_RACE
+        _ => NAT_TASK_SCOPE
+    }
+    try {
+        match p.kind {
+            .ScopeBody => end_scope(mut vm, h, vals)?
+            .ScopeEnd => end_scope(mut vm, h, stored_results(mut vm, h)?)?
+            .Await => await_task(mut vm, h)?
+            _ => run_race(mut vm, h)?
+        }
+    } catch {
+        e => {
+            if vm.yield_signal is .Some(_) { fail e }
+            fail vm.locate(vm.locate_native(id, e))
+        }
+    }
+}
+
+/// Cancels the tasks of a `task` function that an error ends, or the end of its coroutine.
+priv fn cancel_pending(mut vm: Vm, p: PendingPcall) {
+    let .Some(.Table(h)) = p.handler else { return }
+    let held = vm.held.len()
+    vm.held.push(.Table(h))
+    match p.kind {
+        .ScopeBody | .ScopeEnd => { let _ = try cancel_all_in_scope(mut vm, h) }
+        .Race => { let _ = try cancel_race(mut vm, h) }
+        _ => {}
+    }
+    vm.held.truncate(held)
+}
+
+priv fn cancel_all_pending(mut vm: Vm) {
+    while (try vm.pcalls.pop()).ok() is .Some(p) { if p.kind != .Pcall { cancel_pending(mut vm, p) } }
+}
+
+/// Ends or closes all tasks of a scope whose function returned `vals`.
+priv fn end_scope(mut vm: Vm, s_h: bloodmoon.mem.Handle, vals: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let held = vm.held.len()
+    vm.held.push(.Table(s_h))
+    for v in vals { vm.held.push(v) }
+    while true {
+        let round = pump_io_round(mut vm, s_h)?
+        if round.waiting && !round.moved {
+            store_results(mut vm, s_h, vals)?
+            wait_for_any(mut vm, round.ran, pending_task(vm, .ScopeEnd, s_h))?
+        }
+        if !round.ran { break }
+    }
+    cancel_all_in_scope(mut vm, s_h)?
+    vm.held.truncate(held)
+    vals.clone()
+}
+
+/// The results of the task with the handle `hh`. Its scope's tasks run until it has some.
+priv fn await_task(mut vm: Vm, hh: bloodmoon.mem.Handle) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let scope_v = vm.table_raw_get(hh, .Str(vm.intern_str("_scope")))?
+    if scope_v is .Table(scope_h) {
+        while vm.table_raw_get(hh, .Str(vm.intern_str("_done")))?.is_falsy() {
+            let round = pump_io_round(mut vm, scope_h)?
+            if !vm.table_raw_get(hh, .Str(vm.intern_str("_done")))?.is_falsy() { break }
+            if round.waiting && !round.moved { wait_for_any(mut vm, round.ran, pending_task(vm, .Await, hh))? }
+            if !round.ran { break }
+        }
+    }
+    let ok_v = vm.table_raw_get(hh, .Str(vm.intern_str("_ok")))?
+    if ok_v.is_falsy() {
+        let err_v = vm.table_raw_get(hh, .Str(vm.intern_str("_err")))?
+        fail vm.raise_at(err_v, 0)
+    }
+    stored_results(mut vm, hh)?
+}
+
+/// Runs the coroutines in `list` in turn until one ends, closes the others and returns its results.
+priv fn run_race(mut vm: Vm, list: bloodmoon.mem.Handle) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let held = vm.held.len()
+    vm.held.push(.Table(list))
+    let n = vm.table_raw_len(list)?
+    let winner_vals: Vec<bloodmoon.runtime.Value> = []
+    let winner_err: Option<bloodmoon.runtime.Value> = .None
+    let over = false
+    while !over {
+        let round = Round {}
+        for i in 1..=n {
+            let .Thread(th_h) = vm.table_raw_get(list, .Int(i))? else { continue }
+            let stop = run_ready(mut vm, th_h, [])
+            check_exit(mut vm)?
+            if stop is .Some(_) { round.ran = true }
+            match move stop {
+                .Some(.Returned { vals }) => {
+                    winner_vals = move vals
+                    over = true
+                }
+                .Some(.Failed { err }) => {
+                    winner_err = .Some(closed_error(mut vm, th_h, err))
+                    over = true
+                }
+                .Some(.Waits { .. }) => round.moved = true
+                _ => {}
+            }
+            if over { break }
+            if is_waiting(vm, th_h) { round.waiting = true }
+        }
+        if over { break }
+        if round.waiting && !round.moved { wait_for_any(mut vm, round.ran, pending_task(vm, .Race, list))? }
+        if !round.ran { break }
+    }
+    // The others are closed even if they wait.
+    if winner_err is .Some(v) { vm.held.push(v) }
+    for v in winner_vals { vm.held.push(v) }
+    cancel_race(mut vm, list)?
+    vm.held.truncate(held)
+    if winner_err is .Some(v) { fail vm.raise_at(v, 0) }
+    winner_vals
+}
+
+priv fn cancel_race(mut vm: Vm, list: bloodmoon.mem.Handle) fails { VmError } {
+    let n = vm.table_raw_len(list)?
+    for i in 1..=n {
+        let .Thread(th_h) = vm.table_raw_get(list, .Int(i))? else { continue }
+        if vm.coroutine_status(th_h)? != "dead" { let _ = cancel_thread(mut vm, th_h) }
+    }
 }
 
 /// Marshals primitive/string values into an isolated worker VM for `s:spawn({ kind = "compute" }, ...)`.
@@ -285,22 +454,28 @@ pub fn call_task_native(
             let s_h = make_scope_table(mut vm)?
             let held = vm.held.len()
             vm.held.push(.Table(s_h))
+            let pending = vm.pcalls.len()
+            let no_yield = vm.no_yield
+            vm.pcalls.push(pending_task(vm, .ScopeBody, s_h))
             let res = try {
                 vm.call_value(body_fn, [.Table(s_h)])?
             } catch {
                 e => {
+                    // After a wait, `finish_task_call` ends this call.
+                    if vm.yield_signal is .Some(_) { fail e }
+                    vm.pcalls.truncate(pending)
+                    vm.no_yield = no_yield
                     if e.value is .Some(v) { vm.held.push(v) }
                     let _ = try cancel_all_in_scope(mut vm, s_h)
                     vm.held.truncate(held)
                     fail e
                 }
             }
+            vm.pcalls.truncate(pending)
             // Structured guarantee: finish or close all remaining child tasks before scope exits
-            for v in res { vm.held.push(v) }
-            while pump_io_round(mut vm, s_h)? {}
-            cancel_all_in_scope(mut vm, s_h)?
+            let out = end_scope(mut vm, s_h, res)?
             vm.held.truncate(held)
-            res
+            out
         }
         NAT_TASK_SPAWN => {
             if args.len() < 2 {
@@ -340,35 +515,14 @@ pub fn call_task_native(
         NAT_TASK_AWAIT => {
             if args.len() == 0 { fail vm_err(.ArityMismatch, "handle:await expects handle receiver", 0, 0) }
             let .Table(hh) = args[0] else { fail vm_err(.TypeError, "await expects task handle", 0, 0) }
-            let scope_v = vm.table_raw_get(hh, .Str(vm.intern_str("_scope")))?
-            if scope_v is .Table(scope_h) {
-                while vm.table_raw_get(hh, .Str(vm.intern_str("_done")))?.is_falsy() {
-                    if !pump_io_round(mut vm, scope_h)? { break }
-                }
-            }
-            let ok_v = vm.table_raw_get(hh, .Str(vm.intern_str("_ok")))?
-            if ok_v.is_falsy() {
-                let err_v = vm.table_raw_get(hh, .Str(vm.intern_str("_err")))?
-                fail vm.raise_at(err_v, 0)
-            }
-            let nres = vm.table_raw_get(hh, .Str(vm.intern_str("_nres")))?.to_int() ?? 0
-            let res_v = vm.table_raw_get(hh, .Str(vm.intern_str("_res")))?
-            let out: Vec<bloodmoon.runtime.Value> = []
-            if res_v is .Table(rt) {
-                let i: i64 = 1
-                while i <= nres {
-                    out.push(vm.table_raw_get(rt, .Int(i))?)
-                    i += 1
-                }
-            }
-            out
+            await_task(mut vm, hh)?
         }
         NAT_TASK_CANCEL => {
             if args.len() == 0 { return [.Bool(false)] }
             let .Table(hh) = args[0] else { return [.Bool(false)] }
             let th_val = vm.table_raw_get(hh, .Str(vm.intern_str("_thread")))?
             if th_val is .Thread(th_h) {
-                let (ok, _) = vm.coroutine_close(th_h)?
+                let ok = cancel_thread(mut vm, th_h)
                 vm.table_raw_set_str(hh, "_done", .Bool(true))?
                 return [.Bool(ok)]
             }
@@ -386,50 +540,13 @@ pub fn call_task_native(
             let n = vm.table_raw_len(fn_tbl)?
             if n == 0 { return [] }
 
-            let threads: Vec<bloodmoon.mem.Handle> = []
-            let i: i64 = 1
-            while i <= n {
+            let list = vm.alloc_table_raw(n.to_u64(), 0, .YoungSuspect)
+            for i in 1..=n {
                 let fv = vm.table_raw_get(fn_tbl, .Int(i))?
                 let .Closure(cl_h) = fv else { fail vm_err(.TypeError, "task.race entries must be Lua functions", 0, 0) }
-                threads.push(vm.coroutine_create(cl_h))
-                i += 1
+                vm.table_raw_set(list, .Int(i), .Thread(vm.coroutine_create(cl_h)))?
             }
-
-            let held = vm.held.len()
-            for th_h in threads { vm.held.push(.Thread(th_h)) }
-            let winner_vals: Option<Vec<bloodmoon.runtime.Value>> = .None
-            let winner_err: Option<bloodmoon.runtime.Value> = .None
-            while winner_vals is .None && winner_err is .None {
-                let progressed = false
-                for idx in 0..threads.len() {
-                    let th_h = threads[idx]
-                    if vm.coroutine_status(th_h)? == "suspended" {
-                        progressed = true
-                        let (ok, vals) = coroutine_run(mut vm, th_h, [], 0)?
-                        if !ok {
-                            winner_err = .Some(if vals.len() > 0 { vals[0] } else { .Nil })
-                            break
-                        }
-                        if vm.coroutine_status(th_h)? == "dead" {
-                            winner_vals = .Some(move vals)
-                            break
-                        }
-                    }
-                }
-                if !progressed { break }
-            }
-
-            // Deterministically cancel all losing branches via coroutine.close (<close> fires!)
-            if winner_err is .Some(v) { vm.held.push(v) }
-            if winner_vals is .Some(vals) { for v in vals { vm.held.push(v) } }
-            for th_h in threads {
-                if vm.coroutine_status(th_h)? == "suspended" {
-                    let _ = vm.coroutine_close(th_h)?
-                }
-            }
-            vm.held.truncate(held)
-            if winner_err is .Some(v) { fail vm.raise_at(v, 0) }
-            winner_vals ?? []
+            run_race(mut vm, list)?
         }
         _ => fail vm_err(.RuntimeError, "unknown task native id $id", 0, 0)
     }

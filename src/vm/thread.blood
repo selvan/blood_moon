@@ -17,15 +17,27 @@ pub fn ThreadStatus.name(s: ThreadStatus) -> str {
     }
 }
 
-/// A `pcall` or `xpcall` that hasn't returned. A coroutine that yields inside it leaves the native
-/// stack, so this is all that is left to finish the call with.
+/// Which native function a `PendingPcall` is for. The others are those of the task library.
+@derive(Copy, Eq)
+pub enum PendingKind {
+    Pcall
+    /// `task.scope` while its function runs, and while its tasks end.
+    ScopeBody
+    ScopeEnd
+    Await
+    Race
+}
+
+/// A `pcall`, `xpcall` or `task` function that hasn't returned. A coroutine that yields inside it leaves
+/// the native stack, so this is all that is left to finish the call with.
 @derive(Copy)
 pub struct PendingPcall {
     /// The number of frames at the call, and `vm.top`.
     pub depth: u64
     pub top: u64
-    /// `xpcall`'s message handler.
+    /// `xpcall`'s message handler. For `task` functions the scope, the task handle or the table of coroutines.
     pub handler: Option<bloodmoon.runtime.Value> = .None
+    pub kind: PendingKind = .Pcall
 }
 
 pub struct Thread {

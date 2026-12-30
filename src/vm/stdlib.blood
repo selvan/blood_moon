@@ -222,6 +222,7 @@ priv fn run_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> V
     // These may be left by a yield, too. Whoever catches an error of the others resets the count.
     let wraps = id >= WRAP_FN_BASE && id < NATIVE_CLOSURE_BASE
     if wraps || id == NAT_XPCALL || id == NAT_CO_YIELD || id == NAT_CO_ISYIELDABLE || id == NAT_CO_RESUME ||
+        id == NAT_TASK_SCOPE || id == NAT_TASK_AWAIT || id == NAT_TASK_RACE ||
         (id >= HOST_CALL_BASE && id < HOST_FN_BASE) {
         return call_library(mut vm, id, args)?
     }

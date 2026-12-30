@@ -48,10 +48,12 @@ priv struct Link {
     outlet: Outlet
 }
 
-/// What a waiting call gets: results, or an error that the native function `id` raises.
-priv enum Input {
-    Values { vals: Vec<bloodmoon.runtime.Value> }
-    Failure { err: VmError, id: u32 }
+/// What a waiting call gets.
+priv struct Input {
+    /// Its results, or the error value.
+    vals: Vec<bloodmoon.runtime.Value>
+    /// The native function that raises the error, or 0.
+    raised_by: u32 = 0
 }
 
 priv struct Wait {
@@ -64,6 +66,8 @@ priv struct Wait {
     /// to a `task` function.
     chain: Vec<Link> = []
     answer: Option<Input> = .None
+    /// The next `run_jobs` ends it.
+    soon: bool = false
 }
 
 pub struct HostCalls {
@@ -129,6 +133,7 @@ pub fn Vm.run_jobs(mut vm: Vm) -> Vec<HostCall> fails { VmError } {
     let no_yield = vm.no_yield
     vm.calls.blocked = false
     vm.no_yield = 0
+    for i in 0..vm.calls.waits.len() { if vm.calls.waits[i].soon { end_task_wait(mut vm, i) } }
     let i: u64 = 0
     while i < vm.calls.jobs.len() && vm.exit is .None {
         vm.calls.running = vm.calls.jobs[i].id
@@ -144,14 +149,14 @@ pub fn Vm.run_jobs(mut vm: Vm) -> Vec<HostCall> fails { VmError } {
 
 /// Gives a host call its results. False if nobody waits for it: it has an answer, or its job is gone.
 pub fn Vm.answer(mut vm: Vm, id: u64, vals: Vec<bloodmoon.runtime.Value>) -> bool {
-    give_answer(mut vm, id, .Values { vals: vals.clone() })
+    give_answer(mut vm, id, Input { vals: vals.clone() })
 }
 
 /// Lets a host call raise an error.
 pub fn Vm.answer_error(mut vm: Vm, id: u64, msg: str) -> bool {
     let .Some(at) = wait_place(vm, id) else { return false }
     let native = vm.calls.waits[at].native
-    give_answer(mut vm, id, .Failure { err: vm_err(.RuntimeError, msg, 0, 0), id: native })
+    give_answer(mut vm, id, Input { vals: [.Str(vm.intern_str(msg))], raised_by: native })
 }
 
 /// How the job ended. It is forgotten with this. None if it goes on, or if there is no such job.
@@ -209,7 +214,8 @@ priv fn run_ready(mut vm: Vm, th: bloodmoon.mem.Handle, args: Vec<bloodmoon.runt
     let id = wait_of(vm, th)
     if id == 0 {
         if (try vm.coroutine_status(th)).ok() != .Some("suspended") { return .None }
-        return .Some(note_wait(mut vm, th, resume_thread(mut vm, th, .Values { vals: args.clone() })))
+        if vm.native_depth >= vm.max_native_depth { return .Some(.Failed { err: .Str(vm.intern_str("C stack overflow")) }) }
+        return .Some(note_wait(mut vm, th, resume_thread(mut vm, th, args.clone(), 0)))
     }
     if !has_answer(vm, id) { return .None }
     .Some(run_answered(mut vm, th, id))
@@ -219,10 +225,10 @@ priv fn run_ready(mut vm: Vm, th: bloodmoon.mem.Handle, args: Vec<bloodmoon.runt
 priv fn run_answered(mut vm: Vm, th: bloodmoon.mem.Handle, id: u64) -> Stop {
     let .Some(at) = wait_place(vm, id) else { return .Yielded { vals: [] } }
     let w = vm.calls.waits.remove(at) catch { _ => return .Yielded { vals: [] } }
-    let input = w.answer ?? .Values { vals: [] }
+    let input = w.answer ?? Input { vals: [] }
     for i in 0..w.chain.len() {
         let link = w.chain[i]
-        let stop = resume_thread(mut vm, link.thread, move input)
+        let stop = resume_thread(mut vm, link.thread, move input.vals, input.raised_by)
         // After `os.exit`, nothing goes on.
         if i + 1 == w.chain.len() || vm.exit is .Some(_) { return note_wait(mut vm, th, move stop) }
         input = match move stop {
@@ -232,10 +238,10 @@ priv fn run_answered(mut vm: Vm, th: bloodmoon.mem.Handle, id: u64) -> Stop {
                 return note_wait(mut vm, th, .Waits { id: next })
             }
             .Failed { err } => match link.outlet {
-                .Resume => .Values { vals: [.Bool(false), err] }
-                .Wrap { id: native } => .Failure { err: vm.raise(closed_error(mut vm, link.thread, err)), id: native }
+                .Resume => Input { vals: [.Bool(false), err] }
+                .Wrap { id: native } => Input { vals: [closed_error(mut vm, link.thread, err)], raised_by: native }
             }
-            .Returned { vals } | .Yielded { vals } => .Values { vals: if link.outlet is .Resume { with_true(vals) } else { move vals } }
+            .Returned { vals } | .Yielded { vals } => Input { vals: if link.outlet is .Resume { with_true(vals) } else { move vals } }
         }
     }
     .Yielded { vals: [] }
@@ -262,9 +268,12 @@ priv fn wait_for_host(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -
     fail unlocated("wait")
 }
 
-/// Lets a `task` function wait until its job gets any answer.
-priv fn wait_for_any(mut vm: Vm) fails { VmError } {
+/// Lets a `task` function wait until its job gets any answer, or only until the next `run_jobs` if `soon`.
+/// Then the function goes on as `pending` says.
+priv fn wait_for_any(mut vm: Vm, soon: bool, pending: PendingPcall) fails { VmError } {
     let _ = start_wait(mut vm, 0, [], "a task")?
+    vm.calls.waits[vm.calls.waits.len() - 1].soon = soon
+    vm.pcalls.push(pending)
     fail unlocated("wait")
 }
 
@@ -346,9 +355,18 @@ priv fn give_answer(mut vm: Vm, id: u64, move input: Input) -> bool {
 /// Lets the `task` functions of a job look again which of their tasks can go on.
 priv fn wake_tasks(mut vm: Vm, job: u64) {
     for i in 0..vm.calls.waits.len() {
-        if vm.calls.waits[i].job != job || vm.calls.waits[i].native != 0 { continue }
-        if vm.calls.waits[i].answer is .None { vm.calls.waits[i].answer = .Some(.Values { vals: [] }) }
+        if vm.calls.waits[i].job == job && vm.calls.waits[i].native == 0 { end_task_wait(mut vm, i) }
     }
+}
+
+priv fn end_task_wait(mut vm: Vm, i: u64) {
+    if vm.calls.waits[i].answer is .None { vm.calls.waits[i].answer = .Some(Input { vals: [] }) }
+}
+
+/// Whether `th` waits for an answer that hasn't come.
+priv fn is_waiting(vm: Vm, th: bloodmoon.mem.Handle) -> bool {
+    let .Some(at) = wait_place(vm, wait_of(vm, th)) else { return false }
+    vm.calls.waits[at].answer is .None
 }
 
 /// Closes a coroutine that a job or a `task` function takes care of, and all that it waits for.
@@ -380,11 +398,7 @@ priv fn mark_host_calls(mut vm: Vm, minor_only: bool) {
     }
     for i in 0..vm.calls.waits.len() {
         for v in vm.calls.waits[i].args { vals.push(v) }
-        match vm.calls.waits[i].answer {
-            .Some(.Values { vals: given }) => for v in given { vals.push(v) }
-            .Some(.Failure { err, .. }) => if err.value is .Some(v) { vals.push(v) }
-            .None => {}
-        }
+        if vm.calls.waits[i].answer is .Some(given) { for v in given.vals { vals.push(v) } }
     }
     for v in vals { mark_value(mut vm, v, minor_only) }
 }
