@@ -301,7 +301,7 @@ priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>)
         NAT_ARENA_FREE => {
             let v = arg_or_nil(args, 0)
             let freed = match v {
-                .Table(h) => vm.tables.free(h)
+                .Table(h) => vm.free_table(h)
                 .Closure(h) => vm.closures.free(h)
                 _ => false
             }
@@ -319,14 +319,14 @@ priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>)
             } catch {
                 e => {
                     vm.in_arena_scope = prev_scoped
-                    let _ = vm.tables.rollback_scoped(t_mark)
+                    rollback_tables(mut vm, t_mark)
                     let _ = vm.closures.rollback_scoped(c_mark)
                     let _ = vm.upvalues.rollback_scoped(u_mark)
                     fail e
                 }
             }
             vm.in_arena_scope = prev_scoped
-            let _ = vm.tables.rollback_scoped(t_mark)
+            rollback_tables(mut vm, t_mark)
             let _ = vm.closures.rollback_scoped(c_mark)
             let _ = vm.upvalues.rollback_scoped(u_mark)
             res

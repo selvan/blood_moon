@@ -35,7 +35,9 @@ pub struct Vm {
     /// Whether the last entry of `output` has no line break yet.
     pub output_open: bool = false
     pub strings: bloodmoon.runtime.StringPool = bloodmoon.runtime.StringPool.new()
-    pub tables: bloodmoon.mem.Arena<bloodmoon.runtime.Table> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Table>()
+    pub tables: bloodmoon.mem.Arena<bool> = bloodmoon.mem.Arena.new<bool>()
+    /// The tables themselves, each at its handle's index. Here, unlike in the arena, they change in place.
+    pub table_data: Vec<bloodmoon.runtime.Table> = []
     pub closures: bloodmoon.mem.Arena<bloodmoon.runtime.Closure> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Closure>()
     pub upvalues: bloodmoon.mem.Arena<bloodmoon.runtime.Upvalue> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Upvalue>()
     /// Which coroutines there are. `parked` has the rest of each, at the same place.
@@ -276,11 +278,45 @@ priv fn collect_step(mut vm: Vm, n: u64) {
 pub fn Vm.alloc_table_raw(mut vm: Vm, arr_hint: u64, hash_hint: u64, tier: bloodmoon.mem.SlotTier) -> bloodmoon.mem.Handle {
     let actual_tier: bloodmoon.mem.SlotTier = if tier == .YoungSuspect && vm.in_arena_scope { .Scoped } else { tier }
     let t = bloodmoon.runtime.Table.new(arr_hint, hash_hint)
-    let h = vm.tables.alloc_with_tier(move t, actual_tier)
+    let h = vm.tables.alloc_with_tier(true, actual_tier)
+    t.gen = h.gen
+    let at = h.index.to_u64()
+    if at < vm.table_data.len() { vm.table_data[at] = move t } else { vm.table_data.push(move t) }
     if actual_tier == .YoungSuspect {
         vm.tracer.register_young(.Table, h)
     }
     h
+}
+
+pub fn Vm.free_table(mut vm: Vm, h: bloodmoon.mem.Handle) -> bool {
+    if !vm.tables.free(h) { return false }
+    vm.table_data[h.index.to_u64()] = bloodmoon.runtime.Table {}
+    true
+}
+
+/// Frees the tables from slot `from` on that belong to a scope.
+priv fn rollback_tables(mut vm: Vm, from: u64) {
+    for i in from..vm.tables.slots.len() {
+        if vm.tables.slots[i].tier == .Scoped { let _ = vm.free_table(bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }) }
+    }
+}
+
+@inline(always)
+priv fn is_table(vm: Vm, h: bloodmoon.mem.Handle) -> bool {
+    let at = h.index.to_u64()
+    at < vm.table_data.len() && vm.table_data[at].gen == h.gen
+}
+
+@inline(always)
+priv fn table_at(vm: Vm, h: bloodmoon.mem.Handle) -> view bloodmoon.runtime.Table fails { VmError } {
+    let at = h.index.to_u64()
+    if at >= vm.table_data.len() || vm.table_data[at].gen != h.gen { fail stale_table(h) }
+    vm.table_data[at]
+}
+
+@cold
+priv fn stale_table(h: bloodmoon.mem.Handle) -> VmError {
+    vm_err(.StaleHandle, "stale table handle #${h.index}", 0, 0)
 }
 
 pub fn Vm.alloc_closure_raw(mut vm: Vm, proto_id: u32, move upvals: Vec<bloodmoon.mem.Handle>, tier: bloodmoon.mem.SlotTier) -> bloodmoon.mem.Handle {
@@ -338,7 +374,7 @@ priv fn leave_to_collector(mut vm: Vm, v: bloodmoon.runtime.Value) {
 }
 
 priv fn table_holds_objects(vm: Vm, th: bloodmoon.mem.Handle) -> bool {
-    let .Some(t) = (try vm.tables.get_view(th)).ok() else { return false }
+    let .Some(t) = (try table_at(vm, th)).ok() else { return false }
     if t.hash_len > 0 || t.metatable is .Some(_) { return true }
     for i in 0..t.array.len() {
         if t.array[i] is .Table(_) || t.array[i] is .Closure(_) { return true }
@@ -403,34 +439,25 @@ priv fn module_table(mut vm: Vm, name: str) -> bloodmoon.mem.Handle fails { VmEr
 }
 
 pub fn Vm.table_raw_get(vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
-    let t = vm.tables.get_view(th) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
-    }
+    let t = table_at(vm, th)?
     t.get(key)
 }
 
 pub fn Vm.table_raw_set(mut vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.runtime.Value, val: bloodmoon.runtime.Value) fails { VmError } {
-    if !vm.tables.is_alive(th) {
-        fail vm_err(.StaleHandle, "stale table handle #${th.index}", 0, 0)
+    if !is_table(vm, th) { fail stale_table(th) }
+    let at = th.index.to_u64()
+    vm.table_data[at].flags = 0
+    if !vm.table_data[at].set(key, val) {
+        fail vm_err(.TypeError, if key is .Nil { "table index is nil" } else { "table index is NaN" }, 0, 0)
     }
-    let idx = th.index.to_u64()
-    let taken = std.mem.replace(mut vm.tables.slots[idx].state, .Free(.None))
-    match move taken {
-        .Occupied(t) => {
-            let tbl = move t
-            tbl.flags = 0
-            let ok = tbl.set(key, val)
-            vm.tables.slots[idx].state = .Occupied(move tbl)
-            if !ok {
-                fail vm_err(.TypeError, if key is .Nil { "table index is nil" } else { "table index is NaN" }, 0, 0)
-            }
-            vm_write_barrier(mut vm, .Table, th, key)
-            vm_write_barrier(mut vm, .Table, th, val)
-        }
-        .Free(nf) => {
-            vm.tables.slots[idx].state = .Free(nf)
-        }
-    }
+    table_barrier(mut vm, th, key)
+    table_barrier(mut vm, th, val)
+}
+
+/// The write barrier for table `th`, which now holds `v`.
+@inline(always)
+priv fn table_barrier(mut vm: Vm, th: bloodmoon.mem.Handle, v: bloodmoon.runtime.Value) {
+    if v is .Table(_) || v is .Closure(_) { vm_write_barrier(mut vm, .Table, th, v) }
 }
 
 pub fn Vm.table_raw_set_str(mut vm: Vm, th: bloodmoon.mem.Handle, key: str, val: bloodmoon.runtime.Value) fails { VmError } {
@@ -439,55 +466,33 @@ pub fn Vm.table_raw_set_str(mut vm: Vm, th: bloodmoon.mem.Handle, key: str, val:
 }
 
 pub fn Vm.table_raw_len(vm: Vm, th: bloodmoon.mem.Handle) -> i64 fails { VmError } {
-    let t = vm.tables.get_view(th) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
-    }
+    let t = table_at(vm, th)?
     t.raw_len()
 }
 
 pub fn Vm.table_next(vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.runtime.Value) -> (bloodmoon.runtime.Value, bloodmoon.runtime.Value) fails { VmError } {
-    let t = vm.tables.get_view(th) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
-    }
+    let t = table_at(vm, th)?
     t.next_entry(key)
 }
 
 /// Whether `next` can go on after `key`.
 pub fn Vm.table_has_key(vm: Vm, th: bloodmoon.mem.Handle, key: bloodmoon.runtime.Value) -> bool fails { VmError } {
-    let t = vm.tables.get_view(th) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
-    }
+    let t = table_at(vm, th)?
     t.has_key(key)
 }
 
 pub fn Vm.table_get_metatable(vm: Vm, th: bloodmoon.mem.Handle) -> Option<bloodmoon.mem.Handle> fails { VmError } {
-    let t = vm.tables.get_view(th) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale table handle #$index", 0, 0)
-    }
+    let t = table_at(vm, th)?
     t.metatable
 }
 
 pub fn Vm.table_set_metatable(mut vm: Vm, th: bloodmoon.mem.Handle, mt: Option<bloodmoon.mem.Handle>) fails { VmError } {
-    if !vm.tables.is_alive(th) {
-        fail vm_err(.StaleHandle, "stale table handle #${th.index}", 0, 0)
-    }
-    let idx = th.index.to_u64()
-    let taken = std.mem.replace(mut vm.tables.slots[idx].state, .Free(.None))
-    match move taken {
-        .Occupied(t) => {
-            let tbl = move t
-            tbl.metatable = mt
-            vm.tables.slots[idx].state = .Occupied(move tbl)
-            if mt is .Some(mth) {
-                vm_write_barrier(mut vm, .Table, th, .Table(mth))
-                let gc = (try vm.get_metamethod(.Table(th), TM_GC)).ok() ?? .None
-                if gc is .Some(_) { vm.finalizable.push(th) }
-            }
-        }
-        .Free(nf) => {
-            vm.tables.slots[idx].state = .Free(nf)
-        }
-    }
+    if !is_table(vm, th) { fail stale_table(th) }
+    vm.table_data[th.index.to_u64()].metatable = mt
+    let .Some(mth) = mt else { return }
+    vm_write_barrier(mut vm, .Table, th, .Table(mth))
+    let gc = (try vm.get_metamethod(.Table(th), TM_GC)).ok() ?? .None
+    if gc is .Some(_) { vm.finalizable.push(th) }
 }
 
 pub fn Vm.alloc_userdata(
@@ -552,33 +557,16 @@ pub fn Vm.get_metamethod(mut vm: Vm, v: bloodmoon.runtime.Value, tag: u8) -> Opt
     let mt_opt = vm.metatable_of(v)?
     let .Some(mth) = mt_opt else { return .None }
     let bit: u32 = 1u32 << tag.to_u32()
+    let t = table_at(vm, mth)?
     // C Lua 5.5 TM_FAST negative cache: skip hash lookup when metamethod is known absent.
-    let mt_idx = mth.index.to_u64()
-    if vm.tables.is_alive(mth) && vm.tables.slots[mt_idx].state is .Occupied(mt_tbl) {
-        if (mt_tbl.flags & bit) != 0 {
-            return .None
-        }
-    }
-    let kh = vm.tm_handles[tag.to_u64()]
-    let mm = vm.table_raw_get(mth, .Str(kh))?
+    if t.flags & bit != 0 { return .None }
+    let mm = t.get_str(vm.tm_handles[tag.to_u64()])
     if mm is .Nil {
-        if vm.tables.is_alive(mth) {
-            let taken = std.mem.replace(mut vm.tables.slots[mt_idx].state, .Free(.None))
-            match move taken {
-                .Occupied(t) => {
-                    let mt_mut = move t
-                    mt_mut.flags = mt_mut.flags | bit
-                    vm.tables.slots[mt_idx].state = .Occupied(move mt_mut)
-                }
-                .Free(nf) => {
-                    vm.tables.slots[mt_idx].state = .Free(nf)
-                }
-            }
-        }
-        .None
-    } else {
-        .Some(mm)
+        let at = mth.index.to_u64()
+        vm.table_data[at].flags = vm.table_data[at].flags | bit
+        return .None
     }
+    .Some(mm)
 }
 
 pub fn Vm.table_get_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
@@ -847,6 +835,10 @@ priv fn close_tbc_slots(mut vm: Vm, from: u64, err: bloodmoon.runtime.Value) fai
         vm.tbc_slots.truncate(vm.tbc_slots.len() - 1)
         let val = get_slot(vm, slot)
         if val.is_falsy() { continue }
+        if val is .Table(th) && is_table(vm, th) && vm.table_data[th.index.to_u64()].metatable is .None && vm.tables.slots[th.index.to_u64()].tier == .Scoped {
+            let _ = vm.free_table(th)
+            continue
+        }
         if vm.get_metamethod(val, TM_CLOSE)? is .Some(mm) {
             // Without an error, the handler gets no second argument.
             let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try vm.call_value(mm, if err is .Nil { [val] } else { [val, err] })
@@ -862,7 +854,7 @@ priv fn close_tbc_slots(mut vm: Vm, from: u64, err: bloodmoon.runtime.Value) fai
         match val {
             .Table(th) => {
                 if vm.tables.tier_of(th) == .Some(.Scoped) {
-                    let _ = vm.tables.free(th)
+                    let _ = vm.free_table(th)
                 }
             }
             .Closure(ch) => {
@@ -1055,7 +1047,7 @@ priv fn mark_upval(mut vm: Vm, uh: bloodmoon.mem.Handle, minor_only: bool) {
 priv fn table_weak_flags(vm: Vm, mt: Option<bloodmoon.mem.Handle>) -> (bool, bool) {
     let .Some(mth) = mt else { return (false, false) }
     if !vm.tables.is_alive(mth) { return (false, false) }
-    let t_opt = (try vm.tables.get_view(mth)).ok()
+    let t_opt = (try table_at(vm, mth)).ok()
     let .Some(mt_tbl) = t_opt else { return (false, false) }
     let .Some(mk_h) = vm.strings.intern.lookup("__mode") else { return (false, false) }
     let mode_v = mt_tbl.get(.Str(mk_h))
@@ -1101,7 +1093,7 @@ priv fn clear_weak_tables(mut vm: Vm, doomed: bool) {
     for i in 0..vm.tables.slots.len() {
         if !(vm.tables.slots[i].state is .Occupied(_)) { continue }
         let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
-        let t_opt = (try vm.tables.get_view(h)).ok()
+        let t_opt = (try table_at(vm, h)).ok()
         let .Some(t) = t_opt else { continue }
         let (weak_k, weak_v) = table_weak_flags(vm, t.metatable)
         if !weak_k && !weak_v { continue }
@@ -1127,32 +1119,33 @@ priv fn clear_weak_tables(mut vm: Vm, doomed: bool) {
             }
         }
         if changed {
-            let _ = try vm.tables.replace(h, move copy_t)
+            vm.table_data[i] = move copy_t
         }
     }
 }
 
 priv fn trace_table_children(mut vm: Vm, th: bloodmoon.mem.Handle, minor_only: bool) {
-    let .Some(t) = (try vm.tables.get_view(th)).ok() else { return }
-    let mt = t.metatable
+    if !is_table(vm, th) { return }
+    let at = th.index.to_u64()
+    let mt = vm.table_data[at].metatable
     // Minor collections keep weak entries. Finding every weak table would cost a scan of the heap.
     let (weak_k, weak_v) = if minor_only { (false, false) } else { table_weak_flags(vm, mt) }
-    let found: Vec<bloodmoon.runtime.Value> = []
     // Strings count as values, so a weak table keeps them.
-    for i in 0..t.array.len() {
-        if !weak_v || t.array[i] is .Str(_) { found.push(t.array[i]) }
+    for i in 0..vm.table_data[at].array.len() {
+        let v = vm.table_data[at].array[i]
+        if !weak_v || v is .Str(_) { mark_value(mut vm, v, minor_only) }
     }
-    if weak_k && !weak_v {
-        for nd in t.nodes { if nd.key is .Str(_) && !(nd.val is .Nil) { found.push(nd.key) } }
-        vm.ephemerons.push(th)
-    } else if t.hash_len > 0 {
-        for nd in t.nodes {
-            if (nd.key is .Nil) || (nd.val is .Nil) { continue }
-            if !weak_v || nd.val is .Str(_) { found.push(nd.val) }
-            if !weak_k || nd.key is .Str(_) { found.push(nd.key) }
+    let ephemeron = weak_k && !weak_v
+    if ephemeron { vm.ephemerons.push(th) }
+    if ephemeron || vm.table_data[at].hash_len > 0 {
+        for i in 0..vm.table_data[at].nodes.len() {
+            let key = vm.table_data[at].nodes[i].key
+            let val = vm.table_data[at].nodes[i].val
+            if key is .Nil || val is .Nil { continue }
+            if !ephemeron && (!weak_v || val is .Str(_)) { mark_value(mut vm, val, minor_only) }
+            if !weak_k || key is .Str(_) { mark_value(mut vm, key, minor_only) }
         }
     }
-    for v in found { mark_value(mut vm, v, minor_only) }
     if mt is .Some(mth) { mark_value(mut vm, .Table(mth), minor_only) }
 }
 
@@ -1172,12 +1165,12 @@ priv fn propagate_gray(mut vm: Vm, minor_only: bool) {
 /// Marks the values in a table with weak keys whose keys are in use.
 priv fn mark_kept_values(mut vm: Vm, th: bloodmoon.mem.Handle, back: bool) {
     let n: u64 = 0
-    if (try vm.tables.get_view(th)).ok() is .Some(t) { n = t.nodes.len() }
+    if (try table_at(vm, th)).ok() is .Some(t) { n = t.nodes.len() }
     for i in 0..n {
         let at = if back { n - 1 - i } else { i }
         let key: bloodmoon.runtime.Value = .Nil
         let val: bloodmoon.runtime.Value = .Nil
-        if (try vm.tables.get_view(th)).ok() is .Some(t) {
+        if (try table_at(vm, th)).ok() is .Some(t) {
             key = t.nodes[at].key
             val = t.nodes[at].val
         }
@@ -1491,7 +1484,7 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
                 if !vm.tables.is_alive(sr.handle) { continue }
                 if vm.tables.tier_of(sr.handle) != .Some(.YoungSuspect) { continue }
                 if vm.tables.color_of(sr.handle) == .Some(.White) {
-                    if vm.tables.free(sr.handle) { freed += 1 }
+                    if vm.free_table(sr.handle) { freed += 1 }
                 } else {
                     vm.tables.set_tier(sr.handle, .Old)
                 }
@@ -1609,7 +1602,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
         if (t == .YoungSuspect || t == .Old) && vm.tables.slots[i].state is .Occupied(_) {
             if vm.tables.slots[i].color == .White {
                 let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }
-                if vm.tables.free(h) { freed += 1 }
+                if vm.free_table(h) { freed += 1 }
             }
         }
     }
@@ -1872,6 +1865,166 @@ priv fn after_test(vm: Vm, pid: u64, pc: u64, code_len: u64, skip: bool, has_hoo
     let next = vm.protos[pid].code[pc]
     if next & 0x7F != 56 { return pc }
     ((pc + 1).to_i64() + bloodmoon.isa.decode_sj(next).to_i64()).to_u64()
+}
+
+/// Captured variable `i` of the function in frame `fidx`. Nil can also mean that `slow_upval` has to look.
+@inline(always)
+priv fn quick_upval(vm: Vm, fidx: u64, i: u64) -> bloodmoon.runtime.Value {
+    let ch = vm.frames[fidx].closure
+    let ci = ch.index.to_u64()
+    if ci >= vm.closures.slots.len() || vm.closures.slots[ci].gen != ch.gen { return .Nil }
+    let .Occupied(cl) = vm.closures.slots[ci].state else { return .Nil }
+    if i >= cl.upvals.len() { return .Nil }
+    let uh = cl.upvals[i]
+    let ui = uh.index.to_u64()
+    if ui >= vm.upvalues.slots.len() || vm.upvalues.slots[ui].gen != uh.gen { return .Nil }
+    let .Occupied(uv) = vm.upvalues.slots[ui].state else { return .Nil }
+    match uv.state {
+        .Closed(v) => v
+        .Open { owner, pos } => if owner == vm.active_thread && pos < vm.stack.len() { vm.stack[pos] } else { .Nil }
+    }
+}
+
+@inline(never)
+priv fn slow_upval(mut vm: Vm, fidx: u64, pc: u64, i: u64) -> bloodmoon.runtime.Value fails { VmError } {
+    vm.frames[fidx].pc = pc
+    let cl = vm.closures.get_view(vm.frames[fidx].closure) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
+    let uv = vm.upvalues.get_view(cl.upvals[i]) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", 0, 0) }
+    match uv.state {
+        .Open { owner, pos } => read_open_upval(vm, owner, pos)
+        .Closed(v) => v
+    }
+}
+
+/// `obj[n]` if that is in the list part of a table, or else nil: then there may be a metatable to ask.
+@inline(always)
+@overflow(wrap)
+priv fn quick_item(vm: Vm, obj: bloodmoon.runtime.Value, n: i64) -> bloodmoon.runtime.Value {
+    let .Table(th) = obj else { return .Nil }
+    let at = th.index.to_u64()
+    if at >= vm.table_data.len() || vm.table_data[at].gen != th.gen { return .Nil }
+    let i = (n - 1).to_u64()
+    if i < vm.table_data[at].array.len() { vm.table_data[at].array[i] } else { .Nil }
+}
+
+/// The same for a string key.
+@inline(always)
+priv fn quick_field(vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.mem.Handle) -> bloodmoon.runtime.Value {
+    let .Table(th) = obj else { return .Nil }
+    let at = th.index.to_u64()
+    if at >= vm.table_data.len() || vm.table_data[at].gen != th.gen { return .Nil }
+    vm.table_data[at].get_str(key)
+}
+
+/// `#obj` for a table that is a plain list.
+@inline(always)
+priv fn quick_length(vm: Vm, obj: bloodmoon.runtime.Value) -> Option<i64> {
+    let .Table(th) = obj else { return .None }
+    let at = th.index.to_u64()
+    if at >= vm.table_data.len() || vm.table_data[at].gen != th.gen { return .None }
+    let n = vm.table_data[at].array.len()
+    if n == 0 || vm.table_data[at].nodes.len() > 0 || vm.table_data[at].array[n - 1] is .Nil { return .None }
+    if vm.table_data[at].metatable is .Some(_) { return .None }
+    .Some(n.to_i64())
+}
+
+/// Gives `obj[n]` another value, if it has one, so that no metatable matters.
+@inline(always)
+@overflow(wrap)
+priv fn quick_set_item(mut vm: Vm, obj: bloodmoon.runtime.Value, n: i64, val: bloodmoon.runtime.Value) -> bool {
+    let .Table(th) = obj else { return false }
+    if val is .Table(_) || val is .Closure(_) { return false }
+    let at = th.index.to_u64()
+    if at >= vm.table_data.len() || vm.table_data[at].gen != th.gen { return false }
+    let i = (n - 1).to_u64()
+    if i >= vm.table_data[at].array.len() || vm.table_data[at].array[i] is .Nil { return false }
+    vm.table_data[at].array[i] = val
+    true
+}
+
+/// The same for a string key.
+@inline(always)
+priv fn quick_set_field(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.mem.Handle, val: bloodmoon.runtime.Value) -> bool {
+    let .Table(th) = obj else { return false }
+    if val is .Table(_) || val is .Closure(_) { return false }
+    let at = th.index.to_u64()
+    if at >= vm.table_data.len() || vm.table_data[at].gen != th.gen { return false }
+    vm.table_data[at].replace_str(key, val)
+}
+
+/// The instruction `inst` before `pc`, `GETTABLE` to `GETFIELD` or `SELF`, for what the functions above leave.
+@inline(never)
+priv fn slow_get(mut vm: Vm, fidx: u64, pc: u64, inst: u32) fails { VmError } {
+    vm.frames[fidx].pc = pc
+    let base = vm.frames[fidx].base
+    let c = bloodmoon.isa.decode_c(inst).to_u64()
+    let op = inst & 0x7F
+    let obj = vm.stack[base + bloodmoon.isa.decode_b(inst).to_u64()]
+    let key: bloodmoon.runtime.Value = if op == 13 { .Int(c.to_i64()) } else if op == 14 || (op == 20 && bloodmoon.isa.decode_k(inst)) {
+        vm.proto_consts[vm.frames[fidx].proto_id.to_u64()][c]
+    } else {
+        vm.stack[base + c]
+    }
+    let a = base + bloodmoon.isa.decode_a(inst).to_u64()
+    let res: bloodmoon.runtime.Value = .Nil
+    if key is .Str(h) { res = inherited_field(vm, obj, h)? }
+    if res is .Nil && !(key is .Str(_) && has_no_metatable(vm, obj)) { res = vm.table_get_val(obj, key)? }
+    // Not before: a collection while a handler runs empties the registers that the instruction has yet to set.
+    if op == 20 { vm.stack[a + 1] = obj }
+    vm.stack[a] = res
+}
+
+/// Whether `obj` is a table without a metatable.
+@inline(always)
+priv fn has_no_metatable(vm: Vm, obj: bloodmoon.runtime.Value) -> bool {
+    obj is .Table(th) && is_table(vm, th) && vm.table_data[th.index.to_u64()].metatable is .None
+}
+
+/// `obj[key]` as far as only `__index` tables lead to it, or nil.
+@inline(always)
+priv fn inherited_field(vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon.mem.Handle) -> bloodmoon.runtime.Value fails { VmError } {
+    let index = vm.tm_handles[TM_INDEX.to_u64()]
+    let cur = obj
+    for _ in 0..64 {
+        let .Table(th) = cur else { return .Nil }
+        let t = table_at(vm, th)?
+        let v = t.get_str(key)
+        if !(v is .Nil) { return v }
+        let .Some(mt) = t.metatable else { return .Nil }
+        cur = table_at(vm, mt)?.get_str(index)
+    }
+    .Nil
+}
+
+/// The same for `SETTABLE` to `SETFIELD`.
+@inline(never)
+@overflow(wrap)
+priv fn slow_set(mut vm: Vm, fidx: u64, pc: u64, inst: u32) fails { VmError } {
+    vm.frames[fidx].pc = pc
+    let base = vm.frames[fidx].base
+    let pid = vm.frames[fidx].proto_id.to_u64()
+    let b = bloodmoon.isa.decode_b(inst).to_u64()
+    let c = bloodmoon.isa.decode_c(inst).to_u64()
+    let key: bloodmoon.runtime.Value = match inst & 0x7F {
+        16 => vm.stack[base + b]
+        17 => .Int(b.to_i64())
+        _ => vm.proto_consts[pid][b]
+    }
+    let val = if bloodmoon.isa.decode_k(inst) { vm.proto_consts[pid][c] } else { vm.stack[base + c] }
+    let obj = vm.stack[base + bloodmoon.isa.decode_a(inst).to_u64()]
+    if obj is .Table(th) && is_table(vm, th) && vm.table_data[th.index.to_u64()].metatable is .None {
+        let at = th.index.to_u64()
+        if key is .Int(n) && !(val is .Nil) && vm.table_data[at].nodes.len() == 0 && (n - 1).to_u64() == vm.table_data[at].array.len() {
+            vm.table_data[at].array.push(val)
+            table_barrier(mut vm, th, val)
+        } else if key is .Str(h) && !(val is .Nil) && vm.table_data[at].add_str(h, val) {
+            table_barrier(mut vm, th, val)
+        } else {
+            vm.table_raw_set(th, key, val)?
+        }
+        return
+    }
+    vm.table_set_val(obj, key, val)?
 }
 
 /// The arithmetic instruction `inst` before `pc` for what `quick_arith` leaves. It reads its operands anew:
@@ -2137,6 +2290,25 @@ priv fn push_frame(
     for i in given..max_stk { vm.stack[base + i] = .Nil }
     vm.frames.push(CallFrame { closure: cl_h, proto_id: pid, ret_a, ret_c, base, limit, num_varargs, saved_top: vm.top })
     vm.top = limit
+}
+
+/// Ends the active frame and hands the `n` values from slot `from` on to the call instruction below, if
+/// there is one and nothing else has to run.
+@inline(always)
+priv fn quick_return(mut vm: Vm, stop_depth: u64, base: u64, from: u64, n: u64) -> bool {
+    let depth = vm.frames.len()
+    if depth < stop_depth + 2 || vm.hook.on_return { return false }
+    let pending = vm.tbc_slots.len()
+    if pending > 0 && vm.tbc_slots[pending - 1] >= base { return false }
+    close_upvals_from(mut vm, base)
+    let at = vm.frames[depth - 2].base + vm.frames[depth - 1].ret_a.to_u64()
+    let c = vm.frames[depth - 1].ret_c.to_u64()
+    let want = if c == 0 { n } else { c - 1 }
+    // The caller's registers are below this frame's.
+    for i in 0..want { vm.stack[at + i] = if i < n { vm.stack[from + i] } else { .Nil } }
+    vm.frames.truncate(depth - 1)
+    vm.top = if c == 0 { at + n } else { vm.frames[depth - 2].limit }
+    true
 }
 
 /// Ends the active frame. At `stop_depth` native code called it and gets the results.
@@ -2445,7 +2617,12 @@ priv fn finish_instruction(mut vm: Vm, vals: Vec<bloodmoon.runtime.Value>) fails
     let op = inst & 0x7F
     match op {
         // Table reads, operators and `#`.
-        11 | 12 | 13 | 14 | 20 | 46 | 47 | 48 | 49 | 50 | 52 => vm.stack[a] = val
+        20 => {
+            // Nothing has changed the object's register since.
+            vm.stack[a + 1] = vm.stack[f.base + bloodmoon.isa.decode_b(inst).to_u64()]
+            vm.stack[a] = val
+        }
+        11 | 12 | 13 | 14 | 46 | 47 | 48 | 49 | 50 | 52 => vm.stack[a] = val
         53 => concat_from(mut vm, at, a, f.concat.to_u64(), val)?
         // `Close` and the returns go on with the next variable to close.
         54 | 70 | 71 | 72 => vm.frames[at].pc = f.pc - 1
@@ -2730,18 +2907,10 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
 
                 // --- Upvalues & Tables (9..20) ---
                 9 => { // GetUpval
-                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
-                    let cl_h = vm.frames[fidx].closure
-                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
-                    let uh = cl.upvals[b]
-                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", 0, 0) }
-                    let val: bloodmoon.runtime.Value = match uv.state {
-                        .Open { owner, pos } => read_open_upval(vm, owner, pos)
-                        .Closed(v) => v
-                    }
-                    vm.stack[base + a] = val
+                    let quick = quick_upval(vm, fidx, b)
+                    vm.stack[base + a] = if quick is .Nil { slow_upval(mut vm, fidx, pc, b)? } else { quick }
                 }
                 10 => { // SetUpval
                     vm.frames[fidx].pc = pc
@@ -2761,66 +2930,58 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     }
                 }
                 11 => { // GetTabUp
-                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
-                    let cl_h = vm.frames[fidx].closure
-                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
-                    let uh = cl.upvals[b]
-                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", 0, 0) }
-                    let tab: bloodmoon.runtime.Value = match uv.state {
-                        .Open { owner, pos } => read_open_upval(vm, owner, pos)
-                        .Closed(v) => v
-                    }
                     let key = vm.proto_consts[pid_u][c]
-                    vm.frames[fidx].pc = pc
-                    let res = vm.table_get_val(tab, key)?
-                    vm.stack[base + a] = res
+                    let quick: bloodmoon.runtime.Value = if key is .Str(h) { quick_field(vm, quick_upval(vm, fidx, b), h) } else { .Nil }
+                    if quick is .Nil {
+                        let tab = slow_upval(mut vm, fidx, pc, b)?
+                        let res = vm.table_get_val(tab, key)?
+                        vm.stack[base + a] = res
+                    } else {
+                        vm.stack[base + a] = quick
+                    }
                 }
                 12 => { // GetTable
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
-                    vm.frames[fidx].pc = pc
-                    let res = vm.table_get_val(vm.stack[base + b], vm.stack[base + c])?
-                    vm.stack[base + a] = res
+                    let key = vm.stack[base + c]
+                    let quick: bloodmoon.runtime.Value = match key {
+                        .Int(n) => quick_item(vm, vm.stack[base + b], n)
+                        .Str(h) => quick_field(vm, vm.stack[base + b], h)
+                        _ => .Nil
+                    }
+                    if quick is .Nil { slow_get(mut vm, fidx, pc, inst)? } else { vm.stack[base + a] = quick }
                 }
                 13 => { // GetI
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
-                    let c = ((inst >> 24) & 0xFF).to_i64()
-                    vm.frames[fidx].pc = pc
-                    let res = vm.table_get_val(vm.stack[base + b], .Int(c))?
-                    vm.stack[base + a] = res
+                    let c = ((inst >> 24) & 0xFF).to_u64()
+                    let quick = quick_item(vm, vm.stack[base + b], c.to_i64())
+                    if quick is .Nil { slow_get(mut vm, fidx, pc, inst)? } else { vm.stack[base + a] = quick }
                 }
                 14 => { // GetField
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let key = vm.proto_consts[pid_u][c]
-                    vm.frames[fidx].pc = pc
-                    let res = vm.table_get_val(vm.stack[base + b], key)?
-                    vm.stack[base + a] = res
+                    let quick: bloodmoon.runtime.Value = if key is .Str(h) { quick_field(vm, vm.stack[base + b], h) } else { .Nil }
+                    if quick is .Nil { slow_get(mut vm, fidx, pc, inst)? } else { vm.stack[base + a] = quick }
                 }
                 15 => { // SetTabUp
-                    vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
-                    let cl_h = vm.frames[fidx].closure
-                    let cl = vm.closures.get_view(cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
-                    let uh = cl.upvals[a]
-                    let uv = vm.upvalues.get_view(uh) catch { _ => fail vm_err(.StaleHandle, "stale upvalue", 0, 0) }
-                    let tab: bloodmoon.runtime.Value = match uv.state {
-                        .Open { owner, pos } => read_open_upval(vm, owner, pos)
-                        .Closed(v) => v
-                    }
                     let key = vm.proto_consts[pid_u][b]
                     let val = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
-                    vm.frames[fidx].pc = pc
-                    vm.table_set_val(tab, key, val)?
+                    let quick = if key is .Str(h) { quick_set_field(mut vm, quick_upval(vm, fidx, a), h, val) } else { false }
+                    if !quick {
+                        let tab = slow_upval(mut vm, fidx, pc, a)?
+                        vm.table_set_val(tab, key, val)?
+                    }
                 }
                 16 => { // SetTable
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -2828,27 +2989,31 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
                     let val = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
-                    vm.frames[fidx].pc = pc
-                    vm.table_set_val(vm.stack[base + a], vm.stack[base + b], val)?
+                    let quick = match vm.stack[base + b] {
+                        .Int(n) => quick_set_item(mut vm, vm.stack[base + a], n, val)
+                        .Str(h) => quick_set_field(mut vm, vm.stack[base + a], h, val)
+                        _ => false
+                    }
+                    if !quick { slow_set(mut vm, fidx, pc, inst)? }
                 }
                 17 => { // SetI
                     let a = ((inst >> 7) & 0xFF).to_u64()
-                    let b = ((inst >> 16) & 0xFF).to_i64()
+                    let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
                     let val = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
-                    vm.frames[fidx].pc = pc
-                    vm.table_set_val(vm.stack[base + a], .Int(b), val)?
+                    let quick = quick_set_item(mut vm, vm.stack[base + a], b.to_i64(), val)
+                    if !quick { slow_set(mut vm, fidx, pc, inst)? }
                 }
                 18 => { // SetField
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
-                    let key = vm.proto_consts[pid_u][b]
                     let val = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
-                    vm.frames[fidx].pc = pc
-                    vm.table_set_val(vm.stack[base + a], key, val)?
+                    let key = vm.proto_consts[pid_u][b]
+                    let quick = if key is .Str(h) { quick_set_field(mut vm, vm.stack[base + a], h, val) } else { false }
+                    if !quick { slow_set(mut vm, fidx, pc, inst)? }
                 }
                 19 => { // NewTable
                     // Lua 5.5 ivABC format: vB (6 bits hash hint), vC (10 bits array hint), k (extraarg)
@@ -2875,11 +3040,12 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let c = ((inst >> 24) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
                     let obj = vm.stack[base + b]
-                    vm.stack[base + a + 1] = obj
                     let key = if k { vm.proto_consts[pid_u][c] } else { vm.stack[base + c] }
-                    vm.frames[fidx].pc = pc
-                    let meth = vm.table_get_val(obj, key)?
-                    vm.stack[base + a] = meth
+                    let quick: bloodmoon.runtime.Value = if key is .Str(h) { quick_field(vm, obj, h) } else { .Nil }
+                    if quick is .Nil { slow_get(mut vm, fidx, pc, inst)? } else {
+                        vm.stack[base + a + 1] = obj
+                        vm.stack[base + a] = quick
+                    }
                 }
 
                 // --- Immediate & Constant ALU (21..33) ---
@@ -3143,6 +3309,10 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     let v = vm.stack[base + b]
+                    if quick_length(vm, v) is .Some(n) {
+                        vm.stack[base + a] = .Int(n)
+                        continue
+                    }
                     vm.frames[fidx].pc = pc
                     let res: bloodmoon.runtime.Value = match v {
                         .Str(sh) => .Int(vm.str_len(sh)?.to_i64())
@@ -3324,6 +3494,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     break
                 }
                 70 => { // Return
+                    if quick_return(mut vm, stop_depth, base, base + ((inst >> 7) & 0xFF).to_u64(), arg_count(vm, base + ((inst >> 7) & 0xFF).to_u64(), bloodmoon.isa.decode_b(inst))) { break }
                     vm.frames[fidx].pc = pc
                     let a = bloodmoon.isa.decode_a(inst)
                     let b = bloodmoon.isa.decode_b(inst)
@@ -3337,6 +3508,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     break
                 }
                 71 => { // Return0
+                    if quick_return(mut vm, stop_depth, base, base, 0) { break }
                     vm.frames[fidx].pc = pc
                     close_upvals_from(mut vm, base)
                     close_tbc_from(mut vm, base, .Nil)?
@@ -3347,6 +3519,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     break
                 }
                 72 => { // Return1
+                    if quick_return(mut vm, stop_depth, base, base + ((inst >> 7) & 0xFF).to_u64(), 1) { break }
                     vm.frames[fidx].pc = pc
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let v = vm.stack[base + a]

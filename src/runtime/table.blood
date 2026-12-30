@@ -3,7 +3,6 @@ namespace bloodmoon.runtime
 @derive(Copy)
 pub struct HashNode {
     pub key: Value
-    pub key_tag: ValueKey
     pub val: Value
     pub next: i32
 }
@@ -19,6 +18,8 @@ pub struct Table {
     pub last_free: i32 = 0
     pub metatable: Option<bloodmoon.mem.Handle> = .None
     pub flags: u32 = 0
+    /// That of the handles to it, or 0 if this place is free: see `Vm.table_data`.
+    pub gen: u32 = 0
 }
 
 priv fn next_pow2(n: u64) -> u64 {
@@ -31,33 +32,59 @@ priv fn next_pow2(n: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn hash_u64(x: u64) -> u64 {
-    let h = x ^ (x >> 30)
-    h = h * 0xBF58_476D_1CE4_E5B9u64
-    h = h ^ (h >> 27)
-    h = h * 0x94D0_49BB_1331_11EBu64
-    h ^ (h >> 31)
+@inline(always)
+priv fn mix(x: u64) -> u64 {
+    let h = (x ^ (x >> 32)) * 0x9E37_79B9_7F4A_7C15u64
+    h ^ (h >> 32)
 }
 
-@overflow(wrap)
-priv fn hash_value_key(vk: ValueKey) -> u64 {
-    match vk {
-        .Bool(b) => if b { 0x9E37_79B9_7F4A_7C15u64 } else { 0x517C_C1B7_2722_0A95u64 }
-        .Int(n) => hash_u64(n.to_u64())
-        .FloatBits(b) => hash_u64(b ^ 0xA24B_AED4_963E_E407u64)
-        .Str(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0x1656_67B1_9E37_79F9u64)
-        .Table(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0x85EB_CA77_C2B2_AE63u64)
-        .Closure(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0xC2B2_AE3D_27D4_EB4Fu64)
-        .NativeFn(id) => hash_u64(id.to_u64() ^ 0x27D4_EB2F_1656_67C5u64)
-        .Thread(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0x94D0_49BB_1331_11EBu64)
-        .UserData(h) => hash_u64((h.index.to_u64() << 32) ^ h.gen.to_u64() ^ 0xBF58_476D_1CE4_E5B9u64)
+@inline(always)
+priv fn hash_str(h: bloodmoon.mem.Handle) -> u64 {
+    mix(h.index.to_u64())
+}
+
+/// `key` is one of `normal_key`. Objects of different kinds can have the same number.
+priv fn hash_key(key: Value) -> u64 {
+    match key {
+        .Nil => 0
+        .Bool(b) => if b { 1 } else { 2 }
+        .Int(n) => mix(n.to_u64())
+        .Float(f) => mix(std.f64.to_bits(f))
+        .Str(h) => hash_str(h)
+        .Table(h) => mix(h.index.to_u64() ^ 0x1000_0000u64)
+        .Closure(h) => mix(h.index.to_u64() ^ 0x2000_0000u64)
+        .NativeFn(id) => mix(id.to_u64() ^ 0x3000_0000u64)
+        .Thread(h) => mix(h.index.to_u64() ^ 0x4000_0000u64)
+        .UserData(h) => mix(h.index.to_u64() ^ 0x5000_0000u64)
+    }
+}
+
+/// How a table has `key`: a float that is a whole number as an integer. Nil for what can't be a key.
+priv fn normal_key(key: Value) -> Value {
+    let .Float(f) = key else { return key }
+    if std.f64.is_nan(f) { return .Nil }
+    if float_to_exact_int(f) is .Some(n) { .Int(n) } else { key }
+}
+
+/// Whether two of `normal_key` are the same.
+priv fn same_key(a: Value, b: Value) -> bool {
+    match a {
+        .Nil => false
+        .Bool(x) => b is .Bool(y) && x == y
+        .Int(x) => b is .Int(y) && x == y
+        .Float(x) => b is .Float(y) && x == y
+        .Str(x) => b is .Str(y) && x == y
+        .Table(x) => b is .Table(y) && x == y
+        .Closure(x) => b is .Closure(y) && x == y
+        .NativeFn(x) => b is .NativeFn(y) && x == y
+        .Thread(x) => b is .Thread(y) && x == y
+        .UserData(x) => b is .UserData(y) && x == y
     }
 }
 
 priv fn empty_node() -> HashNode {
     HashNode {
         key: .Nil
-        key_tag: .Bool(false)
         val: .Nil
         next: -1
     }
@@ -75,7 +102,8 @@ priv fn alloc_nodes(cap: u64) -> Vec<HashNode> {
 pub fn Table.new(arr_hint: u64, hash_hint: u64) -> Table {
     let arr: Vec<Value> = if arr_hint > 0 { Vec.with_capacity<Value>(arr_hint) } else { [] }
     if hash_hint > 0 {
-        let cap = next_pow2(hash_hint)
+        let cap: u64 = 1
+        while cap < hash_hint { cap *= 2 }
         Table {
             array: move arr
             nodes: alloc_nodes(cap)
@@ -88,17 +116,62 @@ pub fn Table.new(arr_hint: u64, hash_hint: u64) -> Table {
     }
 }
 
-priv fn find_node_idx(t: Table, vk: ValueKey) -> i32 {
+/// Where the `normal_key` `key` is, or -1.
+priv fn find_node_idx(t: Table, key: Value) -> i64 {
+    if key is .Str(h) { return find_str(t, h) }
     if t.nodes.len() == 0 { return -1 }
-    let idx = (hash_value_key(vk) & t.hash_mask).to_i32()
-    while idx >= 0 {
-        let n = t.nodes[idx.to_u64()]
-        if !(n.key is .Nil) && n.key_tag == vk {
-            return idx
-        }
-        idx = n.next
+    let at = (hash_key(key) & t.hash_mask).to_i64()
+    while at >= 0 {
+        if same_key(t.nodes[at.to_u64()].key, key) { return at }
+        at = t.nodes[at.to_u64()].next.to_i64()
     }
     -1
+}
+
+priv fn find_str(t: Table, h: bloodmoon.mem.Handle) -> i64 {
+    if t.nodes.len() == 0 { return -1 }
+    let at = (hash_str(h) & t.hash_mask).to_i64()
+    while at >= 0 {
+        if t.nodes[at.to_u64()].key is .Str(k) && k == h { return at }
+        at = t.nodes[at.to_u64()].next.to_i64()
+    }
+    -1
+}
+
+/// The value of a string key, or nil.
+@inline(always)
+pub fn Table.get_str(t: Table, h: bloodmoon.mem.Handle) -> Value {
+    let first = hash_str(h) & t.hash_mask
+    if first < t.nodes.len() && t.nodes[first].key is .Str(k) && k == h { return t.nodes[first].val }
+    let at = find_str(t, h)
+    if at >= 0 { t.nodes[at.to_u64()].val } else { .Nil }
+}
+
+/// Gives the string key `h`, if it has a value, another one. Neither can be nil.
+@inline(always)
+pub fn Table.replace_str(mut t: Table, h: bloodmoon.mem.Handle, val: Value) -> bool {
+    let first = hash_str(h) & t.hash_mask
+    if first >= t.nodes.len() { return false }
+    let at = first
+    if !(t.nodes[first].key is .Str(k) && k == h) {
+        let found = find_str(t, h)
+        if found < 0 { return false }
+        at = found.to_u64()
+    }
+    if t.nodes[at].val is .Nil || val is .Nil { return false }
+    t.nodes[at].val = val
+    true
+}
+
+/// Adds the string key `h` if its first place is empty, which means that the table doesn't have it.
+/// `val` can't be nil.
+pub fn Table.add_str(mut t: Table, h: bloodmoon.mem.Handle, val: Value) -> bool {
+    let first = hash_str(h) & t.hash_mask
+    if first >= t.nodes.len() || !(t.nodes[first].key is .Nil) { return false }
+    t.nodes[first] = HashNode { key: .Str(h), val, next: -1 }
+    t.hash_len += 1
+    t.flags = 0
+    true
 }
 
 priv fn find_free_slot(mut t: Table) -> i32 {
@@ -120,22 +193,22 @@ priv fn rehash(mut t: Table, new_cap: u64) {
     t.hash_len = 0
     for old in old_nodes {
         if !(old.key is .Nil) && !(old.val is .Nil) {
-            hash_insert_no_rehash(mut t, old.key_tag, old.key, old.val)
+            hash_insert_no_rehash(mut t, old.key, old.val)
         }
     }
 }
 
-priv fn hash_insert_no_rehash(mut t: Table, vk: ValueKey, key: Value, val: Value) {
-    let mp = hash_value_key(vk) & t.hash_mask
+priv fn hash_insert_no_rehash(mut t: Table, key: Value, val: Value) {
+    let mp = hash_key(key) & t.hash_mask
     if t.nodes[mp].key is .Nil {
-        t.nodes[mp] = HashNode { key, key_tag: vk, val, next: -1 }
+        t.nodes[mp] = HashNode { key, val, next: -1 }
         t.hash_len += 1
         return
     }
     let f = find_free_slot(mut t)
     if f < 0 { return }
     let fu = f.to_u64()
-    let other_mp = (hash_value_key(t.nodes[mp].key_tag) & t.hash_mask)
+    let other_mp = (hash_key(t.nodes[mp].key) & t.hash_mask)
     if other_mp != mp {
         // Brent's variation: colliding node is not in its main position; relocate it.
         let prev = other_mp.to_i32()
@@ -146,22 +219,22 @@ priv fn hash_insert_no_rehash(mut t: Table, vk: ValueKey, key: Value, val: Value
         if prev >= 0 {
             t.nodes[prev.to_u64()].next = f
         }
-        t.nodes[mp] = HashNode { key, key_tag: vk, val, next: -1 }
+        t.nodes[mp] = HashNode { key, val, next: -1 }
     } else {
         // Colliding node is in its main position; link new entry right after mp.
         let old_next = t.nodes[mp].next
-        t.nodes[fu] = HashNode { key, key_tag: vk, val, next: old_next }
+        t.nodes[fu] = HashNode { key, val, next: old_next }
         t.nodes[mp].next = f
     }
     t.hash_len += 1
 }
 
-priv fn hash_set(mut t: Table, vk: ValueKey, key: Value, val: Value) {
+priv fn hash_set(mut t: Table, key: Value, val: Value) {
     if t.nodes.len() == 0 {
         if val is .Nil { return }
         rehash(mut t, 4)
     }
-    let existing = find_node_idx(t, vk)
+    let existing = find_node_idx(t, key)
     if existing >= 0 {
         let ei = existing.to_u64()
         let was_nil = t.nodes[ei].val is .Nil
@@ -176,9 +249,9 @@ priv fn hash_set(mut t: Table, vk: ValueKey, key: Value, val: Value) {
     }
     if val is .Nil { return }
 
-    let mp = hash_value_key(vk) & t.hash_mask
+    let mp = hash_key(key) & t.hash_mask
     if t.nodes[mp].key is .Nil {
-        t.nodes[mp] = HashNode { key, key_tag: vk, val, next: -1 }
+        t.nodes[mp] = HashNode { key, val, next: -1 }
         t.hash_len += 1
         return
     }
@@ -186,11 +259,11 @@ priv fn hash_set(mut t: Table, vk: ValueKey, key: Value, val: Value) {
     if f < 0 {
         let target = if t.hash_len * 2 >= t.nodes.len() { t.nodes.len() * 2 } else { t.nodes.len() }
         rehash(mut t, target)
-        hash_insert_no_rehash(mut t, vk, key, val)
+        hash_insert_no_rehash(mut t, key, val)
         return
     }
     let fu = f.to_u64()
-    let other_mp = (hash_value_key(t.nodes[mp].key_tag) & t.hash_mask)
+    let other_mp = (hash_key(t.nodes[mp].key) & t.hash_mask)
     if other_mp != mp {
         let prev = other_mp.to_i32()
         while prev >= 0 && t.nodes[prev.to_u64()].next != mp.to_i32() {
@@ -200,10 +273,10 @@ priv fn hash_set(mut t: Table, vk: ValueKey, key: Value, val: Value) {
         if prev >= 0 {
             t.nodes[prev.to_u64()].next = f
         }
-        t.nodes[mp] = HashNode { key, key_tag: vk, val, next: -1 }
+        t.nodes[mp] = HashNode { key, val, next: -1 }
     } else {
         let old_next = t.nodes[mp].next
-        t.nodes[fu] = HashNode { key, key_tag: vk, val, next: old_next }
+        t.nodes[fu] = HashNode { key, val, next: old_next }
         t.nodes[mp].next = f
     }
     t.hash_len += 1
@@ -241,25 +314,24 @@ pub fn Table.seti(mut t: Table, idx: i64, val: Value) {
             return
         }
     }
-    hash_set(mut t, .Int(idx), .Int(idx), val)
+    hash_set(mut t, .Int(idx), val)
 }
 
 pub fn Table.get(t: Table, key: Value) -> Value {
-    if Value.to_int(key) is .Some(i) {
-        return t.geti(i)
-    }
-    let .Some(vk) = Value.to_key(key) else { return .Nil }
-    let ni = find_node_idx(t, vk)
-    if ni >= 0 { t.nodes[ni.to_u64()].val } else { .Nil }
+    if key is .Str(h) { return t.get_str(h) }
+    let k = normal_key(key)
+    if k is .Int(i) { return t.geti(i) }
+    let at = find_node_idx(t, k)
+    if at >= 0 { t.nodes[at.to_u64()].val } else { .Nil }
 }
 
+/// False if `key` can't be one.
 pub fn Table.set(mut t: Table, key: Value, val: Value) -> bool {
-    if Value.to_int(key) is .Some(i) {
-        t.seti(i, val)
-        return true
+    match normal_key(key) {
+        .Nil => return false
+        .Int(i) => t.seti(i, val)
+        other => hash_set(mut t, other, val)
     }
-    let .Some(vk) = Value.to_key(key) else { return false }
-    hash_set(mut t, vk, key, val)
     true
 }
 
@@ -288,8 +360,7 @@ pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
         start_arr = i.to_u64()
     } else {
         in_hash = true
-        let .Some(tk) = Value.to_key(key) else { return (.Nil, .Nil) }
-        let ni = find_node_idx(t, tk)
+        let ni = find_node_idx(t, normal_key(key))
         if ni < 0 { return (.Nil, .Nil) }
         start_hash = ni.to_u64() + 1
     }
@@ -315,8 +386,7 @@ pub fn Table.next_entry(t: Table, key: Value) -> (Value, Value) {
 pub fn Table.has_key(t: Table, key: Value) -> bool {
     if key is .Nil { return true }
     if Value.to_int(key) is .Some(i) && i >= 1 && i.to_u64() <= t.array.len() { return true }
-    let .Some(tk) = Value.to_key(key) else { return false }
-    find_node_idx(t, tk) >= 0
+    find_node_idx(t, normal_key(key)) >= 0
 }
 
 test "hybrid table array + hash + next" {
