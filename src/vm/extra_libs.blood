@@ -100,7 +100,7 @@ priv fn next_rand_u64(mut vm: Vm) -> u64 {
     x
 }
 
-priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+pub fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
     if cp <= 0x7F {
         b.push_byte(cp.to_u8())
     } else if cp <= 0x7FF {

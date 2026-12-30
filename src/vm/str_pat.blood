@@ -31,7 +31,7 @@ priv fn match_class(c: u8, cl: u8) -> bool {
 }
 
 /// Returns end index of pattern item starting at `p`.
-priv fn class_end(pat: [u8], p: u64) -> u64 {
+pub fn class_end(pat: [u8], p: u64) -> u64 {
     let n = pat.len()
     if p >= n { return p }
     let c = pat[p]
@@ -76,7 +76,7 @@ priv fn match_bracket(c: u8, pat: [u8], p: u64, ep: u64) -> bool {
     if negate { !matched } else { matched }
 }
 
-priv fn single_match(c: u8, pat: [u8], p: u64, ep: u64) -> bool {
+pub fn single_match(c: u8, pat: [u8], p: u64, ep: u64) -> bool {
     let ch = pat[p]
     if ch == '.' { return true }
     if ch == '%' {

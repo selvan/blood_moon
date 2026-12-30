@@ -1,0 +1,589 @@
+namespace bloodmoon.lift
+
+// Finds code that a program which is not trusted should not have. The table of globals and the libraries that are
+// not allowed are followed everywhere. Where that is not possible any more, that itself is a finding.
+
+/// Bytes of a text, and fields of a table, from which on they count as very large.
+const BIG_TEXT: u64 = 100000000
+const BIG_TABLE: u64 = 10000000
+/// Rounds that take longer than anyone waits.
+const ENDLESS: u64 = 10000000000
+
+pub struct Finding {
+    pub func: u32
+    pub pc: u32
+    pub text: str
+}
+
+pub struct Suspects {
+    pub findings: Vec<Finding> = []
+    /// Globals that the program does not make itself and that are not part of Lua.
+    pub host: Vec<str> = []
+}
+
+/// What the user allows: whole libraries such as `os`, and single functions such as `os.time`.
+struct Rules {
+    allowed: Vec<str>
+}
+
+priv fn is_guarded(name: str) -> bool {
+    match name {
+        "os" | "io" | "debug" | "package" | "require" | "load" | "loadfile" | "dofile" => true
+        _ => false
+    }
+}
+
+priv fn Rules.allows(r: Rules, name: str) -> bool {
+    for a in r.allowed {
+        if a == name || name.starts_with("$a.") { return true }
+    }
+    false
+}
+
+/// Whether only some functions of the library are allowed.
+priv fn Rules.partly(r: Rules, lib: str) -> bool {
+    if r.allows(lib) { return false }
+    for a in r.allowed {
+        if a.starts_with("$lib.") { return true }
+    }
+    false
+}
+
+/// A value whose uses must all be known: the table of globals, or a library that is partly allowed. Else empty.
+priv fn Program.guarded(g: Program, rules: Rules, fact: Fact) -> str {
+    match fact {
+        .Env => "the table of globals"
+        .Lib(l) => {
+            let name = g.libs[l.to_u64()]
+            if is_guarded(name) && rules.partly(name) { name.clone() } else { "" }
+        }
+        _ => ""
+    }
+}
+
+/// A constant as in a source, cut if it is long.
+priv fn shown_const(c: bloodmoon.isa.ConstVal) -> str {
+    match c {
+        .Nil => "nil"
+        .Bool(b) => "$b"
+        .Int(n) => "$n"
+        .Float(x) => bloodmoon.vm.float_to_str(x)
+        .Str(s) => {
+            let out = "\""
+            let n: u64 = 0
+            for b in bloodmoon.runtime.bytes_of_text(std.bytes.of_str(s).view_of()) {
+                if n == 60 {
+                    out.push("...")
+                    break
+                }
+                n += 1
+                if b == '\n' {
+                    out.push("\\n")
+                } else if b == '"' || b == '\\' {
+                    out.push(if b == '"' { "\\\"" } else { "\\\\" })
+                } else if b < 32 || b > 126 {
+                    // Such a text must not write control codes to the terminal.
+                    out.push("\\$b")
+                } else {
+                    let one: Vec<u8> = [b]
+                    out.push(bloodmoon.runtime.text_of_bytes(one.view_of()))
+                }
+            }
+            out.push("\"")
+            out
+        }
+    }
+}
+
+/// The same for a field of a library, where `t` is the library.
+priv fn is_hidden_field(f: Func, k: u32, t: u32) -> bool {
+    if is_hidden(f, k) { return true }
+    let x = f.nodes[f.node_of(t).to_u64()]
+    match x.kind {
+        .Index => is_hidden(f, x.args[1])
+        .Copy => is_hidden_field(f, k, x.args[0])
+        _ => false
+    }
+}
+
+/// Whether the source does not have the name `v` as it is.
+priv fn is_hidden(f: Func, v: u32) -> bool {
+    let x = f.nodes[f.node_of(v).to_u64()]
+    if x.kind == .Copy { return is_hidden(f, x.args[0]) }
+    x.kind != .Const
+}
+
+/// Uses of a value, also of its copies: the node, and the place in its arguments.
+priv fn all_uses(f: Func, v: u32) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let work: Vec<u32> = [v]
+    while work.len() > 0 {
+        let a = work.pop() ?? 0
+        for u in f.vals[a.to_u64()].uses {
+            let x = f.nodes[u.to_u64()]
+            if x.kind == .Copy {
+                work.push(x.first)
+                continue
+            }
+            for k in 0..x.args.len() {
+                if x.args[k] == a { out.push((u, k)) }
+            }
+        }
+    }
+    out
+}
+
+/// A function of the library with the arguments it gets, if it is called right away.
+priv fn Program.shown_call(g: Program, f: Func, v: u32, name: str) -> str {
+    for (u, k) in all_uses(f, v) {
+        let x = f.nodes[u.to_u64()]
+        if k != 0 || (x.kind != .Call && x.kind != .TailCall) { continue }
+        let args: Vec<str> = []
+        for i in 1..x.args.len() {
+            if i > 3 {
+                args.push("...")
+                break
+            }
+            args.push(match g.constant(f.id, x.args[i]) {
+                .Some(c) => shown_const(c)
+                .None => "?"
+            })
+        }
+        if name == "load" && args.len() > 0 && args[0] == "?" { return "load on code that it builds itself" }
+        return "$name(${std.text.join(args, ", ")})"
+    }
+    name.clone()
+}
+
+/// Whether `v` is the metatable that all texts share, or its table of methods. Some(false) if that is possible.
+priv fn Program.text_meta(g: Program, f: Func, v: u32) -> Option<bool> {
+    let x = f.nodes[f.node_of(v).to_u64()]
+    match x.kind {
+        .Copy => g.text_meta(f, x.args[0])
+        .Index => if x.args[0] == v { .None } else { g.text_meta(f, x.args[0]) }
+        .Call => {
+            if g.lib_name(f.id, x.args[0]) != "getmetatable" || x.args.len() < 2 { return .None }
+            match g.fact(f.id, x.args[1]) {
+                .Const(i) => if g.values[i.to_u64()] is .Str(_) { .Some(true) } else { .None }
+                .Any => .Some(f.nodes[f.node_of(x.args[1]).to_u64()].kind == .Concat)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+struct Search {
+    rules: Rules
+    out: Suspects = Suspects {}
+}
+
+priv fn Search.add(mut s: Search, func: u32, pc: u32, text: str) {
+    s.out.findings.push(Finding { func, pc, text: text.clone() })
+}
+
+/// Something reads the field `k` of `t`. `v` is the result.
+priv fn Program.see_read(g: Program, mut s: Search, f: Func, pc: u32, from: u32, k: u32, v: u32) {
+    let t = g.fact(f.id, from)
+    let key = g.constant(f.id, k)
+    let hidden = if is_hidden_field(f, k, from) { ", with a hidden name" } else { "" }
+    match t {
+        .Env => match key {
+            .None => s.add(f.id, pc, "reads a global whose name is only known while it runs")
+            .Some(.Str(name)) => {
+                if name != "_G" && !is_std_global(name) {
+                    if !g.writes_global(name) && !s.out.host.contains(name) { s.out.host.push(name.clone()) }
+                    return
+                }
+                if !is_guarded(name) || s.rules.allows(name) || s.rules.partly(name) { return }
+                if is_std_table(name) {
+                    // Its fields are reported where they are used.
+                    let uses = all_uses(f, v)
+                    let fields = uses.len() > 0
+                    for (u, i) in uses {
+                        let kind = f.nodes[u.to_u64()].kind
+                        if (kind != .Index && kind != .Method) || i != 0 { fields = false }
+                    }
+                    if !fields { s.add(f.id, pc, "uses $name$hidden") }
+                    return
+                }
+                s.add(f.id, pc, "uses ${g.shown_call(f, v, name)}$hidden")
+            }
+            _ => {}
+        }
+        .Lib(l) => {
+            let lib = g.libs[l.to_u64()]
+            if !is_guarded(lib) || s.rules.allows(lib) { return }
+            match key {
+                .None => s.add(f.id, pc, "reads a field of $lib whose name is only known while it runs")
+                .Some(.Str(name)) => {
+                    let full = "$lib.$name"
+                    if !s.rules.allows(full) { s.add(f.id, pc, "uses ${g.shown_call(f, v, full)}$hidden") }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Something writes the field `k` of `t`.
+priv fn Program.see_write(g: Program, mut s: Search, f: Func, pc: u32, t: u32, k: u32) {
+    let key = g.constant(f.id, k)
+    let name = match key {
+        .Some(.Str(n)) => n.clone()
+        _ => ""
+    }
+    match g.fact(f.id, t) {
+        .Env => {
+            if key is .None {
+                s.add(f.id, pc, "writes a global whose name is only known while it runs")
+            } else if name == "_G" || is_std_global(name) {
+                s.add(f.id, pc, "replaces $name for everyone")
+            }
+        }
+        .Lib(l) => {
+            let lib = g.libs[l.to_u64()]
+            if !is_std_table(lib) { return }
+            s.add(f.id, pc, if key is .None { "writes a field of $lib whose name is only known while it runs" } else { "changes $lib.$name for everyone" })
+        }
+        .Any => {
+            if g.text_meta(f, t) is .Some(sure) {
+                s.add(f.id, pc, if sure { "changes what all texts can do" } else { "changes a metatable that could be the one of all texts" })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Where the guarded value `what` goes in the argument `k` of `x`. Empty if it can still be followed.
+priv fn Program.leaves(g: Program, f: Func, x: Node, k: u64, fact: Fact, what: str) -> str {
+    match x.kind {
+        .Copy | .If | .Un | .Close | .Jump | .Tbc | .CheckNil => {
+            if x.kind != .If || x.n == CMP_TRUE { return "" }
+            // A comparison can hand it to a metamethod.
+            if g.fact(f.id, x.args[1 - k]) == .Any { "compares $what with something unknown, which can get hold of it" } else { "" }
+        }
+        .Phi => if g.fact(f.id, x.first) == fact { "" } else { "puts $what into a variable that can hold other things too" }
+        .SetCell => if g.origin_fact(.Cell { func: f.id, cell: x.cells[0] }) == fact { "" } else { "puts $what into a variable that can hold other things too" }
+        .SetUpval => {
+            let o = g.origins[f.id.to_u64()][x.n.to_u64()]
+            if o == (Origin.Outside(0)) || g.origin_fact(o) == fact { "" } else { "puts $what into a variable that can hold other things too" }
+        }
+        .Index | .Method => if k == 0 { "" } else { "uses $what as a key" }
+        .SetIndex => {
+            if k == 0 { return "" }
+            if k == 2 && g.fact(f.id, x.args[0]) == .Env {
+                if g.constant(f.id, x.args[1]) is .Some(.Str(name)) {
+                    if g.global_fact(name) == fact { return "" }
+                }
+                return "puts $what into a global that other code can change"
+            }
+            "stores $what in a table"
+        }
+        .SetList => if k == 0 { "" } else { "stores $what in a table" }
+        .Return => "gives $what back to whoever calls the function"
+        .EachInit | .EachCall | .EachStep => "goes through all of $what"
+        .Call | .TailCall => {
+            if k == 0 { return "" }
+            let name = g.lib_name(f.id, x.args[0])
+            match name {
+                "type" | "tostring" | "print" | "rawlen" | "rawequal" | "getmetatable" => ""
+                "rawget" | "rawset" => if k == 1 { "" } else if name == "rawget" { "" } else { "stores $what in a table" }
+                "pairs" | "next" | "ipairs" => "goes through all of $what"
+                "setmetatable" => if k == 1 { "gives $what a metatable" } else { "makes $what a metatable" }
+                _ => {
+                    let to = if !name.is_empty() {
+                        name.clone()
+                    } else if g.fact(f.id, x.args[0]) is .Func(id) {
+                        g.func_name(id)
+                    } else {
+                        "unknown code"
+                    }
+                    "gives $what to $to"
+                }
+            }
+        }
+        _ => "uses $what in a way that cannot be followed"
+    }
+}
+
+/// The way that an `If` always takes, if there is one.
+priv fn Program.always(mut g: Program, func: u32, x: Node) -> Option<u64> {
+    let r = Run { at: Place { func, node: 0 } }
+    let args: Vec<Ev> = []
+    for a in x.args {
+        let .Some(e) = g.value_of(mut r, g.fact(func, a)) else { return .None }
+        args.push(e)
+    }
+    let .Some(yes) = r.compare(x.n, args[0], if args.len() > 1 { args[1] } else { Ev.Nil }) else { return .None }
+    .Some(if yes { 0 } else { 1 })
+}
+
+/// Whether the node lets a host or another part of the program do something, such as stop it.
+priv fn Program.gets_out(g: Program, func: u32, x: Node) -> bool {
+    match x.kind {
+        .Return | .TailCall => true
+        .Call | .EachCall => {
+            let name = g.lib_name(func, x.args[0])
+            !is_pure_lib(name) && !name.starts_with("math.") && !name.starts_with("string.") && name != "next"
+        }
+        _ => false
+    }
+}
+
+/// Finds loops that nothing can stop.
+priv fn Program.see_loops(mut g: Program, mut s: Search, i: u64) {
+    let func = i.to_u32()
+    let n = g.funcs[i].blocks.len()
+    let ways: Vec<Vec<u32>> = []
+    let out: Vec<bool> = Vec.filled(n, false)
+    let into: Vec<Vec<u64>> = []
+    for _ in 0..n { into.push([]) }
+    let work: Vec<u64> = []
+    for b in 0..n {
+        let next = g.funcs[i].blocks[b].succs.clone()
+        for nd in g.funcs[i].blocks[b].nodes.clone() {
+            let x = g.funcs[i].nodes[nd.to_u64()].clone()
+            if g.gets_out(func, x) { out[b] = true }
+            if x.kind == .If && next.len() == 2 {
+                if g.always(func, x) is .Some(way) { next = [next[way]] }
+            }
+        }
+        for q in next { into[q.to_u64()].push(b) }
+        if out[b] { work.push(b) }
+        ways.push(move next)
+    }
+    while work.len() > 0 {
+        let b = work.pop() ?? 0
+        for p in into[b] {
+            if !out[p] {
+                out[p] = true
+                work.push(p)
+            }
+        }
+    }
+    let reached: Vec<bool> = Vec.filled(n, false)
+    reached[0] = true
+    work.push(0)
+    while work.len() > 0 {
+        let b = work.pop() ?? 0
+        for q in ways[b] {
+            if !reached[q.to_u64()] {
+                reached[q.to_u64()] = true
+                work.push(q.to_u64())
+            }
+        }
+    }
+    let f = g.funcs[i]
+    let odd = false
+    for l in f.loops {
+        let h = l.header.to_u64()
+        if !reached[h] || out[h] { continue }
+        if l.parent is .Some(p) {
+            if !out[f.loops[p.to_u64()].header.to_u64()] { continue }
+        }
+        // Without a way back it is not a loop after all.
+        let back = false
+        for q in l.latches {
+            for w in ways[q.to_u64()] {
+                if w == l.header && reached[q.to_u64()] { back = true }
+            }
+        }
+        if back { s.add(func, f.blocks[h].start.to_u32(), "has a loop that nothing can stop") }
+    }
+    for b in 0..n {
+        if !odd && f.blocks[b].odd_loop && f.blocks[b].inner is .None && reached[b] && !out[b] {
+            odd = true
+            s.add(func, f.blocks[b].start.to_u32(), "has a loop that nothing can stop")
+        }
+    }
+}
+
+/// Looks at a loop from a number to a number.
+priv fn Program.see_count(g: Program, mut s: Search, f: Func, x: Node) {
+    let .Some(.Int(start)) = g.constant(f.id, x.args[0]) else { return }
+    let .Some(.Int(step)) = g.constant(f.id, x.args[2]) else { return }
+    let limit: Ev = match g.constant(f.id, x.args[1]) {
+        .Some(.Int(n)) => .Int(n)
+        .Some(.Float(y)) => .Float(y)
+        _ => return
+    }
+    if step == 0 { return }
+    let .Some(more) = rounds(start, limit, step) else { return }
+    let head = f.blocks[x.block.to_u64()].succs[0]
+    for l in 0..f.loops.len() {
+        if f.loops[l].header != head { continue }
+        let quiet = true
+        let fills = false
+        for b in 0..f.blocks.len() {
+            if !f.in_loop(b.to_u32(), l.to_u32()) { continue }
+            for q in f.blocks[b].succs {
+                // The one way out that is expected is the end of the loop itself.
+                if !f.in_loop(q, l.to_u32()) && !f.loops[l].latches.contains(b.to_u32()) { quiet = false }
+            }
+            for nd in f.blocks[b].nodes {
+                let y = f.nodes[nd.to_u64()]
+                if g.gets_out(f.id, y) { quiet = false }
+                if y.kind == .SetIndex && is_counter(f, y.args[1], head) { fills = true }
+            }
+        }
+        if quiet && more >= ENDLESS {
+            s.add(f.id, x.pc, "has a loop with ${more} rounds that nothing can stop")
+        } else if fills && more >= BIG_TABLE && quiet {
+            s.add(f.id, x.pc, "makes a very large table, with ${more + 1} fields")
+        }
+    }
+}
+
+/// Whether `v` is the counter of the loop that starts with the block `head`.
+priv fn is_counter(f: Func, v: u32, head: u32) -> bool {
+    let x = f.nodes[f.node_of(v).to_u64()]
+    if x.kind == .Copy { return is_counter(f, x.args[0], head) }
+    if x.kind != .Phi || x.block != head { return false }
+    for a in x.args {
+        let y = f.nodes[f.node_of(a).to_u64()]
+        if y.kind == .ForStep && a == y.first + 2 { return true }
+    }
+    false
+}
+
+/// The whole number that `v` always is, also written as `1e9`.
+priv fn Program.whole(g: Program, func: u32, v: u32) -> Option<i64> {
+    match g.constant(func, v) {
+        .Some(.Int(n)) => .Some(n)
+        .Some(.Float(x)) => if x >= 9.0e18 { .Some(9000000000000000000) } else { bloodmoon.runtime.float_to_exact_int(x) }
+        _ => .None
+    }
+}
+
+/// Looks at one call of a library function, or at a table of a fixed size.
+priv fn Program.see_size(g: Program, mut s: Search, f: Func, x: Node) {
+    if x.kind == .NewTable {
+        let p = g.protos[f.id.to_u64()]
+        let t = ins_at(p, x.pc.to_u64())
+        let size = t.vc + if t.k { ins_at(p, x.pc.to_u64() + 1).ax * 1024 } else { 0 }
+        if size >= BIG_TABLE || t.vb > 24 { s.add(f.id, x.pc, "makes a very large table") }
+        return
+    }
+    let name = g.lib_name(f.id, x.args[0])
+    if name == "string.rep" && x.args.len() > 2 {
+        let .Some(n) = g.whole(f.id, x.args[2]) else { return }
+        let len: u64 = match g.constant(f.id, x.args[1]) {
+            .Some(.Str(t)) => bloodmoon.runtime.bytes_of_text(std.bytes.of_str(t).view_of()).len()
+            _ => 1
+        }
+        if n > 0 && len > 0 && n.to_u64() >= BIG_TEXT / len { s.add(f.id, x.pc, "makes a very large text") }
+    }
+    if name == "table.create" && x.args.len() > 1 {
+        for a in 1..x.args.len() {
+            if g.whole(f.id, x.args[a]) is .Some(n) {
+                if n > 0 && n.to_u64() >= BIG_TABLE {
+                    s.add(f.id, x.pc, "makes a very large table")
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Goes through the whole program. It must have been loaded as `strict`.
+pub fn Program.suspects(mut g: Program, move allowed: Vec<str>) -> Suspects {
+    let s = Search { rules: Rules { allowed: move allowed } }
+    for i in 0..g.funcs.len() {
+        if g.funcs[i].blocks.len() == 0 { continue }
+        let f = g.funcs[i]
+        for x in f.nodes {
+            for k in 0..x.args.len() {
+                let fact = g.fact(f.id, x.args[k])
+                let what = g.guarded(s.rules, fact)
+                if what.is_empty() { continue }
+                let text = g.leaves(f, x, k, fact, what)
+                if text.is_empty() { continue }
+                // Where ways meet, the place that makes the value says more.
+                s.add(f.id, if x.kind == .Phi { f.nodes[f.node_of(x.args[k]).to_u64()].pc } else { x.pc }, text)
+            }
+            match x.kind {
+                .Index | .Method => g.see_read(mut s, f, x.pc, x.args[0], x.args[1], x.first)
+                .SetIndex => g.see_write(mut s, f, x.pc, x.args[0], x.args[1])
+                .SetUpval => {
+                    if g.origins[i][x.n.to_u64()] == (Origin.Outside(0)) && g.fact(f.id, x.args[0]) != .Env {
+                        s.add(f.id, x.pc, "replaces its own table of globals")
+                    }
+                }
+                .NewTable => g.see_size(mut s, f, x)
+                .ForInit => g.see_count(mut s, f, x)
+                .Call | .TailCall => {
+                    g.see_size(mut s, f, x)
+                    let name = g.lib_name(f.id, x.args[0])
+                    if name == "rawget" && x.args.len() > 2 { g.see_read(mut s, f, x.pc, x.args[1], x.args[2], x.first) }
+                    if name == "rawset" && x.args.len() > 2 { g.see_write(mut s, f, x.pc, x.args[1], x.args[2]) }
+                    // Libraries that anyone may use, but not change.
+                    let safe = only_reads(name) || is_pure_lib(name) && name != "table.insert" || name == "rawset" || name == "getmetatable"
+                    if safe { continue }
+                    for k in 1..x.args.len() {
+                        let .Lib(l) = g.fact(f.id, x.args[k]) else { continue }
+                        let lib = g.libs[l.to_u64()]
+                        if !is_std_table(lib) || is_guarded(lib) { continue }
+                        s.add(f.id, x.pc, "gives $lib to ${if name.is_empty() { "other code" } else { name }}, which could change it for everyone")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for i in 0..g.funcs.len() {
+        if g.funcs[i].blocks.len() > 0 { g.see_loops(mut s, i) }
+    }
+    s.out
+}
+
+/// The report as text.
+pub fn Program.suspects_text(g: Program, s: Suspects, source: str) -> str {
+    let out = "$source\n\n"
+    let lines: Vec<(u64, str)> = []
+    for x in g.faults {
+        lines.push((0, "broken bytecode, which can crash C Lua or worse: ${g.fault_text(x)}"))
+    }
+    for x in s.findings {
+        let line = g.line(x.func, x.pc)
+        let at = if line > 0 { "line $line" } else { "${g.func_name(x.func)}, instruction ${x.pc + 1}" }
+        lines.push((if line > 0 { line.to_u64() } else { 0 }, "$at: ${x.text}"))
+    }
+    lines.sort_by_key(|x| x.0)
+    let seen: Set<str> = Set.new()
+    let n: u64 = 0
+    for (_, text) in lines {
+        if !seen.insert(text.clone()) { continue }
+        n += 1
+        out.push("  $text\n")
+    }
+    if n > 0 {
+        out.push("\n$n ${if n == 1 { "finding" } else { "findings" }}.\n")
+    } else {
+        out.push("Nothing found. That does not prove that the program is safe.\n")
+    }
+    if g.faults.len() > 0 { out.push("The rest of the file was not analysed.\n") }
+    if s.host.len() > 0 {
+        let names = s.host.clone()
+        names.sort()
+        out.push("What these globals of the host can do is not checked: ${std.text.join(names, ", ")}.\n")
+    }
+    out
+}
+
+test "suspicious code in a file from C Lua 5.5" {
+    // local e = _ENV e["o" .. "s"].execute(string.char(97)) print(1)
+    let hex = "1b4c7561550019930d0a1a0a0488a9ffff04785634120888a9ffffffffffff0800000000002877c0010000000104100053000000090000008300000003810000b50002008c0000018e0001020b0100030e0102048101308044010200c40000018b00000501010080c4000201c60001010604026f0004027300040865786563757465000407737472696e67000405636861720004067072696e74000101000000000000000000"
+    match load_program(bytes_of_hex(hex), true) {
+        .Err(_) => assert false
+        .Ok(g) => {
+            let s = g.suspects([])
+            assert s.findings.len() == 1
+            assert s.findings[0].text == "uses os.execute(\"a\"), with a hidden name"
+            assert g.suspects(["os"]).findings.len() == 0
+            assert g.suspects(["os.execute"]).findings.len() == 0
+            assert g.suspects(["os.time"]).findings.len() == 1
+        }
+    }
+}

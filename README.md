@@ -232,6 +232,33 @@ Before executing untrusted or plugin Lua scripts, Blood Moon lets you **statical
 
 Prints the full Lua 5.5 instruction listing, constants, and upvalue table for every prototype.
 
+### Finding Suspicious Code in C Lua Bytecode (`check`)
+
+`check` reads a bytecode file for **C Lua 5.5** and follows its values to find code that a program you don't trust should not have, also when it is disguised:
+
+```lua
+local function d(s) return (s:gsub(".", function(c) return string.char(c:byte() - 1) end)) end
+_G[d("pt")][d("fyfdvuf")]("rm -rf /")
+```
+
+```bash
+./bloodmoon check plugin.luac
+```
+
+```text
+  line 2: uses os.execute("rm -rf /"), with a hidden name
+```
+
+It reports:
+
+- `os`, `io`, `debug`, `package`, `require`, `load`, `loadfile` and `dofile`. `--allow os,io.write` takes libraries and single functions out of this. A program that may use `load`, `require`, `package` or `debug` can get at everything else.
+- Globals whose name is only known while the program runs, and places where the table of globals can no longer be followed.
+- Changes to Lua's own functions and libraries, and to the metatable of all texts.
+- Loops that nothing can stop, and very large texts and tables.
+- Broken bytecode, which can crash C Lua or worse.
+
+The program does not run. The exit status is 0 if nothing is found, 2 if something is, and 1 for an error. **Nothing found does not mean that a program is safe:** loops that only end late, and what the globals of the host can do, are not found. Untrusted programs still need a host that gives them only safe functions and stops them after a while.
+
 ### Finding Garbage in C Lua Bytecode (`garbage`)
 
 At 120 FPS, tables and functions that are created in every frame can cause stutter when they are collected. `garbage` reads a bytecode file for **C Lua 5.5**, as `string.dump` or `luac` writes it, and lists what is created in loops and in the functions that run every frame:
@@ -253,7 +280,7 @@ draw(): every frame
 - It assumes that library functions such as `ipairs` are the original ones, unless the file itself changes them.
 - The exit status is 0 for a report and 1 for an error.
 
-`tests/lift/run.py` tests it with C Lua 5.5.
+`tests/lift/run.py` tests `check` and `garbage` with C Lua 5.5.
 
 ### 3. Pre-Execution Policy Verification & Runtime / Sandbox Controls
 
@@ -350,7 +377,7 @@ bloodmoon/
 │   ├── runtime/               # Value, Table, Closure, StringPool, UserData
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
 │   ├── vm/                    # Dispatch loop, coroutines, task, stdlib, convert
-│   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, garbage report
+│   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, garbage and safety reports
 │   ├── cli/                   # REPL & script runner
 │   └── wasm.blood             # Freestanding browser Wasm entry points
 ├── tests/

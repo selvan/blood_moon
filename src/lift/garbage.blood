@@ -554,7 +554,7 @@ pub fn Program.garbage_text(g: Program, r: Report, source: str) -> str {
 
 priv fn digit_of(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
 
-priv fn bytes_of_hex(s: str) -> Vec<u8> {
+pub fn bytes_of_hex(s: str) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..s.len() / 2 { out.push(digit_of(s.byte(i * 2)) * 16 + digit_of(s.byte(i * 2 + 1))) }
     out
@@ -565,8 +565,8 @@ test "garbage in a file from C Lua 5.5" {
     let data = bytes_of_hex("1b4c7561550019930d0a1a0a0488a9ffff04785634120888a9ffffffffffff0800000000002877c00100000001061100530000000100008081000180010100804a0005009301010054000000920100020e0203000f00010413024000540000008e0203004e0201000f0002044980050046000101030402780004026200040263000101000000000000000000")
     let short: Vec<u8> = []
     for i in 0..data.len() - 1 { short.push(data[i]) }
-    assert load_program(move short) is .Err(_)
-    match load_program(move data) {
+    assert load_program(move short, false) is .Err(_)
+    match load_program(move data, false) {
         .Err(_) => assert false
         .Ok(g) => {
             assert g.faults.len() == 0
