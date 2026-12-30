@@ -322,19 +322,13 @@ priv fn wait_place(vm: Vm, id: u64) -> Option<u64> {
 priv fn set_waiting(mut vm: Vm, th: bloodmoon.mem.Handle, status: ThreadStatus, wait: u64) {
     if !vm.threads.is_alive(th) { return }
     let at = th.index.to_u64()
-    match std.mem.replace(mut vm.threads.slots[at].state, .Free(.None)) {
-        .Occupied(t) => {
-            t.status = status
-            t.wait = wait
-            vm.threads.slots[at].state = .Occupied(move t)
-        }
-        .Free(_) => {}
-    }
+    vm.parked[at].status = status
+    vm.parked[at].wait = wait
 }
 
 /// What `th` waits for, or 0.
 priv fn wait_of(vm: Vm, th: bloodmoon.mem.Handle) -> u64 {
-    let t = vm.threads.get_view(th) catch { _ => return 0 }
+    let t = thread_view(vm, th) catch { _ => return 0 }
     t.wait
 }
 

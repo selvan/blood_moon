@@ -36,7 +36,9 @@ pub struct Vm {
     pub tables: bloodmoon.mem.Arena<bloodmoon.runtime.Table> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Table>()
     pub closures: bloodmoon.mem.Arena<bloodmoon.runtime.Closure> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Closure>()
     pub upvalues: bloodmoon.mem.Arena<bloodmoon.runtime.Upvalue> = bloodmoon.mem.Arena.new<bloodmoon.runtime.Upvalue>()
-    pub threads: bloodmoon.mem.Arena<Thread> = bloodmoon.mem.Arena.new<Thread>()
+    /// Which coroutines there are. `parked` has the rest of each, at the same place.
+    pub threads: bloodmoon.mem.Arena<bool> = bloodmoon.mem.Arena.new<bool>()
+    pub parked: Vec<Thread> = []
     pub userdata: bloodmoon.mem.Arena<bloodmoon.runtime.UserData> = bloodmoon.mem.Arena.new<bloodmoon.runtime.UserData>()
     pub tracer: bloodmoon.mem.Tracer = bloodmoon.mem.Tracer.new()
     pub env: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
@@ -114,7 +116,7 @@ pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
     }
     let dummy_cl = bloodmoon.mem.Handle { index: 0, gen: 0 }
     let main_th = Thread { entry_closure: dummy_cl, status: .Running, started: true }
-    let mth = vm.threads.alloc_with_tier(move main_th, .Pinned)
+    let mth = add_thread(mut vm, move main_th)
     vm.main_thread = mth
     vm.active_thread = mth
     let env_h = vm.alloc_table_raw(0, 32, .Pinned)
@@ -750,9 +752,7 @@ priv fn read_open_upval(vm: Vm, owner: bloodmoon.mem.Handle, pos: u64) -> bloodm
         return if pos < vm.stack.len() { vm.stack[pos] } else { .Nil }
     }
     let idx = owner.index.to_u64()
-    if vm.threads.is_alive(owner) && vm.threads.slots[idx].state is .Occupied(th) {
-        return if pos < th.stack.len() { th.stack[pos] } else { .Nil }
-    }
+    if vm.threads.is_alive(owner) && pos < vm.parked[idx].stack.len() { return vm.parked[idx].stack[pos] }
     .Nil
 }
 
@@ -764,13 +764,7 @@ priv fn write_open_upval(mut vm: Vm, owner: bloodmoon.mem.Handle, pos: u64, val:
     }
     if !vm.threads.is_alive(owner) { return }
     let idx = owner.index.to_u64()
-    match std.mem.replace(mut vm.threads.slots[idx].state, .Free(.None)) {
-        .Occupied(th) => {
-            if pos < th.stack.len() { th.stack[pos] = val }
-            vm.threads.slots[idx].state = .Occupied(move th)
-        }
-        .Free(_) => {}
-    }
+    if pos < vm.parked[idx].stack.len() { vm.parked[idx].stack[pos] = val }
 }
 
 /// Moves the captured variables from slot `from` up out of the stack.
@@ -1009,7 +1003,8 @@ priv fn mark_thread(mut vm: Vm, h: bloodmoon.mem.Handle) {
 
 /// Marks what the coroutine in slot `i` holds.
 priv fn trace_thread(mut vm: Vm, i: u64, minor_only: bool) {
-    if vm.threads.slots[i].state is .Occupied(th) {
+    if vm.threads.slots[i].state is .Occupied(_) {
+        let th = vm.parked[i]
         let entry_cl = th.entry_closure
         let th_err = th.err
         let hook = th.hook.func
@@ -1231,15 +1226,12 @@ priv fn clear_unused_registers(mut vm: Vm) {
     clear_unused_in(mut vm, mut running, vm.frames.clone(), vm.open_upvals.clone(), vm.tbc_slots.clone())
     vm.stack = move running
     for i in 0..vm.threads.slots.len() {
-        match std.mem.replace(mut vm.threads.slots[i].state, .Free(.None)) {
-            .Occupied(th) => {
-                let stack = std.mem.take(mut th.stack)
-                clear_unused_in(mut vm, mut stack, th.frames, th.open_upvals, th.tbc_slots)
-                th.stack = move stack
-                vm.threads.slots[i].state = .Occupied(move th)
-            }
-            .Free(next) => vm.threads.slots[i].state = .Free(next)
-        }
+        if !(vm.threads.slots[i].state is .Occupied(_)) { continue }
+        let th = std.mem.replace(mut vm.parked[i], Thread.new(bloodmoon.mem.Handle { index: 0, gen: 0 }))
+        let stack = std.mem.take(mut th.stack)
+        clear_unused_in(mut vm, mut stack, th.frames, th.open_upvals, th.tbc_slots)
+        th.stack = move stack
+        vm.parked[i] = move th
     }
 }
 
@@ -1292,8 +1284,8 @@ priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     // 4. Coroutines: every one for a minor collection, as nothing records what goes on their stacks.
     // A full one starts from those that wait for another to return, and finds the rest.
     for i in 0..vm.threads.slots.len() {
-        if vm.threads.slots[i].state is .Occupied(th) {
-            let in_use = th.status == .Running || th.status == .Normal
+        if vm.threads.slots[i].state is .Occupied(_) {
+            let in_use = vm.parked[i].status == .Running || vm.parked[i].status == .Normal
             if minor_only {
                 trace_thread(mut vm, i, true)
             } else if in_use {
@@ -1524,7 +1516,8 @@ priv fn sweep_threads(mut vm: Vm) -> u64 {
     for i in 0..vm.threads.slots.len() {
         if vm.threads.slots[i].color != .White { continue }
         let scoped: Vec<bloodmoon.runtime.Value> = []
-        if vm.threads.slots[i].state is .Occupied(th) {
+        if vm.threads.slots[i].state is .Occupied(_) {
+            let th = vm.parked[i]
             for slot in th.tbc_slots { if slot < th.stack.len() { scoped.push(th.stack[slot]) } }
         } else {
             continue
@@ -1537,7 +1530,10 @@ priv fn sweep_threads(mut vm: Vm) -> u64 {
                 _ => {}
             }
         }
-        if vm.threads.free(bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.threads.slots[i].gen }) { freed += 1 }
+        if vm.threads.free(bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.threads.slots[i].gen }) {
+            vm.parked[i] = Thread.new(bloodmoon.mem.Handle { index: 0, gen: 0 })
+            freed += 1
+        }
     }
     vm.free_wraps.clear()
     for i in 0..vm.wrapped_threads.len() {
@@ -2014,11 +2010,18 @@ priv fn finish_frame(mut vm: Vm, stop_depth: u64, move out: Vec<bloodmoon.runtim
 pub fn Vm.coroutine_create(mut vm: Vm, cl_h: bloodmoon.mem.Handle) -> bloodmoon.mem.Handle {
     vm.strings.fresh += THREAD_COST
     let th = Thread.new(cl_h)
-    vm.threads.alloc_with_tier(move th, .Pinned)
+    add_thread(mut vm, move th)
+}
+
+priv fn add_thread(mut vm: Vm, move th: Thread) -> bloodmoon.mem.Handle {
+    let h = vm.threads.alloc_with_tier(true, .Pinned)
+    let at = h.index.to_u64()
+    if at < vm.parked.len() { vm.parked[at] = move th } else { vm.parked.push(move th) }
+    h
 }
 
 pub fn Vm.coroutine_status(vm: Vm, th_h: bloodmoon.mem.Handle) -> str fails { VmError } {
-    let th = vm.threads.get_view(th_h) catch {
+    let th = thread_view(vm, th_h) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     th.status.name()
@@ -2037,57 +2040,61 @@ pub fn Vm.coroutine_wrap(mut vm: Vm, cl_h: bloodmoon.mem.Handle) -> u32 {
 
 /// Moves the running stack into its thread, which stops running.
 priv fn park_thread(mut vm: Vm, status: ThreadStatus) {
-    let th_h = vm.active_thread
-    let entry_closure = thread_entry(vm, th_h)
-    let _ = try vm.threads.replace(th_h, Thread {
-        stack: std.mem.take(mut vm.stack)
-        top: vm.top
-        frames: std.mem.take(mut vm.frames)
-        open_upvals: std.mem.take(mut vm.open_upvals)
-        tbc_slots: std.mem.take(mut vm.tbc_slots)
-        status
-        entry_closure
-        started: true
-        pcalls: std.mem.take(mut vm.pcalls)
-        hook: vm.hook
-    })
+    let at = vm.active_thread.index.to_u64()
+    exchange(mut vm, at)
+    vm.parked[at].status = status
+}
+
+/// Exchanges what the VM runs with coroutine `at`. The one that runs has nothing in its place.
+@inline(always)
+priv fn exchange(mut vm: Vm, at: u64) {
+    std.mem.swap(mut vm.stack, mut vm.parked[at].stack)
+    std.mem.swap(mut vm.frames, mut vm.parked[at].frames)
+    std.mem.swap(mut vm.open_upvals, mut vm.parked[at].open_upvals)
+    std.mem.swap(mut vm.tbc_slots, mut vm.parked[at].tbc_slots)
+    std.mem.swap(mut vm.pcalls, mut vm.parked[at].pcalls)
+    std.mem.swap(mut vm.top, mut vm.parked[at].top)
+    if !(vm.hook.func is .Nil) || !(vm.parked[at].hook.func is .Nil) {
+        std.mem.swap(mut vm.hook, mut vm.parked[at].hook)
+    }
 }
 
 /// Moves a parked thread's stack back and makes it the running one.
 priv fn enter_thread(mut vm: Vm, th_h: bloodmoon.mem.Handle) {
-    let running = Thread { entry_closure: thread_entry(vm, th_h), status: .Running, started: true }
     vm.active_thread = th_h
     if !vm.threads.is_alive(th_h) { return }
-    let idx = th_h.index.to_u64()
-    match std.mem.replace(mut vm.threads.slots[idx].state, .Occupied(move running)) {
-        .Occupied(th) => {
-            vm.top = th.top
-            vm.stack = std.mem.take(mut th.stack)
-            vm.frames = std.mem.take(mut th.frames)
-            vm.open_upvals = std.mem.take(mut th.open_upvals)
-            vm.tbc_slots = std.mem.take(mut th.tbc_slots)
-            vm.pcalls = std.mem.take(mut th.pcalls)
-            vm.hook = th.hook
-        }
-        .Free(_) => {}
-    }
-}
-
-priv fn thread_entry(vm: Vm, th_h: bloodmoon.mem.Handle) -> bloodmoon.mem.Handle {
-    if (try vm.threads.get_view(th_h)).ok() is .Some(th) { return th.entry_closure }
-    bloodmoon.mem.Handle { index: 0, gen: 0 }
+    let at = th_h.index.to_u64()
+    exchange(mut vm, at)
+    vm.parked[at].status = .Running
+    vm.parked[at].started = true
+    vm.parked[at].wait = 0
+    vm.parked[at].err = .None
 }
 
 /// Ends the running thread and goes back to `caller`.
 priv fn finish_thread(mut vm: Vm, caller: bloodmoon.mem.Handle) {
     let th_h = vm.active_thread
-    let dead = Thread { entry_closure: thread_entry(vm, th_h), status: .Dead, started: true, hook: vm.hook }
-    let _ = try vm.threads.replace(th_h, move dead)
+    let at = th_h.index.to_u64()
+    let entry_closure = vm.parked[at].entry_closure
+    vm.parked[at] = Thread { entry_closure, status: .Dead, started: true, hook: vm.hook }
+    vm.stack = []
+    vm.frames = []
+    vm.open_upvals = []
+    vm.tbc_slots = []
+    vm.pcalls = []
+    vm.top = 0
+    vm.hook = Hook {}
     enter_thread(mut vm, caller)
 }
 
+/// Coroutine `th` as it was when it last stopped.
+priv fn thread_view(vm: Vm, th: bloodmoon.mem.Handle) -> view Thread fails { bloodmoon.mem.StaleHandleError } {
+    let _ = vm.threads.get_view(th)?
+    vm.parked[th.index.to_u64()]
+}
+
 pub fn Vm.coroutine_close(mut vm: Vm, th_h: bloodmoon.mem.Handle) -> (bool, bloodmoon.runtime.Value) fails { VmError } {
-    let th = vm.threads.get_view(th_h) catch {
+    let th = thread_view(vm, th_h) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     let status = th.status
@@ -2122,7 +2129,7 @@ priv fn resume_for(
     move args: Vec<bloodmoon.runtime.Value>,
     outlet: Outlet
 ) -> (bool, Vec<bloodmoon.runtime.Value>) fails { VmError } {
-    let th = vm.threads.get_view(th_h) catch {
+    let th = thread_view(vm, th_h) catch {
         bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale thread handle #$index", 0, 0)
     }
     let status = th.status
@@ -2160,7 +2167,7 @@ priv fn resume_thread(
 ) -> Stop {
     let started = false
     let entry = th_h
-    if (try vm.threads.get_view(th_h)).ok() is .Some(th) {
+    if (try thread_view(vm, th_h)).ok() is .Some(th) {
         started = th.started
         entry = th.entry_closure
     }
@@ -2256,14 +2263,7 @@ priv fn resume_thread(
 }
 
 priv fn set_thread_error(mut vm: Vm, th_h: bloodmoon.mem.Handle, err: bloodmoon.runtime.Value) {
-    let idx = th_h.index.to_u64()
-    match std.mem.replace(mut vm.threads.slots[idx].state, .Free(.None)) {
-        .Occupied(th) => {
-            th.err = .Some(err)
-            vm.threads.slots[idx].state = .Occupied(move th)
-        }
-        .Free(_) => {}
-    }
+    if vm.threads.is_alive(th_h) { vm.parked[th_h.index.to_u64()].err = .Some(err) }
 }
 
 /// Goes on in the running coroutine with `vals`, the results of the call that its top frame waits for.

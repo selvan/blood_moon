@@ -160,7 +160,7 @@ priv fn chunk_source(vm: Vm, pid: u32) -> str {
 priv fn visit(mut vm: Vm, th: bloodmoon.mem.Handle) -> bool {
     if th == vm.active_thread { return true }
     let started = false
-    if (try vm.threads.get_view(th)).ok() is .Some(t) { started = t.started }
+    if (try thread_view(vm, th)).ok() is .Some(t) { started = t.started }
     if !started { return false }
     park_thread(mut vm, .Normal)
     enter_thread(mut vm, th)
@@ -193,7 +193,7 @@ priv fn on_thread(
 ) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     let home = vm.active_thread
     if th == home { return look(mut vm, call_levels(vm, .Some(id)), args, shift)? }
-    let t = vm.threads.get_view(th) catch { _ => fail vm_err(.StaleHandle, "stale thread handle #${th.index}", 0, 0) }
+    let t = thread_view(vm, th) catch { _ => fail vm_err(.StaleHandle, "stale thread handle #${th.index}", 0, 0) }
     let status = t.status
     let err = t.err
     let (hook_depth, gc_depth) = (vm.hook_depth, vm.gc_depth)
@@ -566,7 +566,7 @@ priv fn set_hook(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, shift: u64) -> 
 /// The hook of coroutine `th`.
 priv fn hook_of(vm: Vm, th: bloodmoon.mem.Handle) -> Hook {
     if th == vm.active_thread { return vm.hook }
-    if (try vm.threads.get_view(th)).ok() is .Some(t) { t.hook } else { Hook {} }
+    if (try thread_view(vm, th)).ok() is .Some(t) { t.hook } else { Hook {} }
 }
 
 priv fn store_hook(mut vm: Vm, th: bloodmoon.mem.Handle, h: Hook) {
@@ -576,13 +576,7 @@ priv fn store_hook(mut vm: Vm, th: bloodmoon.mem.Handle, h: Hook) {
     }
     let idx = th.index.to_u64()
     if !vm.threads.is_alive(th) { return }
-    match std.mem.replace(mut vm.threads.slots[idx].state, .Free(.None)) {
-        .Occupied(t) => {
-            t.hook = h
-            vm.threads.slots[idx].state = .Occupied(move t)
-        }
-        .Free(_) => {}
-    }
+    vm.parked[idx].hook = h
 }
 
 /// The hooks at the start of a Lua function, or after a return to it.
