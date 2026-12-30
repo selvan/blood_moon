@@ -288,7 +288,7 @@ draw(): every frame
 ./bloodmoon decompile game.luac game.lua
 ```
 
-- **Right or nothing:** what cannot be written yet is an error with the function, the line and the reason, and no file is written. These are not supported yet: `and` and `or` used as values (`x = a or b`), `goto`, `<close>`, `global`, and extra arguments with a name (`...t`).
+- **Right or nothing:** what cannot be written yet is an error with the function, the line and the reason, and no file is written. These are not supported yet: `<close>`, `global` with a value, extra arguments with a name (`...t`), and some unusual jumps that only other compilers write.
 - Names come from the debug information. Without it they are made up: `a1` for parameters, `l1` for other variables. Comments and the original formatting are not in the bytecode.
 - The program does not run. A file that C Lua cannot run safely is refused.
 - An existing file is only replaced with `--force`.

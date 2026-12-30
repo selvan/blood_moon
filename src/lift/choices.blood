@@ -1,0 +1,749 @@
+namespace bloodmoon.lift
+
+// Finds blocks that only choose a value, such as those of `a or b` and `a < b`, and joins them into the block where the
+// choice starts. What they do becomes one node, `Choose`, with a tree of `and`, `or` and `not`. This happens before
+// variables are chosen, so that everything around it stays one expression too.
+
+const MAX_CHOICE: u64 = 300
+/// Where a test leads: the choice has the value that was tested, `true` or `false`.
+const TO_SELF: u32 = 0xFFFFFFF0
+const TO_TRUE: u32 = 0xFFFFFFF1
+const TO_FALSE: u32 = 0xFFFFFFF2
+const TO_NOWHERE: u32 = 0xFFFFFFF3
+
+/// 0 for one of the arguments, 1 for `and`, 2 for `or`, 3 for `not`, 4 for `true` and 5 for `false`.
+@derive(Copy)
+pub struct Tree {
+    pub op: u32
+    /// For an argument its number.
+    pub a: u32 = 0
+    pub b: u32 = 0
+}
+
+pub struct Choice {
+    pub trees: Vec<Tree> = []
+    pub top: u32 = 0
+    /// The block where it starts, as it was numbered before.
+    pub head: u32
+    /// Always gives `true` or `false`.
+    pub yes_no: bool = false
+    /// By argument, the part of the choice that makes it: only what is needed is worked out. 0 for the first one.
+    pub zones: Vec<u32> = []
+}
+
+/// A test on the way to the value.
+@derive(Copy)
+struct Item {
+    block: u32
+    leaf: u32
+    /// Its place in the tree, and whether it is `true` or `false` for sure.
+    tree: u32
+    yes_no: bool
+    yes: u32
+    no: u32
+    gone: bool = false
+}
+
+struct Finder {
+    f: Func
+    /// Blocks where a choice must not start.
+    not_at: Set<u32>
+    /// Blocks that have to put something into shared variables at their end.
+    enters: Set<u32> = Set.new()
+    /// The block that a joined one belongs to now.
+    now: Vec<u32> = []
+    /// The nodes of each block, the last one first.
+    nodes: Vec<Vec<u32>> = []
+}
+
+priv fn Finder.block_of(mut h: Finder, nd: u32) -> u32 {
+    let b = h.f.nodes[nd.to_u64()].block
+    while h.now[b.to_u64()] != b {
+        h.now[b.to_u64()] = h.now[h.now[b.to_u64()].to_u64()]
+        b = h.now[b.to_u64()]
+    }
+    b
+}
+
+priv fn Finder.end(h: Finder, b: u32) -> u32 { h.nodes[b.to_u64()][0] }
+
+priv fn Finder.end_kind(h: Finder, b: u32) -> Kind { h.f.nodes[h.end(b).to_u64()].kind }
+
+/// Whether block `s` can be a part of a choice that starts at `d`.
+priv fn Finder.is_piece(h: Finder, d: u32, s: u32) -> bool {
+    if s == d || !h.f.dominates(d, s) || h.enters.contains(s) { return false }
+    let end = h.end_kind(s)
+    if end != .If && end != .Jump { return false }
+    for q in h.f.blocks[s.to_u64()].preds {
+        if h.f.dominates(s, q) { return false }
+    }
+    for i in 1..h.nodes[s.to_u64()].len() {
+        match h.f.nodes[h.nodes[s.to_u64()][i].to_u64()].kind {
+            .Const | .Copy | .GetUpval | .GetCell | .Index | .SetIndex | .SetList | .NewTable | .Method | .Bin | .Un | .Concat | .Call
+            | .Varargs | .VarargAt | .Closure | .Compare | .Choose => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether the value is always `true` or `false`.
+priv fn gives_bool(f: Func, v: u32) -> bool {
+    let x = f.nodes[f.node_of(v).to_u64()]
+    match x.kind {
+        .Compare => true
+        .Un => x.n == 0
+        .Const => f.consts[x.n.to_u64()] is .Bool(_)
+        .Choose => f.choices[x.n.to_u64()].yes_no
+        _ => false
+    }
+}
+
+/// The argument that `phi` gets from the block `q`.
+priv fn Finder.arg(h: Finder, t: u32, phi: u32, q: u32) -> u32 {
+    let all = h.f.blocks[t.to_u64()].preds
+    for i in 0..all.len() {
+        if all[i] == q { return h.f.nodes[phi.to_u64()].args[i] }
+    }
+    NO_CELL
+}
+
+/// The last block on the way from the end of `s` to `t`, if there are only jumps in between.
+priv fn Finder.last_before(h: Finder, t: u32, s: u32) -> u32 {
+    let q = s
+    for _ in 0..MAX_CHOICE {
+        if h.end_kind(q) != .Jump || (q != s && h.nodes[q.to_u64()].len() > 1) { return NO_CELL }
+        let next = h.f.blocks[q.to_u64()].succs[0]
+        if next == t { return q }
+        q = next
+    }
+    NO_CELL
+}
+
+/// Where the way from a test of `leaf` in the block `from` to the block `to` leads.
+priv fn Finder.way(h: Finder, t: u32, phi: u32, leaf: u32, from: u32, to: u32, at: Map<u32, u32>) -> u32 {
+    let q = from
+    let s = to
+    for _ in 0..MAX_CHOICE {
+        if s == t { return if h.arg(t, phi, q) == leaf { TO_SELF } else { TO_NOWHERE } }
+        let all = h.nodes[s.to_u64()]
+        if h.end_kind(s) != .Jump || all.len() > 3 { break }
+        let next = h.f.blocks[s.to_u64()].succs[0]
+        if all.len() == 1 {
+            q = s
+            s = next
+            continue
+        }
+        let last = h.last_before(t, s)
+        if last == NO_CELL { break }
+        let v = h.arg(t, phi, last)
+        let x = h.f.nodes[all[1].to_u64()]
+        if x.count != 1 || x.first != v { break }
+        if x.kind == .Const && all.len() == 2 {
+            if h.f.consts[x.n.to_u64()] is .Bool(b) { return if b { TO_TRUE } else { TO_FALSE } }
+        }
+        if x.kind == .Copy {
+            if x.args[0] == leaf && all.len() == 2 { return TO_SELF }
+            // A shared variable, which is read again for that.
+            if leaf == NO_CELL { break }
+            let l = h.f.nodes[h.f.node_of(leaf).to_u64()]
+            let y = h.f.nodes[all[2 % all.len()].to_u64()]
+            if all.len() == 3 && y.kind == .GetCell && y.first == x.args[0] && l.kind == .GetCell && l.cells[0] == y.cells[0] { return TO_SELF }
+        }
+        break
+    }
+    at.lookup(s) ?? TO_NOWHERE
+}
+
+/// The same item turned round, if that keeps its value.
+priv fn turned(x: Item) -> Option<Item> {
+    let yes = if x.no == TO_SELF { TO_FALSE } else { x.no }
+    let no = if x.yes == TO_SELF { TO_TRUE } else { x.yes }
+    if !x.yes_no && (x.yes == TO_SELF || x.no == TO_SELF) { return .None }
+    let y = x
+    y.yes_no = true
+    y.yes = if yes == TO_TRUE { TO_SELF } else { yes }
+    y.no = if no == TO_FALSE { TO_SELF } else { no }
+    .Some(y)
+}
+
+/// Where both items lead for the same answer, if that is the same place.
+priv fn common_way(a: Item, b: Item, yes: bool) -> u32 {
+    let x = if yes { a.yes } else { a.no }
+    let y = if yes { b.yes } else { b.no }
+    if x == y { return x }
+    let fixed = if yes { TO_TRUE } else { TO_FALSE }
+    if x == TO_SELF && a.yes_no { x = fixed }
+    if y == TO_SELF && b.yes_no { y = fixed }
+    if x == y { x } else { TO_NOWHERE }
+}
+
+priv fn new_tree(mut all: Vec<Tree>, op: u32, a: u32, b: u32) -> u32 {
+    all.push(Tree { op, a, b })
+    (all.len() - 1).to_u32()
+}
+
+/// Joins the items `a` and `b`, where `a` leads to `b`.
+priv fn join_items(mut trees: Vec<Tree>, a: Item, b: Item, to: u32) -> Option<Item> {
+    for turn in 0..4u32 {
+        let x = a
+        let y = b
+        if turn % 2 == 1 {
+            let .Some(z) = turned(a) else { continue }
+            x = z
+        }
+        if turn >= 2 {
+            let .Some(z) = turned(b) else { continue }
+            y = z
+        }
+        for op in [1u32, 2u32] {
+            let next = if op == 1 { x.yes } else { x.no }
+            let other = if op == 1 { x.no } else { x.yes }
+            if next != to || other == to { continue }
+            let out = common_way(x, y, op == 2)
+            if out == TO_NOWHERE { continue }
+            let l = if turn % 2 == 1 { new_tree(mut trees, 3, x.tree, 0) } else { x.tree }
+            let r = if turn >= 2 { new_tree(mut trees, 3, y.tree, 0) } else { y.tree }
+            let z = x
+            z.tree = new_tree(mut trees, op, l, r)
+            z.yes_no = x.yes_no && y.yes_no
+            if op == 1 {
+                z.yes = y.yes
+                z.no = out
+            } else {
+                z.yes = out
+                z.no = y.no
+            }
+            if z.yes_no {
+                if z.yes == TO_TRUE { z.yes = TO_SELF }
+                if z.no == TO_FALSE { z.no = TO_SELF }
+            }
+            return .Some(z)
+        }
+    }
+    .None
+}
+
+/// The arguments of the tree from left to right. They get new numbers in that order.
+priv fn number_leaves(mut trees: Vec<Tree>, top: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let work: Vec<u32> = [top]
+    while work.len() > 0 {
+        let i = (work.pop() ?? 0).to_u64()
+        let t = trees[i]
+        match t.op {
+            0 => {
+                trees[i].a = out.len().to_u32()
+                out.push(t.a)
+            }
+            1 | 2 => {
+                work.push(t.b)
+                work.push(t.a)
+            }
+            3 => work.push(t.a)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Tests as numbers: the same number is the same tests with the same results.
+struct Tests {
+    at: Map<(u32, u32, u32), u32> = Map.new()
+    count: u32 = 0
+    yes_no: Vec<bool>
+}
+
+/// The end with the value of the argument `leaf`.
+priv fn Tests.value(t: Tests, leaf: u32) -> u32 { 2 + leaf }
+
+/// The number for a test of `leaf` that leads to `yes` or `no`. 0 is the end with `true` and 1 the one with `false`.
+priv fn Tests.test(mut t: Tests, leaf: u32, yes: u32, no: u32) -> u32 {
+    let own = t.value(leaf)
+    if t.yes_no[leaf.to_u64()] && yes == 0 && no == 1 { return own }
+    if yes == own && no == own { return own }
+    let key = (leaf, yes, no)
+    if t.at.lookup(key) is .Some(n) { return n }
+    t.count += 1
+    let n = 2 + t.yes_no.len().to_u32() + t.count
+    t.at.insert(key, n)
+    n
+}
+
+/// The tests that Lua makes for the tree, from the last one to the first. `TO_SELF` stands for the value of the tree.
+priv fn Tests.of_tree(mut t: Tests, trees: Vec<Tree>, i: u32, yes: u32, no: u32) -> u32 {
+    let x = trees[i.to_u64()]
+    match x.op {
+        0 => {
+            let sure = t.yes_no[x.a.to_u64()]
+            let own = t.value(x.a)
+            t.test(x.a, if yes != TO_SELF { yes } else if sure { 0 } else { own }, if no != TO_SELF { no } else if sure { 1 } else { own })
+        }
+        1 => {
+            let rest = t.of_tree(trees, x.b, yes, no)
+            t.of_tree(trees, x.a, rest, no)
+        }
+        2 => {
+            let rest = t.of_tree(trees, x.b, yes, no)
+            t.of_tree(trees, x.a, yes, rest)
+        }
+        3 => t.of_tree(trees, x.a, if no == TO_SELF { 1 } else { no }, if yes == TO_SELF { 0 } else { yes })
+        4 => if yes == TO_SELF { 0 } else { yes }
+        _ => if no == TO_SELF { 1 } else { no }
+    }
+}
+
+/// The tests of the item `i` as they are in the code.
+priv fn Tests.of_item(mut t: Tests, items: Vec<Item>, leaf_no: Vec<u32>, i: u32, mut done: Map<u32, u32>) -> u32 {
+    if done.lookup(i) is .Some(n) { return n }
+    let x = items[i.to_u64()]
+    let leaf = leaf_no[i.to_u64()]
+    let ways: Vec<u32> = []
+    for to in [x.yes, x.no] {
+        ways.push(match to {
+            0xFFFFFFF0 => if t.yes_no[leaf.to_u64()] { ways.len().to_u32() } else { t.value(leaf) }
+            0xFFFFFFF1 => 0
+            0xFFFFFFF2 => 1
+            _ => t.of_item(items, leaf_no, to, mut done)
+        })
+    }
+    let n = t.test(leaf, ways[0], ways[1])
+    done.insert(i, n)
+    n
+}
+
+/// Joins a choice that starts at the block `d`, if there is one.
+priv fn Finder.try_at(mut h: Finder, d: u32) {
+    if h.end_kind(d) != .If || h.not_at.contains(d) || h.enters.contains(d) { return }
+    // Everything from here has to come together in one block.
+    let t = NO_CELL
+    let pieces: Vec<u32> = [d]
+    let at: Map<u32, u32> = Map.new()
+    at.insert(d, 0)
+    let i: u64 = 0
+    while i < pieces.len() {
+        for s in h.f.blocks[pieces[i].to_u64()].succs {
+            if at.contains(s) {
+                if s == d { return }
+                continue
+            }
+            if h.is_piece(d, s) {
+                at.insert(s, pieces.len().to_u32())
+                pieces.push(s)
+                if pieces.len() > MAX_CHOICE { return }
+            } else if t != s {
+                if t != NO_CELL { return }
+                t = s
+            }
+        }
+        i += 1
+    }
+    if t == NO_CELL { return }
+    // The one value that differs.
+    let phi = NO_CELL
+    let whole = true
+    let phis: Vec<u32> = []
+    let into = h.nodes[t.to_u64()]
+    for j in 0..into.len() {
+        let nd = into[into.len() - 1 - j]
+        if h.f.nodes[nd.to_u64()].kind != .Phi { break }
+        phis.push(nd)
+    }
+    let ways = h.f.blocks[t.to_u64()].preds.clone()
+    for q in ways {
+        if !at.contains(q) { whole = false }
+    }
+    for nd in phis {
+        let first = NO_CELL
+        let differs = false
+        for j in 0..ways.len() {
+            if !at.contains(ways[j]) { continue }
+            let v = h.f.nodes[nd.to_u64()].args[j]
+            if first == NO_CELL { first = v } else if first != v { differs = true }
+        }
+        if differs {
+            if phi != NO_CELL { return }
+            phi = nd
+        } else if whole {
+            return
+        }
+    }
+    if phi == NO_CELL { return }
+    let name = h.f.vals[h.f.nodes[phi.to_u64()].first.to_u64()].name
+    for j in 0..ways.len() {
+        let v = h.f.nodes[phi.to_u64()].args[j]
+        if at.contains(ways[j]) && name == 0 { name = h.f.vals[v.to_u64()].name }
+    }
+    for j in 1..pieces.len() {
+        for k in 1..h.nodes[pieces[j].to_u64()].len() {
+            let nd = h.nodes[pieces[j].to_u64()][k]
+            let x = h.f.nodes[nd.to_u64()]
+            for i in 0..x.count {
+                let v = h.f.vals[(x.first + i).to_u64()].name
+                if v != 0 && v != name { return }
+                for u in h.f.vals[(x.first + i).to_u64()].uses.clone() {
+                    if u != phi && !at.contains(h.block_of(u)) { return }
+                }
+            }
+        }
+    }
+
+    // Each piece as a test.
+    let items: Vec<Item> = []
+    let trees: Vec<Tree> = []
+    let yes_no: Vec<bool> = []
+    for j in 0..pieces.len() {
+        let b = pieces[j]
+        let end = h.end(b)
+        let x = h.f.nodes[end.to_u64()]
+        let item = Item { block: b, leaf: NO_CELL, tree: new_tree(mut trees, 0, j.to_u32(), 0), yes_no: false, yes: TO_NOWHERE, no: TO_NOWHERE }
+        let ways = h.f.blocks[b.to_u64()].succs.clone()
+        if x.kind == .If {
+            // A comparison has no value yet, and gets one below.
+            item.leaf = if x.n == CMP_TRUE { x.args[0] } else { NO_CELL }
+            item.yes_no = x.n != CMP_TRUE || gives_bool(h.f, item.leaf)
+            item.yes = h.way(t, phi, item.leaf, b, ways[0], at)
+            item.no = h.way(t, phi, item.leaf, b, ways[1], at)
+        } else if h.nodes[b.to_u64()].len() > 1 && h.last_before(t, b) != NO_CELL {
+            let v = h.arg(t, phi, h.last_before(t, b))
+            if h.block_of(h.f.node_of(v)) == b {
+                item.leaf = v
+                item.yes_no = gives_bool(h.f, v)
+                item.yes = TO_SELF
+                item.no = TO_SELF
+            }
+        }
+        if item.yes_no {
+            if item.yes == TO_TRUE { item.yes = TO_SELF }
+            if item.no == TO_FALSE { item.no = TO_SELF }
+        }
+        yes_no.push(item.yes_no)
+        items.push(item)
+    }
+    let first = items.clone()
+    let count: Vec<u32> = []
+    for _ in items { count.push(0) }
+    let work: Vec<u32> = [0u32]
+    let used: Vec<bool> = []
+    for _ in items { used.push(false) }
+    used[0] = true
+    let order: Vec<u32> = []
+    while work.len() > 0 {
+        let j = work.pop() ?? 0
+        order.push(j)
+        for to in [items[j.to_u64()].yes, items[j.to_u64()].no] {
+            if to == TO_NOWHERE { return }
+            if to >= TO_SELF { continue }
+            count[to.to_u64()] += 1
+            if !used[to.to_u64()] {
+                used[to.to_u64()] = true
+                work.push(to)
+            }
+        }
+    }
+    let left = order.len()
+    let again = true
+    while again && left > 1 {
+        again = false
+        for j in order {
+            let one = true
+            while one && !items[j.to_u64()].gone {
+                one = false
+                for to in [items[j.to_u64()].yes, items[j.to_u64()].no] {
+                    if to >= TO_SELF || count[to.to_u64()] != 1 { continue }
+                    let .Some(z) = join_items(mut trees, items[j.to_u64()], items[to.to_u64()], to) else { continue }
+                    let lost = items[to.to_u64()]
+                    // Both led to the same place, which has one way less now.
+                    for x in [items[j.to_u64()].yes, items[j.to_u64()].no, lost.yes, lost.no] {
+                        if x < TO_SELF { count[x.to_u64()] -= 1 }
+                    }
+                    for x in [z.yes, z.no] {
+                        if x < TO_SELF { count[x.to_u64()] += 1 }
+                    }
+                    items[j.to_u64()] = z
+                    items[to.to_u64()].gone = true
+                    left -= 1
+                    one = true
+                    again = true
+                    break
+                }
+            }
+        }
+    }
+    if left > 1 { return }
+    let all = items[0]
+    let top = all.tree
+    let sure = all.yes_no
+    if all.yes != TO_SELF || all.no != TO_SELF {
+        match turned(all) {
+            .Some(y) if y.yes == TO_SELF && y.no == TO_SELF => {
+                top = new_tree(mut trees, 3, top, 0)
+                sure = true
+            }
+            _ => {
+                if all.yes == TO_TRUE && all.no == TO_FALSE {
+                    let one = new_tree(mut trees, 3, top, 0)
+                    top = new_tree(mut trees, 3, one, 0)
+                    sure = true
+                } else if all.yes == TO_SELF || all.no == TO_SELF {
+                    let to = if all.yes == TO_SELF { all.no } else { all.yes }
+                    let fixed = new_tree(mut trees, if to == TO_TRUE { 4 } else { 5 }, 0, 0)
+                    top = new_tree(mut trees, if all.yes == TO_SELF { 2 } else { 1 }, top, fixed)
+                } else {
+                    return
+                }
+            }
+        }
+    }
+
+    // The same tests again, from the tree. They must be those of the code.
+    let leaves = number_leaves(mut trees, top)
+    let leaf_no: Vec<u32> = []
+    for _ in items { leaf_no.push(0) }
+    let known: Vec<bool> = []
+    for j in 0..leaves.len() {
+        leaf_no[leaves[j].to_u64()] = j.to_u32()
+        known.push(yes_no[leaves[j].to_u64()])
+    }
+    let tests = Tests { yes_no: move known }
+    let done: Map<u32, u32> = Map.new()
+    let want = tests.of_item(first, leaf_no, 0, mut done)
+    if leaves.len() != order.len() || tests.of_tree(trees, top, TO_SELF, TO_SELF) != want { return }
+    h.join(d, t, phi, phis, whole, at, first, leaves, move trees, top, sure, name)
+}
+
+/// Makes one node of the choice, and one block of `d`, its pieces, and `t` if nothing else leads there.
+priv fn Finder.join(mut h: Finder, d: u32, t: u32, phi: u32, phis: Vec<u32>, whole: bool, at: Map<u32, u32>, items: Vec<Item>, leaves: Vec<u32>, move trees: Vec<Tree>, top: u32, sure: bool, name: u32) {
+    let id = h.f.choices.len().to_u32()
+    let c = Choice { trees: move trees, top, head: d, yes_no: sure }
+    for x in items {
+        for nd in h.nodes[x.block.to_u64()] { h.f.nodes[nd.to_u64()].block = d }
+    }
+    let args: Vec<u32> = []
+    let list: Vec<u32> = []
+    let pc: u32 = 0
+    for j in 0..leaves.len() {
+        let x = items[leaves[j].to_u64()]
+        let zone: u32 = 0
+        if j > 0 {
+            zone = h.f.zones.len().to_u32()
+            h.f.zones.push(id)
+        }
+        c.zones.push(zone)
+        let nodes = std.mem.take(mut h.nodes[x.block.to_u64()])
+        let end = nodes[0].to_u64()
+        for k in 0..nodes.len() {
+            let nd = nodes[nodes.len() - 1 - k]
+            if nd.to_u64() == end { break }
+            if zone != 0 && h.f.nodes[nd.to_u64()].zone == 0 { h.f.nodes[nd.to_u64()].zone = zone }
+            list.push(nd)
+            if zone == 0 { continue }
+            // It has no variable any more, only the choice has.
+            for i in 0..h.f.nodes[nd.to_u64()].count { h.f.vals[(h.f.nodes[nd.to_u64()].first + i).to_u64()].name = 0 }
+        }
+        let leaf = x.leaf
+        pc = h.f.nodes[end].pc
+        if leaf == NO_CELL {
+            leaf = h.f.vals.len().to_u32()
+            h.f.vals.push(Val { node: end.to_u32(), reg: NO_REG })
+            h.f.nodes[end].kind = .Compare
+            h.f.nodes[end].first = leaf
+            h.f.nodes[end].count = 1
+            h.f.nodes[end].zone = zone
+            list.push(end.to_u32())
+        }
+        args.push(leaf)
+    }
+    h.f.choices.push(move c)
+    let nd = h.f.nodes.len().to_u32()
+    for v in args { h.f.vals[v.to_u64()].uses.push(nd) }
+    let v = h.f.nodes[phi.to_u64()].first
+    if !whole {
+        v = h.f.vals.len().to_u32()
+        let old = h.f.vals[h.f.nodes[phi.to_u64()].first.to_u64()]
+        h.f.vals.push(Val { node: nd, reg: old.reg, born: nd + 1, uses: [phi] })
+    }
+    h.f.vals[v.to_u64()].name = name
+    h.f.vals[v.to_u64()].node = nd
+    h.f.nodes.push(Node { kind: .Choose, pc, block: d, n: id, args: move args, first: v, count: 1 })
+    list.push(nd)
+
+    if whole {
+        let rest = std.mem.take(mut h.nodes[t.to_u64()])
+        rest.truncate(rest.len() - phis.len())
+        for j in 0..list.len() { rest.push(list[list.len() - 1 - j]) }
+        h.nodes[d.to_u64()] = move rest
+        h.now[t.to_u64()] = d
+        if h.enters.contains(t) { h.enters.insert(d) }
+        h.f.blocks[d.to_u64()].succs = h.f.blocks[t.to_u64()].succs.clone()
+        for s in h.f.blocks[d.to_u64()].succs.clone() { swap_way(mut h.f.blocks[s.to_u64()].preds, t, d) }
+        return
+    }
+    let end = h.f.nodes.len().to_u32()
+    h.f.nodes.push(Node { kind: .Jump, pc, block: d })
+    let rest: Vec<u32> = [end]
+    for j in 0..list.len() { rest.push(list[list.len() - 1 - j]) }
+    h.nodes[d.to_u64()] = move rest
+    h.f.blocks[d.to_u64()].succs = [t]
+    // All the ways from here become one.
+    let old = h.f.blocks[t.to_u64()].preds.clone()
+    let preds: Vec<u32> = []
+    for q in old {
+        if !at.contains(q) { preds.push(q) }
+    }
+    preds.push(d)
+    h.f.blocks[t.to_u64()].preds = move preds
+    for p in phis {
+        let args: Vec<u32> = []
+        let last = v
+        for j in 0..old.len() {
+            let a = h.f.nodes[p.to_u64()].args[j]
+            if !at.contains(old[j]) { args.push(a) } else if p != phi { last = a }
+        }
+        args.push(last)
+        h.f.nodes[p.to_u64()].args = move args
+    }
+}
+
+/// `f` without joined values that nothing needs.
+priv fn drop_unused(mut f: Func) {
+    let live: Vec<bool> = []
+    for _ in f.nodes { live.push(false) }
+    let work: Vec<u32> = []
+    for x in f.nodes {
+        if x.kind == .Phi { continue }
+        for v in x.args { work.push(f.node_of(v)) }
+    }
+    for e in f.enters { work.push(f.node_of(e.val)) }
+    while work.len() > 0 {
+        let nd = work.pop() ?? 0
+        if f.nodes[nd.to_u64()].kind != .Phi || live[nd.to_u64()] { continue }
+        live[nd.to_u64()] = true
+        for v in f.nodes[nd.to_u64()].args { work.push(f.node_of(v)) }
+    }
+    for b in f.order {
+        let rest: Vec<u32> = []
+        for nd in f.blocks[b.to_u64()].nodes {
+            if f.nodes[nd.to_u64()].kind != .Phi || live[nd.to_u64()] { rest.push(nd) }
+        }
+        f.blocks[b.to_u64()].nodes = move rest
+    }
+}
+
+/// `f` with its choices as single nodes, except for those that start at one of the blocks `not_at`.
+pub fn join_choices(f: Func, not_at: Set<u32>) -> Func {
+    let h = Finder { f: f.clone(), not_at: not_at.clone() }
+    drop_unused(mut h.f)
+    h.f.zones.push(NO_CELL)
+    for e in f.enters { h.enters.insert(e.block) }
+    for b in 0..f.blocks.len() {
+        h.now.push(b.to_u32())
+        let back: Vec<u32> = []
+        let all = h.f.blocks[b].nodes
+        for i in 0..all.len() { back.push(all[all.len() - 1 - i]) }
+        h.nodes.push(move back)
+    }
+    // Inner ones first.
+    for i in 0..f.order.len() {
+        let b = f.order[f.order.len() - 1 - i]
+        if h.nodes[b.to_u64()].len() > 0 { h.try_at(b) }
+    }
+
+    // The same function with blocks and nodes numbered in their new order.
+    let old = move h.f
+    let out = Func {
+        id: old.id, consts: move old.consts, names: move old.names, num_params: old.num_params, takes_more: old.takes_more
+        has_names: old.has_names, choices: move old.choices, zones: move old.zones
+    }
+    let seen: Vec<bool> = []
+    let place: Vec<u32> = []
+    for _ in old.blocks {
+        seen.push(false)
+        place.push(NO_CELL)
+    }
+    let work: Vec<u32> = [0u32]
+    seen[0] = true
+    while work.len() > 0 {
+        let b = work.pop() ?? 0
+        for s in old.blocks[b.to_u64()].succs {
+            if !seen[s.to_u64()] {
+                seen[s.to_u64()] = true
+                work.push(s)
+            }
+        }
+    }
+    let count: u32 = 0
+    for b in 0..old.blocks.len() {
+        if !seen[b] { continue }
+        place[b] = count
+        count += 1
+    }
+    let to: Vec<u32> = []
+    for _ in old.nodes { to.push(NO_CELL) }
+    let gone: u32 = 0
+    for b in 0..old.blocks.len() {
+        if !seen[b] { continue }
+        let x = old.blocks[b]
+        let new = Block { start: x.start, last: x.last }
+        for s in x.succs { new.succs.push(place[s.to_u64()]) }
+        let from: Vec<bool> = []
+        for q in x.preds {
+            from.push(seen[q.to_u64()])
+            if seen[q.to_u64()] { new.preds.push(place[q.to_u64()]) }
+        }
+        for i in 0..h.nodes[b].len() {
+            let nd = h.nodes[b][h.nodes[b].len() - 1 - i]
+            to[nd.to_u64()] = out.nodes.len().to_u32()
+            new.nodes.push(out.nodes.len().to_u32())
+            let y = old.nodes[nd.to_u64()].clone()
+            y.block = place[b]
+            if y.kind == .Phi {
+                let args: Vec<u32> = []
+                for j in 0..y.args.len() {
+                    if from[j] { args.push(y.args[j]) }
+                }
+                y.args = move args
+            }
+            out.nodes.push(move y)
+        }
+        out.blocks.push(move new)
+    }
+    gone = out.nodes.len().to_u32()
+    out.nodes.push(Node { kind: .Copy, pc: 0, block: 0, hidden: true })
+    for v in old.vals {
+        let nd = to[v.node.to_u64()]
+        if nd == NO_CELL {
+            out.vals.push(Val { node: gone, reg: NO_REG })
+            continue
+        }
+        // The first node after the variable starts that is still there.
+        let born = v.born
+        if born != 0 {
+            while born.to_u64() < to.len() && to[born.to_u64()] == NO_CELL { born += 1 }
+            born = if born.to_u64() < to.len() { to[born.to_u64()] } else { nd + 1 }
+            if born <= nd { born = nd + 1 }
+        }
+        out.vals.push(Val { node: nd, reg: v.reg, name: v.name, born })
+    }
+    for nd in 0..out.nodes.len() {
+        for v in out.nodes[nd].args.clone() { out.vals[v.to_u64()].uses.push(nd.to_u32()) }
+    }
+    for e in old.enters {
+        if place[top_of(h.now, e.block).to_u64()] != NO_CELL {
+            out.enters.push(Enter { block: place[top_of(h.now, e.block).to_u64()], reg: e.reg, cell: e.cell, val: e.val })
+        }
+    }
+    make_tree(mut out)
+    for l in 0..out.loops.len() {
+        for x in old.loops {
+            if place[x.header.to_u64()] == out.loops[l].header { out.loops[l].cells = x.cells.clone() }
+        }
+    }
+    out
+}
+
+priv fn top_of(now: Vec<u32>, b: u32) -> u32 {
+    let at = b
+    while now[at.to_u64()] != at { at = now[at.to_u64()] }
+    at
+}

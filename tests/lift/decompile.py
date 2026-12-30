@@ -9,6 +9,7 @@ import programs
 # These programs look at things that a decompiled program cannot keep.
 OTHER = {
     "more errors.lua": "looks at its own line numbers",
+    "more constructs.lua, no debug information": "looks for the name of one of its functions",
     "more gc.lua": "depends on when a variable that is no longer used ends",
 }
 
@@ -84,7 +85,8 @@ def compare(a, b):
 
 
 def plain(text):
-    """What a program prints, without addresses, and without places and names in error messages."""
+    """What a program prints, without addresses, random numbers and times, and without places and names in errors."""
+    text = re.sub(r"seeds 0X\w+:\w+|[\d.]+ msec|\d+ comparisons|optimizations \(\d\)", "", text)
     text = re.sub(r"\S*\.lua:\d+:?|\[string \"[^\n]*?\"\]:\d+:?|line \d+", "", text)
     return re.sub(r"0x[0-9a-f]+", "PTR", re.sub(r"\s*\((local|upvalue|global|field|method|constant) '[^']*'\)", "", text))
 
@@ -134,8 +136,8 @@ class Tests:
         a, b = read(base + ".a"), read(base + ".b")
         if a == b:
             return title, "same", compare(a, b)
-        if name in OTHER:
-            return title, "other", OTHER[name]
+        if name in OTHER or title in OTHER:
+            return title, "other", OTHER.get(name) or OTHER[title]
         more = name.startswith("more ")
         ways = [([self.args.lua] + (["-e", "_port=true _soft=true"] if more else []) + [p], os.path.dirname(path) if more else self.work) for p in (path, base + ".out.lua")]
         x, y = (self.run(c, 60, cwd) for c, cwd in ways)

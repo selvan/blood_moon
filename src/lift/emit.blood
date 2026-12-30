@@ -95,8 +95,90 @@ priv fn Writer.homes(w: Writer, f: Func, body: Body, spots: Vec<Spot>, order: Ve
     (move place, move seen)
 }
 
+/// A `goto` and its label, both as places in the list that has the label.
+@derive(Copy)
+struct Leap {
+    list: u32
+    from: u32
+    to: u32
+    /// The list and the place of the `goto` itself.
+    own: (u32, u32)
+}
+
+priv fn find_leaps(body: Body, spots: Vec<Spot>, order: Vec<u32>) -> Vec<Leap> {
+    let labels: Map<u32, (u32, u32)> = Map.new()
+    let gotos: Vec<(u32, u32, u32)> = []
+    for l in order {
+        for at in 0..body.lists[l.to_u64()].len() {
+            let s = body.stmts[body.lists[l.to_u64()][at].to_u64()]
+            if s.form == .Label { labels.insert(s.to, (l, at.to_u32())) }
+            if s.form == .Goto { gotos.push((l, at.to_u32(), s.to)) }
+        }
+    }
+    let out: Vec<Leap> = []
+    for (l, at, to) in gotos {
+        let (list, end) = labels.lookup(to) ?? (NO_CELL, 0u32)
+        let m = l
+        let from = at
+        while m != list && m != NO_CELL {
+            from = spots[m.to_u64()].at
+            m = spots[m.to_u64()].list
+        }
+        out.push(Leap { list: m, from, to: end, own: (l, at) })
+    }
+    out
+}
+
+/// Whether nothing comes after the place `at` of the list `l`, as Lua sees it.
+priv fn is_last(body: Body, repeats: Set<u32>, l: u32, at: u32) -> bool {
+    let all = body.lists[l.to_u64()]
+    if repeats.contains(l) { return false }
+    for i in at.to_u64() + 1..all.len() {
+        let s = body.stmts[all[i].to_u64()]
+        let empty = s.form == .Return && s.text.is_empty() && l == body.top
+        if s.form != .Label && s.form != .Unshare && !empty { return false }
+    }
+    true
+}
+
+/// Lua does not let a `goto` jump over a declaration in the same list: moves those up to where the `goto` is.
+priv fn move_up(body: Body, leaps: Vec<Leap>, mut place: Map<u32, (u32, u32)>, seen: Vec<u32>) {
+    let repeats: Set<u32> = Set.new()
+    for s in body.stmts {
+        if s.form == .Repeat { let _ = repeats.insert(s.body) }
+    }
+    // By list and place, the first place from which something jumps over it.
+    let low: Map<u32, Vec<u32>> = Map.new()
+    for x in leaps {
+        if x.from >= x.to || is_last(body, repeats, x.list, x.to) { continue }
+        if !low.contains(x.list) {
+            let all: Vec<u32> = []
+            for i in 0..body.lists[x.list.to_u64()].len() { all.push(i.to_u32()) }
+            low.insert(x.list, move all)
+        }
+        let all = low.lookup(x.list) ?? []
+        all[x.to.to_u64() - 1] = std.num.min(all[x.to.to_u64() - 1], x.from)
+        low.insert(x.list, move all)
+    }
+    for l in low.keys() {
+        let all = low.lookup(l) ?? []
+        for i in 1..all.len() {
+            let at = all.len() - 1 - i
+            // What jumps over the next one jumps over this one too, or starts here.
+            all[at] = std.num.min(all[at], std.num.min(all[at + 1], at.to_u32()))
+        }
+        low.insert(l, move all)
+    }
+    for v in seen {
+        let (l, at) = place.lookup(v) ?? (NO_CELL, 0u32)
+        let .Some(all) = low.lookup(l) else { continue }
+        while at.to_u64() < all.len() && all[at.to_u64()] < at { at = all[at.to_u64()] }
+        place.insert(v, (l, at))
+    }
+}
+
 /// Puts what happens while a shared variable exists into a `do` block, if it ends before its list does.
-priv fn add_blocks(mut body: Body, place: Map<u32, (u32, u32)>, order: Vec<u32>) {
+priv fn add_blocks(mut body: Body, place: Map<u32, (u32, u32)>, order: Vec<u32>, leaps: Vec<Leap>) {
     for l in order {
         let all = body.lists[l.to_u64()].clone()
         let out: Vec<u32> = []
@@ -108,6 +190,11 @@ priv fn add_blocks(mut body: Body, place: Map<u32, (u32, u32)>, order: Vec<u32>)
             for v in s.cells {
                 let .Some((home, i)) = place.lookup(v) else { continue }
                 if home == l && i < at.to_u32() { first = std.num.min(first, i) }
+            }
+            for x in leaps {
+                // A label in there must not be needed from outside.
+                let inside = x.from >= first && x.from <= at.to_u32()
+                if x.list == l && x.to >= first && x.to <= at.to_u32() && !inside { first = NO_CELL }
             }
             if first == NO_CELL { continue }
             let from = out.len()
@@ -124,26 +211,63 @@ priv fn add_blocks(mut body: Body, place: Map<u32, (u32, u32)>, order: Vec<u32>)
     }
 }
 
-/// Declares the variables of `f`.
-priv fn Writer.declare(mut w: Writer, f: Func, mut body: Body) {
+/// The end of a loop's body is `continue`, as long as no loop inside of it leads there.
+priv fn name_labels(mut body: Body) {
     let (spots, order) = find_spots(body)
-    let (place, seen) = w.homes(f, body, spots, order)
-    let had = body.lists.len()
-    add_blocks(mut body, place, order)
-    if body.lists.len() > had {
-        let (spots2, order2) = find_spots(body)
-        let (place2, seen2) = w.homes(f, body, spots2, order2)
-        spots = move spots2
-        order = move order2
-        place = move place2
-        seen = move seen2
+    let far: Set<u32> = Set.new()
+    for l in order {
+        for x in body.lists[l.to_u64()] {
+            let s = body.stmts[x.to_u64()]
+            if s.form != .Goto { continue }
+            let loops: u32 = 0
+            let m = l
+            while m != NO_CELL {
+                let here = false
+                for y in body.lists[m.to_u64()] {
+                    if body.stmts[y.to_u64()].form == .Label && body.stmts[y.to_u64()].to == s.to { here = true }
+                }
+                if here { break }
+                if spots[m.to_u64()].in_loop { loops += 1 }
+                m = spots[m.to_u64()].list
+            }
+            if loops > 0 { let _ = far.insert(s.to) }
+        }
+    }
+    let ends: Set<u32> = Set.new()
+    for l in order {
+        // Only one for each loop.
+        let all = body.lists[l.to_u64()]
+        if !spots[l.to_u64()].in_loop || all.len() == 0 { continue }
+        let s = body.stmts[all[all.len() - 1].to_u64()]
+        if s.form == .Label && !far.contains(s.to) { let _ = ends.insert(s.to) }
+    }
+    let next: u32 = 0
+    for l in order {
+        for x in body.lists[l.to_u64()] {
+            let s = body.stmts[x.to_u64()]
+            if s.form != .Label { continue }
+            if ends.contains(s.to) {
+                body.labels.insert(s.to, "continue")
+            } else {
+                next += 1
+                body.labels.insert(s.to, "label$next")
+            }
+        }
+    }
+}
+
+/// Puts each declaration where `place` says.
+priv fn Writer.open_vars(mut w: Writer, f: Func, mut body: Body, place: Map<u32, (u32, u32)>, seen: Vec<u32>) -> bool {
+    for id in 0..body.stmts.len() {
+        body.stmts[id].local = false
+        body.stmts[id].before = []
     }
     let news: Map<u32, Vec<u32>> = Map.new()
     for v in seen {
         let (l, at) = place.lookup(v) ?? (0u32, 0u32)
         if at.to_u64() >= body.lists[l.to_u64()].len() {
             w.stop(f.id, 0, "the analysis went wrong: a variable without a value")
-            return
+            return false
         }
         let id = body.lists[l.to_u64()][at.to_u64()]
         let all = news.lookup(id) ?? []
@@ -166,31 +290,76 @@ priv fn Writer.declare(mut w: Writer, f: Func, mut body: Body) {
         body.stmts[id].local = whole
         body.stmts[id].before = move before
     }
+    true
+}
+
+/// Moves declarations that a jump back goes over, if something needs what the variable had before.
+priv fn Writer.keep_values(w: Writer, body: Body, leaps: Vec<Leap>, spots: Vec<Spot>, mut place: Map<u32, (u32, u32)>, seen: Vec<u32>) -> bool {
+    let back: Vec<Leap> = []
+    for x in leaps {
+        if x.to <= x.from { back.push(x) }
+    }
+    if back.len() == 0 { return false }
+    let steps = find_steps(body)
+    let moved = false
+    for v in seen {
+        let (l, at) = place.lookup(v) ?? (0u32, 0u32)
+        for x in back {
+            let k = at
+            let m = l
+            while m != x.list && m != NO_CELL {
+                k = spots[m.to_u64()].at
+                m = spots[m.to_u64()].list
+            }
+            if m == NO_CELL || k < x.to || k > x.from || (m == l && k == x.to) { continue }
+            let home = body.lists[l.to_u64()][at.to_u64()]
+            let whole = !body.stmts[home.to_u64()].before.contains(v)
+            let part: u32 = if whole { 1 } else { 0 }
+            let old = !whole && steps.finds(body, home * 3 + part, v, home, whole, .Old)
+            if !old && !(w.vars[v.to_u64()].cell != NO_CELL && steps.finds(body, home * 3 + part, v, home, whole, .Again)) { continue }
+            place.insert(v, (x.list, x.to))
+            moved = true
+            break
+        }
+    }
+    moved
+}
+
+/// Declares the variables of `f`.
+priv fn Writer.declare(mut w: Writer, f: Func, mut body: Body) {
+    let (spots, order) = find_spots(body)
+    let (place, seen) = w.homes(f, body, spots, order)
+    let had = body.lists.len()
+    let leaps = find_leaps(body, spots, order)
+    add_blocks(mut body, place, order, leaps)
+    if body.lists.len() > had {
+        let (spots2, order2) = find_spots(body)
+        let (place2, seen2) = w.homes(f, body, spots2, order2)
+        spots = move spots2
+        order = move order2
+        place = move place2
+        seen = move seen2
+        leaps = find_leaps(body, spots, order)
+    }
+    move_up(body, leaps, mut place, seen)
+    if !w.open_vars(f, mut body, place, seen) { return }
+    // What comes round to a declaration by a jump back must not lose its value there.
+    for _ in 0..body.lists.len() + 1 {
+        if !w.keep_values(body, leaps, spots, mut place, seen) { break }
+        move_up(body, leaps, mut place, seen)
+        if !w.open_vars(f, mut body, place, seen) { return }
+    }
 
     // A shared variable that ends must not be needed again until it is declared again.
+    let steps = find_steps(body)
     for l in order {
-        for at in 0..body.lists[l.to_u64()].len() {
-            let s = body.stmts[body.lists[l.to_u64()][at].to_u64()]
+        for id in body.lists[l.to_u64()] {
+            let s = body.stmts[id.to_u64()]
             if s.form != .Unshare { continue }
-            for v in s.cells.clone() {
-                let .Some((home, _)) = place.lookup(v) else { continue }
-                let m = l
-                let j = at.to_u32()
-                let looped = false
-                while m != home && spots[m.to_u64()].list != NO_CELL {
-                    if spots[m.to_u64()].in_loop { looped = true }
-                    j = spots[m.to_u64()].at
-                    m = spots[m.to_u64()].list
-                }
-                let ends = body.stmts[body.lists[l.to_u64()][body.lists[l.to_u64()].len() - 1].to_u64()].form
-                let leaves = ends == .Break || ends == .Return
-                let later = false
-                if !looped && !(leaves && l != home) {
-                    for k in j + 1..body.lists[home.to_u64()].len().to_u32() {
-                        if uses_var(body, body.lists[home.to_u64()][k.to_u64()], v) { later = true }
-                    }
-                }
-                if looped || later {
+            for v in s.cells {
+                let .Some((home, at)) = place.lookup(v) else { continue }
+                let start = body.lists[home.to_u64()][at.to_u64()]
+                if steps.finds(body, id * 3 + 1, v, start, !body.stmts[start.to_u64()].before.contains(v), .Use) {
                     w.stop(f.id, 0, "a shared variable that starts anew in the middle of a loop")
                     return
                 }
@@ -636,6 +805,22 @@ priv fn Writer.print_stmts(w: Writer, mut p: Printer, func: u32, list: Vec<u32>,
                 if s.text.starts_with("(") { p.out.push(";") }
                 w.print_text(mut p, s.text)
             }
+            .Goto => {
+                p.line()
+                p.out.push("goto ")
+                p.out.push(b.labels.lookup(s.to) ?? "")
+            }
+            .Label => {
+                p.line()
+                p.out.push("::${b.labels.lookup(s.to) ?? ""}::")
+            }
+            .Return if i + 1 < list.len() => {
+                // Nothing may come after it in the same block.
+                p.line()
+                p.out.push(if s.text.is_empty() { "do return" } else { "do return " })
+                w.print_text(mut p, s.text)
+                p.out.push(" end")
+            }
             .Return => {
                 p.line()
                 p.out.push(if s.text.is_empty() { "return" } else { "return " })
@@ -753,18 +938,33 @@ pub fn Program.source(g: Program) -> Result<str, Fault> {
 }
 
 /// Makes the statements of the function `f`, with its variables but without their names.
-priv fn Writer.function(mut w: Writer, g: Program, f: Func) {
+priv fn Writer.function(mut w: Writer, g: Program, whole: Func) {
     let sets: Map<u32, u32> = Map.new()
     let firsts: Vec<u32> = []
-    for x in f.nodes {
+    for x in whole.nodes {
         if x.kind == .SetCell { firsts.push(x.cells[0]) }
     }
-    for e in f.enters { firsts.push(e.cell) }
+    for e in whole.enters { firsts.push(e.cell) }
     for c in firsts {
         let n = (sets.lookup(c) ?? 0) + 1
         sets.insert(c, n)
-        if n > 1 { w.moving.insert(cell_key(f.id, c)) }
+        if n > 1 { w.moving.insert(cell_key(whole.id, c)) }
     }
+    let count = w.vars.len()
+    let not_at: Set<u32> = Set.new()
+    while true {
+        let f = join_choices(whole, not_at)
+        w.vars.truncate(count)
+        w.refused = Set.new()
+        w.statements(g, f)
+        if w.refused.is_empty() { return }
+        for b in w.refused.items() { not_at.insert(b) }
+        w.fault = .None
+    }
+}
+
+/// The same with the choices of `f` as single nodes.
+priv fn Writer.statements(mut w: Writer, g: Program, f: Func) {
     let p = make_plan(f, w.written, mut w.vars)
     if !p.wrong.is_empty() {
         w.stop(f.id, f.nodes[p.at.to_u64()].pc, p.wrong)
@@ -779,7 +979,7 @@ priv fn Writer.function(mut w: Writer, g: Program, f: Func) {
         }
     }
     w.blocks(g, f, mut p, mut body)
-    if w.fault is .Some(_) { return }
+    if w.fault is .Some(_) || !w.refused.is_empty() { return }
     let (wrong, at) = make_shape(f, mut body)
     if !wrong.is_empty() {
         let nodes = f.blocks[at.to_u64()].nodes
@@ -787,6 +987,7 @@ priv fn Writer.function(mut w: Writer, g: Program, f: Func) {
         return
     }
     w.declare(f, mut body)
+    name_labels(mut body)
     w.bodies[f.id.to_u64()] = move body
 }
 
@@ -809,10 +1010,10 @@ test "source for a file from C Lua 5.5" {
             }
         }
     }
-    // print(a and b or c), which is not possible yet
+    // print(a and b or c)
     let other = "1b4c7561550019930d0a1a0a0488a9ffff04785634120888a9ffffffffffff0800000000002877c00100000001020b00530000000b0000008b000001c2000000380100808b000002c2800000380000808b00000344000201460001010404067072696e74000402610004026200040263000101000000000000000000"
     match load_program(bytes_of_hex(other), false) {
         .Err(_) => assert false
-        .Ok(g) => assert g.source() is .Err(_)
+        .Ok(g) => assert (g.source().ok() ?? "") == "print(a and b or c)\n"
     }
 }

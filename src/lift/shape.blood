@@ -1,12 +1,12 @@
 namespace bloodmoon.lift
 
 // Turns blocks and jumps back into `if`, loops and `break`. Works along the tree of blocks that dominate each other:
-// a block that only one other leads to goes inside, one where ways meet comes after. What does not fit needs a `goto`.
+// a block that only one other leads to goes inside, one where ways meet comes after. All other jumps become `goto`: the
+// tree puts the block they lead to into a list around them, so its label can be seen from there.
 
 /// The end of the body of a `for` with numbers. No block has this number.
 const BODY_END: u32 = 0xFFFFFFFD
 const MAX_DEPTH: u32 = 150
-const ODD_JUMP: str = "a jump that is not an `if`, a loop or a `break`"
 
 /// A loop that is being written.
 struct Nest {
@@ -31,13 +31,15 @@ struct Shaper {
     kids: Vec<Vec<u32>> = []
     /// Ways into the block, without those back to a loop's start.
     ins: Vec<u32> = []
+    /// The depth in the tree. For the ways out of all that the block dominates, the depth of the lowest block that has the
+    /// place where they meet others.
+    level: Vec<u32> = []
+    meets: Vec<u32> = []
     loop_of: Vec<u32> = []
     /// By loop, the blocks outside that it leads to, and the last place in the code that belongs to it.
     exits: Vec<Vec<u32>> = []
     far: Vec<u64> = []
     nests: Vec<Nest> = []
-    /// Whether values without a name come together in the block.
-    joins: Vec<bool> = []
     depth: u32 = 0
     wrong: str = ""
     at: u32 = 0
@@ -167,12 +169,6 @@ priv fn make_shaper(f: Func, mut body: Body) -> Shaper {
     for b in f.order { live.insert(b) }
     for b in 0..f.blocks.len() {
         let x = f.blocks[b]
-        let joins = false
-        for nd in x.nodes {
-            let y = f.nodes[nd.to_u64()]
-            if y.kind == .Phi && f.vals[y.first.to_u64()].name == 0 { joins = true }
-        }
-        h.joins.push(joins)
         s.blocks.push(Block { start: x.start, last: x.last, succs: x.succs.clone(), preds: [] })
         for q in x.preds {
             if live.contains(q) { s.blocks[b].preds.push(q) }
@@ -230,13 +226,28 @@ priv fn make_shaper(f: Func, mut body: Body) -> Shaper {
         h.kids.push([])
         h.ins.push(0)
         h.loop_of.push(NO_CELL)
+        h.level.push(0)
+        h.meets.push(0)
+    }
+    for b in h.s.order {
+        if b != 0 { h.level[b.to_u64()] = h.level[h.s.blocks[b.to_u64()].idom.to_u64()] + 1 }
+    }
+    for b in h.s.order {
+        let top = h.s.blocks[b.to_u64()].idom
+        if h.s.blocks[b.to_u64()].preds.len() < 2 { continue }
+        for q in h.s.blocks[b.to_u64()].preds {
+            let at = q
+            while at != top && at != 0 && h.meets[at.to_u64()] != h.level[top.to_u64()] + 1 {
+                h.meets[at.to_u64()] = std.num.max(h.meets[at.to_u64()], h.level[top.to_u64()] + 1)
+                at = h.s.blocks[at.to_u64()].idom
+            }
+        }
     }
     for b in h.s.order {
         if b != 0 { h.kids[h.s.blocks[b.to_u64()].idom.to_u64()].push(b) }
         for q in h.s.blocks[b.to_u64()].preds {
             if !h.s.dominates(b, q) { h.ins[b.to_u64()] += 1 }
         }
-        if h.s.blocks[b.to_u64()].odd_loop { h.stop(b, "a loop that starts in more than one place") }
     }
     for l in 0..h.s.loops.len() {
         h.loop_of[h.s.loops[l].header.to_u64()] = l.to_u32()
@@ -259,7 +270,9 @@ priv fn make_shaper(f: Func, mut body: Body) -> Shaper {
             if !live.contains(b.to_u32()) || (b.to_u32() != head && !h.s.dominates(head, b.to_u32())) { continue }
             for t in h.s.blocks[b].succs {
                 let inside = h.s.in_loop(t, l.to_u32()) || (h.s.dominates(head, t) && h.s.blocks[t.to_u64()].start <= h.far[l])
-                if !inside && !h.exits[l].contains(t) { h.exits[l].push(t) }
+                // The call of a `for` stays with its start.
+                let part = h.ends[t.to_u64()] == .EachStep || h.ends[t.to_u64()] == .ForStep
+                if !inside && !part && !h.exits[l].contains(t) { h.exits[l].push(t) }
             }
         }
     }
@@ -315,13 +328,21 @@ priv fn Shaper.leave(mut h: Shaper, mut body: Body, list: u32, t: u32, next: u32
             let _ = put_stmt(mut body, list, Stmt { form: .Break })
             return false
         }
-        if to == n.again {
-            h.stop(t, "a jump to the next round of a loop")
-            return false
-        }
     }
-    h.stop(t, if is_block(t) && t.to_u64() < h.joins.len() && h.joins[t.to_u64()] { "`and` or `or` used as a value" } else { ODD_JUMP })
+    if !is_block(to) {
+        h.stop(h.at, "the analysis went wrong: a jump to nowhere")
+        return false
+    }
+    let target = to
+    for n in h.nests {
+        if n.again == to { target = ROUND_END | n.header }
+    }
+    let _ = put_stmt(mut body, list, Stmt { form: .Goto, to: target })
     false
+}
+
+priv fn put_label(mut body: Body, list: u32, to: u32) {
+    let _ = put_stmt(mut body, list, Stmt { form: .Label, to })
 }
 
 /// The same from the block `b`. What belongs inside comes next in `todo`.
@@ -354,7 +375,7 @@ priv fn Shaper.walk(mut h: Shaper, f: Func, mut body: Body, list: u32, move todo
         on = false
         let i = b.to_u64()
         if h.seen[i] {
-            h.stop(b, ODD_JUMP)
+            h.stop(b, "the analysis went wrong: a block in two places")
             break
         }
         let l = h.loop_of[i]
@@ -363,6 +384,7 @@ priv fn Shaper.walk(mut h: Shaper, f: Func, mut body: Body, list: u32, move todo
             continue
         }
         h.seen[i] = true
+        if b != opened { put_label(mut body, list, b) }
         for s in body.parts[i].stmts.clone() { body.lists[list.to_u64()].push(s) }
         // Where ways from here meet again.
         let meets: Vec<u32> = []
@@ -388,7 +410,13 @@ priv fn Shaper.walk(mut h: Shaper, f: Func, mut body: Body, list: u32, move todo
                 if h.nests.len() > 0 && h.nests[h.nests.len() - 1].again == BODY_END && next == BODY_END {
                     on = true
                 } else {
-                    h.stop(b, "a jump to the next round of a loop")
+                    // The end of the loop's body is somewhere further out.
+                    let to = NO_CELL
+                    for n in h.nests {
+                        if n.again == BODY_END { to = ROUND_END | n.header }
+                    }
+                    if to == NO_CELL { h.stop(b, "a jump into a loop") }
+                    let _ = put_stmt(mut body, list, Stmt { form: .Goto, to })
                 }
             }
             _ => h.stop(b, "the analysis went wrong: a block without an end")
@@ -481,13 +509,14 @@ priv fn Shaper.follow_of(h: Shaper, body: Body, l: u32) -> u32 {
     for t in h.exits[l.to_u64()] {
         // One that does not belong to the loop at all cannot go inside.
         if !h.s.dominates(head, t) { return t }
+        if h.meets[t.to_u64()] > h.level[head.to_u64()] + 1 { continue }
         let start = h.s.blocks[t.to_u64()].start
         if start > h.far[l.to_u64()] && (best == NO_CELL || start > h.s.blocks[best.to_u64()].start) { best = t }
     }
     if best != NO_CELL { return best }
     for q in h.s.loops[l.to_u64()].latches {
         for t in h.s.blocks[q.to_u64()].succs {
-            if !h.s.in_loop(t, l) { return t }
+            if !h.s.in_loop(t, l) && h.meets[t.to_u64()] <= h.level[head.to_u64()] + 1 { return t }
         }
     }
     NO_CELL
@@ -532,6 +561,7 @@ priv fn Shaper.loop_at(mut h: Shaper, f: Func, mut body: Body, list: u32, mut to
         }
     }
     let cells = lasting(f, b)
+    put_label(mut body, list, b)
     if is_while {
         let refs: Vec<u32> = []
         let (text, _) = cond_text(body, body.parts[i].cond, neg, 0, mut refs)
@@ -559,31 +589,40 @@ priv fn Shaper.loop_at(mut h: Shaper, f: Func, mut body: Body, list: u32, mut to
         h.nests.push(Nest { raw: follow, follow: to, again: b, list: inside, stmt: s, header: b, endless: true, latches })
         let _ = h.walk(f, mut body, inside, [(b, b)], b)
     }
+    put_label(mut body, inside, ROUND_END | b)
     h.nests.truncate(h.nests.len() - 1)
     if !h.wrong.is_empty() { return false }
 
+    h.after_loop(mut body, list, mut todo, b, follow, next)
+}
+
+/// Goes on with the block `follow`, if there is one, after a loop that starts at `b`. Other blocks where ways out of the
+/// loop meet come behind it.
+priv fn Shaper.after_loop(mut h: Shaper, mut body: Body, list: u32, mut todo: Vec<(u32, u32)>, b: u32, follow: u32, next: u32) -> bool {
     let outs: Vec<u32> = []
-    for k in h.kids[i] {
-        if h.ins[k.to_u64()] >= 2 && !h.seen[k.to_u64()] && k != follow && !h.is_claimed(k) { outs.push(k) }
+    for k in h.kids[b.to_u64()] {
+        if h.ins[k.to_u64()] >= 2 && !h.seen[k.to_u64()] && k != follow && !h.is_claimed(k) {
+            let known = false
+            for (x, _) in todo {
+                if x == k { known = true }
+            }
+            if !known { outs.push(k) }
+        }
     }
     for j in 0..outs.len() {
         let at = outs.len() - 1 - j
         todo.push((outs[at], if at + 1 < outs.len() { outs[at + 1] } else { next }))
     }
     if follow == NO_CELL { return false }
-    h.after_loop(mut body, list, mut todo, b, follow, if outs.len() > 0 { outs[0] } else { next })
-}
-
-/// Goes on with the block `follow` after a loop that starts at `b`.
-priv fn Shaper.after_loop(mut h: Shaper, mut body: Body, list: u32, mut todo: Vec<(u32, u32)>, b: u32, follow: u32, next: u32) -> bool {
-    if follow != next && h.s.dominates(b, follow) && !h.seen[follow.to_u64()] && !h.is_claimed(follow) {
+    let then = if outs.len() > 0 { outs[0] } else { next }
+    if follow != then && h.s.dominates(b, follow) && !h.seen[follow.to_u64()] && !h.is_claimed(follow) {
         for (x, _) in todo {
-            if x == follow { return h.leave(mut body, list, follow, next) }
+            if x == follow { return h.leave(mut body, list, follow, then) }
         }
-        todo.push((follow, next))
+        todo.push((follow, then))
         return false
     }
-    h.leave(mut body, list, follow, next)
+    h.leave(mut body, list, follow, then)
 }
 
 priv fn Shaper.for_loop(mut h: Shaper, f: Func, mut body: Body, list: u32, mut todo: Vec<(u32, u32)>, b: u32, next: u32) -> bool {
@@ -598,6 +637,7 @@ priv fn Shaper.for_loop(mut h: Shaper, f: Func, mut body: Body, list: u32, mut t
     body.stmts[s.to_u64()].vars = body.parts[i].vars.clone()
     h.nests.push(Nest { raw: follow, follow: h.land(body, follow), again: BODY_END, list: inside, stmt: s, header: start })
     let _ = h.walk(f, mut body, inside, [(start, BODY_END)], start)
+    put_label(mut body, inside, ROUND_END | start)
     h.nests.truncate(h.nests.len() - 1)
     if !h.wrong.is_empty() { return false }
     h.after_loop(mut body, list, mut todo, b, follow, next)
@@ -666,6 +706,7 @@ priv fn Shaper.each_loop(mut h: Shaper, f: Func, mut body: Body, list: u32, mut 
     let more: Vec<(u32, u32)> = []
     let _ = h.go(mut body, inside, mut more, call, into, call)
     let _ = h.walk(f, mut body, inside, move more, NO_CELL)
+    put_label(mut body, inside, ROUND_END | call)
     h.nests.truncate(h.nests.len() - 1)
     if !h.wrong.is_empty() { return false }
     h.after_loop(mut body, list, mut todo, call, follow, next)
@@ -687,7 +728,31 @@ pub fn make_shape(f: Func, mut body: Body) -> (str, u32) {
         let top = body.top
         let _ = h.walk(f, mut body, top, [(0u32, NO_CELL)], NO_CELL)
         for b in h.s.order {
-            if !h.seen[b.to_u64()] { h.stop(b, ODD_JUMP) }
+            // One that does nothing is only passed.
+            if !h.seen[b.to_u64()] && h.land(body, b) == b { h.stop(b, "the analysis went wrong: a block without a place") }
+        }
+        // Only labels that something leads to are written.
+        let wanted: Set<u32> = Set.new()
+        for x in body.stmts {
+            if x.form == .Goto { let _ = wanted.insert(x.to) }
+        }
+        let labels: Set<u32> = Set.new()
+        for l in 0..body.lists.len() {
+            let rest: Vec<u32> = []
+            for x in body.lists[l] {
+                let y = body.stmts[x.to_u64()]
+                if y.form == .Label {
+                    if !wanted.contains(y.to) { continue }
+                    let _ = labels.insert(y.to)
+                }
+                rest.push(x)
+            }
+            body.lists[l] = move rest
+        }
+        if labels.len() < wanted.len() { h.stop(h.at, "the analysis went wrong: a jump to nowhere") }
+        let (spots, order) = find_spots(body)
+        for x in find_leaps(body, spots, order) {
+            if x.list == NO_CELL { h.stop(h.at, "the analysis went wrong: a label that cannot be seen") }
         }
         let placed: Set<u32> = Set.new()
         for l in body.lists {

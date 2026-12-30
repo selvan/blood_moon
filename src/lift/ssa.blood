@@ -55,6 +55,10 @@ pub enum Kind {
     CheckNil
     /// Function, state, control. Makes what the next round starts with.
     EachCall
+    /// Compares its arguments by `n`, one of the CMP numbers. Only `join_choices` makes these two.
+    Compare
+    /// Chooses one of its arguments. `n` is its place in `Func.choices`.
+    Choose
     // Only as the last one of a block.
     Jump
     /// Compares its arguments by `n`, one of the CMP numbers. The first way is for true.
@@ -95,6 +99,8 @@ pub struct Node {
     pub hidden: bool = false
     /// For a new table the fields that it has room for.
     pub room: u64 = 0
+    /// The part of a choice that it is in: its place in `Func.zones`, or 0.
+    pub zone: u32 = 0
 }
 
 pub struct Val {
@@ -155,6 +161,9 @@ pub struct Func {
     /// Names of the variables in the source, if the file has them. Empty for one that has none in the source.
     pub names: Vec<str> = []
     pub enters: Vec<Enter> = []
+    pub choices: Vec<Choice> = []
+    /// Parts of choices that are only worked out if they are needed, each with the number of its choice.
+    pub zones: Vec<u32> = []
     pub num_params: u32 = 0
     pub takes_more: bool = false
     /// Whether the file has names. If not, what is a variable is a guess.

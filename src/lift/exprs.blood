@@ -21,6 +21,8 @@ pub struct Ex {
     pub func: u32 = NO_CELL
     /// Can stand in `function a.b()`.
     pub path: bool = false
+    /// For a comparison, the text for the opposite, if there is one.
+    pub no: str = ""
 }
 
 @derive(Copy, Eq)
@@ -41,7 +43,13 @@ pub enum Form {
     Break
     /// Nothing in the source. Some shared variables are not shared from here on.
     Unshare
+    /// `to` is the block it leads to, or `ROUND_END` and the start of a loop.
+    Goto
+    Label
 }
+
+/// With the first block of a loop: the end of its body.
+pub const ROUND_END: u32 = 0x80000000
 
 pub struct Stmt {
     pub form: Form
@@ -58,6 +66,7 @@ pub struct Stmt {
     pub cells: Vec<u32> = []
     /// Declares its variables.
     pub local: bool = false
+    pub to: u32 = NO_CELL
     /// Variables that are declared before it.
     pub before: Vec<u32> = []
 }
@@ -90,6 +99,8 @@ pub struct Body {
     pub conds: Vec<Cond> = []
     pub parts: Vec<Part> = []
     pub params: Vec<u32> = []
+    /// By the block they lead to.
+    pub labels: Map<u32, str> = Map.new()
     /// Takes extra arguments.
     pub open: bool = false
     pub top: u32 = 0
@@ -105,6 +116,8 @@ pub struct Writer {
     pub written: Set<u64> = Set.new()
     /// Shared variables that get more than one value.
     pub moving: Set<u64> = Set.new()
+    /// Blocks where a choice starts that cannot be one expression.
+    pub refused: Set<u32> = Set.new()
     /// Why the program cannot be written, and where.
     pub fault: Option<Fault> = .None
 }
@@ -229,7 +242,7 @@ priv fn is_nil(f: Func, v: u32) -> bool {
     x.kind == .Const && f.consts[x.n.to_u64()] is .Nil
 }
 
-priv fn is_env(e: Ex) -> bool { e.text.len() > 1 && e.text.byte(0) == 1 && e.text.byte(1) == 'e' }
+priv fn is_env(e: Ex) -> bool { e.text == mark("e", 0) }
 
 priv fn find_wait(k: Desk, v: u32) -> Option<u64> {
     for i in 0..k.waits.len() {
@@ -361,7 +374,7 @@ priv fn table_end(f: Func, p: Plan, v: u32) -> (u32, u32) {
     if p.no_table[v.to_u64()] { return (last, 0u32) }
     for u in f.vals[v.to_u64()].uses {
         let y = f.nodes[u.to_u64()]
-        if y.block != x.block || (born != 0 && u >= born) || y.args[0] != v { break }
+        if y.block != x.block || y.zone != x.zone || (born != 0 && u >= born) || y.args[0] != v { break }
         if y.kind == .SetIndex {
             fields += 1
             if fields > x.room || y.args[1] == v || y.args[2] == v { break }
@@ -489,49 +502,75 @@ priv fn call_ex(all: Vec<Ex>, method: bool, open: bool) -> Ex {
 
 /// The nodes of the block `b` as statements. Runs again with more variables until the order is right.
 priv fn Writer.block(mut w: Writer, g: Program, f: Func, mut p: Plan, mut body: Body, b: u32) {
+    let nodes = f.blocks[b.to_u64()].nodes
+    let k = Desk {}
+    let part = Part {}
+    // Where nothing waited the last time: all before that is done.
+    let done: u64 = 0
+    let had: u64 = 0
     let round: u32 = 0
-    while true {
-        let k = Desk {}
-        let conds = body.conds.len()
-        let part = Part {}
-        for nd in f.blocks[b.to_u64()].nodes {
-            let x = f.nodes[nd.to_u64()]
-            if nd == f.blocks[b.to_u64()].nodes[f.blocks[b.to_u64()].nodes.len() - 1] {
-                w.block_end(mut k, f, mut p, b)
-                w.last_node(mut k, f, mut p, mut body, mut part, nd)
-            } else if !p.skip[nd.to_u64()] {
-                w.node(mut k, g, f, mut p, nd, x)
-            }
-            if w.fault is .Some(_) { return }
+    let conds = body.conds.len()
+    // Something needs a variable: goes on for a while to find more like that, then starts again from `done`.
+    let until = nodes.len()
+    let i: u64 = 0
+    while i < nodes.len() {
+        let nd = nodes[i]
+        let x = f.nodes[nd.to_u64()]
+        let count = k.out.len()
+        if i + 1 == nodes.len() {
+            w.block_end(mut k, f, mut p, b)
+            w.last_node(mut k, f, mut p, mut body, mut part, nd)
+        } else if !p.skip[nd.to_u64()] {
+            w.node(mut k, g, f, mut p, nd, x)
         }
-        round += 1
-        if !k.again {
-            if k.waits.len() > 0 { w.stop(f.id, f.nodes[f.blocks[b.to_u64()].nodes[0].to_u64()].pc, "the analysis went wrong: a value was lost") }
-            for s in move k.out {
-                part.stmts.push(body.stmts.len().to_u32())
-                body.stmts.push(move s)
-            }
-            body.parts[b.to_u64()] = move part
-            return
-        }
-        body.conds.truncate(conds)
-        if round > 12 {
-            // Every value gets a variable, which keeps everything where it was.
-            for nd in f.blocks[b.to_u64()].nodes {
-                let x = f.nodes[nd.to_u64()]
-                if x.open || p.skip[nd.to_u64()] { continue }
-                for i in 0..x.count {
-                    let v = (x.first + i).to_u64()
-                    if f.vals[v].reg != NO_REG || x.kind != .Const { p.force[v] = true }
-                    if x.kind == .NewTable { p.no_table[v] = true }
+        if x.zone != 0 && k.out.len() > count && !k.again { w.refuse(f, x.zone) }
+        if w.fault is .Some(_) { return }
+        i += 1
+        if k.again {
+            until = std.num.min(until, 2 * i - done + 30)
+            if i < std.num.min(until, nodes.len()) { continue }
+            until = nodes.len()
+            body.conds.truncate(conds)
+            k.again = false
+            k.waits = []
+            k.out.truncate(had)
+            let last = i
+            i = done
+            round += 1
+            if round == 40 {
+                // Every value gets a variable, which keeps everything where it was.
+                for j in done..last {
+                    let nd = nodes[j]
+                    let x = f.nodes[nd.to_u64()]
+                    if x.open || p.skip[nd.to_u64()] { continue }
+                    for i in 0..x.count {
+                        let v = (x.first + i).to_u64()
+                        if f.vals[v].reg != NO_REG || x.kind != .Const { p.force[v] = true }
+                        if x.kind == .NewTable { p.no_table[v] = true }
+                    }
                 }
             }
-        }
-        if round > 14 {
-            w.stop(f.id, f.nodes[f.blocks[b.to_u64()].nodes[0].to_u64()].pc, "the analysis went wrong: the order of things")
-            return
+            if round > 42 {
+                if x.zone != 0 { w.refuse(f, x.zone) } else { w.stop(f.id, x.pc, "the analysis went wrong: the order of things") }
+                return
+            }
+        } else if k.waits.len() == 0 {
+            done = i
+            had = k.out.len()
+            round = 0
         }
     }
+    if k.waits.len() > 0 { w.stop(f.id, f.nodes[nodes[0].to_u64()].pc, "the analysis went wrong: a value was lost") }
+    for s in move k.out {
+        part.stmts.push(body.stmts.len().to_u32())
+        body.stmts.push(move s)
+    }
+    body.parts[b.to_u64()] = move part
+}
+
+/// The choice with the part `zone` cannot be one expression.
+priv fn Writer.refuse(mut w: Writer, f: Func, zone: u32) {
+    let _ = w.refused.insert(f.choices[f.zones[zone.to_u64()].to_u64()].head)
 }
 
 /// What the end of block `b` still has to put into variables, before it goes on.
@@ -676,6 +715,20 @@ priv fn Writer.node(mut w: Writer, mut k: Desk, g: Program, f: Func, mut p: Plan
             }
             w.give(mut k, f, mut p, v, uses, move e)
         }
+        .Compare => {
+            let e = take_compare(mut k, f, mut p, x)
+            w.give(mut k, f, mut p, v, uses, move e)
+        }
+        .Choose => {
+            let args: Vec<(u32, bool)> = []
+            for a in x.args { args.push((a, false)) }
+            let all = take(mut k, f, mut p, args, NO_CELL)
+            let c = f.choices[x.n.to_u64()]
+            let (text, prec) = tree_text(c.trees, c.top, all)
+            let e = Ex { text, prec }
+            for y in all { absorb(mut e, y) }
+            w.give(mut k, f, mut p, v, uses, move e)
+        }
         .Call => {
             let e = take_call(mut k, f, mut p, x)
             w.results(mut k, f, mut p, nd, x, move e)
@@ -726,6 +779,68 @@ priv fn take_call(mut k: Desk, f: Func, mut p: Plan, x: Node) -> Ex {
     }
     let all = take(mut k, f, mut p, args, NO_CELL)
     call_ex(all, method, x.takes_list)
+}
+
+/// A comparison as an expression.
+priv fn take_compare(mut k: Desk, f: Func, mut p: Plan, x: Node) -> Ex {
+    let a = x.args[0]
+    let b = x.args[1]
+    let n = x.n
+    // `a > b` is `b < a` in the bytecode. What was made first tells them apart.
+    if n != CMP_EQ {
+        if find_wait(k, a) is .Some(i) {
+            if find_wait(k, b) is .Some(j) {
+                if i > j {
+                    let c = a
+                    a = b
+                    b = c
+                    n = if n == CMP_LT { CMP_GT } else if n == CMP_LE { CMP_GE } else if n == CMP_GT { CMP_LT } else { CMP_LE }
+                }
+            }
+        }
+    }
+    let all = take(mut k, f, mut p, [(a, is_late(f, a, false)), (b, is_late(f, b, false))], NO_CELL)
+    let prec = bloodmoon.lua_text.prec_cmp()
+    let l = as_operand(all[0], prec + 1)
+    let r = as_operand(all[1], prec + 1)
+    let op = match n {
+        1 => "=="
+        2 => "<"
+        3 => "<="
+        4 => ">"
+        _ => ">="
+    }
+    let e = Ex { text: "$l $op $r", prec, acts: true, no: if n == CMP_EQ { "$l ~= $r" } else { "" } }
+    absorb(mut e, all[0])
+    absorb(mut e, all[1])
+    e
+}
+
+/// The text of a choice, and its precedence.
+priv fn tree_text(trees: Vec<Tree>, i: u32, all: Vec<Ex>) -> (str, u32) {
+    let t = trees[i.to_u64()]
+    let unary = bloodmoon.lua_text.prec_unary()
+    match t.op {
+        0 => (all[t.a.to_u64()].text.clone(), all[t.a.to_u64()].prec)
+        1 | 2 => {
+            let prec = if t.op == 1 { bloodmoon.lua_text.prec_and() } else { bloodmoon.lua_text.prec_or() }
+            let (l, lp) = tree_text(trees, t.a, all)
+            let (r, rp) = tree_text(trees, t.b, all)
+            let out = if lp < prec { in_parens(l) } else { move l }
+            out.push(if t.op == 1 { " and " } else { " or " })
+            if rp < prec { out.push(in_parens(r)) } else { out.push(r) }
+            (move out, prec)
+        }
+        3 => {
+            let x = trees[t.a.to_u64()]
+            if x.op == 0 && !all[x.a.to_u64()].no.is_empty() { return (all[x.a.to_u64()].no.clone(), bloodmoon.lua_text.prec_cmp()) }
+            let (text, prec) = tree_text(trees, t.a, all)
+            let inner = if prec < unary { in_parens(text) } else { move text }
+            ("not $inner", unary)
+        }
+        4 => ("true", bloodmoon.lua_text.prec_value())
+        _ => ("false", bloodmoon.lua_text.prec_value())
+    }
 }
 
 /// The values of a call or of `...`.
@@ -914,40 +1029,14 @@ priv fn Writer.last_node(mut w: Writer, mut k: Desk, f: Func, mut p: Plan, mut b
                 body.conds.push(move c)
                 return
             }
-            let b = x.args[1]
-            let n = x.n
-            // `a > b` is `b < a` in the bytecode. What was made first tells them apart.
-            if n != CMP_EQ {
-                if find_wait(k, a) is .Some(i) {
-                    if find_wait(k, b) is .Some(j) {
-                        if i > j {
-                            let c = a
-                            a = b
-                            b = c
-                            n = if n == CMP_LT { CMP_GT } else if n == CMP_LE { CMP_GE } else if n == CMP_GT { CMP_LT } else { CMP_LE }
-                        }
-                    }
-                }
-            }
-            let all = take(mut k, f, mut p, [(a, is_late(f, a, false)), (b, is_late(f, b, false))], NO_CELL)
-            let prec = bloodmoon.lua_text.prec_cmp()
-            let l = as_operand(all[0], prec + 1)
-            let r = as_operand(all[1], prec + 1)
-            let e = Ex { text: "" }
-            absorb(mut e, all[0])
-            absorb(mut e, all[1])
-            let op = match n {
-                1 => "=="
-                2 => "<"
-                3 => "<="
-                4 => ">"
-                _ => ">="
-            }
-            let yes = "$l $op $r"
-            let c = if n == CMP_EQ {
-                Cond { yes, yes_prec: prec, no: "$l ~= $r", no_prec: prec, refs: e.refs.clone() }
-            } else {
-                Cond { yes: yes.clone(), yes_prec: prec, no: "not ($yes)", no_prec: bloodmoon.lua_text.prec_unary(), refs: e.refs.clone() }
+            let e = take_compare(mut k, f, mut p, x)
+            let no = if e.no.is_empty() { "not (${e.text})" } else { e.no.clone() }
+            let c = Cond {
+                yes: e.text.clone()
+                yes_prec: e.prec
+                no
+                no_prec: if e.no.is_empty() { bloodmoon.lua_text.prec_unary() } else { e.prec }
+                refs: e.refs.clone()
             }
             part.cond = body.conds.len().to_u32()
             body.conds.push(move c)

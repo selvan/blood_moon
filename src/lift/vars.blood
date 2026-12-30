@@ -256,11 +256,15 @@ priv fn Plan.count_uses(mut p: Plan, f: Func) {
         let x = f.nodes[nd]
         if x.kind == .Phi && !live[nd] { p.skip[nd] = true }
         if p.skip[nd] { continue }
-        for v in x.args {
+        for j in 0..x.args.len() {
+            let v = x.args[j]
             let i = v.to_u64()
             p.uses[i] += 1
             p.user[i] = nd.to_u32()
-            if x.kind == .Phi || x.block != f.nodes[f.node_of(v).to_u64()].block { p.away[i] = true }
+            let made = f.nodes[f.node_of(v).to_u64()]
+            let zone = x.zone
+            if x.kind == .Choose && j > 0 { zone = f.choices[x.n.to_u64()].zones[j] }
+            if x.kind == .Phi || x.block != made.block || made.zone != zone { p.away[i] = true }
         }
     }
     for e in f.enters {
@@ -423,7 +427,14 @@ priv fn Plan.needs_var(mut p: Plan, f: Func, v: u32) -> bool {
 
 /// Whether a value without a name is copied, though it is needed only once.
 pub fn Plan.is_copied(p: Plan, f: Func, v: u32) -> bool {
-    !f.has_names && f.vals[v.to_u64()].reg != NO_REG && f.nodes[p.user[v.to_u64()].to_u64()].kind == .Copy && f.nodes[f.node_of(v).to_u64()].kind != .GetCell
+    if f.has_names || f.vals[v.to_u64()].reg == NO_REG || f.nodes[p.user[v.to_u64()].to_u64()].kind != .Copy { return false }
+    let x = f.nodes[f.node_of(v).to_u64()]
+    if x.zone != 0 { return false }
+    // C Lua makes these in a register of their own and copies them from there anyway.
+    match x.kind {
+        .GetCell | .Concat | .NewTable | .Call | .Closure => false
+        _ => true
+    }
 }
 
 priv fn Plan.root_to_var(mut p: Plan, f: Func, at: u32, mut vars: Vec<Var>) -> u32 {
