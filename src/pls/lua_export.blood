@@ -8,18 +8,6 @@ namespace bloodmoon.pls
 /// The first line of every exported file. The command only overwrites files that start with it.
 pub fn lua_export_marker() -> str { "-- Generated from PulseScript by `bloodmoon export-lua`." }
 
-// Lua operator precedence, low to high.
-priv fn prec_or() -> u32 { 1 }
-priv fn prec_and() -> u32 { 2 }
-priv fn prec_cmp() -> u32 { 3 }
-priv fn prec_concat() -> u32 { 8 }
-priv fn prec_add() -> u32 { 9 }
-priv fn prec_unary() -> u32 { 11 }
-/// Literals, tables and functions: atoms that still need parentheses before `.`, `[` or `(`.
-priv fn prec_value() -> u32 { 19 }
-/// Names, calls and field reads.
-priv fn prec_prefix() -> u32 { 20 }
-
 struct LuaEx {
     text: str
     prec: u32 = 20
@@ -100,23 +88,6 @@ pub struct LuaExport {
 
 // --- Text helpers ---
 
-priv fn is_lua_keyword(s: str) -> bool {
-    has_str([
-        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto", "if", "in",
-        "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
-    ], s)
-}
-
-priv fn is_lua_name(s: str) -> bool {
-    if s.is_empty() || is_lua_keyword(s) { return false }
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-        if !letter && !(i > 0 && c >= '0' && c <= '9') { return false }
-    }
-    true
-}
-
 /// Names that exported code reads as globals. A local never takes one of them.
 priv fn is_lua_global(s: str) -> bool {
     has_str([
@@ -127,64 +98,38 @@ priv fn is_lua_global(s: str) -> bool {
     ], s)
 }
 
-priv fn lua_string(s: str) -> str {
-    let out = "\""
-    let from: u64 = 0
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c >= 32 && c != 127 && c != '"' && c != '\\' { continue }
-        out.push(s[from..i])
-        from = i + 1
-        if c == '"' { out.push("\\\"") }
-        else if c == '\\' { out.push("\\\\") }
-        else if c == '\n' { out.push("\\n") }
-        else if c == '\r' { out.push("\\r") }
-        else if c == '\t' { out.push("\\t") }
-        else {
-            // Three digits, so a digit that follows isn't read as part of the escape.
-            let n = c.to_u64()
-            let digits = if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
-            out.push("\\")
-            out.push(digits)
-        }
-    }
-    out.push(s[from..s.len()])
-    out.push("\"")
-    out
-}
-
 priv fn lua_float(f: f64) -> LuaEx {
     if std.f64.is_nan(f) { return LuaEx { text: "(0/0)", stable: true } }
     if !std.f64.is_finite(f) {
         return if f > 0.0 {
             LuaEx { text: "math.huge", stable: true }
         } else {
-            LuaEx { text: "-math.huge", prec: prec_unary(), stable: true }
+            LuaEx { text: "-math.huge", prec: bloodmoon.lua_text.prec_unary(), stable: true }
         }
     }
     let text = bloodmoon.vm.float_to_str(f)
-    let prec = if text.starts_with("-") { prec_unary() } else { prec_value() }
+    let prec = if text.starts_with("-") { bloodmoon.lua_text.prec_unary() } else { bloodmoon.lua_text.prec_value() }
     LuaEx { text, prec, stable: true }
 }
 
 priv fn lua_int(n: i64) -> LuaEx {
-    if n >= 0 { return LuaEx { text: "$n", prec: prec_value(), stable: true } }
+    if n >= 0 { return LuaEx { text: "$n", prec: bloodmoon.lua_text.prec_value(), stable: true } }
     // `-9223372036854775808` would be read as a float.
     if n == -9223372036854775807 - 1 { return LuaEx { text: "math.mininteger", stable: true } }
-    LuaEx { text: "$n", prec: prec_unary(), stable: true }
+    LuaEx { text: "$n", prec: bloodmoon.lua_text.prec_unary(), stable: true }
 }
 
 priv fn field_of(obj: str, field: str) -> str {
-    if is_lua_name(field) { "$obj.$field" } else { "$obj[${lua_string(field)}]" }
+    if bloodmoon.lua_text.is_lua_name(field) { "$obj.$field" } else { "$obj[${bloodmoon.lua_text.lua_string(field)}]" }
 }
 
 priv fn table_key(field: str) -> str {
-    if is_lua_name(field) { field.clone() } else { "[${lua_string(field)}]" }
+    if bloodmoon.lua_text.is_lua_name(field) { field.clone() } else { "[${bloodmoon.lua_text.lua_string(field)}]" }
 }
 
 /// `e` where Lua needs a name, call or parenthesis, as in `e.x`.
 priv fn as_prefix(e: LuaEx) -> str {
-    if e.prec == prec_prefix() { e.text.clone() } else { "(${e.text})" }
+    if e.prec == bloodmoon.lua_text.prec_prefix() { e.text.clone() } else { "(${e.text})" }
 }
 
 /// `e` as an operand of an operator with precedence `prec`.
@@ -248,7 +193,7 @@ priv fn lines_to_text(lines: Vec<LuaLine>) -> str {
 // --- Names ---
 
 fn LuaExporter.name_taken(x: LuaExporter, name: str, scratch: bool) -> bool {
-    if !is_lua_name(name) || is_lua_global(name) { return true }
+    if !bloodmoon.lua_text.is_lua_name(name) || is_lua_global(name) { return true }
     for n in x.names {
         if n.name == name && !(scratch && n.scratch) { return true }
     }
@@ -414,7 +359,7 @@ fn LuaExporter.operands(mut x: LuaExporter, prog: PlsProgram, ids: Vec<u32>) -> 
 
 /// An expression whose result is read more than once: kept in a local unless it already is a fixed name.
 fn LuaExporter.named(mut x: LuaExporter, e: LuaEx, wanted: str) -> str {
-    if e.stable && is_lua_name(e.text) { return e.text.clone() }
+    if e.stable && bloodmoon.lua_text.is_lua_name(e.text) { return e.text.clone() }
     let tmp = x.new_name(wanted, false)
     x.line("local $tmp = ${e.text}")
     tmp
@@ -432,9 +377,9 @@ priv fn arith_ex(op: PlsBinOp, concat: bool, l: LuaEx, r: LuaEx) -> LuaEx {
     match op {
         // `..` can be chained without parentheses: `a .. (b .. c)` is the same text.
         .Add => if concat {
-            LuaEx { text: "${as_operand(l, prec_concat())} .. ${as_operand(r, prec_concat())}", prec: prec_concat() }
-        } else { bin_ex("+", prec_add(), l, r) }
-        .Sub => bin_ex("-", prec_add(), l, r)
+            LuaEx { text: "${as_operand(l, bloodmoon.lua_text.prec_concat())} .. ${as_operand(r, bloodmoon.lua_text.prec_concat())}", prec: bloodmoon.lua_text.prec_concat() }
+        } else { bin_ex("+", bloodmoon.lua_text.prec_add(), l, r) }
+        .Sub => bin_ex("-", bloodmoon.lua_text.prec_add(), l, r)
         .Mul => bin_ex("*", 10, l, r)
         .Div => bin_ex("/", 10, l, r)
         .Mod => bin_ex("%", 10, l, r)
@@ -444,18 +389,18 @@ priv fn arith_ex(op: PlsBinOp, concat: bool, l: LuaEx, r: LuaEx) -> LuaEx {
         .BitXor => bin_ex("~", 5, l, r)
         .Shl => bin_ex("<<", 7, l, r)
         .Shr => bin_ex(">>", 7, l, r)
-        .Eq => bin_ex("==", prec_cmp(), l, r)
-        .Ne => bin_ex("~=", prec_cmp(), l, r)
-        .Lt => bin_ex("<", prec_cmp(), l, r)
-        .Le => bin_ex("<=", prec_cmp(), l, r)
-        .Gt => bin_ex(">", prec_cmp(), l, r)
-        .Ge => bin_ex(">=", prec_cmp(), l, r)
-        .And => bin_ex("and", prec_and(), l, r)
-        .Or | .NullCoal => bin_ex("or", prec_or(), l, r)
+        .Eq => bin_ex("==", bloodmoon.lua_text.prec_cmp(), l, r)
+        .Ne => bin_ex("~=", bloodmoon.lua_text.prec_cmp(), l, r)
+        .Lt => bin_ex("<", bloodmoon.lua_text.prec_cmp(), l, r)
+        .Le => bin_ex("<=", bloodmoon.lua_text.prec_cmp(), l, r)
+        .Gt => bin_ex(">", bloodmoon.lua_text.prec_cmp(), l, r)
+        .Ge => bin_ex(">=", bloodmoon.lua_text.prec_cmp(), l, r)
+        .And => bin_ex("and", bloodmoon.lua_text.prec_and(), l, r)
+        .Or | .NullCoal => bin_ex("or", bloodmoon.lua_text.prec_or(), l, r)
     }
 }
 
-priv fn nil_ex() -> LuaEx { LuaEx { text: "nil", prec: prec_value(), stable: true } }
+priv fn nil_ex() -> LuaEx { LuaEx { text: "nil", prec: bloodmoon.lua_text.prec_value(), stable: true } }
 
 fn LuaExporter.last_index(mut x: LuaExporter, arr: str) -> str {
     x.uses_last_index = true
@@ -467,24 +412,24 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
     let discard = std.mem.replace(mut x.discard, false)
     match prog.exprs[eid.to_u64()] {
         .Null => nil_ex()
-        .Bool(b) => LuaEx { text: if b { "true" } else { "false" }, prec: prec_value(), stable: true }
+        .Bool(b) => LuaEx { text: if b { "true" } else { "false" }, prec: bloodmoon.lua_text.prec_value(), stable: true }
         .Int(n) => lua_int(n)
         .Float(f) => lua_float(f)
-        .Str(s) => LuaEx { text: lua_string(s), prec: prec_value(), stable: true }
+        .Str(s) => LuaEx { text: bloodmoon.lua_text.lua_string(s), prec: bloodmoon.lua_text.prec_value(), stable: true }
         .Var(name) => {
             if x.find_var(name) is .Some(v) {
                 return LuaEx { text: v.lua, stable: !v.is_mut || !x.changed.contains(name) }
             }
-            LuaEx { text: if is_lua_name(name) { name.clone() } else { "_G[${lua_string(name)}]" }, stable: true }
+            LuaEx { text: if bloodmoon.lua_text.is_lua_name(name) { name.clone() } else { "_G[${bloodmoon.lua_text.lua_string(name)}]" }, stable: true }
         }
         .Unary { op, expr, .. } => {
             let e = x.expr(prog, expr)?
-            let inner = as_operand(e, prec_unary())
+            let inner = as_operand(e, bloodmoon.lua_text.prec_unary())
             match op {
                 // `- -x`: two dashes together would start a comment.
-                .Neg => LuaEx { text: if inner.starts_with("-") { "-($inner)" } else { "-$inner" }, prec: prec_unary() }
-                .Not => LuaEx { text: "not $inner", prec: prec_unary() }
-                .BitNot => LuaEx { text: "~$inner", prec: prec_unary() }
+                .Neg => LuaEx { text: if inner.starts_with("-") { "-($inner)" } else { "-$inner" }, prec: bloodmoon.lua_text.prec_unary() }
+                .Not => LuaEx { text: "not $inner", prec: bloodmoon.lua_text.prec_unary() }
+                .BitNot => LuaEx { text: "~$inner", prec: bloodmoon.lua_text.prec_unary() }
             }
         }
         .Binary { op, lhs, rhs, line } => {
@@ -497,22 +442,22 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
         .Member { obj, field, .. } => {
             if prog.exprs[obj.to_u64()] is .Var(tname) && x.find_var(tname) is .None {
                 if find_enum_variant(prog, tname, field) is .Some(_) {
-                    return LuaEx { text: "{ kind = ${lua_string(field)} }", prec: prec_value() }
+                    return LuaEx { text: "{ kind = ${bloodmoon.lua_text.lua_string(field)} }", prec: bloodmoon.lua_text.prec_value() }
                 }
                 if x.method_ref(tname, field) is .Some(m) { return LuaEx { text: m, stable: true } }
             }
             let ty = x.type_of(obj)
             let o = as_prefix(x.expr(prog, obj)?)
             if is_array_ty(ty) && field == "len" {
-                return LuaEx { text: "${x.last_index(o)} + 1", prec: prec_add() }
+                return LuaEx { text: "${x.last_index(o)} + 1", prec: bloodmoon.lua_text.prec_add() }
             }
             LuaEx { text: field_path(prog, o, ty, field) }
         }
         .OptMember { obj, field, line } => {
             let ty = x.type_of(obj)
             let e = x.expr(prog, obj)?
-            if never_false(prog, ty) && is_lua_name(e.text) {
-                return LuaEx { text: "${e.text} and ${field_path(prog, e.text, ty, field)}", prec: prec_and() }
+            if never_false(prog, ty) && bloodmoon.lua_text.is_lua_name(e.text) {
+                return LuaEx { text: "${e.text} and ${field_path(prog, e.text, ty, field)}", prec: bloodmoon.lua_text.prec_and() }
             }
             let res = x.result_name(want, "value")
             x.line("local $res = ${e.text}")
@@ -532,7 +477,7 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
         }
         .NonNullAssert { expr, line } => {
             let e = x.expr(prog, expr)?
-            let name = if want is .None && e.stable && is_lua_name(e.text) { e.text.clone() } else {
+            let name = if want is .None && e.stable && bloodmoon.lua_text.is_lua_name(e.text) { e.text.clone() } else {
                 let res = x.result_name(want, "value")
                 x.line("local $res = ${e.text}")
                 res
@@ -567,7 +512,7 @@ fn LuaExporter.expr(mut x: LuaExporter, prog: PlsProgram, eid: u32) -> LuaEx fai
         .Arrow { params, body, expr_body, line, .. } => {
             let names: Vec<(str, bool)> = []
             for p in params { names.push((p.name.clone(), p.is_mut)) }
-            LuaEx { text: x.function_text(prog, "", names, body, expr_body, false, line)?, prec: prec_value(), stable: true }
+            LuaEx { text: x.function_text(prog, "", names, body, expr_body, false, line)?, prec: bloodmoon.lua_text.prec_value(), stable: true }
         }
         .Call { line, .. } => {
             if x.fns.len() > 0 && x.fns[x.fns.len() - 1].catches_calls && x.typed.fallible_calls.contains(eid) {
@@ -618,7 +563,7 @@ fn LuaExporter.object(
     want: Option<str>,
     line: u32
 ) -> LuaEx fails { PlsError } {
-    if fields.len() == 0 { return LuaEx { text: "{}", prec: prec_value() } }
+    if fields.len() == 0 { return LuaEx { text: "{}", prec: bloodmoon.lua_text.prec_value() } }
     let ids: Vec<u32> = []
     let simple = true
     let seen: Vec<str> = []
@@ -647,7 +592,7 @@ fn LuaExporter.object(
                 parts.push("${table_key(fields[i].name)} = $text")
             }
         }
-        return LuaEx { text: table_text(parts), prec: prec_value() }
+        return LuaEx { text: table_text(parts), prec: bloodmoon.lua_text.prec_value() }
     }
     let res = x.result_name(want, "object")
     x.line("local $res = {}")
@@ -698,7 +643,7 @@ fn LuaExporter.array(
     want: Option<str>,
     line: u32
 ) -> LuaEx fails { PlsError } {
-    if elems.len() == 0 { return LuaEx { text: "{}", prec: prec_value() } }
+    if elems.len() == 0 { return LuaEx { text: "{}", prec: bloodmoon.lua_text.prec_value() } }
     let has_spread = false
     for s in elem_spread { if s { has_spread = true } }
     let es = x.exprs(prog, elems)?
@@ -709,7 +654,7 @@ fn LuaExporter.array(
             let text = if i + 1 == es.len() { as_single(es[i]) } else { es[i].text.clone() }
             parts.push(if i == 0 { "[0] = $text" } else { text })
         }
-        return LuaEx { text: table_text(parts), prec: prec_value() }
+        return LuaEx { text: table_text(parts), prec: bloodmoon.lua_text.prec_value() }
     }
     let res = x.result_name(want, "list")
     let n = x.new_name("n", false)
@@ -964,7 +909,7 @@ priv fn returns_from_catch(prog: PlsProgram, eid: u32) -> bool {
 /// Handlers live in a global, so a module can `perform` what its caller handles.
 priv fn handler_global(effect_name: str) -> str {
     let name = "__pls_h_$effect_name"
-    if is_lua_name(name) { name } else { "_G[${lua_string(name)}]" }
+    if bloodmoon.lua_text.is_lua_name(name) { name } else { "_G[${bloodmoon.lua_text.lua_string(name)}]" }
 }
 
 /// Puts back the handlers that were active when `depth` of them were installed.
@@ -1057,12 +1002,12 @@ fn LuaExporter.match_expr(
         let tests: Vec<str> = []
         match arm.pat {
             .Wildcard => {}
-            .Literal(le) => tests.push("$subject == ${as_operand(x.expr(prog, le)?, prec_cmp() + 1)}")
-            .Variant { tag, .. } => tests.push("$subject.kind == ${lua_string(tag)}")
+            .Literal(le) => tests.push("$subject == ${as_operand(x.expr(prog, le)?, bloodmoon.lua_text.prec_cmp() + 1)}")
+            .Variant { tag, .. } => tests.push("$subject.kind == ${bloodmoon.lua_text.lua_string(tag)}")
         }
         if !jumps && arm.guard is .Some(g) {
             x.bind_variant(prog, subject, arm, false)
-            tests.push(as_operand(x.expr(prog, g)?, prec_and()))
+            tests.push(as_operand(x.expr(prog, g)?, bloodmoon.lua_text.prec_and()))
             x.vars.truncate(saved_vars)
         }
         let setup = x.take_from(mark)

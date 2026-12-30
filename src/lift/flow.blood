@@ -100,6 +100,10 @@ pub fn load_program(move data: Vec<u8>, strict: bool) -> Result<Program, str> {
         .Err(e) => return .Err(e.clone())
     }
     let n = g.protos.len()
+    let named = false
+    for p in g.protos {
+        if p.locals.len() > 0 { named = true }
+    }
     for i in 0..n {
         g.funcs.push(Func { id: i.to_u32() })
         g.origins.push([])
@@ -118,7 +122,7 @@ pub fn load_program(move data: Vec<u8>, strict: bool) -> Result<Program, str> {
             for x in checked.faults { g.faults.push(x.clone()) }
             continue
         }
-        match build_ssa(g.protos, id, move checked) {
+        match build_ssa(g.protos, id, move checked, named) {
             .Ok(f) => g.funcs[i] = f.clone()
             .Err(x) => {
                 g.faults.push(x.clone())

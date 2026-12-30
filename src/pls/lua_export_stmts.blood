@@ -108,7 +108,7 @@ fn LuaExporter.call(
         if name == "spawn" && args.len() > 0 {
             return x.spawn(prog, args, if type_args.len() > 0 { type_args[0].clone() } else { "io" }, want, line)?
         }
-        if name == "Symbol" { return LuaEx { text: "{}", prec: prec_value() } }
+        if name == "Symbol" { return LuaEx { text: "{}", prec: bloodmoon.lua_text.prec_value() } }
         if name == "yield" {
             let es = x.exprs(prog, args_to_ids(args))?
             return LuaEx { text: "coroutine.yield(${x.arg_text(es, 0)})", is_call: true, multi: true }
@@ -184,16 +184,16 @@ fn LuaExporter.method_call(
     if !type_name.is_empty() {
         if find_enum_variant(prog, type_name, field) is .Some(variant) {
             let es = x.exprs(prog, args_to_ids(args))?
-            let parts: Vec<str> = ["kind = ${lua_string(field)}"]
+            let parts: Vec<str> = ["kind = ${bloodmoon.lua_text.lua_string(field)}"]
             for i in 0..variant.fields.len() {
                 if i >= es.len() { break }
                 let text = if i + 1 == es.len() { as_single(es[i]) } else { es[i].text.clone() }
                 parts.push("${table_key(variant.fields[i].name)} = $text")
             }
-            return .Some(LuaEx { text: table_text(parts), prec: prec_value() })
+            return .Some(LuaEx { text: table_text(parts), prec: bloodmoon.lua_text.prec_value() })
         }
         if field == "new" && (type_name == "Map" || type_name == "Set") {
-            return .Some(LuaEx { text: "{}", prec: prec_value() })
+            return .Some(LuaEx { text: "{}", prec: bloodmoon.lua_text.prec_value() })
         }
     }
     if field == "map" || field == "filter" || field == "reduce" || field == "find" || field == "some" || field == "every" {
@@ -272,7 +272,7 @@ fn LuaExporter.spawn(
     let more = if es.len() > 1 { ", ${x.arg_text(es, 1)}" } else { "" }
     x.line("local $ok, $val = coroutine.resume($co$more)")
     let res = x.result_name(want, "task")
-    x.line("local $res = { co = $co, ok = $ok, val = $val, kind = ${lua_string(kind)} }")
+    x.line("local $res = { co = $co, ok = $ok, val = $val, kind = ${bloodmoon.lua_text.lua_string(kind)} }")
     x.check_local_limit(line)?
     LuaEx { text: res, stable: true }
 }
@@ -291,7 +291,7 @@ fn LuaExporter.map_method(
     let es = x.exprs(prog, ids)?
     let slot = "${as_prefix(es[0])}[${es[1].text}]"
     if field == "get" { return .Some(LuaEx { text: slot }) }
-    if field == "has" { return .Some(LuaEx { text: "$slot ~= nil", prec: prec_cmp() }) }
+    if field == "has" { return .Some(LuaEx { text: "$slot ~= nil", prec: bloodmoon.lua_text.prec_cmp() }) }
     let value = if field == "set" { es[2].text.clone() } else if field == "add" { "true" } else { "nil" }
     x.line("$slot = $value")
     .Some(nil_ex())
@@ -405,7 +405,7 @@ fn LuaExporter.array_helper(
             x.indent -= 1
             x.line("end")
         }
-        "every" => x.line("if not ${as_operand(e, prec_unary())} then $res = false break end")
+        "every" => x.line("if not ${as_operand(e, bloodmoon.lua_text.prec_unary())} then $res = false break end")
         _ => x.line("if ${e.text} then $res = ${if kind == "find" { item } else { "true" }} break end")
     }
     x.indent -= 1
@@ -458,7 +458,7 @@ fn LuaExporter.stmts(mut x: LuaExporter, prog: PlsProgram, ids: Vec<u32>) -> boo
 fn LuaExporter.expr_stmt(mut x: LuaExporter, prog: PlsProgram, eid: u32) fails { PlsError } {
     if prog.exprs[eid.to_u64()] is .Binary { op, lhs, rhs, .. } && (op == .And || op == .Or) {
         let l = x.expr(prog, lhs)?
-        x.line(if op == .And { "if ${l.text} then" } else { "if not ${as_operand(l, prec_unary())} then" })
+        x.line(if op == .And { "if ${l.text} then" } else { "if not ${as_operand(l, bloodmoon.lua_text.prec_unary())} then" })
         x.indent += 1
         let saved_names = x.names.len()
         x.expr_stmt(prog, rhs)?
@@ -559,7 +559,7 @@ fn LuaExporter.stmt(mut x: LuaExporter, prog: PlsProgram, sid: u32) -> bool fail
             let _ = x.loop_body(prog, body, "continue", true)?
             let e = x.expr(prog, cond)?
             x.indent -= 1
-            x.line("until not ${as_operand(e, prec_unary())}")
+            x.line("until not ${as_operand(e, bloodmoon.lua_text.prec_unary())}")
         }
         .ForOf { item_name, is_mut, iter, body, line } => {
             let saved_names = x.names.len()
@@ -653,7 +653,7 @@ fn LuaExporter.while_loop(
         x.line("while true do")
         x.put_back(setup, 0)
         x.indent += 1
-        x.line("if not ${as_operand(check, prec_unary())} then break end")
+        x.line("if not ${as_operand(check, bloodmoon.lua_text.prec_unary())} then break end")
         x.indent -= 1
     }
     x.indent += 1
@@ -796,7 +796,7 @@ fn LuaExporter.switch_stmt(
         let mark = x.out.len()
         let me = x.expr(prog, m)?
         let setup = x.take_from(mark)
-        let check = "$subject == ${as_operand(me, prec_cmp() + 1)}"
+        let check = "$subject == ${as_operand(me, bloodmoon.lua_text.prec_cmp() + 1)}"
         if first {
             x.put_back(setup, 0)
             x.line("if $check then")
@@ -982,7 +982,7 @@ priv fn export_lua(
         }
         has_require = true
         let alias = x.bind(imp.alias, false)
-        x.line("local $alias = require(${lua_string(imp.path)})")
+        x.line("local $alias = require(${bloodmoon.lua_text.lua_string(imp.path)})")
         // Types of the module work here as if they were declared in this file.
         if (try infos.get(imp.path)).ok() is .Some(info) {
             for sig in info.public_fns {
@@ -1075,7 +1075,7 @@ priv fn export_lua(
             x.line("$name = $text")
         } else {
             let text = x.function_text(prog, name, params, fd.body, .None, fd.fails.len() > 0, fd.line)?
-            let is_local = is_lua_name(name) && !early_fns.contains(fd.name)
+            let is_local = bloodmoon.lua_text.is_lua_name(name) && !early_fns.contains(fd.name)
             x.line(if is_local { "local $text" } else { text })
         }
         if !is_script && split_method(prog, fd.name) is .None && !is_private_name(fd.name) {
@@ -1094,7 +1094,7 @@ priv fn export_lua(
     }
     if !is_script && !ended {
         for exp in prog.export_decls {
-            let source = "require(${lua_string(exp.path)})"
+            let source = "require(${bloodmoon.lua_text.lua_string(exp.path)})"
             if exp.show.len() > 0 {
                 let from = x.new_name("from", true)
                 x.line("local $from = $source")
@@ -1103,7 +1103,7 @@ priv fn export_lua(
                 x.line("for k, v in next, $source do ${module_table}[k] = v end")
             } else {
                 let tests: Vec<str> = []
-                for h in exp.hide { tests.push("k ~= ${lua_string(h)}") }
+                for h in exp.hide { tests.push("k ~= ${bloodmoon.lua_text.lua_string(h)}") }
                 x.line("for k, v in next, $source do")
                 x.line("    if ${join_text(tests, " and ")} then ${module_table}[k] = v end")
                 x.line("end")

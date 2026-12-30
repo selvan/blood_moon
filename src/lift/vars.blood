@@ -1,0 +1,451 @@
+namespace bloodmoon.lift
+
+// Decides which values become variables of the Lua source. Values that were in the same register never needed it at
+// the same time, so any of them can share a variable. This is what lets a joined value become one again.
+
+pub struct Var {
+    pub name: str = ""
+    pub func: u32
+    /// `NO_REG` if it shares with no other.
+    pub reg: u32 = NO_REG
+    /// The number of the shared variable it is, if a nested function has it.
+    pub cell: u32 = NO_CELL
+    /// A parameter or a loop's variable, which needs no `local`.
+    pub fixed: bool = false
+    pub in_loop: bool = false
+    /// Another variable that takes its place.
+    pub same_as: u32 = NO_CELL
+}
+
+/// A `for` loop. Its counters are left to C Lua.
+pub struct ForLoop {
+    /// The values that its body gets.
+    pub vars: Vec<u32> = []
+    /// For a loop with a function, the block that calls it.
+    pub call: u32 = NO_CELL
+}
+
+pub struct Plan {
+    /// By value. `NO_CELL` for one that goes straight into the expression that uses it.
+    pub var_of: Vec<u32> = []
+    /// Uses that end up in the source, and the last of them.
+    pub uses: Vec<u32> = []
+    pub user: Vec<u32> = []
+    /// Used by something that needs a variable.
+    pub away: Vec<bool> = []
+    /// Nodes that do nothing of their own in the source.
+    pub skip: Vec<bool> = []
+    /// Values that must be variables to keep the order of things, and tables that cannot be one expression.
+    pub force: Vec<bool> = []
+    pub no_table: Vec<bool> = []
+    /// By node that starts the loop.
+    pub loops: Map<u32, ForLoop> = Map.new()
+    /// By block, what goes into which variable at its end.
+    pub ends: Map<u32, Vec<(u32, u32)>> = Map.new()
+    /// By node that joins values, a variable of its own for that.
+    pub joins: Map<u32, u32> = Map.new()
+    /// Nodes whose values end the list of a `for`.
+    pub tails: Set<u32> = Set.new()
+    pub params: Vec<u32> = []
+    /// Why the function cannot be written, and the node.
+    pub wrong: str = ""
+    pub at: u32 = 0
+    up: Vec<u32> = []
+    size: Vec<u32> = []
+    cell_of: Vec<u32> = []
+    name_of: Vec<u32> = []
+    root_var: Vec<u32> = []
+    cell_at: Map<u32, u32> = Map.new()
+}
+
+priv fn Plan.stop(mut p: Plan, nd: u32, why: str) {
+    if !p.wrong.is_empty() { return }
+    p.wrong = why.clone()
+    p.at = nd
+}
+
+priv fn Plan.find(mut p: Plan, x: u32) -> u32 {
+    let a = x
+    while p.up[a.to_u64()] != a {
+        p.up[a.to_u64()] = p.up[p.up[a.to_u64()].to_u64()]
+        a = p.up[a.to_u64()]
+    }
+    a
+}
+
+/// Makes one variable of two. Not if a nested function has both.
+priv fn Plan.unite(mut p: Plan, a: u32, b: u32) -> bool {
+    let x = p.find(a).to_u64()
+    let y = p.find(b).to_u64()
+    if x == y { return true }
+    if p.cell_of[x] != NO_CELL && p.cell_of[y] != NO_CELL { return false }
+    let (big, small) = if p.size[x] >= p.size[y] { (x, y) } else { (y, x) }
+    p.up[small] = big.to_u32()
+    p.size[big] += p.size[small]
+    if p.cell_of[big] == NO_CELL { p.cell_of[big] = p.cell_of[small] }
+    if p.name_of[big] == 0 || (p.name_of[small] != 0 && p.name_of[small] < p.name_of[big]) { p.name_of[big] = p.name_of[small] }
+    true
+}
+
+priv fn Plan.cell_place(mut p: Plan, c: u32) -> u32 {
+    if p.cell_at.lookup(c) is .Some(i) { return i }
+    let i = p.up.len().to_u32()
+    p.up.push(i)
+    p.size.push(1)
+    p.cell_of.push(c)
+    p.name_of.push(0)
+    p.root_var.push(NO_CELL)
+    p.cell_at.insert(c, i)
+    i
+}
+
+pub fn cell_key(func: u32, cell: u32) -> u64 {
+    (func.to_u64() << 32) | cell.to_u64()
+}
+
+/// The argument that a joining node gets from the block `from`.
+priv fn arg_from(f: Func, nd: u32, from: u32) -> u32 {
+    let x = f.nodes[nd.to_u64()]
+    for i in 0..x.args.len() {
+        if f.blocks[x.block.to_u64()].preds[i] == from { return x.args[i] }
+    }
+    NO_CELL
+}
+
+/// Whether `v` is `want`, or that value read back from a shared variable which nothing else writes.
+priv fn is_still(f: Func, v: u32, want: u32, written: Set<u64>, sets: Map<u32, Vec<u32>>) -> bool {
+    if v == want { return true }
+    let x = f.nodes[f.node_of(v).to_u64()]
+    if x.kind != .GetCell || !x.hidden || written.contains(cell_key(f.id, x.cells[0])) { return false }
+    for s in sets.lookup(x.cells[0]) ?? [] {
+        if s != want { return false }
+    }
+    true
+}
+
+/// The values that shared variables get in this function.
+priv fn cell_sets(f: Func) -> Map<u32, Vec<u32>> {
+    let out: Map<u32, Vec<u32>> = Map.new()
+    for x in f.nodes {
+        if x.kind != .SetCell { continue }
+        let all = out.lookup(x.cells[0]) ?? []
+        if all.len() < 3 { all.push(x.args[0]) }
+        out.insert(x.cells[0], move all)
+    }
+    for e in f.enters {
+        let all = out.lookup(e.cell) ?? []
+        if all.len() < 3 { all.push(e.val) }
+        out.insert(e.cell, move all)
+    }
+    out
+}
+
+priv fn Plan.find_loops(mut p: Plan, f: Func, written: Set<u64>) {
+    let sets = cell_sets(f)
+    for nd in 0..f.nodes.len() {
+        let x = f.nodes[nd]
+        if x.kind != .ForInit && x.kind != .EachInit { continue }
+        let body = f.blocks[x.block.to_u64()].succs[0]
+        let l = ForLoop {}
+        let bad = false
+        if x.kind == .ForInit {
+            let control = x.first + 2
+            let step = NO_CELL
+            for q in f.blocks[body.to_u64()].preds {
+                let end = f.blocks[q.to_u64()].nodes[f.blocks[q.to_u64()].nodes.len() - 1]
+                if f.nodes[end.to_u64()].kind == .ForStep { step = end }
+            }
+            if step != NO_CELL {
+                let s = f.nodes[step.to_u64()]
+                for i in 0..3u32 {
+                    // The node that joins the counter from the start with the one from the step.
+                    let join = NO_CELL
+                    for j in f.blocks[body.to_u64()].nodes {
+                        if f.nodes[j.to_u64()].kind != .Phi { break }
+                        if arg_from(f, j, x.block) == x.first + i { join = j }
+                    }
+                    if join == NO_CELL {
+                        bad = true
+                        break
+                    }
+                    let v = f.nodes[join.to_u64()].first
+                    for j in 0..f.nodes[join.to_u64()].args.len() {
+                        let from = f.blocks[body.to_u64()].preds[j]
+                        let a = f.nodes[join.to_u64()].args[j]
+                        if from == s.block { if a != s.first + i { bad = true } }
+                        else if from != x.block && !is_still(f, a, v, written, sets) { bad = true }
+                    }
+                    p.skip[join.to_u64()] = true
+                    if i < 2 {
+                        if s.args[i.to_u64()] != v { bad = true }
+                    } else {
+                        if !is_still(f, s.args[2], v, written, sets) { bad = true }
+                        control = v
+                    }
+                }
+                p.skip[step.to_u64()] = true
+            }
+            l.vars.push(control)
+        } else {
+            let nodes = f.blocks[body.to_u64()].nodes
+            let at: u64 = 0
+            while at < nodes.len() && f.nodes[nodes[at].to_u64()].kind == .Phi { at += 1 }
+            if at + 2 != nodes.len() || f.nodes[nodes[at].to_u64()].kind != .EachCall {
+                p.stop(nd.to_u32(), "a `for` loop with code in its head")
+                return
+            }
+            let c = f.nodes[nodes[at].to_u64()]
+            if c.args[0] != x.args[0] || c.args[1] != x.args[1] { bad = true }
+            if c.args[2] != x.first + 1 {
+                let join = f.node_of(c.args[2])
+                let j = f.nodes[join.to_u64()]
+                if j.kind != .Phi || j.block != body {
+                    bad = true
+                } else {
+                    for i in 0..j.args.len() {
+                        let from = f.blocks[body.to_u64()].preds[i]
+                        if from == x.block { if j.args[i] != x.first + 1 { bad = true } }
+                        else if !is_still(f, j.args[i], c.first, written, sets) { bad = true }
+                    }
+                    p.skip[join.to_u64()] = true
+                }
+            }
+            p.skip[nodes[at].to_u64()] = true
+            p.skip[nodes[at + 1].to_u64()] = true
+            l.call = body
+            for i in 0..c.count { l.vars.push(c.first + i) }
+            // A call at the end of the list gives all the values that are left.
+            let n = x.args.len()
+            let m = f.node_of(x.args[n - 1])
+            let y = f.nodes[m.to_u64()]
+            let k = y.count.to_u64()
+            if (y.kind == .Call || y.kind == .Varargs) && k > 1 && k <= n {
+                let all = true
+                for i in 0..k {
+                    if x.args[n - k + i] != y.first + i.to_u32() { all = false }
+                }
+                if all { p.tails.insert(m) }
+            }
+        }
+        if bad {
+            p.stop(nd.to_u32(), "a `for` loop whose counter the program changes")
+            return
+        }
+        p.loops.insert(nd.to_u32(), move l)
+    }
+}
+
+priv fn Plan.count_uses(mut p: Plan, f: Func) {
+    // A joined value that only other joined ones use, or none, is not needed.
+    let live: Vec<bool> = []
+    for _ in 0..f.nodes.len() { live.push(false) }
+    let work: Vec<u32> = []
+    for nd in 0..f.nodes.len() {
+        let x = f.nodes[nd]
+        if x.kind == .Phi || p.skip[nd] { continue }
+        for v in x.args { work.push(f.node_of(v)) }
+    }
+    for e in f.enters { work.push(f.node_of(e.val)) }
+    while work.len() > 0 {
+        let nd = work.pop() ?? 0
+        if f.nodes[nd.to_u64()].kind != .Phi || live[nd.to_u64()] || p.skip[nd.to_u64()] { continue }
+        live[nd.to_u64()] = true
+        for v in f.nodes[nd.to_u64()].args { work.push(f.node_of(v)) }
+    }
+    for nd in 0..f.nodes.len() {
+        let x = f.nodes[nd]
+        if x.kind == .Phi && !live[nd] { p.skip[nd] = true }
+        if p.skip[nd] { continue }
+        for v in x.args {
+            let i = v.to_u64()
+            p.uses[i] += 1
+            p.user[i] = nd.to_u32()
+            if x.kind == .Phi || x.block != f.nodes[f.node_of(v).to_u64()].block { p.away[i] = true }
+        }
+    }
+    for e in f.enters {
+        p.uses[e.val.to_u64()] += 1
+        p.away[e.val.to_u64()] = true
+    }
+}
+
+/// Decides on the variables of the function `f`. `written` has the shared variables that nested functions write.
+pub fn make_plan(f: Func, written: Set<u64>, mut vars: Vec<Var>) -> Plan {
+    let p = Plan {}
+    for _ in 0..f.nodes.len() { p.skip.push(false) }
+    for i in 0..f.vals.len() {
+        p.var_of.push(NO_CELL)
+        p.uses.push(0)
+        p.user.push(NO_CELL)
+        p.away.push(false)
+        p.force.push(false)
+        p.no_table.push(false)
+        p.up.push(i.to_u32())
+        p.size.push(1)
+        p.cell_of.push(NO_CELL)
+        p.name_of.push(0)
+        p.root_var.push(NO_CELL)
+    }
+    p.find_loops(f, written)
+    if !p.wrong.is_empty() { return p }
+    p.count_uses(f)
+
+    // The counters themselves must not be needed anywhere.
+    let counters: Set<u32> = Set.new()
+    let loop_vars: Set<u32> = Set.new()
+    for nd in 0..f.nodes.len() {
+        let x = f.nodes[nd]
+        if x.kind != .ForInit && x.kind != .ForStep && x.kind != .EachInit { continue }
+        let control = NO_CELL
+        if p.loops.lookup(nd.to_u32()) is .Some(l) {
+            if l.vars.len() > 0 { control = l.vars[0] }
+            for v in l.vars { loop_vars.insert(v) }
+        }
+        for i in 0..x.count {
+            if x.first + i == control { continue }
+            counters.insert(x.first + i)
+            if p.uses[(x.first + i).to_u64()] > 0 {
+                p.stop(nd.to_u32(), "a loop's counter that is used after the loop")
+                return p
+            }
+        }
+    }
+
+    for nd in 0..f.nodes.len() {
+        let x = f.nodes[nd]
+        if x.kind != .Phi || p.skip[nd] { continue }
+        let r = f.vals[x.first.to_u64()].reg
+        let same = r != NO_REG
+        for v in x.args {
+            if f.vals[v.to_u64()].reg != r || loop_vars.contains(v) { same = false }
+        }
+        if same {
+            for v in x.args { let _ = p.unite(x.first, v) }
+            continue
+        }
+        // One more variable, which only the ends of the blocks before write and only this node reads.
+        let own = vars.len().to_u32()
+        vars.push(Var { func: f.id })
+        p.joins.insert(nd.to_u32(), own)
+        for i in 0..x.args.len() {
+            let q = f.blocks[x.block.to_u64()].preds[i]
+            let all = p.ends.lookup(q) ?? []
+            all.push((own, x.args[i]))
+            p.ends.insert(q, move all)
+        }
+    }
+    let first: Map<u32, u32> = Map.new()
+    for v in 0..f.vals.len() {
+        let name = f.vals[v].name
+        if name == 0 || counters.contains(v.to_u32()) || f.names[(name - 1).to_u64()].is_empty() { continue }
+        p.name_of[p.find(v.to_u32()).to_u64()] = name
+        if loop_vars.contains(v.to_u32()) || f.vals[v].reg == NO_REG { continue }
+        match first.lookup(name) {
+            .None => first.insert(name, v.to_u32())
+            .Some(o) => { let _ = p.unite(o, v.to_u32()) }
+        }
+    }
+    for x in f.nodes {
+        for c in x.cells {
+            if c != NO_CELL { let _ = p.cell_place(c) }
+        }
+    }
+    for x in f.nodes {
+        if x.kind == .SetCell && f.vals[x.args[0].to_u64()].reg == x.n {
+            let c = p.cell_place(x.cells[0])
+            let _ = p.unite(x.args[0], c)
+        }
+    }
+    for e in f.enters {
+        let c = p.cell_place(e.cell)
+        if f.vals[e.val.to_u64()].reg == e.reg { let _ = p.unite(e.val, c) }
+    }
+
+    for x in f.nodes {
+        if x.kind != .Param { continue }
+        let i = p.new_var(f, x.first, mut vars)
+        vars[i.to_u64()].fixed = true
+        p.params.push(i)
+    }
+    for nd in 0..f.nodes.len() {
+        let .Some(l) = p.loops.lookup(nd.to_u32()) else { continue }
+        for i in 0..l.vars.len() {
+            // C Lua does not let a program write the first one.
+            if i == 0 {
+                let root = p.find(l.vars[0])
+                let extra: u32 = if p.cell_of[root.to_u64()] != NO_CELL { 1 } else { 0 }
+                if p.size[root.to_u64()] > 1 + extra {
+                    p.stop(nd.to_u32(), "a `for` loop whose variable the program changes")
+                    return p
+                }
+            }
+            let v = p.new_var(f, l.vars[i], mut vars)
+            vars[v.to_u64()].fixed = true
+            vars[v.to_u64()].in_loop = true
+        }
+    }
+    for x in f.nodes {
+        for c in x.cells {
+            if c == NO_CELL { continue }
+            let at = p.cell_place(c)
+            let _ = p.root_to_var(f, at, mut vars)
+        }
+    }
+    for v in 0..f.vals.len() {
+        if p.needs_var(f, v.to_u32()) { let _ = p.new_var(f, v.to_u32(), mut vars) }
+    }
+    p
+}
+
+/// Whether the value `v` needs a variable, whatever is around it.
+priv fn Plan.needs_var(mut p: Plan, f: Func, v: u32) -> bool {
+    let i = v.to_u64()
+    let nd = f.vals[i].node.to_u64()
+    let x = f.nodes[nd]
+    if p.skip[nd] { return false }
+    match x.kind {
+        .Param => return true
+        .ForInit | .ForStep | .EachInit | .EachCall => return false
+        _ => {}
+    }
+    if x.open { return false }
+    if x.hidden && p.uses[i] == 0 { return false }
+    let root = p.find(v).to_u64()
+    if p.size[root] > 1 || p.name_of[root] != 0 || p.away[i] || p.force[i] { return true }
+    // The two values of a method, and those of a call for a `for`, are looked at together.
+    if x.kind == .Method { return false }
+    if p.tails.contains(nd.to_u32()) && p.uses[i] == 1 { return false }
+    if x.kind == .NewTable && p.uses[i] > 0 { return false }
+    if p.uses[i] != 1 || x.count > 1 { return true }
+    // Only a variable is copied: a value that is needed once is put where it is needed at once.
+    p.is_copied(f, v)
+}
+
+/// Whether a value without a name is copied, though it is needed only once.
+pub fn Plan.is_copied(p: Plan, f: Func, v: u32) -> bool {
+    !f.has_names && f.vals[v.to_u64()].reg != NO_REG && f.nodes[p.user[v.to_u64()].to_u64()].kind == .Copy && f.nodes[f.node_of(v).to_u64()].kind != .GetCell
+}
+
+priv fn Plan.root_to_var(mut p: Plan, f: Func, at: u32, mut vars: Vec<Var>) -> u32 {
+    let root = p.find(at).to_u64()
+    if p.root_var[root] != NO_CELL { return p.root_var[root] }
+    let i = vars.len().to_u32()
+    let name = if p.name_of[root] != 0 { f.names[(p.name_of[root] - 1).to_u64()].clone() } else { "" }
+    let reg = if root < f.vals.len() { f.vals[root].reg } else { NO_REG }
+    vars.push(Var { func: f.id, name, reg, cell: p.cell_of[root] })
+    p.root_var[root] = i
+    i
+}
+
+/// The variable of the value `v`, which is made if there is none yet.
+pub fn Plan.new_var(mut p: Plan, f: Func, v: u32, mut vars: Vec<Var>) -> u32 {
+    let i = p.root_to_var(f, v, mut vars)
+    p.var_of[v.to_u64()] = i
+    i
+}
+
+/// The variable for the shared one `c`.
+pub fn Plan.var_of_cell(mut p: Plan, f: Func, c: u32, mut vars: Vec<Var>) -> u32 {
+    let at = p.cell_place(c)
+    p.root_to_var(f, at, mut vars)
+}

@@ -1,0 +1,100 @@
+namespace bloodmoon.lua_text
+
+// Pieces of Lua source, for everything that writes it.
+
+// Operator precedence, low to high.
+pub fn prec_or() -> u32 { 1 }
+pub fn prec_and() -> u32 { 2 }
+pub fn prec_cmp() -> u32 { 3 }
+pub fn prec_bor() -> u32 { 4 }
+pub fn prec_bxor() -> u32 { 5 }
+pub fn prec_band() -> u32 { 6 }
+pub fn prec_shift() -> u32 { 7 }
+pub fn prec_concat() -> u32 { 8 }
+pub fn prec_add() -> u32 { 9 }
+pub fn prec_mul() -> u32 { 10 }
+pub fn prec_unary() -> u32 { 11 }
+pub fn prec_pow() -> u32 { 12 }
+/// Literals, tables and functions: atoms that still need parentheses before `.`, `[` or `(`.
+pub fn prec_value() -> u32 { 19 }
+/// Names, calls and field reads.
+pub fn prec_prefix() -> u32 { 20 }
+
+pub fn is_lua_keyword(s: str) -> bool {
+    match s {
+        "and" | "break" | "do" | "else" | "elseif" | "end" | "false" | "for" | "function" | "global" | "goto" | "if" | "in"
+        | "local" | "nil" | "not" | "or" | "repeat" | "return" | "then" | "true" | "until" | "while" => true
+        _ => false
+    }
+}
+
+pub fn is_lua_name(s: str) -> bool {
+    if s.is_empty() || is_lua_keyword(s) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !letter && !(i > 0 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+/// `s` as a Lua literal. Bytes that are not text are written as numbers.
+pub fn lua_string(s: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let code = c.to_u64()
+        let size: u64 = 1
+        if bloodmoon.runtime.stray_at(std.bytes.of_str(s), i) is .Some(b) {
+            code = b.to_u64()
+            size = 6
+        } else if c >= 32 && c != 127 && c != '"' && c != '\\' {
+            i += 1
+            continue
+        }
+        out.push(s[from..i])
+        i += size
+        from = i
+        match code {
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            n => {
+                // Three digits, so a digit that follows isn't read as part of the escape.
+                out.push(if n < 10 { "\\00$n" } else if n < 100 { "\\0$n" } else { "\\$n" })
+            }
+        }
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+    out
+}
+
+/// A number as C Lua reads it back, and its precedence.
+pub fn int_text(n: i64) -> (str, u32) {
+    if n >= 0 { return ("$n", prec_value()) }
+    // `-9223372036854775808` would be read as a float.
+    if n == -9223372036854775807 - 1 { return ("0x8000000000000000", prec_value()) }
+    ("$n", prec_unary())
+}
+
+pub fn float_text(x: f64) -> (str, u32) {
+    if std.f64.is_nan(x) { return ("(0/0)", prec_value()) }
+    if !std.f64.is_finite(x) { return if x > 0.0 { ("1e999", prec_value()) } else { ("-1e999", prec_unary()) } }
+    let text = bloodmoon.vm.float_to_str(x)
+    let prec = if text.starts_with("-") { prec_unary() } else { prec_value() }
+    (text, prec)
+}
+
+test "Lua literals" {
+    assert lua_string("a\"b\\c\n\0") == "\"a\\\"b\\\\c\\n\\000\""
+    let raw: Vec<u8> = [0xFF, '1', 0xC3, 0xA9, 0xC3]
+    assert lua_string(bloodmoon.runtime.text_of_bytes(raw.view_of())) == "\"\\2551é\\195\""
+    assert int_text(-5).0 == "-5" && int_text(-9223372036854775807 - 1).0 == "0x8000000000000000"
+    assert float_text(3.0).0 == "3.0" && float_text(-1.0 / 0.0).0 == "-1e999" && float_text(0.1).0 == "0.1"
+    assert is_lua_name("a1") && !is_lua_name("1a") && !is_lua_name("end")
+}

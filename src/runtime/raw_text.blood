@@ -64,6 +64,12 @@ pub fn text_of_bytes(data: [u8]) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
+/// The stray byte that `text` has a mark for at `i`. The mark is 6 bytes long.
+pub fn stray_at(text: [u8], i: u64) -> Option<u8> {
+    if !mark_at(text, i) || i + 5 >= text.len() || (text[i + 4] != 0xC2 && text[i + 4] != 0xC3) { return .None }
+    .Some(((text[i + 4] & 3) << 6) | (text[i + 5] & 0x3F))
+}
+
 /// The bytes that `text` stands for.
 pub fn bytes_of_text(text: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(text.len())

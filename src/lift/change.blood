@@ -1,0 +1,177 @@
+namespace bloodmoon.lift
+
+// Changes to the analysed code. After any of them `Func.check` tells whether it still makes sense. A value that is used
+// in new places gives up its register: another value may be there by then, so the two must not share a variable.
+
+/// The place of a node in its block.
+priv fn Func.place(f: Func, nd: u32) -> u64 {
+    let all = f.blocks[f.nodes[nd.to_u64()].block.to_u64()].nodes
+    for i in 0..all.len() {
+        if all[i] == nd { return i }
+    }
+    all.len()
+}
+
+/// Adds a node with one value before the node `at`. Gives the number of the value.
+pub fn Func.add_before(mut f: Func, at: u32, kind: Kind, n: u32, move args: Vec<u32>) -> u32 {
+    let b = f.nodes[at.to_u64()].block
+    let nd = f.nodes.len().to_u32()
+    let v = f.vals.len().to_u32()
+    for a in args {
+        f.vals[a.to_u64()].uses.push(nd)
+        f.vals[a.to_u64()].reg = NO_REG
+    }
+    f.nodes.push(Node { kind, pc: f.nodes[at.to_u64()].pc, block: b, n, args: move args, first: v, count: 1 })
+    f.vals.push(Val { node: nd, reg: NO_REG })
+    let i = f.place(at)
+    let all: Vec<u32> = []
+    for j in 0..f.blocks[b.to_u64()].nodes.len() {
+        if j == i { all.push(nd) }
+        all.push(f.blocks[b.to_u64()].nodes[j])
+    }
+    f.blocks[b.to_u64()].nodes = move all
+    v
+}
+
+/// Lets the node `nd` use the value `v` as its argument `i`.
+pub fn Func.use_instead(mut f: Func, nd: u32, i: u64, v: u32) {
+    let old = f.nodes[nd.to_u64()].args[i].to_u64()
+    if old == v.to_u64() { return }
+    let rest: Vec<u32> = []
+    let gone = false
+    for u in f.vals[old].uses {
+        if u == nd && !gone { gone = true } else { rest.push(u) }
+    }
+    f.vals[old].uses = move rest
+    f.nodes[nd.to_u64()].args[i] = v
+    f.vals[v.to_u64()].uses.push(nd)
+    f.vals[v.to_u64()].reg = NO_REG
+}
+
+/// Whether nothing happens if the node is not there and nobody uses its value.
+pub fn Func.is_idle(f: Func, nd: u32) -> bool {
+    match f.nodes[nd.to_u64()].kind {
+        .Const | .Copy | .GetUpval | .GetCell | .NewTable | .Closure => {}
+        _ => return false
+    }
+    let x = f.nodes[nd.to_u64()]
+    if x.hidden || f.vals[x.first.to_u64()].uses.len() > 0 { return false }
+    for e in f.enters {
+        if e.val == x.first { return false }
+    }
+    // The function may be the first to share a variable.
+    x.kind != .Closure || x.cells.len() == 0
+}
+
+/// Takes an idle node away.
+pub fn Func.remove(mut f: Func, nd: u32) {
+    let i = nd.to_u64()
+    for a in f.nodes[i].args.clone() {
+        let rest: Vec<u32> = []
+        let gone = false
+        for u in f.vals[a.to_u64()].uses {
+            if u == nd && !gone { gone = true } else { rest.push(u) }
+        }
+        f.vals[a.to_u64()].uses = move rest
+    }
+    let b = f.nodes[i].block.to_u64()
+    let all: Vec<u32> = []
+    for x in f.blocks[b].nodes {
+        if x != nd { all.push(x) }
+    }
+    f.blocks[b].nodes = move all
+    f.nodes[i] = Node { kind: .Copy, pc: f.nodes[i].pc, block: f.nodes[i].block, first: f.nodes[i].first, hidden: true }
+}
+
+/// What is wrong with the code, or an empty text: every value is made before it is used on every way, and the lists of
+/// uses are right.
+pub fn Func.check(f: Func) -> str {
+    let place: Vec<u32> = []
+    let uses: Vec<u32> = []
+    for _ in f.nodes { place.push(NO_CELL) }
+    for _ in f.vals { uses.push(0) }
+    for b in 0..f.blocks.len() {
+        let all = f.blocks[b].nodes
+        if all.len() == 0 { return "block $b is empty" }
+        for i in 0..all.len() {
+            if f.nodes[all[i].to_u64()].block != b.to_u32() || place[all[i].to_u64()] != NO_CELL { return "block $b has a node of another one" }
+            place[all[i].to_u64()] = i.to_u32()
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for nd in f.blocks[b].nodes {
+            let x = f.nodes[nd.to_u64()]
+            if x.kind == .Phi && x.args.len() != f.blocks[b].preds.len() { return "block $b joins too few values" }
+            for i in 0..x.args.len() {
+                uses[x.args[i].to_u64()] += 1
+                let from = f.vals[x.args[i].to_u64()].node.to_u64()
+                let at = f.nodes[from].block
+                let good = place[from] != NO_CELL && if x.kind == .Phi {
+                    f.dominates(at, f.blocks[b].preds[i])
+                } else if at == b.to_u32() {
+                    place[from] < place[nd.to_u64()]
+                } else {
+                    f.dominates(at, b.to_u32())
+                }
+                if !good { return "a value in block $b at instruction ${x.pc} is used before it is made" }
+            }
+        }
+    }
+    for v in 0..f.vals.len() {
+        if uses[v].to_u64() != f.vals[v].uses.len() { return "the uses of value $v are wrong" }
+    }
+    ""
+}
+
+@derive(Copy)
+struct Dice {
+    at: u64
+}
+
+/// A number below `n`.
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.at = ((d.at & 0x7FFFFFFF) * 1103515245 + 12345) & 0x7FFFFFFF
+    (d.at >> 8) % n
+}
+
+/// Whether the argument `i` of `x` can be another value that is the same.
+priv fn can_swap(f: Func, x: Node, i: u64) -> bool {
+    match x.kind {
+        .Phi | .EachCall | .EachStep | .ForStep | .EachInit | .SetList | .Close | .Tbc => return false
+        _ => {}
+    }
+    if x.takes_list && i + 1 == x.args.len() { return false }
+    let from = f.nodes[f.node_of(x.args[i]).to_u64()]
+    !from.open && from.kind != .Method && from.kind != .NewTable
+}
+
+/// Changes the code at random in ways that must not matter: more copies, constants twice, unused values gone, blocks in
+/// another order. For tests of everything that comes after a change. Gives what `Func.check` says.
+pub fn Func.shake(mut f: Func, seed: u64) -> str {
+    let d = Dice { at: seed * 7919 + f.id.to_u64() * 104729 + 1 }
+    for nd in 0..f.nodes.len() {
+        for i in 0..f.nodes[nd].args.len() {
+            if d.roll(4) != 0 || !can_swap(f, f.nodes[nd], i) { continue }
+            let v = f.nodes[nd].args[i]
+            let from = f.nodes[f.node_of(v).to_u64()].clone()
+            let new = if from.kind == .Const {
+                f.add_before(nd.to_u32(), .Const, from.n, [])
+            } else {
+                f.add_before(nd.to_u32(), .Copy, 0, [v])
+            }
+            f.use_instead(nd.to_u32(), i, new)
+        }
+    }
+    for i in 0..f.nodes.len() {
+        let nd = f.nodes.len() - 1 - i
+        if f.place(nd.to_u32()) < f.blocks[f.nodes[nd].block.to_u64()].nodes.len() && f.is_idle(nd.to_u32()) { f.remove(nd.to_u32()) }
+    }
+    for _ in 0..f.blocks.len() / 3 {
+        let a = d.roll(f.blocks.len())
+        let b = d.roll(f.blocks.len())
+        let start = f.blocks[a].start
+        f.blocks[a].start = f.blocks[b].start
+        f.blocks[b].start = start
+    }
+    f.check()
+}
