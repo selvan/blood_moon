@@ -1,0 +1,122 @@
+namespace bloodmoon.lint
+
+// `bloodmoon lint`: reports what creates garbage in Lua source, and changes it.
+
+pub struct Lint {
+    pub text: str
+    pub findings: Vec<Finding>
+}
+
+/// `frame` has the names of the functions that run every frame.
+pub fn lint_source(text: str, frame: Vec<str>) -> Result<Lint, str> {
+    let s = match read_source(text) {
+        .Ok(x) => x
+        .Err(e) => return .Err(e)
+    }
+    let ids: Vec<u32> = []
+    for name in frame {
+        let plain = std.text.replace(name, ":", ".")
+        let found = s.tree.named(plain)
+        if found.len() == 0 { return .Err("there is no function called '$name'") }
+        for f in found { ids.push(f) }
+    }
+    if s.tree.has_env { return .Err("the file uses `_ENV`, so names cannot be relied on") }
+    s.tree.find_hot(s.ast, ids)
+    let findings = s.findings()
+    .Ok(Lint { text: text.clone(), findings: move findings })
+}
+
+pub fn Lint.fixable(l: Lint) -> u64 {
+    let n: u64 = 0
+    for x in l.findings {
+        if x.edits.len() > 0 { n += 1 }
+    }
+    n
+}
+
+/// The report, with the changes as `-` and `+` lines.
+pub fn Lint.report(l: Lint, path: str) -> str {
+    let out = ""
+    let lines = line_starts(l.text)
+    for x in l.findings {
+        out.push("$path:${x.line}: ${x.text}\n  ${x.advice}\n")
+        out.push(diff_text(l.text, lines, x.edits))
+        out.push("\n")
+    }
+    out
+}
+
+/// The text with all fixes that do not touch the same places, and how many those are.
+priv fn Lint.apply(l: Lint) -> (str, u64) {
+    let all: Vec<Edit> = []
+    // The places that are taken, by where they end.
+    let taken: Vec<(u64, u64)> = []
+    let n: u64 = 0
+    for x in l.findings {
+        if x.edits.len() == 0 { continue }
+        let free = true
+        for e in x.edits {
+            for (a, b) in taken {
+                // New lines can go to the same place.
+                if e.from < b && e.to > a { free = false }
+                if e.from == e.to && e.from > a && e.from < b { free = false }
+                if a == b && a > e.from && a < e.to { free = false }
+            }
+        }
+        if !free { continue }
+        for e in x.edits {
+            taken.push((e.from, e.to))
+            all.push(Edit { from: e.from, to: e.to, text: e.text.clone() })
+        }
+        n += 1
+    }
+    (with_edits(l.text, all), n)
+}
+
+/// Fixes everything that can be fixed, and gives what is left with the new text, and the number of fixes.
+pub fn fix_source(text: str, frame: Vec<str>) -> Result<(Lint, u64), str> {
+    let l = match lint_source(text, frame) {
+        .Ok(x) => x
+        .Err(e) => return .Err(e)
+    }
+    let total: u64 = 0
+    // One fix can make another possible. Each gets something out of a loop or function, so this ends.
+    for _ in 0..100u32 {
+        let (next, n) = l.apply()
+        if n == 0 { break }
+        total += n
+        l = match lint_source(next, frame) {
+            .Ok(x) => x
+            .Err(e) => return .Err("the fixed source would be wrong, so nothing was changed: $e")
+        }
+    }
+    .Ok((move l, total))
+}
+
+priv fn fixed(text: str) -> str {
+    match fix_source(text, []) {
+        .Ok((l, _)) => l.text.clone()
+        .Err(e) => e
+    }
+}
+
+test "lint fixes" {
+    let head = "for i = 1, 9 do\n"
+    // Fields become variables, also one that is only written later.
+    assert fixed("${head}  local a = { x = i, y = f() }\n  a.z = a.x\n  g(a[\"y\"], a.z)\nend\n")
+        == "${head}  local a_x, a_y, a_z = i, (f())\n  a_z = a_x\n  g(a_y, a_z)\nend\n"
+    // Tables and functions that are the same each time.
+    assert fixed("-- all\n${head}  for _, v in ipairs{ 1, 2 } do g(v) end\nend\n")
+        == "local values = { 1, 2 }\n-- all\n${head}  for _, v in ipairs(values) do g(v) end\nend\n"
+    assert fixed("local t = f()\n${head}  table.sort(t, function(a, b) return a > b end)\nend\n")
+        == "local t = f()\nlocal compare = function(a, b) return a > b end\n${head}  table.sort(t, compare)\nend\n"
+    // What must stay.
+    for body in [
+        "local a = { x = i } g(a)", "local a = { x = i } h = function() return a.x end", "local a = { x = i } a = f()"
+        "table.sort(t, function(a, b) return a[i] > b[i] end)", "g({ 1, 2 })", "local a = { 1, 2 } a[i] = 3 g(a[1])"
+        "local a = { x = i } a:x()", "local a = { x = i } g(a == b)"
+    ] {
+        let text = "$head  $body\nend\n"
+        assert fixed(text) == text
+    }
+}

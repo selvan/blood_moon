@@ -259,6 +259,32 @@ It reports:
 
 The program does not run. The exit status is 0 if nothing is found, 2 if something is, and 1 for an error. **Nothing found does not mean that a program is safe:** loops that only end late, and what the globals of the host can do, are not found. Untrusted programs still need a host that gives them only safe functions and stops them after a while.
 
+### Less Garbage in Lua Source (`lint`)
+
+`lint` reads **Lua source** and suggests changes, line by line, for tables and functions that are created again and again in loops and in the functions that run every frame:
+
+```bash
+./bloodmoon lint game.lua --frame update,draw        # shows the changes
+./bloodmoon lint game.lua --frame update,draw --fix  # makes them
+```
+
+```text
+game.lua:49: a table is created in the loop at line 48, in draw, which runs every frame
+  use local variables for x and y
+  @@ line 49 @@
+  -    local corner = { x = e.pos.x - 8, y = e.pos.y - 8 }
+  +    local corner_x, corner_y = e.pos.x - 8, e.pos.y - 8
+```
+
+- **What it fixes:** a table that only its own function uses becomes local variables. A table that is always the same, or a function that needs nothing from inside, is created once, in a new line above the loop or function.
+- **What it only reports:** joined texts, and what other code may keep, with the reason.
+- `--fix` changes only the lines shown and leaves all others as they are. One fix can make another possible, so it goes on until nothing is left to fix.
+- It assumes that library functions such as `ipairs` are the original ones, unless the file itself changes them. Files that use `_ENV` are refused.
+- Different after a fix can be: line numbers and variable names in error messages, and what a program sees that looks at itself with `debug`.
+- The exit status is 0 if there is nothing to fix, 2 if there is, and 1 for an error.
+
+`tests/lint/run.py` tests it with C Lua 5.5: programs must print the same before and after. For ordinary mistakes, such as unused variables, use [luacheck](https://github.com/lunarmodules/luacheck).
+
 ### Finding Garbage in C Lua Bytecode (`garbage`)
 
 At 120 FPS, tables and functions that are created in every frame can cause stutter when they are collected. `garbage` reads a bytecode file for **C Lua 5.5**, as `string.dump` or `luac` writes it, and lists what is created in loops and in the functions that run every frame:
@@ -393,9 +419,11 @@ bloodmoon/
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
 │   ├── vm/                    # Dispatch loop, coroutines, task, stdlib, convert
 │   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, garbage and safety reports, Lua source
+│   ├── lint/                  # Suggests and makes changes to Lua source that create less garbage
 │   ├── cli/                   # REPL & script runner
 │   └── wasm.blood             # Freestanding browser Wasm entry points
 ├── tests/
+│   ├── lint/                  # Tests of `lint`, with C Lua 5.5
 │   ├── lift/                  # Tests of the analysis, with C Lua 5.5
 │   └── lua55_conformance.lua  # 77-check Lua 5.5 conformance suite
 ├── examples/

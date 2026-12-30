@@ -1,0 +1,425 @@
+namespace bloodmoon.lint
+
+// What the linter knows about a source file: which variable each name means, and which loop and function everything is in.
+
+pub const NONE: u32 = 0xFFFFFFFF
+
+/// A local variable or parameter.
+pub struct Bind {
+    pub name: str
+    /// The first token of what declares it.
+    pub token: u32
+    pub func: u32
+    /// For a variable of a `local` statement, that statement, and the expression that is its first value.
+    pub stmt: u32 = NONE
+    pub value: u32 = NONE
+    pub uses: Vec<u32> = []
+    pub assigned: bool = false
+    /// A nested function uses it.
+    pub captured: bool = false
+}
+
+pub struct Fun {
+    pub expr: u32
+    /// The statement, function and loop it is in.
+    pub stmt: u32
+    pub func: u32
+    pub looped: u32
+    /// With dots, as in the source. Empty if it has none.
+    pub name: str
+    pub params: Vec<u32> = []
+    pub is_open: bool = false
+    /// How many variables it has at the same time, at most.
+    pub locals: u32 = 0
+    /// Why it runs often. Empty if that is not known.
+    pub hot: str = ""
+}
+
+@derive(Copy)
+pub struct Loop {
+    pub stmt: u32
+    /// The loop around it in the same function.
+    pub outer: u32
+}
+
+/// Where the walk is.
+@derive(Copy)
+pub struct Spot {
+    pub stmt: u32
+    pub func: u32
+    pub looped: u32
+}
+
+pub struct Tree {
+    /// By expression.
+    pub parent: Vec<u32> = []
+    pub at: Vec<Spot> = []
+    pub is_target: Vec<bool> = []
+    /// `NONE` for what is not a variable, or a global one.
+    pub bind: Vec<u32> = []
+    /// By statement.
+    pub stmt_at: Vec<Spot> = []
+    pub block: Vec<u32> = []
+    pub blocks: Vec<Vec<u32>> = []
+    pub funcs: Vec<Fun> = []
+    pub loops: Vec<Loop> = []
+    pub binds: Vec<Bind> = []
+    pub func_of: Map<u32, u32> = Map.new()
+    pub calls: Vec<u32> = []
+    /// Tables, functions and joined texts, in the order of the source.
+    pub sites: Vec<u32> = []
+    /// Names that the file gives a value, as a global variable or a field.
+    pub changed: Set<str> = Set.new()
+    /// All names of variables, global ones too, with how many variables have each.
+    pub names: Map<str, u32> = Map.new()
+    pub env: Vec<u32> = []
+    pub has_global: bool = false
+    pub has_env: bool = false
+}
+
+pub fn make_tree(ast: bloodmoon.compiler.Ast, root: Vec<u32>) -> Tree {
+    let t = Tree {}
+    for _ in ast.exprs {
+        t.parent.push(NONE)
+        t.at.push(Spot { stmt: NONE, func: 0, looped: NONE })
+        t.is_target.push(false)
+        t.bind.push(NONE)
+    }
+    for _ in ast.stmts {
+        t.stmt_at.push(Spot { stmt: NONE, func: 0, looped: NONE })
+        t.block.push(NONE)
+    }
+    t.funcs.push(Fun { expr: NONE, stmt: NONE, func: NONE, looped: NONE, name: "the main program", is_open: true })
+    t.walk_block(ast, root, Spot { stmt: NONE, func: 0, looped: NONE }, NONE)
+    t
+}
+
+pub fn Tree.see_name(mut t: Tree, name: str) {
+    t.names.insert(name.clone(), (t.names.lookup(name) ?? 0) + 1)
+    if name == "_ENV" { t.has_env = true }
+}
+
+pub fn Tree.declare(mut t: Tree, name: str, token: u32, func: u32, stmt: u32, value: u32) -> u32 {
+    let id = t.binds.len().to_u32()
+    t.see_name(name)
+    t.binds.push(Bind { name: name.clone(), token, func, stmt, value })
+    t.env.push(id)
+    let n = 0u32
+    while n.to_u64() < t.env.len() && t.binds[t.env[t.env.len() - 1 - n.to_u64()].to_u64()].func == func { n += 1 }
+    let f = func.to_u64()
+    t.funcs[f].locals = std.num.max(t.funcs[f].locals, n)
+    id
+}
+
+/// `last` is an expression that sees the variables of the block, for `until`.
+pub fn Tree.walk_block(mut t: Tree, ast: bloodmoon.compiler.Ast, stmts: Vec<u32>, at: Spot, last: u32) {
+    let had = t.env.len()
+    let b = t.blocks.len().to_u32()
+    t.blocks.push(stmts.clone())
+    for s in stmts {
+        t.block[s.to_u64()] = b
+        t.stmt_at[s.to_u64()] = at
+        t.walk_stmt(ast, s, Spot { stmt: s, func: at.func, looped: at.looped })
+    }
+    if last != NONE { t.walk(ast, last, NONE, at) }
+    t.env.truncate(had)
+}
+
+pub fn Tree.walk_all(mut t: Tree, ast: bloodmoon.compiler.Ast, list: Vec<u32>, at: Spot) {
+    for e in list { t.walk(ast, e, NONE, at) }
+}
+
+pub fn Tree.enter_loop(mut t: Tree, at: Spot) -> Spot {
+    t.loops.push(Loop { stmt: at.stmt, outer: at.looped })
+    Spot { stmt: at.stmt, func: at.func, looped: (t.loops.len() - 1).to_u32() }
+}
+
+/// The name of a function that is stored in `e`.
+pub fn path_of(ast: bloodmoon.compiler.Ast, e: u32) -> str {
+    match ast.exprs[e.to_u64()] {
+        .Var(name) => name.clone()
+        .Field { obj, name } => {
+            let first = path_of(ast, obj)
+            if first.is_empty() { name.clone() } else { "$first.$name" }
+        }
+        _ => ""
+    }
+}
+
+pub fn Tree.name_func(mut t: Tree, ast: bloodmoon.compiler.Ast, value: u32, name: str) {
+    if ast.exprs[value.to_u64()] is .Func { .. } {
+        if t.func_of.lookup(value) is .Some(f) { t.funcs[f.to_u64()].name = name.clone() }
+    }
+}
+
+pub fn Tree.walk_stmt(mut t: Tree, ast: bloodmoon.compiler.Ast, s: u32, at: Spot) {
+    let first = ast.stmt_spans[s.to_u64()].0
+    match ast.stmts[s.to_u64()] {
+        .Local { names, values, .. } => {
+            // A function can use itself, but `local x = x` has another `x`.
+            let own = names.len() == 1 && values.len() == 1 && ast.exprs[values[0].to_u64()] is .Func { .. }
+                && ast.spans[values[0].to_u64()].0 == first + 1
+            if own { let _ = t.declare(names[0], first, at.func, s, values[0]) }
+            t.walk_all(ast, values, at)
+            if !own {
+                for i in 0..names.len() {
+                    let value = if names.len() == values.len() { values[i] } else { NONE }
+                    let _ = t.declare(names[i], first, at.func, s, value)
+                }
+            }
+            for i in 0..std.num.min(names.len(), values.len()) { t.name_func(ast, values[i], names[i]) }
+        }
+        .Global { names, values, .. } => {
+            t.has_global = true
+            t.walk_all(ast, values, at)
+            for i in 0..names.len() {
+                t.see_name(names[i])
+                if i < values.len() {
+                    let _ = t.changed.insert(names[i].clone())
+                    t.name_func(ast, values[i], names[i])
+                }
+            }
+        }
+        .GlobalAll { .. } => t.has_global = true
+        .Label { .. } | .Goto { .. } | .Break { .. } => {}
+        .Assign { targets, values, .. } => {
+            for e in targets { t.is_target[e.to_u64()] = true }
+            t.walk_all(ast, targets, at)
+            t.walk_all(ast, values, at)
+            for i in 0..targets.len() {
+                match ast.exprs[targets[i].to_u64()] {
+                    .Var(name) => {
+                        let b = t.bind[targets[i].to_u64()]
+                        if b == NONE { let _ = t.changed.insert(name.clone()) } else { t.binds[b.to_u64()].assigned = true }
+                    }
+                    .Field { name, .. } => { let _ = t.changed.insert(name.clone()) }
+                    _ => {}
+                }
+                if i < values.len() { t.name_func(ast, values[i], path_of(ast, targets[i])) }
+            }
+        }
+        .ExprStmt { expr, .. } => t.walk(ast, expr, NONE, at)
+        .Do { body, .. } => t.walk_block(ast, body, at, NONE)
+        .If { cond, then_body, elseifs, else_body, .. } => {
+            t.walk(ast, cond, NONE, at)
+            t.walk_block(ast, then_body, at, NONE)
+            for x in elseifs {
+                t.walk(ast, x.cond, NONE, at)
+                t.walk_block(ast, x.body, at, NONE)
+            }
+            t.walk_block(ast, else_body, at, NONE)
+        }
+        .While { cond, body, .. } => {
+            let inside = t.enter_loop(at)
+            t.walk(ast, cond, NONE, inside)
+            t.walk_block(ast, body, inside, NONE)
+        }
+        .Repeat { body, cond, .. } => {
+            let inside = t.enter_loop(at)
+            t.walk_block(ast, body, inside, cond)
+        }
+        .ForNum { var_name, init, limit, step, body, .. } => {
+            t.walk(ast, init, NONE, at)
+            t.walk(ast, limit, NONE, at)
+            if step is .Some(e) { t.walk(ast, e, NONE, at) }
+            let had = t.env.len()
+            let inside = t.enter_loop(at)
+            let _ = t.declare(var_name, first, at.func, NONE, NONE)
+            t.walk_block(ast, body, inside, NONE)
+            t.env.truncate(had)
+        }
+        .ForIn { vars, iters, body, .. } => {
+            t.walk_all(ast, iters, at)
+            let had = t.env.len()
+            let inside = t.enter_loop(at)
+            for v in vars { let _ = t.declare(v, first, at.func, NONE, NONE) }
+            t.walk_block(ast, body, inside, NONE)
+            t.env.truncate(had)
+        }
+        .Return { values, .. } => t.walk_all(ast, values, at)
+    }
+}
+
+pub fn Tree.walk(mut t: Tree, ast: bloodmoon.compiler.Ast, e: u32, parent: u32, at: Spot) {
+    let i = e.to_u64()
+    t.parent[i] = parent
+    t.at[i] = at
+    match ast.exprs[i] {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Str(_) | .VarArg => {}
+        .Paren(x) => t.walk(ast, x, e, at)
+        .Var(name) => {
+            for k in 0..t.env.len() {
+                let b = t.env[t.env.len() - 1 - k]
+                if t.binds[b.to_u64()].name != name { continue }
+                t.bind[i] = b
+                t.binds[b.to_u64()].uses.push(e)
+                if t.binds[b.to_u64()].func != at.func { t.binds[b.to_u64()].captured = true }
+                return
+            }
+            t.see_name(name)
+        }
+        .Unary { expr, .. } => t.walk(ast, expr, e, at)
+        .Binary { op, lhs, rhs } => {
+            if op == .Concat {
+                let inner = parent != NONE && (match ast.exprs[parent.to_u64()] {
+                    .Binary { op: above, .. } => above == .Concat
+                    _ => false
+                })
+                if !inner { t.sites.push(e) }
+            }
+            t.walk(ast, lhs, e, at)
+            t.walk(ast, rhs, e, at)
+        }
+        .Table { entries } => {
+            t.sites.push(e)
+            for x in entries {
+                match x {
+                    .List(v) => t.walk(ast, v, e, at)
+                    .Field { name, val } => {
+                        t.walk(ast, val, e, at)
+                        t.name_func(ast, val, name)
+                    }
+                    .Indexed { key, val } => {
+                        t.walk(ast, key, e, at)
+                        t.walk(ast, val, e, at)
+                    }
+                }
+            }
+        }
+        .Field { obj, .. } => t.walk(ast, obj, e, at)
+        .Index { obj, key } => {
+            t.walk(ast, obj, e, at)
+            t.walk(ast, key, e, at)
+        }
+        .Call { callee, args } => {
+            t.calls.push(e)
+            t.walk(ast, callee, e, at)
+            for x in args { t.walk(ast, x, e, at) }
+        }
+        .MethodCall { obj, args, .. } => {
+            t.calls.push(e)
+            t.walk(ast, obj, e, at)
+            for x in args { t.walk(ast, x, e, at) }
+        }
+        .Func { params, is_vararg, vararg_name, body } => {
+            t.sites.push(e)
+            let f = t.funcs.len().to_u32()
+            t.funcs.push(Fun { expr: e, stmt: at.stmt, func: at.func, looped: at.looped, name: "", is_open: is_vararg })
+            t.func_of.insert(e, f)
+            let had = t.env.len()
+            for p in params {
+                let b = t.declare(p, ast.spans[i].0, f, NONE, NONE)
+                t.funcs[f.to_u64()].params.push(b)
+            }
+            if vararg_name is .Some(p) { let _ = t.declare(p, ast.spans[i].0, f, NONE, NONE) }
+            t.walk_block(ast, body, Spot { stmt: at.stmt, func: f, looped: NONE }, NONE)
+            t.env.truncate(had)
+        }
+    }
+}
+
+/// The function that a call certainly runs: a local variable that never gets another value.
+pub fn Tree.sure_callee(t: Tree, ast: bloodmoon.compiler.Ast, callee: u32) -> u32 {
+    let b = t.bind[callee.to_u64()]
+    if b == NONE || t.binds[b.to_u64()].assigned || t.binds[b.to_u64()].value == NONE { return NONE }
+    t.func_of.lookup(t.binds[b.to_u64()].value) ?? NONE
+}
+
+/// Functions with one of the names, the whole name first, then its last part.
+pub fn Tree.named(t: Tree, name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let parts: Vec<u32> = []
+    for i in 1..t.funcs.len() {
+        if t.funcs[i].name == name { out.push(i.to_u32()) }
+        if t.funcs[i].name.ends_with(".$name") { parts.push(i.to_u32()) }
+    }
+    if out.len() > 0 { out } else { parts }
+}
+
+/// Finds out why each function runs often. `frame` has the ones that run every frame.
+pub fn Tree.find_hot(mut t: Tree, ast: bloodmoon.compiler.Ast, frame: Vec<u32>) {
+    let calls: Vec<Vec<u32>> = []
+    for _ in t.funcs { calls.push([]) }
+    for c in t.calls { calls[t.at[c.to_u64()].func.to_u64()].push(c) }
+    let by_name: Map<str, Vec<u32>> = Map.new()
+    for i in 1..t.funcs.len() {
+        let parts = std.text.split(t.funcs[i].name, ".")
+        by_name.push_entry(parts[parts.len() - 1].clone(), i.to_u32())
+    }
+    let work: Vec<u32> = []
+    for f in frame {
+        t.funcs[f.to_u64()].hot = "which runs every frame"
+        work.push(f)
+    }
+    // What runs every frame matters most, so it comes before what other loops call.
+    let done: u64 = 0
+    let next: u64 = 0
+    while true {
+        let all = done < work.len()
+        let f: u64 = 0
+        if all {
+            f = work[done].to_u64()
+            done += 1
+        } else {
+            if next >= t.funcs.len() { break }
+            f = next
+            next += 1
+        }
+        for c in calls[f] {
+            let l = t.at[c.to_u64()].looped
+            if !all && l == NONE { continue }
+            let name = if f == 0 { "" } else { t.funcs[f].name.clone() }
+            let why = if t.funcs[f].hot.ends_with("every frame") {
+                if name.is_empty() { "which runs every frame" } else { "which $name calls every frame" }
+            } else if l != NONE {
+                "which the loop at line ${stmt_line(ast, t.loops[l.to_u64()].stmt)} calls"
+            } else {
+                if name.is_empty() { "which runs often" } else { "which $name calls" }
+            }
+            let found: Vec<u32> = []
+            let given: Vec<u32> = []
+            match ast.exprs[c.to_u64()] {
+                .Call { callee, args } => {
+                    match ast.exprs[callee.to_u64()] {
+                        .Var(nm) => {
+                            let sure = t.sure_callee(ast, callee)
+                            if sure != NONE { found.push(sure) } else if t.bind[callee.to_u64()] == NONE { found = t.named(nm) }
+                        }
+                        .Field { name: nm, .. } => {
+                            // `Vec.new` is not `Enemy.new`, if there is a `Vec.new`.
+                            let path = path_of(ast, callee)
+                            for g in by_name.lookup(nm) ?? [] {
+                                if t.funcs[g.to_u64()].name == path { found.push(g) }
+                            }
+                            if found.len() == 0 { found = (by_name.lookup(nm) ?? []).clone() }
+                        }
+                        .Func { .. } => found.push(t.func_of.lookup(callee) ?? 0)
+                        _ => {}
+                    }
+                    given = args.clone()
+                }
+                .MethodCall { name: nm, args, .. } => {
+                    found = (by_name.lookup(nm) ?? []).clone()
+                    given = args.clone()
+                }
+                _ => {}
+            }
+            // What gets a function probably calls it.
+            for a in given {
+                if t.func_of.lookup(a) is .Some(g) { found.push(g) }
+            }
+            for g in found {
+                if g == 0 || !t.funcs[g.to_u64()].hot.is_empty() { continue }
+                t.funcs[g.to_u64()].hot = why.clone()
+                work.push(g)
+            }
+        }
+    }
+}
+
+pub fn stmt_line(ast: bloodmoon.compiler.Ast, s: u32) -> u32 {
+    match ast.stmts[s.to_u64()] {
+        .While { line, .. } | .Repeat { line, .. } | .ForNum { line, .. } | .ForIn { line, .. } => line
+        _ => 0
+    }
+}

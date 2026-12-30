@@ -120,6 +120,11 @@ pub struct Ast {
     pub lines: Vec<u32> = []
     /// Line of the last token read.
     pub at: u32 = 1
+    /// The number of the last token read.
+    pub token: u32 = 0
+    /// The first and the last token of each expression. Parentheses around it do not count.
+    pub spans: Vec<(u32, u32)> = []
+    pub stmt_spans: Vec<(u32, u32)> = []
 }
 
 pub fn Ast.new() -> Ast {
@@ -130,6 +135,7 @@ pub fn Ast.add_expr(mut a: Ast, move e: Expr) -> u32 {
     let id = a.exprs.len().to_u32()
     a.exprs.push(move e)
     a.lines.push(a.at)
+    a.spans.push((a.token, a.token))
     id
 }
 
@@ -142,6 +148,7 @@ pub fn Ast.add_expr_at(mut a: Ast, move e: Expr, line: u32) -> u32 {
 pub fn Ast.add_stmt(mut a: Ast, move s: Stmt) -> u32 {
     let id = a.stmts.len().to_u32()
     a.stmts.push(move s)
+    a.stmt_spans.push((a.token, a.token))
     id
 }
 

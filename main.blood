@@ -10,6 +10,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  bloodmoon export-lua <in.pls> <out.lua>  Write PulseScript as Lua source for C Lua 5.5\n")?
     std.sys.Stdio.write_out("  bloodmoon check <in.luac> [--allow <os,io.write>]  List suspicious code; exit status 2 if there is any\n")?
     std.sys.Stdio.write_out("  bloodmoon decompile <in.luac> <out.lua> [--force]  Write bytecode of C Lua 5.5 as Lua source\n")?
+    std.sys.Stdio.write_out("  bloodmoon lint <file.lua> [--frame <a,b>] [--fix]  Suggest changes to Lua source that create less garbage\n")?
     std.sys.Stdio.write_out("  bloodmoon garbage <in.luac> [--frame <a,b>]  List what creates garbage in loops and per-frame functions\n")?
     std.sys.Stdio.write_out("  bloodmoon caps <file.lua|file.pls>           Inspect static capabilities before running\n")?
     std.sys.Stdio.write_out("  bloodmoon -e [options] [--lang pls] <code>   Evaluate inline code\n")?
@@ -132,8 +133,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
             return bloodmoon.cli.export_lua_file(args[1].clone(), args[2].clone())?
         }
-        if cmd == "garbage" || cmd == "check" {
-            let option = if cmd == "garbage" { "--frame" } else { "--allow" }
+        if cmd == "garbage" || cmd == "check" || cmd == "lint" {
+            let option = if cmd == "check" { "--allow" } else { "--frame" }
+            let fix = false
             let names: Vec<str> = []
             let files: Vec<str> = []
             let i: u64 = 1
@@ -144,6 +146,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                         if !name.is_empty() { names.push(name.clone()) }
                     }
                     i += 2
+                } else if cmd == "lint" && args[i] == "--fix" {
+                    fix = true
+                    i += 1
                 } else {
                     files.push(args[i].clone())
                     i += 1
@@ -153,6 +158,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 print_usage()?
                 return 1
             }
+            if cmd == "lint" { return bloodmoon.cli.lint_file(files[0], names, fix)? }
             if cmd == "check" { return bloodmoon.cli.check_file(files[0], move names)? }
             return bloodmoon.cli.garbage_file(files[0], names)?
         }

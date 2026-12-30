@@ -1,0 +1,49 @@
+namespace bloodmoon.cli
+
+/// `bloodmoon lint`: `frame` has the names of the functions that run every frame. With `fix` it changes the file.
+/// Gives 0 if there is nothing left to fix, 2 if there is, and 1 for an error.
+pub fn lint_file(path: str, frame: Vec<str>, fix: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to read file: $path (it has to be UTF-8 text)")
+            return 1
+        }
+    }
+    let l = match bloodmoon.lint.lint_source(text, frame) {
+        .Ok(x) => x
+        .Err(e) => {
+            std.sys.Stdio.eprintln("$path: $e")
+            return 1
+        }
+    }
+    if l.findings.len() == 0 {
+        std.sys.Stdio.write_out("$path: nothing found\n")?
+        return 0
+    }
+    if !fix {
+        let n = l.fixable()
+        std.sys.Stdio.write_out(l.report(path))?
+        std.sys.Stdio.write_out("${l.findings.len()} found, $n with a fix\n")?
+        if n == 0 { return 0 }
+        std.sys.Stdio.write_out("Nothing was changed. --fix applies the fixes.\n")?
+        return 2
+    }
+    let (left, n) = match bloodmoon.lint.fix_source(text, frame) {
+        .Ok(x) => x
+        .Err(e) => {
+            std.sys.Stdio.eprintln("$path: $e")
+            return 1
+        }
+    }
+    if n > 0 {
+        try { std.sys.write_text(path, left.text)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Failed to write file: $path")
+                return 1
+            }
+        }
+    }
+    std.sys.Stdio.write_out(left.report(path))?
+    std.sys.Stdio.write_out("$n fixed, ${left.findings.len()} left\n")?
+    if left.fixable() > 0 { 2 } else { 0 }
+}
