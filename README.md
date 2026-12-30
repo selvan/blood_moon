@@ -232,6 +232,35 @@ Before executing untrusted or plugin Lua scripts, Blood Moon lets you **statical
 
 Prints the full Lua 5.5 instruction listing, constants, and upvalue table for every prototype.
 
+### Less Garbage in Lua Source (`lint`)
+
+`lint` reads **Lua source** and suggests changes, line by line, for tables and functions that are created again and again in loops and in the functions that run every frame:
+
+```bash
+./bloodmoon lint game.lua --frame update,draw        # shows the changes
+./bloodmoon lint game.lua --frame update,draw --fix  # makes them
+./bloodmoon lint game.lua --frame update,draw --fix --in-place  # also the risky ones, see below
+```
+
+```text
+game.lua:49: a table is created in the loop at line 48, in draw, which runs every frame
+  use local variables for x and y
+  @@ line 49 @@
+  -    local corner = { x = e.pos.x - 8, y = e.pos.y - 8 }
+  +    local corner_x, corner_y = e.pos.x - 8, e.pos.y - 8
+```
+
+- **What it fixes:** a table that only its own function uses becomes local variables. A table that is always the same, or a function that needs nothing from inside, is created once, in a new line above the loop or function.
+- **Small functions** such as `Vec.add(a, b)` that create a table on every call are copied to where they are called, if that saves tables. They need to have only `local` lines and a `return`, to be in the same file, and to never change. If the file returns `Vec`, other files are trusted not to replace its functions. Methods (`a:add(b)`) and operators are left alone, because it is not certain which function runs.
+- **Changes in place, only with `--in-place`:** `self.pos = { x = a.x + 1, y = a.y }` becomes `a.x, a.y = a.x + 1, a.y`, which creates no table. This is wrong if other code still has the old `self.pos`, or if its table is shared or has other fields. It is only offered if nothing in the file shows that, but other files cannot be checked.
+- **What it only reports:** joined texts, and what other code may keep, with the reason.
+- `--fix` changes only the lines shown and leaves all others as they are. One fix can make another possible, so it goes on until nothing is left to fix.
+- It assumes that library functions such as `ipairs` are the original ones, unless the file itself changes them. Files that use `_ENV` are refused.
+- Different after a fix can be: line numbers and variable names in error messages, and what a program sees that looks at itself with `debug`.
+- The exit status is 0 if there is nothing to fix, 2 if there is, and 1 for an error. Changes in place only count with `--in-place`.
+
+`tests/lint/run.py` tests it with C Lua 5.5: programs must print the same before and after. For ordinary mistakes, such as unused variables, use [luacheck](https://github.com/lunarmodules/luacheck).
+
 ### 3. Pre-Execution Policy Verification & Runtime / Sandbox Controls
 
 You have fine-grained control over **which libraries**, **whether `s:spawn({ kind = "compute" }, ...)` worker VMs are allowed**, **how many workers a scope may spawn**, and **what libraries those workers receive** — both from the CLI and from Blood host code:
@@ -327,9 +356,11 @@ bloodmoon/
 │   ├── runtime/               # Value, Table, Closure, StringPool, UserData
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
 │   ├── vm/                    # Dispatch loop, coroutines, task, stdlib, convert
+│   ├── lint/                  # Suggests and makes changes to Lua source that create less garbage
 │   ├── cli/                   # REPL & script runner
 │   └── wasm.blood             # Freestanding browser Wasm entry points
 ├── tests/
+│   ├── lint/                  # Tests of `lint`, with C Lua 5.5
 │   └── lua55_conformance.lua  # 77-check Lua 5.5 conformance suite
 ├── examples/
 │   └── showcase.lua           # Feature showcase

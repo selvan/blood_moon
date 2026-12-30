@@ -1,0 +1,635 @@
+namespace bloodmoon.lint
+
+// Copies small functions such as `Vec.add` into their callers, where that saves tables. Everything is worked out as often
+// and in the same order as before: what a call gets is put into variables first.
+
+/// More lines than this are not made from one call.
+const MAX_LINES: u64 = 30
+/// How often single calls are left out to see whether they save anything. Each time the whole file is read again, so it
+/// is less often for a large one.
+const MAX_TRIES: u64 = 20
+const MAX_READ: u64 = 500000
+
+/// One call that is being replaced.
+struct Copying {
+    /// What goes in front of the statement.
+    lines: Vec<str> = []
+    /// The first token of the statement.
+    at: u32
+    /// Functions that are being copied, to notice one that calls itself.
+    stack: Vec<u32> = []
+    /// Names that new variables cannot have.
+    used: Set<str>
+    /// How many variables are new.
+    count: u32 = 0
+    /// Why it cannot be done.
+    why: str = ""
+}
+
+/// The names of everything that was copied into one function.
+pub struct Copied {
+    pub func: u32
+    pub line: u32
+    pub names: Vec<str> = []
+    pub often: str = ""
+}
+
+/// The body of a function that is short enough: its `local` statements and what it returns.
+pub fn Source.short_body(s: Source, f: u32) -> Option<(Vec<u32>, u32)> {
+    if f == 0 || f == NONE || s.tree.funcs[f.to_u64()].is_open { return .None }
+    let .Func { body, .. } = s.ast.exprs[s.tree.funcs[f.to_u64()].expr.to_u64()] else { return .None }
+    if body.len() == 0 { return .None }
+    let first: Vec<u32> = []
+    for i in 0..body.len() - 1 {
+        let .Local { names, attrs, values, .. } = s.ast.stmts[body[i].to_u64()] else { return .None }
+        if names.len() != values.len() { return .None }
+        for a in attrs {
+            if a == .Close { return .None }
+        }
+        for v in values {
+            if !s.is_simple(v) { return .None }
+        }
+        first.push(body[i])
+    }
+    let .Return { values, .. } = s.ast.stmts[body[body.len() - 1].to_u64()] else { return .None }
+    if values.len() != 1 || !s.is_simple(values[0]) { return .None }
+    // Copying one that calls itself saves nothing.
+    for i in s.parts(values[0]) {
+        if s.ast.exprs[i.to_u64()] is .Call { callee, .. } { if s.tree.sure_callee(s.ast, callee) == f { return .None } }
+    }
+    .Some((move first, values[0]))
+}
+
+/// Whether the text of an expression can be copied: no comments, and no functions inside.
+priv fn Source.is_simple(s: Source, e: u32) -> bool {
+    let (from, to) = s.range(e)
+    if s.has_comment(from, to) { return false }
+    for i in s.parts(e) {
+        if s.ast.exprs[i.to_u64()] is .Func { .. } { return false }
+    }
+    true
+}
+
+/// The expression and everything in it. What is inside was read right before.
+pub fn Source.parts(s: Source, e: u32) -> Vec<u32> {
+    let out: Vec<u32> = [e]
+    let first = s.ast.spans[e.to_u64()].0
+    let i = e
+    while i > 0 {
+        i -= 1
+        if s.ast.spans[i.to_u64()].0 < first { break }
+        out.push(i)
+    }
+    out
+}
+
+/// How many tables one call of each function creates, with those of the functions it certainly calls.
+priv fn Source.costs(s: Source) -> Vec<u32> {
+    let own: Vec<u32> = []
+    let calls: Vec<Vec<u32>> = []
+    for _ in s.tree.funcs {
+        own.push(0)
+        calls.push([])
+    }
+    for e in s.tree.sites {
+        if s.ast.exprs[e.to_u64()] is .Table { .. } { own[s.tree.at[e.to_u64()].func.to_u64()] += 1 }
+    }
+    for c in s.tree.calls {
+        if s.ast.exprs[c.to_u64()] is .Call { callee, .. } {
+            let f = s.tree.sure_callee(s.ast, callee)
+            if f != NONE { calls[s.tree.at[c.to_u64()].func.to_u64()].push(f) }
+        }
+    }
+    let out: Vec<u32> = []
+    // 0 for one that is not worked out yet, 1 for one that is being, 2 for a complete one.
+    let state: Vec<u8> = []
+    for _ in own {
+        out.push(0)
+        state.push(0)
+    }
+    for i in 0..own.len() {
+        let work: Vec<u64> = [i]
+        while work.len() > 0 {
+            let f = work[work.len() - 1]
+            if state[f] == 0 {
+                state[f] = 1
+                for g in calls[f] {
+                    if state[g.to_u64()] == 0 { work.push(g.to_u64()) }
+                }
+                continue
+            }
+            work.truncate(work.len() - 1)
+            if state[f] == 2 { continue }
+            let n = own[f]
+            for g in calls[f] {
+                // One that calls itself does not count again.
+                if state[g.to_u64()] == 2 { n = std.num.min(n + out[g.to_u64()], 1000000) }
+            }
+            out[f] = n
+            state[f] = 2
+        }
+    }
+    out
+}
+
+/// Whether the value of `e` is a table that was just created.
+priv fn Source.makes_table(s: Source, costs: Vec<u32>, e: u32) -> bool {
+    match s.ast.exprs[e.to_u64()] {
+        .Table { .. } => true
+        .Call { callee, .. } => {
+            let f = s.tree.sure_callee(s.ast, callee)
+            f != NONE && costs[f.to_u64()] > 0
+        }
+        .Var(_) => {
+            let b = s.tree.bind[e.to_u64()]
+            if b == NONE || s.tree.binds[b.to_u64()].value == NONE { return false }
+            let v = s.tree.binds[b.to_u64()].value
+            !(s.ast.exprs[v.to_u64()] is .Var(_)) && s.makes_table(costs, v)
+        }
+        _ => false
+    }
+}
+
+/// Whether `e` is a call that could be worth copying.
+priv fn Source.wants_copy(s: Source, costs: Vec<u32>, e: u32) -> bool {
+    let .Call { callee, args } = s.ast.exprs[e.to_u64()] else { return false }
+    let f = s.tree.sure_callee(s.ast, callee)
+    if f == NONE || !(s.short_body(f) is .Some(_)) { return false }
+    if costs[f.to_u64()] > 0 { return true }
+    for a in args {
+        if s.makes_table(costs, a) { return true }
+    }
+    false
+}
+
+/// Whether `e` gives the same value wherever it is worked out during one statement.
+pub fn Source.is_steady(s: Source, e: u32) -> bool {
+    if s.is_fixed(e) { return true }
+    if s.ast.exprs[e.to_u64()] is .Var(_) {
+        let b = s.tree.bind[e.to_u64()]
+        return b != NONE && !(s.tree.binds[b.to_u64()].assigned && s.tree.binds[b.to_u64()].captured)
+    }
+    false
+}
+
+/// The text of an expression with other texts for some variables.
+priv fn Source.filled(s: Source, e: u32, env: Map<u32, str>) -> str {
+    let (from, to) = s.range(e)
+    let edits: Vec<Edit> = []
+    for i in s.parts(e) {
+        let b = s.tree.bind[i.to_u64()]
+        if b == NONE { continue }
+        let .Some(text) = env.lookup(b) else { continue }
+        let (x, y) = s.range(i)
+        // `a..b` with a number for `a` would be another number.
+        let before = if x > from && s.text.byte(x - 1) == '.' { " " } else { "" }
+        let after = if y < to && s.text.byte(y) == '.' && y + 1 < to && s.text.byte(y + 1) == '.' { " " } else { "" }
+        edits.push(Edit { from: x - from, to: y - from, text: "$before$text$after" })
+    }
+    with_edits(s.text[from..to].clone(), edits)
+}
+
+/// A value that is written out, for a place inside of an expression.
+priv fn Source.fixed_text(s: Source, e: u32) -> str {
+    let (from, to) = s.range(e)
+    let text = s.text[from..to].clone()
+    match s.ast.exprs[e.to_u64()] {
+        .Unary { .. } | .Binary { .. } => "($text)"
+        _ => if text.starts_with("[") { "($text)" } else { text }
+    }
+}
+
+priv fn Copying.name(mut c: Copying, base: str) -> str {
+    let name = base.clone()
+    let n: u32 = 2
+    while c.used.contains(name) || !bloodmoon.pls.is_lua_name(name) {
+        name = "${base}_$n"
+        n += 1
+    }
+    let _ = c.used.insert(name.clone())
+    c.count += 1
+    name
+}
+
+priv fn Copying.stop(mut c: Copying, why: str) -> str {
+    if c.why.is_empty() { c.why = why.clone() }
+    ""
+}
+
+priv fn Copying.flush(mut c: Copying, mut names: Vec<str>, mut values: Vec<str>) {
+    if names.len() > 0 { c.lines.push("local ${joined(names)} = ${joined(values)}") }
+    names.truncate(0)
+    values.truncate(0)
+}
+
+pub fn joined(all: Vec<str>) -> str {
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 { out.push(", ") }
+        out.push(all[i])
+    }
+    out
+}
+
+/// Whether a parameter has to be a variable: `(nil).x` would not be the same as `a.x` to read.
+priv fn Source.is_prefix(s: Source, b: u32) -> bool {
+    for u in s.tree.binds[b.to_u64()].uses {
+        let p = s.tree.parent[u.to_u64()]
+        if p == NONE { continue }
+        match s.ast.exprs[p.to_u64()] {
+            .Field { .. } => return true
+            .Index { obj, .. } => if obj == u { return true }
+            .MethodCall { obj, .. } => if obj == u { return true }
+            .Call { callee, .. } => if callee == u { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the result is a table that takes each of these arguments once and in order, with nothing else to work out.
+priv fn Source.takes_plainly(s: Source, params: Vec<u32>, args: Vec<u32>, result: u32) -> bool {
+    let .Table { entries } = s.ast.exprs[result.to_u64()] else { return false }
+    let next: u64 = 0
+    for x in entries {
+        let v = match x {
+            .List(v) => v
+            .Field { val, .. } => val
+            .Indexed { key, val } => if s.is_fixed(key) { val } else { return false }
+        }
+        if s.is_fixed(v) { continue }
+        let at = place_of(params, s.tree.bind[v.to_u64()])
+        if at >= params.len() { return false }
+        if at >= args.len() || s.is_steady(args[at]) { continue }
+        while next < at {
+            if !s.is_steady(args[next]) { return false }
+            next += 1
+        }
+        if next != at { return false }
+        next = at + 1
+    }
+    while next < args.len() {
+        if !s.is_steady(args[next]) { return false }
+        next += 1
+    }
+    true
+}
+
+/// The value of the call as text, after the lines that this adds.
+priv fn Source.expand(s: Source, mut c: Copying, costs: Vec<u32>, call: u32, env: Map<u32, str>) -> str {
+    let .Call { callee, args } = s.ast.exprs[call.to_u64()] else { return c.stop("it is no call") }
+    let f = s.tree.sure_callee(s.ast, callee)
+    if c.stack.contains(f) || c.stack.len() > 6 { return c.stop("it calls itself") }
+    let .Some((first, result)) = s.short_body(f) else { return c.stop("it is not short enough") }
+    // What the function uses from outside must be the same at the call.
+    let all = s.parts(result)
+    for x in first {
+        if s.ast.stmts[x.to_u64()] is .Local { values, .. } {
+            for v in values { for i in s.parts(v) { all.push(i) } }
+        }
+    }
+    for i in all {
+        if s.ast.exprs[i.to_u64()] is .Var(name) {
+            let b = s.tree.bind[i.to_u64()]
+            if b != NONE && s.tree.binds[b.to_u64()].func == f { continue }
+            if s.tree.meaning(name, c.at) != b { return c.stop("`$name` means something else there") }
+        }
+    }
+    let params = s.tree.funcs[f.to_u64()].params.clone()
+    if args.len() > 0 && args.len() < params.len() && s.gives_many(args[args.len() - 1]) { return c.stop("the number of its arguments is not known") }
+    let nested = false
+    for i in 0..args.len() {
+        if i >= params.len() && !s.is_steady(args[i]) { return c.stop("it gets too many arguments") }
+        if s.wants_copy(costs, args[i]) { nested = true }
+    }
+    c.stack.push(f)
+    let plain = !nested && first.len() == 0 && s.takes_plainly(params, args, result)
+    let new: Map<u32, str> = Map.new()
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    for i in 0..params.len() {
+        let b = params[i]
+        let base = s.tree.binds[b.to_u64()].name.clone()
+        let fixed = i >= args.len() || s.is_fixed(args[i])
+        if fixed && !s.is_prefix(b) {
+            new.insert(b, if i >= args.len() { "nil" } else { s.fixed_text(args[i]) })
+            continue
+        }
+        if i >= args.len() {
+            names.push(c.name(base))
+            values.push("nil")
+            new.insert(b, names[names.len() - 1].clone())
+            continue
+        }
+        if !fixed && s.is_steady(args[i]) {
+            // It can stand for a constant by now.
+            let text = s.filled(args[i], env)
+            if !s.is_prefix(b) || bloodmoon.pls.is_lua_name(text) {
+                new.insert(b, text)
+                continue
+            }
+        }
+        if plain && !fixed {
+            let text = s.filled(args[i], env)
+            new.insert(b, if s.gives_many(args[i]) { "($text)" } else { text })
+            continue
+        }
+        // A table gets a line of its own, so that its fields can become variables. The lines of a function that is copied
+        // come after the arguments before it.
+        let alone = s.makes_table(costs, args[i]) || s.wants_copy(costs, args[i])
+        if alone { c.flush(mut names, mut values) }
+        let value = if s.wants_copy(costs, args[i]) { s.expand(mut c, costs, args[i], env) } else { s.filled(args[i], env) }
+        if !c.why.is_empty() { return "" }
+        let name = c.name(base)
+        new.insert(b, name.clone())
+        names.push(name)
+        values.push(value)
+        if alone { c.flush(mut names, mut values) }
+    }
+    c.flush(mut names, mut values)
+    for x in first {
+        if s.ast.stmts[x.to_u64()] is .Local { names: list, values: from, .. } {
+            let texts: Vec<str> = []
+            for v in from {
+                texts.push(if list.len() == 1 && s.wants_copy(costs, v) { s.expand(mut c, costs, v, new) } else { s.filled(v, new) })
+            }
+            if !c.why.is_empty() { return "" }
+            let made: Vec<str> = []
+            for n in list { made.push(c.name(n)) }
+            for b in 0..s.tree.binds.len() {
+                if s.tree.binds[b].stmt == x { new.insert(b.to_u32(), made[place_of_name(list, s.tree.binds[b].name)].clone()) }
+            }
+            c.lines.push("local ${joined(made)} = ${joined(texts)}")
+        }
+    }
+    let out = if s.wants_copy(costs, result) { s.expand(mut c, costs, result, new) } else { s.filled(result, new) }
+    c.stack.truncate(c.stack.len() - 1)
+    if c.lines.len() > MAX_LINES { return c.stop("it is too long") }
+    out
+}
+
+/// The last one counts, as in Lua.
+priv fn place_of_name(list: Vec<str>, name: str) -> u64 {
+    for k in 0..list.len() {
+        if list[list.len() - 1 - k] == name { return list.len() - 1 - k }
+    }
+    0
+}
+
+/// Whether new variables can come in front of the statement: no jump may go over them.
+priv fn Source.takes_locals(s: Source, x: u32) -> bool {
+    if s.ast.stmts[x.to_u64()] is .Local { .. } { return true }
+    let all = s.tree.blocks[s.tree.block[x.to_u64()].to_u64()]
+    let after = false
+    let labels = false
+    for y in all {
+        if y == x {
+            after = true
+            continue
+        }
+        if !after { continue }
+        if s.ast.stmts[y.to_u64()] is .Label { .. } { labels = true } else if labels { return false }
+    }
+    if !labels { return true }
+    // At the end of a block a label is fine, but not in front of `until`.
+    let l = s.tree.stmt_at[x.to_u64()].looped
+    if l == NONE { return true }
+    match s.ast.stmts[s.tree.loops[l.to_u64()].stmt.to_u64()] {
+        .Repeat { body, .. } => !body.contains(x)
+        _ => true
+    }
+}
+
+/// The statement with the call `call` as all of its value, without the call.
+priv fn Source.replaced(s: Source, mut c: Copying, costs: Vec<u32>, call: u32) -> Vec<Edit> {
+    let x = s.tree.at[call.to_u64()].stmt
+    let (first, last) = s.ast.stmt_spans[x.to_u64()]
+    let from = s.places[first.to_u64()].0
+    let to = s.places[last.to_u64()].1
+    if s.has_comment(from, to) || !s.takes_locals(x) {
+        let _ = c.stop("there is no room for new variables")
+        return []
+    }
+    let (p, q) = s.range(call)
+    let head = s.text[from..p].clone()
+    if s.ast.stmts[x.to_u64()] is .Assign { targets, .. } {
+        // `a.b.c = f()` looks at `a.b` first.
+        let part = match s.ast.exprs[targets[0].to_u64()] {
+            .Field { obj, .. } => obj
+            .Index { obj, key } => {
+                if !s.is_steady(key) {
+                    let _ = c.stop("the key it is stored with could change")
+                    return []
+                }
+                obj
+            }
+            _ => NONE
+        }
+        if part != NONE && !s.is_steady(part) {
+            let (a, b) = s.range(part)
+            let path = std.text.split(path_of(s.ast, part), ".")
+            let base = if path[path.len() - 1].is_empty() { "object" } else { path[path.len() - 1].clone() }
+            let name = c.name(base)
+            c.lines.push("local $name = ${s.text[a..b]}")
+            // Parentheses around it do not count as a part of it.
+            let from2 = s.range(targets[0]).0
+            if a != from2 {
+                let _ = c.stop("its target is unusual")
+                return []
+            }
+            head = "$name${s.text[b..p]}"
+        }
+    }
+    let value = s.expand(mut c, costs, call, Map.new())
+    if !c.why.is_empty() { return [] }
+    let line = s.line(from)
+    let indent = s.indent(line)
+    let end = s.newline()
+    let out = ""
+    for l in c.lines { out.push("$l$end$indent") }
+    out.push("$head$value${s.text[q..to]}")
+    [Edit { from, to, text: out }]
+}
+
+/// The names that functions which can be copied need from outside.
+priv fn Source.outer_names(s: Source) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for f in 1..s.tree.funcs.len() {
+        let .Some((first, result)) = s.short_body(f.to_u32()) else { continue }
+        let list: Vec<u32> = [result]
+        for x in first {
+            if s.ast.stmts[x.to_u64()] is .Local { values, .. } { for v in values { list.push(v) } }
+        }
+        for e in list {
+            for i in s.parts(e) {
+                if s.ast.exprs[i.to_u64()] is .Var(name) {
+                    let b = s.tree.bind[i.to_u64()]
+                    if b == NONE || s.tree.binds[b.to_u64()].func != f.to_u32() { let _ = out.insert(name.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The names in the source of a function.
+priv fn Source.names_in(s: Source, f: u32) -> Set<str> {
+    if f == 0 { return s.names.clone() }
+    let out: Set<str> = Set.new()
+    let (a, b) = s.ast.spans[s.tree.funcs[f.to_u64()].expr.to_u64()]
+    for i in a.to_u64()..b.to_u64() + 1 {
+        if s.tokens[i].kind is .Ident(name) { let _ = out.insert(name.clone()) }
+    }
+    out
+}
+
+/// The names of tables in the functions `funcs` whose fields can become variables as it is.
+priv fn Source.splittable(s: Source, funcs: Set<u32>) -> Vec<(u32, str, Vec<Edit>)> {
+    let t = s.clone()
+    let owners = t.owners()
+    let out: Vec<(u32, str, Vec<Edit>)> = []
+    for e in t.tree.sites.clone() {
+        let f = t.tree.at[e.to_u64()].func
+        if !funcs.contains(f) || !(t.ast.exprs[e.to_u64()] is .Table { .. }) { continue }
+        let own = t.holder(e, owners)
+        if own == NONE { continue }
+        let (edits, _) = t.split_up(e, own)
+        if edits.len() > 0 { out.push((f, t.tree.binds[own.to_u64()].name.clone(), move edits)) }
+    }
+    out
+}
+
+/// The text with all calls copied but those in `skip`, and how many tables each function creates then.
+priv fn Source.try_copies(s: Source, costs: Vec<u32>, list: Vec<u32>, skip: Set<u32>, outer: Set<str>, before: Set<(u32, str)>, mut done: Set<u32>) -> Option<(str, Vec<u32>)> {
+    let edits: Vec<Edit> = []
+    let funcs: Set<u32> = Set.new()
+    // One function after the other, so that its names are only collected once.
+    let order: Vec<(u32, u32)> = []
+    for call in list {
+        if !skip.contains(call) { order.push((s.tree.at[call.to_u64()].func, call)) }
+    }
+    order.sort()
+    let c = Copying { at: 0, used: Set.new() }
+    for (f, call) in order {
+        if funcs.insert(f) { c = Copying { at: 0, used: s.names_in(f).union(outer.clone()) } }
+        let had = c.count
+        c.at = s.ast.stmt_spans[s.tree.at[call.to_u64()].stmt.to_u64()].0
+        c.lines = []
+        c.stack = []
+        c.why = ""
+        let new = s.replaced(mut c, costs, call)
+        if new.len() == 0 || !are_free(edits, new) || s.tree.funcs[f.to_u64()].locals + c.count > MAX_LOCALS {
+            c.count = had
+            continue
+        }
+        for e in new { edits.push(Edit { from: e.from, to: e.to, text: e.text.clone() }) }
+        let _ = done.insert(call)
+    }
+    let text = with_edits(s.text, edits)
+    // The fields of the tables that are only used there now become variables.
+    for _ in 0..MAX_LINES {
+        let t = match read_source(text) {
+            .Ok(x) => x
+            .Err(_) => return .None
+        }
+        if t.tree.funcs.len() != s.tree.funcs.len() { return .None }
+        let all: Vec<Edit> = []
+        for (f, name, new) in t.splittable(funcs) {
+            if before.contains((f, name.clone())) || !are_free(all, new) { continue }
+            for e in new { all.push(Edit { from: e.from, to: e.to, text: e.text.clone() }) }
+        }
+        if all.len() == 0 { return .Some((move text, t.costs())) }
+        text = with_edits(text, all)
+    }
+    .None
+}
+
+/// Copies functions into their callers where that saves tables. Gives the new text, and what was copied where.
+pub fn Source.copy_helpers(s: Source) -> Option<(str, Vec<Copied>)> {
+    let costs = s.costs()
+    let list: Vec<u32> = []
+    for call in s.tree.calls {
+        if s.tree.parent[call.to_u64()] != NONE || !s.wants_copy(costs, call) || s.often(call).is_empty() { continue }
+        let fits = match s.ast.stmts[s.tree.at[call.to_u64()].stmt.to_u64()] {
+            .Local { names, values, attrs, .. } => names.len() == 1 && values.len() == 1 && attrs[0] != .Close
+            .Assign { targets, values, .. } => targets.len() == 1 && values.len() == 1
+            .Return { values, .. } => values.len() == 1
+            _ => false
+        }
+        if fits { list.push(call) }
+    }
+    if list.len() == 0 { return .None }
+    let outer = s.outer_names()
+    let funcs: Set<u32> = Set.new()
+    for call in list { let _ = funcs.insert(s.tree.at[call.to_u64()].func) }
+    let before: Set<(u32, str)> = Set.new()
+    for (f, name, _) in s.splittable(funcs) { let _ = before.insert((f, name.clone())) }
+
+    let done: Set<u32> = Set.new()
+    let .Some((_, first)) = s.try_copies(costs, list, Set.new(), outer, before, mut done) else { return .None }
+    // Functions where it does not pay stay as they are.
+    let skip: Set<u32> = Set.new()
+    let left: Map<u32, Vec<u32>> = Map.new()
+    let most: u64 = 0
+    for call in list {
+        let f = s.tree.at[call.to_u64()].func
+        if !done.contains(call) || first[f.to_u64()] >= costs[f.to_u64()] {
+            let _ = skip.insert(call)
+        } else {
+            left.push_entry(f, call)
+            most = std.num.max(most, (left.lookup(f) ?? []).len())
+        }
+    }
+    if most == 0 { return .None }
+    // And so do single calls that save nothing. Different functions are tried at the same time.
+    let tries = std.num.min(MAX_TRIES, std.num.max(3, MAX_READ / (s.text.len() + 1)))
+    for k in 0..std.num.min(most, tries) {
+        let more = skip.clone()
+        let tried: Vec<(u32, u32)> = []
+        for f in left.keys() {
+            let calls = left.lookup(f) ?? []
+            if calls.len() > 1 && k < calls.len() {
+                let _ = more.insert(calls[k])
+                tried.push((f, calls[k]))
+            }
+        }
+        if tried.len() == 0 { break }
+        let now: Set<u32> = Set.new()
+        let .Some((_, next)) = s.try_copies(costs, list, more, outer, before, mut now) else { continue }
+        for (f, call) in tried {
+            if next[f.to_u64()] <= first[f.to_u64()] { let _ = skip.insert(call) }
+        }
+    }
+    let last: Set<u32> = Set.new()
+    let .Some((text, end)) = s.try_copies(costs, list, skip, outer, before, mut last) else { return .None }
+    let out: Vec<Copied> = []
+    for call in list {
+        if !last.contains(call) { continue }
+        let f = s.tree.at[call.to_u64()].func
+        if end[f.to_u64()] >= costs[f.to_u64()] { return .None }
+        let name = if s.ast.exprs[call.to_u64()] is .Call { callee, .. } { path_of(s.ast, callee) } else { "" }
+        let known = false
+        for i in 0..out.len() {
+            if out[i].func != f { continue }
+            known = true
+            if !out[i].names.contains(name) { out[i].names.push(name.clone()) }
+        }
+        if !known {
+            out.push(Copied { func: f, line: (s.line(s.range(call).0) + 1).to_u32(), names: [name], often: s.often(call) })
+        }
+    }
+    .Some((move text, move out))
+}
+
+/// Why a function that gives back a new table was not copied into its callers.
+pub fn Source.why_stays(s: Source, f: u32) -> str {
+    let name = s.tree.funcs[f.to_u64()].name.clone()
+    if f == 0 || name.is_empty() { return "" }
+    if !(s.short_body(f) is .Some(_)) { return ", and `$name` does too much to copy it into its callers" }
+    for c in s.tree.calls {
+        if s.ast.exprs[c.to_u64()] is .Call { callee, .. } {
+            if s.tree.sure_callee(s.ast, callee) == f { return ", and copying `$name` into its callers does not save it" }
+        }
+    }
+    ", and no call in this file certainly runs `$name`"
+}

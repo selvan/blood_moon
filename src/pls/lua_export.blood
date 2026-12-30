@@ -107,7 +107,7 @@ priv fn is_lua_keyword(s: str) -> bool {
     ], s)
 }
 
-priv fn is_lua_name(s: str) -> bool {
+pub fn is_lua_name(s: str) -> bool {
     if s.is_empty() || is_lua_keyword(s) { return false }
     for i in 0..s.len() {
         let c = s.byte(i)

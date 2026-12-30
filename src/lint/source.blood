@@ -1,0 +1,269 @@
+namespace bloodmoon.lint
+
+// A source file with its lines, and changes to it.
+
+/// Replaces the bytes from `from` to `to`.
+pub struct Edit {
+    pub from: u64
+    pub to: u64
+    pub text: str
+}
+
+pub struct Source {
+    pub text: str
+    pub tokens: Vec<bloodmoon.compiler.Token>
+    pub places: Vec<(u64, u64)>
+    pub comments: Vec<(u64, u64)>
+    pub ast: bloodmoon.compiler.Ast
+    pub tree: Tree
+    /// Where each line starts.
+    pub lines: Vec<u64>
+    /// Every name in the file, and those that fixes made up.
+    pub names: Set<str> = Set.new()
+}
+
+pub fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { out.push(i + 1) }
+    }
+    out
+}
+
+/// The line that has the byte, from 0.
+pub fn line_at(lines: Vec<u64>, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = lines.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if lines[mid] <= at { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// Whether none of the edits touches one of the others. New lines can go to the same place.
+pub fn are_free(others: Vec<Edit>, edits: Vec<Edit>) -> bool {
+    for e in edits {
+        for o in others {
+            if e.from < o.to && e.to > o.from { return false }
+            if e.from == e.to && e.from > o.from && e.from < o.to { return false }
+            if o.from == o.to && o.from > e.from && o.from < e.to { return false }
+        }
+    }
+    true
+}
+
+/// The text with the edits, which do not overlap. Those at the same place keep their order.
+pub fn with_edits(text: str, edits: Vec<Edit>) -> str {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..edits.len() { order.push((edits[i].from, i)) }
+    order.sort()
+    let out = ""
+    let at: u64 = 0
+    for (_, i) in order {
+        out.push(text[at..edits[i].from])
+        out.push(edits[i].text)
+        at = edits[i].to
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// The lines that the edits change, as `-` and `+` lines.
+pub fn diff_text(text: str, lines: Vec<u64>, edits: Vec<Edit>) -> str {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..edits.len() { order.push((edits[i].from, i)) }
+    order.sort()
+    let out = ""
+    let k: u64 = 0
+    while k < order.len() {
+        // All edits that touch the same lines go together.
+        let from = lines[line_at(lines, order[k].0)]
+        let to = from
+        let part: Vec<Edit> = []
+        while k < order.len() {
+            let e = edits[order[k].1]
+            if part.len() > 0 && e.from >= to { break }
+            let whole = e.from == lines[line_at(lines, e.from)] && e.to == lines[line_at(lines, e.to)] && (e.text.is_empty() || e.text.ends_with("\n"))
+            let last = line_at(lines, e.to) + 1
+            let end = if whole { e.to } else if last < lines.len() { lines[last] } else { text.len() }
+            to = std.num.max(to, end)
+            part.push(Edit { from: e.from - from, to: e.to - from, text: e.text.clone() })
+            k += 1
+        }
+        let old = text[from..to].clone()
+        out.push("  @@ line ${line_at(lines, from) + 1} @@\n")
+        push_lines(mut out, "  -", old)
+        push_lines(mut out, "  +", with_edits(old, part))
+    }
+    out
+}
+
+pub fn push_lines(mut out: str, mark: str, text: str) {
+    if text.is_empty() { return }
+    let all = std.text.split(text, "\n")
+    for i in 0..all.len() {
+        if i + 1 == all.len() && all[i].is_empty() { break }
+        out.push(mark)
+        out.push(if all[i].ends_with("\r") { all[i][0..all[i].len() - 1].clone() } else { all[i].clone() })
+        out.push("\n")
+    }
+}
+
+/// Lines that are different in a new text.
+pub struct Hunk {
+    /// The first of them in the old text, from 0, and how many there are.
+    pub at: u64
+    pub count: u64
+    pub text: str
+}
+
+/// What is different between two texts, as `-` and `+` lines.
+pub fn compare_texts(old: str, new: str) -> Vec<Hunk> {
+    let a = std.text.split(old, "\n")
+    let b = std.text.split(new, "\n")
+    let out: Vec<Hunk> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            i += 1
+            j += 1
+            continue
+        }
+        // The nearest place where both go on with the same line.
+        let x = a.len() - i
+        let y = b.len() - j
+        let found = false
+        for n in 1..400u64 {
+            for k in 0..n + 1 {
+                if i + k >= a.len() || j + n - k >= b.len() || a[i + k] != b[j + n - k] { continue }
+                // An empty line or an `end` says little.
+                if n > 1 && a[i + k].trim().len() < 4 && !(i + k + 1 < a.len() && j + n - k + 1 < b.len() && a[i + k + 1] == b[j + n - k + 1]) { continue }
+                x = k
+                y = n - k
+                found = true
+                break
+            }
+            if found { break }
+        }
+        let text = "  @@ line ${i + 1} @@\n"
+        for k in i..i + x { push_lines(mut text, "  -", "${a[k]}\n") }
+        for k in j..j + y { push_lines(mut text, "  +", "${b[k]}\n") }
+        out.push(Hunk { at: i, count: x, text })
+        i += x
+        j += y
+    }
+    out
+}
+
+pub fn read_source(text: str) -> Result<Source, str> {
+    // C Lua skips a first line that starts with `#`.
+    let code = text.clone()
+    let lines = line_starts(text)
+    if text.starts_with("#") {
+        let end = if lines.len() > 1 { lines[1] - 1 } else { text.len() }
+        code = ""
+        for i in 0..end { code.push(if i < 2 && end >= 2 { "-" } else { " " }) }
+        code.push(text[end..text.len()])
+    }
+    let (tokens, places, comments) = bloodmoon.compiler.tokenize_places(code) catch { e => return .Err("line ${e.line}: ${e.msg}") }
+    let (ast, root) = bloodmoon.compiler.parse_tokens(tokens.clone()) catch { e => return .Err("line ${e.line}: ${e.msg}") }
+    let tree = make_tree(ast, root)
+    let names: Set<str> = Set.new()
+    for x in tokens {
+        if x.kind is .Ident(name) { let _ = names.insert(name.clone()) }
+    }
+    .Ok(Source { text: text.clone(), tokens: move tokens, places: move places, comments: move comments, ast: move ast, tree: move tree, lines: move lines, names: move names })
+}
+
+/// The bytes of an expression.
+pub fn Source.range(s: Source, e: u32) -> (u64, u64) {
+    let (a, b) = s.ast.spans[e.to_u64()]
+    (s.places[a.to_u64()].0, s.places[b.to_u64()].1)
+}
+
+pub fn Source.line(s: Source, at: u64) -> u64 { line_at(s.lines, at) }
+
+/// Where the line after `line` starts.
+pub fn Source.line_end(s: Source, line: u64) -> u64 {
+    if line + 1 < s.lines.len() { s.lines[line + 1] } else { s.text.len() }
+}
+
+pub fn Source.has_comment(s: Source, from: u64, to: u64) -> bool {
+    for (a, b) in s.comments {
+        if a < to && b > from { return true }
+    }
+    false
+}
+
+/// Whether a text or a comment goes over the end of a line there.
+pub fn Source.has_long(s: Source, from: u64, to: u64) -> bool {
+    let i = s.token_at(from)
+    while i < s.places.len() && s.places[i].0 < to {
+        if s.line(s.places[i].0) != s.line(s.places[i].1) { return true }
+        i += 1
+    }
+    for (a, b) in s.comments {
+        if a < to && b > from && s.line(a) != s.line(b) { return true }
+    }
+    false
+}
+
+/// The first token that starts at `at` or later.
+pub fn Source.token_at(s: Source, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = s.places.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if s.places[mid].0 < at { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// The spaces that a line starts with.
+pub fn Source.indent(s: Source, line: u64) -> str {
+    let from = s.lines[line]
+    let i = from
+    while i < s.text.len() && (s.text.byte(i) == ' ' || s.text.byte(i) == '\t') { i += 1 }
+    s.text[from..i].clone()
+}
+
+/// The text with `new` in place of `old` in front of each line but the first.
+pub fn reindent(text: str, old: str, new: str) -> str {
+    let all = std.text.split(text, "\n")
+    let out = all[0].clone()
+    for i in 1..all.len() {
+        out.push("\n")
+        if all[i].starts_with(old) && !all[i].trim().is_empty() {
+            out.push(new)
+            out.push(all[i][old.len()..all[i].len()])
+        } else {
+            out.push(all[i])
+        }
+    }
+    out
+}
+
+/// A name that nothing in the file has.
+pub fn Source.fresh(mut s: Source, base: str) -> str {
+    let name = base.clone()
+    let n: u32 = 2
+    while s.names.contains(name) || !bloodmoon.pls.is_lua_name(name) {
+        name = "${base}_$n"
+        n += 1
+    }
+    let _ = s.names.insert(name.clone())
+    name
+}
+
+pub fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Puts a name in place of the bytes, with spaces where it would grow together with what is next to it.
+pub fn Source.put_name(s: Source, from: u64, to: u64, name: str) -> Edit {
+    let before = if from > 0 && is_word(s.text.byte(from - 1)) { " " } else { "" }
+    let after = if to < s.text.len() && is_word(s.text.byte(to)) { " " } else { "" }
+    Edit { from, to, text: "$before$name$after" }
+}

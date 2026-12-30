@@ -17,10 +17,17 @@ priv fn Parser.cur_line(p: Parser) -> u32 {
 priv fn Parser.advance(mut p: Parser) -> Token {
     let tok = if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { Token { kind: .Eof, line: 1 } }
     if p.pos < p.tokens.len() {
+        p.ast.token = p.pos.to_u32()
         p.pos += 1
         p.ast.at = tok.line
     }
     tok
+}
+
+/// The expression `id` starts at the token `first`.
+priv fn Parser.starts(mut p: Parser, id: u32, first: u64) -> u32 {
+    p.ast.spans[id.to_u64()] = (first.to_u32(), p.ast.token)
+    id
 }
 
 priv fn Parser.expect_ident(mut p: Parser) -> str fails { CompileError } {
@@ -99,6 +106,7 @@ priv fn parse_call_args(mut p: Parser) -> Vec<u32> fails { CompileError } {
 
 priv fn parse_table_ctor(mut p: Parser) -> u32 fails { CompileError } {
     let line = p.cur_line()
+    let first = p.pos
     let _ = p.advance() // '{'
     let entries: Vec<TableEntry> = []
     while !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Eof) {
@@ -128,7 +136,8 @@ priv fn parse_table_ctor(mut p: Parser) -> u32 fails { CompileError } {
     }
     if !(p.cur_kind() is .RBrace) { fail compile_err("expected '}' to close table", line) }
     let _ = p.advance()
-    p.ast.add_expr(.Table { entries: move entries })
+    let id = p.ast.add_expr(.Table { entries: move entries })
+    p.starts(id, first)
 }
 
 priv fn parse_func_body(mut p: Parser, with_self: bool) -> u32 fails { CompileError } {
@@ -168,6 +177,7 @@ priv fn parse_func_body(mut p: Parser, with_self: bool) -> u32 fails { CompileEr
 priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
     let tok = p.cur_kind()
     let line = p.cur_line()
+    let first = p.pos
     let base: u32 = match tok {
         .Nil => { let _ = p.advance(); p.ast.add_expr(.Nil) }
         .True => { let _ = p.advance(); p.ast.add_expr(.Bool(true)) }
@@ -180,7 +190,8 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
         .LBrace => parse_table_ctor(mut p)?
         .Function => {
             let _ = p.advance()
-            parse_func_body(mut p, false)?
+            let id = parse_func_body(mut p, false)?
+            p.starts(id, first)
         }
         .LParen => {
             let _ = p.advance()
@@ -188,7 +199,10 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
             if !(p.cur_kind() is .RParen) { fail compile_err("expected ')'", p.cur_line()) }
             let _ = p.advance()
             match p.ast.exprs[inner.to_u64()] {
-                .Call { .. } | .MethodCall { .. } | .VarArg => p.ast.add_expr(.Paren(inner))
+                .Call { .. } | .MethodCall { .. } | .VarArg => {
+                    let id = p.ast.add_expr(.Paren(inner))
+                    p.starts(id, first)
+                }
                 _ => inner
             }
         }
@@ -203,6 +217,7 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
                 let _ = p.advance()
                 let name = p.expect_ident()?
                 cur = p.ast.add_expr(.Field { obj: cur, name: move name })
+                cur = p.starts(cur, first)
             }
             .LBracket => {
                 let _ = p.advance()
@@ -210,6 +225,7 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
                 if !(p.cur_kind() is .RBracket) { fail compile_err("expected ']'", p.cur_line()) }
                 let _ = p.advance()
                 cur = p.ast.add_expr(.Index { obj: cur, key })
+                cur = p.starts(cur, first)
             }
             .Colon => {
                 let _ = p.advance()
@@ -217,11 +233,13 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
                 let line = p.cur_line()
                 let args = parse_call_args(mut p)?
                 cur = p.ast.add_expr_at(.MethodCall { obj: cur, name: move name, args: move args }, line)
+                cur = p.starts(cur, first)
             }
             .LParen | .LBrace | .Str(_) => {
                 let line = p.cur_line()
                 let args = parse_call_args(mut p)?
                 cur = p.ast.add_expr_at(.Call { callee: cur, args: move args }, line)
+                cur = p.starts(cur, first)
             }
             _ => break
         }
@@ -231,27 +249,32 @@ priv fn parse_primary(mut p: Parser) -> u32 fails { CompileError } {
 
 priv fn parse_expr(mut p: Parser, min_prec: u8) -> u32 fails { CompileError } {
     let line = p.cur_line()
+    let first = p.pos
     // Prefix unary operators (precedence 21)
     let lhs: u32 = match p.cur_kind() {
         .Minus => {
             let _ = p.advance()
             let e = parse_expr(mut p, 21)?
-            p.ast.add_expr_at(.Unary { op: .Neg, expr: e }, line)
+            let id = p.ast.add_expr_at(.Unary { op: .Neg, expr: e }, line)
+            p.starts(id, first)
         }
         .Not => {
             let _ = p.advance()
             let e = parse_expr(mut p, 21)?
-            p.ast.add_expr_at(.Unary { op: .Not, expr: e }, line)
+            let id = p.ast.add_expr_at(.Unary { op: .Not, expr: e }, line)
+            p.starts(id, first)
         }
         .Hash => {
             let _ = p.advance()
             let e = parse_expr(mut p, 21)?
-            p.ast.add_expr_at(.Unary { op: .Len, expr: e }, line)
+            let id = p.ast.add_expr_at(.Unary { op: .Len, expr: e }, line)
+            p.starts(id, first)
         }
         .Tilde => {
             let _ = p.advance()
             let e = parse_expr(mut p, 21)?
-            p.ast.add_expr_at(.Unary { op: .BNot, expr: e }, line)
+            let id = p.ast.add_expr_at(.Unary { op: .BNot, expr: e }, line)
+            p.starts(id, first)
         }
         _ => parse_primary(mut p)?
     }
@@ -266,6 +289,7 @@ priv fn parse_expr(mut p: Parser, min_prec: u8) -> u32 fails { CompileError } {
         // Comparisons fail on the line of their last token, like in C Lua.
         let compares = op == .Lt || op == .Le || op == .Gt || op == .Ge
         lhs = p.ast.add_expr_at(.Binary { op, lhs, rhs }, if compares { p.ast.at } else { line })
+        lhs = p.starts(lhs, first)
     }
     lhs
 }
@@ -284,14 +308,23 @@ priv fn parse_attr(mut p: Parser) -> LocalAttr fails { CompileError } {
 }
 
 priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
+    let first = p.pos
+    let id = parse_one_stmt(mut p)?
+    p.ast.stmt_spans[id.to_u64()] = (first.to_u32(), p.ast.token)
+    id
+}
+
+priv fn parse_one_stmt(mut p: Parser) -> u32 fails { CompileError } {
     let line = p.cur_line()
     match p.cur_kind() {
         .Local => {
             let _ = p.advance()
             if p.cur_kind() is .Function {
+                let first = p.pos
                 let _ = p.advance()
                 let fname = p.expect_ident()?
                 let fexpr = parse_func_body(mut p, false)?
+                let _ = p.starts(fexpr, first)
                 return p.ast.add_stmt(.Local {
                     names: [move fname]
                     attrs: [.None]
@@ -300,12 +333,15 @@ priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
                     line
                 })
             }
+            // Lua 5.5 also takes one attribute for all: `local <const> a, b`.
+            let all = parse_attr(mut p)?
             let names: Vec<str> = []
             let attrs: Vec<LocalAttr> = []
             let ac: Vec<bool> = []
             while true {
                 names.push(p.expect_ident()?)
-                attrs.push(parse_attr(mut p)?)
+                let own = parse_attr(mut p)?
+                attrs.push(if own != .None { own } else { all })
                 ac.push(false)
                 if p.cur_kind() is .Comma { let _ = p.advance() } else { break }
             }
@@ -325,9 +361,11 @@ priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
                 return p.ast.add_stmt(.GlobalAll { is_const: leading_attr == .Const, line })
             }
             if p.cur_kind() is .Function {
+                let first = p.pos
                 let _ = p.advance()
                 let fname = p.expect_ident()?
                 let fexpr = parse_func_body(mut p, false)?
+                let _ = p.starts(fexpr, first)
                 return p.ast.add_stmt(.Global { names: [move fname], attrs: [leading_attr], values: [fexpr], line })
             }
             let names: Vec<str> = []
@@ -358,7 +396,9 @@ priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
             p.ast.add_stmt(.Goto { name: move lname, line })
         }
         .Function => {
+            let word = p.pos
             let _ = p.advance()
+            let first = p.pos
             let base_name = p.expect_ident()?
             let target = p.ast.add_expr(.Var(move base_name))
             let with_self = false
@@ -366,14 +406,17 @@ priv fn parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
                 let _ = p.advance()
                 let f = p.expect_ident()?
                 target = p.ast.add_expr(.Field { obj: target, name: move f })
+                target = p.starts(target, first)
             }
             if p.cur_kind() is .Colon {
                 let _ = p.advance()
                 let m = p.expect_ident()?
                 target = p.ast.add_expr(.Field { obj: target, name: move m })
+                target = p.starts(target, first)
                 with_self = true
             }
             let fexpr = parse_func_body(mut p, with_self)?
+            let _ = p.starts(fexpr, word)
             p.ast.add_stmt(.Assign { targets: [target], values: [fexpr], line })
         }
         .Do => {
@@ -515,7 +558,10 @@ priv fn parse_block(mut p: Parser) -> Vec<u32> fails { CompileError } {
 }
 
 pub fn parse_source(src: str) -> (Ast, Vec<u32>) fails { CompileError } {
-    let tokens = tokenize(src)?
+    parse_tokens(tokenize(src)?)?
+}
+
+pub fn parse_tokens(move tokens: Vec<Token>) -> (Ast, Vec<u32>) fails { CompileError } {
     let p = Parser { tokens: move tokens }
     let root = parse_block(mut p)?
     if !(p.cur_kind() is .Eof) {

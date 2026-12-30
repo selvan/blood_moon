@@ -1,0 +1,540 @@
+namespace bloodmoon.lint
+
+// Finds tables, functions and texts that are created again and again, and changes that avoid it. A change is only offered
+// if the program does the same with it.
+
+/// More local variables than this are not made for one table.
+const MAX_FIELDS: u64 = 16
+/// C Lua allows 200 in a function. The linter stays well below.
+pub const MAX_LOCALS: u32 = 150
+
+pub struct Finding {
+    /// From 1.
+    pub line: u32
+    pub text: str
+    /// What to do, or why it has to stay.
+    pub advice: str
+    /// Empty if there is no fix.
+    pub edits: Vec<Edit> = []
+    /// The lines of a fix that is more than edits.
+    pub diff: str = ""
+    /// Only right if no other code has the table.
+    pub in_place: bool = false
+}
+
+/// What a piece of the program does with a table or function that it has.
+pub enum Look {
+    Get(str)
+    Set(str)
+    /// Reads any part of it.
+    Any
+    Call
+    Kept(str)
+}
+
+pub fn Source.is_number(s: Source, e: u32) -> bool {
+    match s.ast.exprs[e.to_u64()] {
+        .Int(_) | .Float(_) => true
+        .Unary { op, expr } => op == .Neg && s.is_number(expr)
+        .Binary { op, lhs, rhs } => (op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Pow) && s.is_number(lhs) && s.is_number(rhs)
+        _ => false
+    }
+}
+
+pub fn Source.gives_many(s: Source, e: u32) -> bool {
+    s.ast.exprs[e.to_u64()] is .Call { .. } || s.ast.exprs[e.to_u64()] is .MethodCall { .. } || s.ast.exprs[e.to_u64()] is .VarArg
+}
+
+pub fn Source.is_fixed(s: Source, e: u32) -> bool {
+    match s.ast.exprs[e.to_u64()] {
+        .Nil | .Bool(_) | .Str(_) => true
+        _ => s.is_number(e)
+    }
+}
+
+/// A key that is written out, as text.
+pub fn Source.key_text(s: Source, e: u32) -> str {
+    match s.ast.exprs[e.to_u64()] {
+        .Str(x) => if bloodmoon.pls.is_lua_name(x) { x.clone() } else { "" }
+        .Int(n) => "$n"
+        _ => ""
+    }
+}
+
+/// The library function that a call runs, such as `table.sort`. Empty if the file could have changed it.
+pub fn Source.library(s: Source, callee: u32) -> str {
+    let changed = s.tree.changed
+    match s.ast.exprs[callee.to_u64()] {
+        .Var(name) => if s.tree.bind[callee.to_u64()] == NONE && !changed.contains(name) { name.clone() } else { "" }
+        .Field { obj, name } => {
+            if s.ast.exprs[obj.to_u64()] is .Var(lib) {
+                if s.tree.bind[obj.to_u64()] == NONE && !changed.contains(lib) && !changed.contains(name) { return "$lib.$name" }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+pub fn place_of(list: Vec<u32>, e: u32) -> u64 {
+    for i in 0..list.len() {
+        if list[i] == e { return i }
+    }
+    list.len()
+}
+
+/// What happens to the value of `e`, which is a table or function, or a variable that has it.
+pub fn Source.look(s: Source, e: u32, depth: u32) -> Look {
+    let p = s.tree.parent[e.to_u64()]
+    if p == NONE {
+        return match s.ast.stmts[s.tree.at[e.to_u64()].stmt.to_u64()] {
+            .Return { .. } => .Kept("it is returned")
+            .If { .. } | .While { .. } | .Repeat { .. } => .Any
+            .ForIn { .. } | .ForNum { .. } => .Kept("it controls a loop")
+            .Assign { targets, .. } => {
+                let name = if targets.len() == 1 { path_of(s.ast, targets[0]) } else { "" }
+                .Kept(if name.is_empty() { "it is stored" } else { "it is stored in `$name`" })
+            }
+            _ => .Kept("it is stored in another variable")
+        }
+    }
+    match s.ast.exprs[p.to_u64()] {
+        .Field { name, .. } => if s.tree.is_target[p.to_u64()] { .Set(name.clone()) } else { .Get(name.clone()) }
+        .Index { obj, key } => {
+            if obj != e { return .Kept("it is used as a key") }
+            let name = s.key_text(key)
+            if s.tree.is_target[p.to_u64()] { .Set(name) } else if name.is_empty() { .Any } else { .Get(name) }
+        }
+        .Unary { op, .. } => if op == .Len || op == .Not { .Any } else { .Kept("an operator is used on it") }
+        .Binary { op, .. } => {
+            if op == .And || op == .Or { return .Kept("it is used in `and` or `or`") }
+            .Kept(if op == .Eq || op == .Ne { "it is compared with another value" } else { "an operator is used on it" })
+        }
+        .Table { .. } => .Kept("it is stored in a table")
+        .MethodCall { obj, name, .. } => .Kept(if obj == e { "its method `$name` gets it" } else { "it is passed to `$name`, which may keep it" })
+        .Call { callee, args } => {
+            if callee == e { return .Call }
+            let at = place_of(args, e)
+            let lib = s.library(callee)
+            let outer = s.tree.parent[p.to_u64()]
+            let in_for = outer == NONE && (match s.ast.stmts[s.tree.at[p.to_u64()].stmt.to_u64()] {
+                .ForIn { iters, .. } => iters.len() == 1 && iters[0] == p
+                _ => false
+            })
+            match lib {
+                "ipairs" | "pairs" => if in_for && at == 0 { return .Any }
+                "next" | "table.concat" | "table.unpack" => if at == 0 { return .Any }
+                "table.sort" => if at == 1 { return .Call }
+                "string.gsub" => if at == 2 { return .Call }
+                "pcall" | "xpcall" => if at < 2 && (at == 0 || lib == "xpcall") { return .Call }
+                _ => {}
+            }
+            let f = s.tree.sure_callee(s.ast, callee)
+            if f != NONE && depth < 5 {
+                let to = s.tree.funcs[f.to_u64()]
+                if at < to.params.len() {
+                    // A function that only reads it cannot keep it.
+                    let reads = true
+                    for u in s.tree.binds[to.params[at].to_u64()].uses {
+                        if s.tree.is_target[u.to_u64()] { continue }
+                        match s.look(u, depth + 1) {
+                            .Get(_) | .Any => {}
+                            _ => reads = false
+                        }
+                    }
+                    if reads { return .Any }
+                }
+            }
+            let name = path_of(s.ast, callee)
+            .Kept(if name.is_empty() { "it is passed to a function that may keep it" } else { "it is passed to `$name`, which may keep it" })
+        }
+        _ => .Kept("other code can have it")
+    }
+}
+
+/// The variable that each value goes to.
+pub fn Source.owners(s: Source) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    for i in 0..s.tree.binds.len() {
+        if s.tree.binds[i].value != NONE { out.insert(s.tree.binds[i].value, i.to_u32()) }
+    }
+    out
+}
+
+/// The variable that has only this value, from a statement of its own.
+pub fn Source.holder(s: Source, e: u32, owners: Map<u32, u32>) -> u32 {
+    let b = owners.lookup(e) ?? NONE
+    if b == NONE || s.tree.binds[b.to_u64()].assigned { return NONE }
+    match s.ast.stmts[s.tree.binds[b.to_u64()].stmt.to_u64()] {
+        .Local { names, attrs, .. } => if names.len() == 1 && attrs[0] != .Close { b } else { NONE }
+        _ => NONE
+    }
+}
+
+/// Whether the function `e` only needs what is there before the statement `to`.
+priv fn Source.can_move(s: Source, e: u32, to: u32, own: u32) -> bool {
+    if s.tree.has_global { return false }
+    let first = s.ast.spans[e.to_u64()].0
+    let limit = s.ast.stmt_spans[to.to_u64()].0
+    let i = e
+    while i > 0 {
+        i -= 1
+        // What is inside was read right before.
+        if s.ast.spans[i.to_u64()].0 < first { break }
+        let b = s.tree.bind[i.to_u64()]
+        if b == NONE || b == own { continue }
+        let at = s.tree.binds[b.to_u64()].token
+        if at < first && at >= limit { return false }
+    }
+    true
+}
+
+/// Whether a line with a new variable can go in front of the statement.
+priv fn Source.has_room(s: Source, to: u32) -> bool {
+    let first = s.ast.stmt_spans[to.to_u64()].0.to_u64()
+    if first > 0 && s.line(s.places[first - 1].1) == s.line(s.places[first].0) { return false }
+    // A comment that ends on this line, or a jump over the new variable.
+    let from = s.lines[s.line(s.places[first].0)]
+    if s.has_comment(from, s.places[first].0) { return false }
+    for x in s.tree.blocks[s.tree.block[to.to_u64()].to_u64()] {
+        if s.ast.stmts[x.to_u64()] is .Label { .. } { return false }
+    }
+    s.tree.funcs[s.tree.stmt_at[to.to_u64()].func.to_u64()].locals < MAX_LOCALS
+}
+
+/// The statement furthest out that `e` can be created before, and the loop or function that this gets it out of.
+priv fn Source.outside(s: Source, e: u32, own: u32) -> u32 {
+    let is_func = s.ast.exprs[e.to_u64()] is .Func { .. }
+    let f = s.tree.at[e.to_u64()].func
+    let l = s.tree.at[e.to_u64()].looped
+    let best = NONE
+    while true {
+        let to = NONE
+        if l != NONE {
+            to = s.tree.loops[l.to_u64()].stmt
+            l = s.tree.loops[l.to_u64()].outer
+        } else {
+            if f == 0 || s.tree.funcs[f.to_u64()].hot.is_empty() { break }
+            to = s.tree.funcs[f.to_u64()].stmt
+            l = s.tree.funcs[f.to_u64()].looped
+            f = s.tree.funcs[f.to_u64()].func
+        }
+        if is_func && !s.can_move(e, to, own) { break }
+        if s.has_room(to) { best = to }
+    }
+    best
+}
+
+/// Where a new line in front of the statement goes: above the comments that belong to it.
+priv fn Source.above(s: Source, to: u32) -> u64 {
+    let first = s.ast.stmt_spans[to.to_u64()].0.to_u64()
+    let line = s.line(s.places[first].0)
+    let low = if first > 0 { s.line(s.places[first - 1].1) + 1 } else { 0 }
+    if low == 0 && s.text.starts_with("#") { low = 1 }
+    while line > low {
+        let next = line
+        for (a, b) in s.comments {
+            let start = s.line(a)
+            if s.line(b) + 1 == line && start >= low && s.text[s.lines[start]..a].trim().is_empty() { next = start }
+        }
+        if next == line { break }
+        line = next
+    }
+    s.lines[line]
+}
+
+pub fn Source.newline(s: Source) -> str {
+    if s.lines.len() > 1 && s.lines[1] >= 2 && s.text.byte(s.lines[1] - 2) == '\r' { "\r\n" } else { "\n" }
+}
+
+/// Creates `e` in front of the statement `to`, in the variable that has it already or in a new one.
+priv fn Source.move_out(mut s: Source, e: u32, to: u32, own: u32) -> Vec<Edit> {
+    let at = s.above(to)
+    let indent = s.indent(s.line(s.places[s.ast.stmt_spans[to.to_u64()].0.to_u64()].0))
+    let end = s.newline()
+    if own == NONE {
+        let (from, stop) = s.range(e)
+        if s.has_long(from, stop) { return [] }
+        let base = s.name_for(e)
+        let name = s.fresh(base)
+        let text = reindent(s.text[from..stop].clone(), s.indent(s.line(from)), indent)
+        // `f{ … }` and `f"…"` need no parentheses, a name does.
+        let edit = s.put_name(from, stop, name)
+        let first = s.ast.spans[e.to_u64()].0.to_u64()
+        if first > 0 && s.tree.parent[e.to_u64()] != NONE {
+            let bare = s.ast.exprs[s.tree.parent[e.to_u64()].to_u64()] is .Call { .. } && !(s.tokens[first - 1].kind is .LParen) && !(s.tokens[first - 1].kind is .Comma)
+            if bare { edit = Edit { from, to: stop, text: "($name)" } }
+        }
+        return [Edit { from: at, to: at, text: "${indent}local $name = $text$end" }, move edit]
+    }
+    // The whole statement moves, if it has its lines for itself.
+    let b = s.tree.binds[own.to_u64()].clone()
+    let (first, last) = s.ast.stmt_spans[b.stmt.to_u64()]
+    if s.tokens[last.to_u64() + 1].kind is .Semi { last += 1 }
+    let line = s.line(s.places[first.to_u64()].0)
+    let from = s.lines[line]
+    let bottom = s.line(s.places[last.to_u64()].1)
+    let stop = s.line_end(bottom)
+    if first > 0 && s.line(s.places[first.to_u64() - 1].1) == line { return [] }
+    if s.places[last.to_u64() + 1].0 < stop || stop == s.lines[bottom] || s.text.byte(stop - 1) != '\n' || s.has_long(from, stop) { return [] }
+    if s.has_comment(from, s.places[first.to_u64()].0) { return [] }
+    let edits: Vec<Edit> = []
+    let inside: Vec<Edit> = []
+    if (s.tree.names.lookup(b.name) ?? 0) > 1 {
+        let name = s.fresh(b.name)
+        for i in first.to_u64()..last.to_u64() {
+            if s.tokens[i].kind is .Ident(x) && x == b.name {
+                inside.push(Edit { from: s.places[i].0 - from, to: s.places[i].1 - from, text: name.clone() })
+                break
+            }
+        }
+        for u in b.uses {
+            let (x, y) = s.range(u)
+            if x >= from && y <= stop {
+                inside.push(Edit { from: x - from, to: y - from, text: name.clone() })
+            } else {
+                edits.push(Edit { from: x, to: y, text: name.clone() })
+            }
+        }
+    }
+    let old = s.indent(line)
+    let text = reindent(with_edits(s.text[from..stop].clone(), inside), old, indent)
+    edits.push(Edit { from: at, to: at, text: "$indent${text[old.len()..text.len()]}" })
+    edits.push(Edit { from, to: stop, text: "" })
+    edits
+}
+
+/// What to call a value that has no name yet.
+priv fn Source.name_for(s: Source, e: u32) -> str {
+    let is_func = s.ast.exprs[e.to_u64()] is .Func { .. }
+    let p = s.tree.parent[e.to_u64()]
+    if p != NONE {
+        if s.ast.exprs[p.to_u64()] is .Call { callee, args } {
+            let f = s.tree.sure_callee(s.ast, callee)
+            let at = place_of(args, e)
+            if f != NONE && at < s.tree.funcs[f.to_u64()].params.len() {
+                return s.tree.binds[s.tree.funcs[f.to_u64()].params[at].to_u64()].name.clone()
+            }
+            if s.library(callee) == "table.sort" { return "compare" }
+        }
+    }
+    if is_func { "callback" } else { "values" }
+}
+
+/// Local variables in place of the fields of a table. Gives the names of the fields too.
+pub fn Source.split_up(mut s: Source, e: u32, own: u32) -> (Vec<Edit>, Vec<str>) {
+    let b = s.tree.binds[own.to_u64()].clone()
+    if b.captured { return ([], []) }
+    let keys: Vec<str> = []
+    let values: Vec<u32> = []
+    let next: u32 = 1
+    if s.ast.exprs[e.to_u64()] is .Table { entries } {
+        for i in 0..entries.len() {
+            match entries[i] {
+                .List(v) => {
+                    if s.gives_many(v) && i + 1 == entries.len() { return ([], []) }
+                    keys.push("$next")
+                    values.push(v)
+                    next += 1
+                }
+                .Field { name, val } => {
+                    keys.push(name.clone())
+                    values.push(val)
+                }
+                .Indexed { key, val } => {
+                    keys.push(s.key_text(key))
+                    values.push(val)
+                }
+            }
+        }
+    }
+    let known: Set<str> = Set.new()
+    for k in keys {
+        if k.is_empty() || k.starts_with("-") || !known.insert(k.clone()) { return ([], []) }
+    }
+    let given = keys.len()
+    for u in b.uses {
+        let name = match s.look(u, 0) {
+            .Get(x) => x
+            .Set(x) => x
+            _ => ""
+        }
+        if name.is_empty() || name.starts_with("-") { return ([], []) }
+        if known.insert(name.clone()) { keys.push(name) }
+        // `function a:f()` has a parameter more than it shows.
+        let (from, to) = s.range(s.tree.parent[u.to_u64()])
+        if s.has_comment(from, to) || s.text[from..to].contains(":") { return ([], []) }
+    }
+    if keys.len() == 0 || keys.len() > MAX_FIELDS { return ([], []) }
+    if s.tree.funcs[b.func.to_u64()].locals + keys.len().to_u32() > MAX_LOCALS { return ([], []) }
+    let (first, last) = s.ast.stmt_spans[b.stmt.to_u64()]
+    let from = s.places[first.to_u64()].0
+    let to = s.places[last.to_u64()].1
+    // A comment is only kept inside of a value.
+    for (x, y) in s.comments {
+        if x >= to || y <= from { continue }
+        let kept = false
+        for v in values {
+            let (p, q) = s.range(v)
+            if x >= p && y <= q { kept = true }
+        }
+        if !kept { return ([], []) }
+    }
+    let new: Map<str, str> = Map.new()
+    let list = ""
+    for i in 0..keys.len() {
+        let name = s.fresh("${b.name}_${keys[i]}")
+        if i > 0 { list.push(", ") }
+        list.push(name)
+        new.insert(keys[i].clone(), name)
+    }
+    let text = "local $list"
+    for i in 0..values.len() {
+        let (p, q) = s.range(values[i])
+        let value = s.text[p..q].clone()
+        // Without parentheses the last call would give values to the other variables too.
+        let many = i + 1 == values.len() && given < keys.len() && s.gives_many(values[i])
+        text.push(if i == 0 { " = " } else { ", " })
+        text.push(if many { "($value)" } else { value })
+    }
+    let edits: Vec<Edit> = [Edit { from, to, text }]
+    for u in b.uses {
+        let p = s.tree.parent[u.to_u64()]
+        let key = match s.look(u, 0) {
+            .Get(x) => x
+            .Set(x) => x
+            _ => ""
+        }
+        let (x, y) = s.range(p)
+        edits.push(s.put_name(x, y, new.lookup(key) ?? key))
+    }
+    s.tree.funcs[b.func.to_u64()].locals += keys.len().to_u32()
+    (move edits, move keys)
+}
+
+/// Where something is created, in words. Empty if it is not created often.
+pub fn Source.often(s: Source, e: u32) -> str {
+    let at = s.tree.at[e.to_u64()]
+    let f = s.tree.funcs[at.func.to_u64()]
+    let inside = if at.func == 0 { "" } else if f.name.is_empty() { "in a function" } else { "in ${f.name}" }
+    if at.looped != NONE {
+        let line = s.line(s.places[s.ast.stmt_spans[s.tree.loops[at.looped.to_u64()].stmt.to_u64()].0.to_u64()].0) + 1
+        return if f.hot.ends_with("every frame") { "in the loop at line $line, $inside, ${f.hot}" } else { "in the loop at line $line" }
+    }
+    if f.hot.is_empty() { return "" }
+    "$inside, ${f.hot}"
+}
+
+pub fn listed(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push(names[i])
+    }
+    out
+}
+
+/// Everything in the file that is created again and again.
+pub fn Source.findings(mut s: Source) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let owners = s.owners()
+    for e in s.tree.sites.clone() {
+        let often = s.often(e)
+        if often.is_empty() { continue }
+        let line = (s.line(s.range(e).0) + 1).to_u32()
+        let p = s.tree.parent[e.to_u64()]
+        match s.ast.exprs[e.to_u64()] {
+            .Table { entries } => {
+                // The table around it counts for both.
+                if p != NONE && s.ast.exprs[p.to_u64()] is .Table { .. } { continue }
+                let fixed = true
+                for x in entries {
+                    match x {
+                        .List(v) => if !s.is_fixed(v) { fixed = false }
+                        .Field { val, .. } => if !s.is_fixed(val) { fixed = false }
+                        .Indexed { key, val } => if s.key_text(key).is_empty() || !s.is_fixed(val) { fixed = false }
+                    }
+                }
+                let text = "a table is created $often"
+                out.push(s.table_finding(e, line, text, fixed, owners))
+            }
+            .Func { .. } => {
+                let text = "a function is created $often"
+                out.push(s.func_finding(e, line, text, owners))
+            }
+            _ => {
+                let advice = if s.is_growing(e) {
+                    "collect the parts in a table, and join them after the loop with `table.concat`"
+                } else {
+                    "only join them again when something changed"
+                }
+                out.push(Finding { line, text: "texts are joined $often", advice })
+            }
+        }
+    }
+    out
+}
+
+/// Whether it is `x = x .. y` in a loop.
+priv fn Source.is_growing(s: Source, e: u32) -> bool {
+    let at = s.tree.at[e.to_u64()]
+    if s.tree.parent[e.to_u64()] != NONE || at.looped == NONE { return false }
+    if s.ast.stmts[at.stmt.to_u64()] is .Assign { targets, .. } {
+        if targets.len() != 1 { return false }
+        let b = s.tree.bind[targets[0].to_u64()]
+        if s.ast.exprs[e.to_u64()] is .Binary { lhs, .. } { return b != NONE && s.tree.bind[lhs.to_u64()] == b }
+    }
+    false
+}
+
+priv fn Source.table_finding(mut s: Source, e: u32, line: u32, text: str, fixed: bool, owners: Map<u32, u32>) -> Finding {
+    let own = s.holder(e, owners)
+    if own != NONE {
+        let (edits, fields) = s.split_up(e, own)
+        if edits.len() > 0 {
+            return Finding { line, text: text.clone(), advice: "use local variables for ${listed(fields)}", edits: move edits }
+        }
+    }
+    let why = ""
+    let uses: Vec<u32> = if own == NONE { [e] } else { s.tree.binds[own.to_u64()].uses.clone() }
+    for u in uses {
+        match s.look(u, 0) {
+            .Kept(x) => if why.is_empty() {
+                why = x.clone()
+                if x == "it is returned" { why.push(s.why_stays(s.tree.at[e.to_u64()].func)) }
+            }
+            .Set(_) => if why.is_empty() { why = "it changes" }
+            _ => {}
+        }
+    }
+    if why.is_empty() && !fixed { why = "its values are not the same each time" }
+    if !why.is_empty() { return Finding { line, text: text.clone(), advice: "no fix: $why" } }
+    s.moved(e, line, text, own)
+}
+
+priv fn Source.func_finding(mut s: Source, e: u32, line: u32, text: str, owners: Map<u32, u32>) -> Finding {
+    let own = s.holder(e, owners)
+    let uses: Vec<u32> = if own == NONE { [e] } else { s.tree.binds[own.to_u64()].uses.clone() }
+    for u in uses {
+        match s.look(u, 0) {
+            .Call => {}
+            .Kept(x) => return Finding { line, text: text.clone(), advice: "no fix: $x" }
+            _ => return Finding { line, text: text.clone(), advice: "no fix: it is not only called" }
+        }
+    }
+    s.moved(e, line, text, own)
+}
+
+priv fn Source.moved(mut s: Source, e: u32, line: u32, text: str, own: u32) -> Finding {
+    let to = s.outside(e, own)
+    if to == NONE {
+        let why = if s.ast.exprs[e.to_u64()] is .Func { .. } { "it uses variables from inside" } else { "there is no safe place for it outside" }
+        return Finding { line, text: text.clone(), advice: "no fix: $why" }
+    }
+    let edits = s.move_out(e, to, own)
+    // Other fixes at the same time count these too.
+    if edits.len() > 0 { s.tree.funcs[s.tree.stmt_at[to.to_u64()].func.to_u64()].locals += 1 }
+    if edits.len() == 0 { return Finding { line, text: text.clone(), advice: "create it once, outside (no automatic fix for how it is written)" } }
+    let at = s.line(s.places[s.ast.stmt_spans[to.to_u64()].0.to_u64()].0) + 1
+    Finding { line, text: text.clone(), advice: "create it once, before line $at", edits: move edits }
+}
