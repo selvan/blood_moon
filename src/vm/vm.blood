@@ -6,6 +6,8 @@ pub const MAX_STACK_SLOTS: u64 = 4000000
 pub const ERROR_ROOM: u64 = 200
 /// Promoted objects before the first major collection.
 pub const FIRST_MAJOR: u64 = 32768
+/// A full collection also comes after this many new objects for each one that it may have to look at.
+pub const CREATED_PER_MAJOR: u64 = 8
 /// Rough sizes in bytes, to weigh tables and coroutines against strings.
 pub const OBJECT_COST: u64 = 128
 pub const THREAD_COST: u64 = 1024
@@ -22,6 +24,8 @@ pub struct Vm {
     pub tbc_slots: Vec<u64> = []
     pub protos: Vec<bloodmoon.isa.Proto> = []
     pub proto_consts: Vec<Vec<bloodmoon.runtime.Value>> = []
+    /// By function, once a full collection needed it.
+    pub live_regs: Map<u32, bloodmoon.isa.LiveRegs> = Map.new()
     /// Whether the last entry of `output` has no line break yet.
     pub output_open: bool = false
     pub strings: bloodmoon.runtime.StringPool = bloodmoon.runtime.StringPool.new()
@@ -176,22 +180,43 @@ pub fn Vm.sync_proto_consts(mut vm: Vm) {
     }
 }
 
-/// Collects if enough has been allocated. Only the interpreter calls this, between instructions or
-/// before it calls a native function: everything in use must be on a stack or in `vm.held`, and a
+/// Collects if enough has been allocated. Only the interpreter calls this and its variants, between
+/// instructions or around a call of a native function: everything in use must be on a stack or in `vm.held`, and a
 /// native function may hold values that are in neither.
 @inline(always)
 priv fn safe_point(mut vm: Vm) {
     if vm.tracer.young_suspects.len() >= vm.tracer.minor_threshold || vm.strings.fresh >= vm.strings.allowance {
-        collect_step(mut vm)
+        collect_step(mut vm, 0)
+    }
+}
+
+/// `safe_point` before `n` new objects. The turn comes where objects are made: a loop that made them
+/// in one place and collected in another could always be caught with the same value in use.
+@inline(always)
+priv fn safe_point_for(mut vm: Vm, n: u64) {
+    if vm.tracer.young_suspects.len() + n >= vm.tracer.minor_threshold || vm.strings.fresh >= vm.strings.allowance {
+        collect_step(mut vm, n)
+    }
+}
+
+/// `safe_point` after a native function that returned `res`.
+@inline(always)
+priv fn safe_point_after(mut vm: Vm, res: Vec<bloodmoon.runtime.Value>) {
+    if vm.tracer.young_suspects.len() >= vm.tracer.minor_threshold || vm.strings.fresh >= vm.strings.allowance {
+        let held = vm.held.len()
+        for v in res { vm.held.push(v) }
+        collect_step(mut vm, 0)
+        vm.held.truncate(held)
     }
 }
 
 /// Objects that aren't young have their turn once enough have piled up.
 @cold
-priv fn collect_step(mut vm: Vm) {
+priv fn collect_step(mut vm: Vm, n: u64) {
     if !vm.tracer.enabled || vm.tracer.busy { return }
-    if vm.tracer.should_step_minor() { let _ = vm.tracer_collect_minor() }
-    if vm.tracer.promoted >= vm.tracer.major_threshold || vm.strings.fresh >= vm.strings.allowance {
+    if vm.tracer.young_suspects.len() + n >= vm.tracer.minor_threshold { let _ = vm.tracer_collect_minor() }
+    let due = vm.tracer.promoted >= vm.tracer.major_threshold || vm.tracer.created >= vm.tracer.major_threshold * CREATED_PER_MAJOR
+    if due || vm.strings.fresh >= vm.strings.allowance {
         let _ = vm.tracer_collect_major()
     }
 }
@@ -1038,6 +1063,55 @@ priv fn live_slots(stack: Vec<bloodmoon.runtime.Value>, top: u64, frames: Vec<Ca
     if end < stack.len() { end } else { stack.len() }
 }
 
+/// Empties the registers that no instruction reads any more and no variable in scope has.
+priv fn clear_unused_registers(mut vm: Vm) {
+    let running = std.mem.take(mut vm.stack)
+    clear_unused_in(mut vm, mut running, vm.frames.clone(), vm.open_upvals.clone(), vm.tbc_slots.clone())
+    vm.stack = move running
+    for i in 0..vm.threads.slots.len() {
+        match std.mem.replace(mut vm.threads.slots[i].state, .Free(.None)) {
+            .Occupied(th) => {
+                let stack = std.mem.take(mut th.stack)
+                clear_unused_in(mut vm, mut stack, th.frames, th.open_upvals, th.tbc_slots)
+                th.stack = move stack
+                vm.threads.slots[i].state = .Occupied(move th)
+            }
+            .Free(next) => vm.threads.slots[i].state = .Free(next)
+        }
+    }
+}
+
+priv fn clear_unused_in(
+    mut vm: Vm,
+    mut stack: Vec<bloodmoon.runtime.Value>,
+    frames: Vec<CallFrame>,
+    open: Vec<OpenUpval>,
+    tbc: Vec<u64>
+) {
+    // Both lists are in stack order.
+    let o: u64 = 0
+    let t: u64 = 0
+    for f in frames {
+        // Before its first instruction a function has only arguments.
+        if f.pc == 0 { continue }
+        if vm.live_regs.lookup(f.proto_id) is .None {
+            vm.live_regs.insert(f.proto_id, bloodmoon.isa.live_registers(vm.protos, f.proto_id))
+        }
+        let .Some(live) = vm.live_regs.lookup(f.proto_id) else { continue }
+        if live.words == 0 || f.pc * live.words > live.bits.len() { continue }
+        let regs = vm.protos[f.proto_id.to_u64()].max_stack.to_u64()
+        for r in 0..(f.limit - f.base) {
+            let at = f.base + r
+            if at >= stack.len() { break }
+            while o < open.len() && open[o].pos < at { o += 1 }
+            while t < tbc.len() && tbc[t] < at { t += 1 }
+            if (o < open.len() && open[o].pos == at) || (t < tbc.len() && tbc[t] == at) { continue }
+            // Above the registers there are only open results.
+            if !live.has(f.pc - 1, if r < regs { r } else { regs }) { stack[at] = .Nil }
+        }
+    }
+}
+
 priv fn mark_roots(mut vm: Vm, minor_only: bool) {
     // 1. Register stack roots (0..top)
     for i in 0..live_slots(vm.stack, vm.top, vm.frames) {
@@ -1252,6 +1326,7 @@ pub fn Vm.tracer_collect_minor(mut vm: Vm) -> u64 {
         vm.tracer.minor_threshold = vm.tracer.minor_threshold / 2
     }
     vm.tracer.promoted += survived
+    vm.tracer.created += young.len()
     run_finalizers(mut vm, doomed)
     vm.tracer.busy = false
     freed
@@ -1306,6 +1381,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     }
     for i in 0..vm.strings.arena.slots.len() { vm.strings.arena.slots[i].color = .White }
     for i in 0..vm.threads.slots.len() { vm.threads.slots[i].color = .White }
+    clear_unused_registers(mut vm)
     mark_roots(mut vm, false)
     propagate_gray(mut vm, false)
 
@@ -1360,6 +1436,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     // The next one comes when the heap has doubled, so its cost stays a fixed part of the work.
     let live = vm.tables.live_count.to_u64() + vm.closures.live_count.to_u64() + vm.upvalues.live_count.to_u64()
     vm.tracer.promoted = 0
+    vm.tracer.created = 0
     vm.tracer.major_threshold = if live > FIRST_MAJOR { live } else { FIRST_MAJOR }
     vm.strings.fresh = 0
     let heap = text_bytes + live * OBJECT_COST
@@ -2068,8 +2145,8 @@ priv fn exec_call_in_frame(mut vm: Vm, base: u64, a: u8, b: u8, c: u8) -> bool f
         vm.start_yield(move args)?
         return true
     }
-    safe_point(mut vm)
     let res = vm.call_value(callee, args)?
+    safe_point_after(mut vm, res)
     put_results(mut vm, func, c, res)
     false
 }
@@ -2312,13 +2389,14 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let vc = bloodmoon.isa.decode_vc(inst)
                     let k = ((inst >> 15) & 1) != 0
                     let arr_hint: u64 = vc.to_u64()
+                    vm.frames[fidx].pc = pc
                     if k {
                         let extra = vm.protos[pid_u].code[pc]
                         pc += 1
                         arr_hint += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
                     }
                     let hash_hint: u64 = if vb > 0 { 1 << (vb - 1).to_u64() } else { 0 }
-                    safe_point(mut vm)
+                    safe_point_for(mut vm, 1)
                     let th = vm.alloc_table_raw(arr_hint, hash_hint, .YoungSuspect)
                     vm.stack[base + a] = .Table(th)
                 }
@@ -2561,9 +2639,9 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let b = ((inst >> 16) & 0xFF).to_u64()
                     vm.frames[fidx].pc = pc
-                    safe_point(mut vm)
                     let acc = vm.stack[base + a + b - 1]
                     concat_from(mut vm, fidx, base + a, b - 1, acc)?
+                    safe_point(mut vm)
                 }
 
                 // --- TBC & Upvalue Close (54..55) ---
@@ -2872,8 +2950,8 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let iter_fn = vm.stack[base + a]
                     let state = vm.stack[base + a + 1]
                     let ctrl = vm.stack[base + a + 3]
-                    safe_point(mut vm)
                     let res = vm.call_value(iter_fn, [state, ctrl])?
+                    safe_point_after(mut vm, res)
                     for i in 0..c {
                         let v: bloodmoon.runtime.Value = if i < res.len() { res[i] } else { .Nil }
                         set_slot(mut vm, base + a + 3 + i, v)
@@ -2923,7 +3001,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                         let pcl = vm.closures.get_view(parent_cl_h) catch { _ => fail vm_err(.StaleHandle, "stale closure", 0, 0) }
                         pcl.upvals.clone()
                     }
-                    safe_point(mut vm)
+                    safe_point_for(mut vm, 1 + descs.len())
                     let child_uvs: Vec<bloodmoon.mem.Handle> = []
                     for d in descs {
                         if d.in_stack {

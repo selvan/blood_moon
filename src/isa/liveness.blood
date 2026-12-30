@@ -1,0 +1,267 @@
+namespace bloodmoon.isa
+
+// Which registers of a function may still be read. Other registers can hold values that the program is
+// done with, and a full collection must not keep those.
+
+/// From instruction `pc` on, the variables in scope take the registers below `top`.
+@derive(Copy)
+pub struct ScopeTop {
+    pub pc: u32
+    pub top: u8
+}
+
+/// The registers in use before each instruction, as sets of bits. Bit `max_stack` stands for values
+/// above the registers, which calls with an open number of results leave there.
+pub struct LiveRegs {
+    /// Numbers for each instruction. 0 if the variables aren't known, and then every register counts.
+    pub words: u64 = 0
+    pub bits: Vec<u64> = []
+}
+
+pub fn LiveRegs.has(l: LiveRegs, pc: u64, reg: u64) -> bool {
+    (l.bits[pc * l.words + reg / 64] >> (reg % 64)) & 1 != 0
+}
+
+/// Registers `from..to`.
+@derive(Copy)
+struct Span {
+    from: u64 = 0
+    to: u64 = 0
+}
+
+/// What an instruction reads and certainly overwrites, and where it goes on.
+struct Step {
+    reads: Vec<Span> = []
+    writes: Span = Span {}
+    next: Vec<u64> = []
+}
+
+/// The variables in scope before instruction `pc`, for each `pc`, as the first register above them.
+priv fn scope_tops(p: Proto) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = p.code.len()
+    if p.scopes.len() > 0 {
+        let i: u64 = 0
+        let top: u64 = 0
+        for pc in 0..n {
+            while i < p.scopes.len() && p.scopes[i].pc.to_u64() <= pc {
+                top = p.scopes[i].top.to_u64()
+                i += 1
+            }
+            out.push(top)
+        }
+    } else if p.has_all_locals && p.locals.len() > 0 {
+        for _ in 0..n { out.push(0) }
+        for l in p.locals {
+            let end = if l.end_pc < n { l.end_pc } else { n }
+            for pc in l.start_pc..end {
+                if l.reg.to_u64() >= out[pc] { out[pc] = l.reg.to_u64() + 1 }
+            }
+        }
+    }
+    out
+}
+
+priv fn one(r: u64) -> Span {
+    Span { from: r, to: r + 1 }
+}
+
+/// What the instruction at `pc` does to registers.
+priv fn step_of(p: Proto, pc: u64, protos: Vec<Proto>) -> Step {
+    let inst = p.code[pc]
+    let a = ((inst >> 7) & 0xFF).to_u64()
+    let b = ((inst >> 16) & 0xFF).to_u64()
+    let c = ((inst >> 24) & 0xFF).to_u64()
+    let k = ((inst >> 15) & 1) != 0
+    let bx = (inst >> 15).to_u64()
+    let end = p.max_stack.to_u64() + 1
+    let s = Step { next: [pc + 1] }
+    let open = Span { from: a, to: end }
+    let sets_a = Span { from: a, to: a + 1 }
+    match inst & 0x7F {
+        // Moves, constants and reads of tables.
+        0 | 13 | 14 | 49 | 50 | 51 | 52 => {
+            s.reads.push(one(b))
+            s.writes = sets_a
+        }
+        1 | 2 | 3 | 4 | 5 | 7 | 9 | 11 | 19 => s.writes = sets_a
+        6 => {
+            s.writes = sets_a
+            s.next = [pc + 2]
+        }
+        8 => s.writes = Span { from: a, to: a + b + 1 }
+        10 | 55 | 60 | 82 => {
+            s.reads.push(one(a))
+            if inst & 0x7F == 60 { s.next.push(pc + 2) }
+        }
+        12 => {
+            s.reads = [one(b), one(c)]
+            s.writes = sets_a
+        }
+        15 => if !k { s.reads.push(one(c)) }
+        16 => {
+            s.reads = [one(a), one(b)]
+            if !k { s.reads.push(one(c)) }
+        }
+        17 | 18 => {
+            s.reads.push(one(a))
+            if !k { s.reads.push(one(c)) }
+        }
+        20 => {
+            s.reads.push(one(b))
+            if !k { s.reads.push(one(c)) }
+            s.writes = Span { from: a, to: a + 2 }
+        }
+        21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 => {
+            s.reads.push(one(b))
+            s.writes = sets_a
+        }
+        34 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 => {
+            s.reads = [one(b), one(c)]
+            s.writes = sets_a
+        }
+        46 => s.reads = [one(a), one(b)]
+        47 | 48 => s.reads.push(one(a))
+        // `Concat` reads its first operand from where the result goes.
+        53 => s.reads.push(Span { from: a, to: a + b })
+        // What `Close` closes is marked as captured or to be closed.
+        54 | 83 | 84 => {}
+        56 => s.next = [(pc.to_i64() + 1 + decode_sj(inst).to_i64()).to_u64()]
+        57 | 58 | 59 => {
+            s.reads = [one(a), one(b)]
+            s.next.push(pc + 2)
+        }
+        61 | 62 | 63 | 64 | 65 | 66 => {
+            s.reads.push(one(a))
+            s.next.push(pc + 2)
+        }
+        67 => {
+            s.reads.push(one(b))
+            s.next.push(pc + 2)
+        }
+        68 | 69 => {
+            s.reads.push(if b == 0 { open } else { Span { from: a, to: a + b } })
+            s.writes = if inst & 0x7F == 69 || c == 0 { open } else { Span { from: a, to: a + c - 1 } }
+        }
+        70 => {
+            s.reads.push(if b == 0 { open } else { Span { from: a, to: a + b - 1 } })
+            s.next = []
+        }
+        71 => s.next = []
+        72 => {
+            s.reads.push(one(a))
+            s.next = []
+        }
+        73 => {
+            s.reads.push(Span { from: a, to: a + 3 })
+            if pc + 1 >= bx { s.next.push(pc + 1 - bx) }
+        }
+        74 => {
+            s.reads.push(Span { from: a, to: a + 3 })
+            s.next.push(pc + bx + 2)
+        }
+        75 => {
+            s.reads.push(Span { from: a, to: a + 4 })
+            s.next = [pc + 1 + bx]
+        }
+        76 => s.reads.push(Span { from: a, to: a + 4 })
+        77 => {
+            s.reads.push(Span { from: a, to: a + 4 })
+            if pc + 1 >= bx { s.next.push(pc + 1 - bx) }
+        }
+        78 => {
+            let n = decode_vb(inst).to_u64()
+            s.reads.push(if n == 0 { open } else { Span { from: a, to: a + n + 1 } })
+        }
+        79 => {
+            if bx < p.protos.len() && p.protos[bx].to_u64() < protos.len() {
+                for u in protos[p.protos[bx].to_u64()].upvals {
+                    if u.in_stack && u.idx.to_u64() != a { s.reads.push(one(u.idx.to_u64())) }
+                }
+            } else {
+                s.reads.push(Span { from: 0, to: end })
+            }
+            s.writes = sets_a
+        }
+        80 => {
+            if k { s.reads.push(one(b)) }
+            s.writes = if c == 0 { open } else { Span { from: a, to: a + c - 1 } }
+        }
+        81 => {
+            s.reads.push(one(c))
+            s.writes = sets_a
+        }
+        _ => s.reads.push(Span { from: 0, to: end })
+    }
+    s
+}
+
+/// Works out the registers in use in the function `id`.
+pub fn live_registers(protos: Vec<Proto>, id: u32) -> LiveRegs {
+    let p = protos[id.to_u64()]
+    let tops = scope_tops(p)
+    let n = p.code.len()
+    if tops.len() == 0 || n == 0 { return LiveRegs {} }
+    let regs = p.max_stack.to_u64() + 1
+    let words = (regs + 63) / 64
+    let out = LiveRegs { words }
+    for _ in 0..n * words { out.bits.push(0) }
+    let steps: Vec<Step> = []
+    for pc in 0..n { steps.push(step_of(p, pc, protos)) }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            let pc = n - 1 - i
+            for w in 0..words {
+                let bits: u64 = 0
+                for t in steps[pc].next {
+                    if t < n { bits = bits | out.bits[t * words + w] }
+                }
+                bits = bits & (word_of(steps[pc].writes, w, regs) ^ 0xFFFF_FFFF_FFFF_FFFF)
+                for r in steps[pc].reads { bits = bits | word_of(r, w, regs) }
+                if bits != out.bits[pc * words + w] {
+                    out.bits[pc * words + w] = bits
+                    changed = true
+                }
+            }
+        }
+    }
+    for pc in 0..n {
+        for w in 0..words {
+            out.bits[pc * words + w] = out.bits[pc * words + w] | word_of(Span { from: 0, to: tops[pc] }, w, regs)
+        }
+    }
+    out
+}
+
+/// Word `w` of the set of registers in `s`.
+priv fn word_of(s: Span, w: u64, regs: u64) -> u64 {
+    let from = if s.from > w * 64 { s.from - w * 64 } else { 0 }
+    let to = if s.to < regs { s.to } else { regs }
+    to = if to > w * 64 { to - w * 64 } else { 0 }
+    if to > 64 { to = 64 }
+    if from >= to { return 0 }
+    let below: u64 = if to == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (1u64 << to) - 1 }
+    (below >> from) << from
+}
+
+test "a value that only a loop's condition used is not in use in the body" {
+    let p = Proto { max_stack: 4, scopes: [ScopeTop { pc: 0, top: 1 }] }
+    let _ = p.emit(encode_abc(.GetI, 1, 0, 1, false), 1)
+    let _ = p.emit(encode_abc(.Test, 1, 0, 0, false), 1)
+    let _ = p.emit(encode_sj(.Jmp, 2), 1)
+    let _ = p.emit(encode_abc(.NewTable, 2, 0, 0, false), 1)
+    let _ = p.emit(encode_sj(.Jmp, -5), 1)
+    let _ = p.emit(encode_abc(.Return0, 0, 0, 0, false), 1)
+    let live = live_registers([move p], 0)
+    assert live.has(0, 0) && !live.has(0, 1)
+    assert live.has(1, 1)
+    assert live.has(3, 0) && !live.has(3, 1) && !live.has(3, 2)
+}
+
+test "without its variables every register of a function counts" {
+    let p = Proto { max_stack: 2 }
+    let _ = p.emit(encode_abc(.Return0, 0, 0, 0, false), 1)
+    assert live_registers([move p], 0).words == 0
+}

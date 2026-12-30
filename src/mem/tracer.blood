@@ -40,6 +40,8 @@ pub struct Tracer {
     pub sweep_cursor: u64 = 0
     /// Objects that left the young generation since the last major collection.
     pub promoted: u64 = 0
+    /// New objects since then. Those that left the young generation may be garbage by now.
+    pub created: u64 = 0
     /// A collection or its finalizers are running. No other may start.
     pub busy: bool = false
     pub minor_cycles: u64 = 0
@@ -77,10 +79,6 @@ pub fn Tracer.write_barrier(
 /// Has the next minor collection look at what `h` holds. For an object that leaves the young generation.
 pub fn Tracer.remember(mut t: Tracer, kind: SuspectKind, h: Handle) {
     if t.enabled { t.remembered_set.push(SuspectRef { kind, handle: h }) }
-}
-
-pub fn Tracer.should_step_minor(t: Tracer) -> bool {
-    t.young_suspects.len() >= t.minor_threshold && t.enabled && !t.busy
 }
 
 pub fn Tracer.push_gray(mut t: Tracer, kind: SuspectKind, h: Handle) {

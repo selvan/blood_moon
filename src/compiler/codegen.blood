@@ -799,10 +799,21 @@ priv fn emit_scope_exit(mut fc: FuncCompiler, line: u32) {
     }
 }
 
+/// Notes which registers the variables in scope take from here on, for the collector.
+priv fn note_scope(mut fc: FuncCompiler) {
+    let n = fc.locals.len()
+    let pc = fc.proto.code.len().to_u32()
+    let top = if n > 0 { fc.locals[n - 1].reg + 1 } else { 0 }
+    let last = fc.proto.scopes.len()
+    if last > 0 && fc.proto.scopes[last - 1].pc == pc { fc.proto.scopes.truncate(last - 1) }
+    fc.proto.scopes.push(bloodmoon.isa.ScopeTop { pc, top })
+}
+
 /// Forgets the newest local. Every `goto` that leaves its scope must close it if a closure holds it.
 priv fn drop_local(mut fc: FuncCompiler) {
     let loc = fc.locals.pop() catch { _ => return }
     let idx = fc.locals.len()
+    note_scope(mut fc)
     for i in 0..fc.gotos.len() {
         if fc.gotos[i].level <= idx { continue }
         fc.gotos[i].level = idx
@@ -1084,6 +1095,8 @@ priv fn emit_stmt(
                     is_close: is_cl
                 })
                 emit_expr(mut vm, ast, mut stack, values[0], reg)?
+                // Only now, as the register had something else before.
+                note_scope(mut stack[cur])
                 if is_cl {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, reg, if attrs[0] == .Close { 1 } else { 0 }, 0, false), line)
                     if attrs[0] == .Close { name_closed(mut stack[cur], names[0], reg) }
@@ -1108,6 +1121,7 @@ priv fn emit_stmt(
                     is_const: attrs[i] == .Const
                     is_close: is_cl
                 })
+                note_scope(mut stack[cur])
                 if is_cl {
                     let _ = stack[cur].proto.emit(bloodmoon.isa.encode_abc(.Tbc, r, if attrs[i] == .Close { 1 } else { 0 }, 0, false), line)
                     if attrs[i] == .Close { name_closed(mut stack[cur], names[i], r) }
@@ -1267,6 +1281,7 @@ priv fn emit_stmt(
                 is_close: false
                 is_counter: true
             })
+            note_scope(mut stack[cur])
             emit_stmts(mut vm, ast, mut stack, body, false)?
             close_scope(mut stack[cur], line)
 
@@ -1308,6 +1323,7 @@ priv fn emit_stmt(
                     is_counter: i == 0
                 })
             }
+            note_scope(mut stack[cur])
             emit_stmts(mut vm, ast, mut stack, body, false)?
             close_scope(mut stack[cur], line)
 
@@ -1393,12 +1409,14 @@ priv fn compile_func(
         let r = fc.alloc_reg()
         fc.locals.push(LocalSlot { name: pname.clone(), reg: r, depth: 0, is_const: false, is_close: false })
     }
+    note_scope(mut fc)
     if is_vararg {
         let _ = fc.proto.emit(bloodmoon.isa.encode_abc(.VarArgPrep, params.len().to_u8(), 0, 0, false), line)
     }
     if vararg_name is .Some(vname) {
         let r = fc.alloc_reg()
         fc.locals.push(LocalSlot { name: vname.clone(), reg: r, depth: 0, is_const: true, is_close: false, is_vararg_param: true })
+        note_scope(mut fc)
     }
     stack.push(move fc)
     emit_stmts(mut vm, ast, mut stack, body, false)?

@@ -388,6 +388,7 @@ priv fn load_luac55_proto(mut r: BinReader, mut out_protos: Vec<Proto>) -> Optio
     p.lines = move lines
 
     let .Some(nlocals) = luac_read_varint(mut r) else { return .None }
+    p.has_all_locals = true
     // Those in scope at the latest start, for a chunk that must be in order.
     let open: Vec<u64> = []
     let last_start: u64 = 0

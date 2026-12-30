@@ -421,4 +421,57 @@ do
     check(math.fmod(-7, 3) == -1 and math.type(math.fmod(7, 3)) == "integer" and math.fmod(min, -1) == 0, "fmod of integers")
 end
 
+-- 14. Values that the program is done with: a loop that waits for the collector must end.
+do
+    -- As many rounds as any collector needs here, so that a failure is not a hang.
+    local LIMIT = 3000000
+    local function weak() return setmetatable({ {} }, { __mode = "kv" }) end
+    local function id(v) return v end
+    local function make() return {} end
+
+    local x, n, s = weak(), 0, "a"
+    while x[1] and n < LIMIT do
+        local a = s .. s .. s .. s
+        s = n .. "b"
+        n = n + 1
+    end
+    check(x[1] == nil, "collected while a loop joins strings")
+    x, n = weak(), 0
+    while x[1] and n < LIMIT do
+        local t = {}
+        n = n + 1
+    end
+    check(x[1] == nil, "collected while a loop makes tables")
+    x, n = weak(), 0
+    while id(x[1]) ~= nil and n < LIMIT do
+        local f = function() return n end
+        n = n + 1
+    end
+    check(x[1] == nil, "collected while a loop makes functions")
+    x, n = weak(), 0
+    repeat
+        make()
+        n = n + 1
+    until not x[1] or n >= LIMIT
+    check(x[1] == nil, "collected while a loop calls a function")
+    x, n = weak(), 0
+    while n < LIMIT do
+        local size = #tostring(x[1])
+        if size == 3 then break end
+        local t = {}
+        n = n + 1
+    end
+    check(x[1] == nil, "collected after a call that used the value")
+
+    -- What is still in use must stay, also when a metamethod collects in the middle of an expression.
+    local mt = { __add = function() collectgarbage() local y = {} for i = 1, 20 do y[i] = { -i } end return 1 end }
+    local o = setmetatable({}, mt)
+    local t = { { 1 }, { 2 }, o + 1, { 3 } }
+    local kept = { 4 }
+    local co = coroutine.wrap(function() local a = { 5 } coroutine.yield(o + 1) return a[1] end)
+    co()
+    collectgarbage()
+    check(t[1][1] + t[2][1] + t[4][1] + kept[1] + co() == 15, "values in use stay")
+end
+
 print("ALL LUA 5.5 CONFORMANCE CHECKS PASSED:", passed)
