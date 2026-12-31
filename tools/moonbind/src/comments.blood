@@ -9,9 +9,20 @@ pub struct Notes {
     pub results: Vec<ResultNote> = []
 }
 
-/// `---@param name type`. `ty` is a type in Blood, or empty if there is none for it.
-pub struct ParamNote { pub name: str, pub ty: str, pub lua: str, pub line: u64 }
-pub struct ResultNote { pub ty: str, pub lua: str, pub line: u64 }
+/// `---@param name type`, or `---@param name? type`, which is `maybe`. `lua` is the type as it stands there.
+pub struct ParamNote { pub name: str, pub maybe: bool, pub lua: str, pub line: u64 }
+pub struct ResultNote { pub lua: str, pub line: u64 }
+
+/// `---@class name: parent`, with its `---@field` lines.
+pub struct LuaClass {
+    pub name: str
+    pub file: str
+    pub line: u64
+    pub parents: Vec<str> = []
+    pub text: Vec<str> = []
+    pub fields: Vec<FieldNote> = []
+}
+pub struct FieldNote { pub name: str, pub maybe: bool, pub lua: str, pub text: str, pub file: str, pub line: u64 }
 
 /// Reads one line after `---`. It is line `line` of the script.
 pub fn Notes.read(mut n: Notes, text: str, line: u64) {
@@ -23,15 +34,14 @@ pub fn Notes.read(mut n: Notes, text: str, line: u64) {
         let lua = first_type(rest[end..rest.len()]).0
         let maybe = name.ends_with("?")
         if maybe { name = name[0..name.len() - 1].clone() }
-        let ty = blood_name(if maybe && lua != "" { "($lua)?" } else { lua })
-        n.params.push(ParamNote { name, ty, lua, line })
+        n.params.push(ParamNote { name, maybe, lua, line })
     } else if s.starts_with("@return ") {
         // More types can follow after commas. After a name or text, a comma is only a comma.
         let rest = s[8..s.len()].clone()
         while true {
             let (lua, after) = first_type(rest)
             if lua == "" { break }
-            n.results.push(ResultNote { ty: blood_name(lua), lua, line })
+            n.results.push(ResultNote { lua, line })
             if !after.starts_with(",") { break }
             rest = after[1..after.len()].clone()
         }
@@ -71,21 +81,201 @@ fn first_type(text: str) -> (str, str) {
     (s[0..i].clone(), s[i..s.len()].trim().clone())
 }
 
-/// The type in Blood for one in a comment, or empty.
-fn blood_name(lua: str) -> str {
+/// The classes in a file's `---` lines: line numbers from 1, and the text after `---`.
+pub fn read_classes(file: str, lines: Vec<(u64, str)>) -> Vec<LuaClass> {
+    let out: Vec<LuaClass> = []
+    let text: Vec<str> = []
+    let is_open = false
+    let before: u64 = 0
+    for (line, comment) in lines {
+        if line != before + 1 { is_open = false; text = [] }
+        before = line
+        let s = comment.trim().clone()
+        if s.starts_with("@class ") {
+            let c = LuaClass { name: "", file: file.clone(), line, text: text.clone() }
+            c.read(s[7..s.len()].trim())
+            is_open = c.name != ""
+            if is_open { out.push(c) }
+            text = []
+        } else if s.starts_with("@field ") {
+            if is_open { let at = out.len() - 1; out[at].fields.push(field_note(s[7..s.len()].trim(), file, line)) }
+        } else if !s.starts_with("@") { text.push(s) }
+    }
+    out
+}
+
+/// `(exact) Name: Parent, Other`
+fn LuaClass.read(mut c: LuaClass, text: str) {
+    let s = text.clone()
+    if s.starts_with("(") && (try s.find(")")) is .Ok(i) { s = s[i + 1..s.len()].trim().clone() }
+    let end: u64 = 0
+    while end < s.len() && !is_blank(s.byte(end)) && s.byte(end) != ':' { end += 1 }
+    c.name = s[0..end].clone()
+    let rest = s[end..s.len()].trim().clone()
+    if !rest.starts_with(":") { return }
+    let parents = rest[1..rest.len()].clone()
+    for p in parents.split(",") { let name = p.trim().clone(); c.parents.push(name[0..word_end(name)].clone()) }
+}
+
+/// `private name? type text`
+fn field_note(text: str, file: str, line: u64) -> FieldNote {
+    let s = text.clone()
+    let end = word_end(s)
+    if s[0..end] == "public" || s[0..end] == "private" || s[0..end] == "protected" || s[0..end] == "package" {
+        let rest = s[end..s.len()].trim().clone()
+        // A field can have such a name, too.
+        if word_end(rest) < rest.len() { s = rest; end = word_end(s) }
+    }
+    let name = s[0..end].clone()
+    let (lua, more) = first_type(s[end..s.len()])
+    if more.starts_with("#") || more.starts_with("@") { more = more[1..more.len()].trim().clone() }
+    let maybe = name.ends_with("?")
+    if maybe { name = name[0..name.len() - 1].clone() }
+    FieldNote { name, maybe, lua, text: more, file: file.clone(), line }
+}
+
+/// The classes of all scripts, and the structs that Blood gets for those that its functions use.
+pub struct Classes {
+    all: Map<str, LuaClass> = Map.new()
+    /// The names of the structs.
+    names: Map<str, str> = Map.new()
+    /// Those in use, in the order in which they were found.
+    used: Vec<str> = []
+    /// What each struct has inside itself, not in a list. A struct can't have itself inside.
+    holds: Map<str, Vec<str>> = Map.new()
+}
+
+/// `taken` are the names that no struct can have, and gets theirs.
+pub fn new_classes(found: Vec<LuaClass>, mut taken: Set<str>, mut says: Vec<str>) -> Classes {
+    let c = Classes {}
+    for x in found {
+        if c.all.get_view(x.name) is .Some(first) { says.push("${x.file}:${x.line}: the class '${x.name}' is already in ${first.file}:${first.line}, which counts"); continue }
+        c.names.insert(x.name.clone(), free(word_of(x.name), mut taken))
+        c.all.insert(x.name.clone(), x.clone())
+    }
+    c
+}
+
+/// The type in Blood for one in a comment, or empty. A struct in it that isn't in a list goes to `inside`.
+fn Classes.type_of(mut c: Classes, lua: str, mut inside: Vec<str>) -> str {
     let maybe = false
     let one = ""
     for part in choices(lua) {
         if part == "nil" { maybe = true; continue }
         let s = part.clone()
         while s.ends_with("?") { maybe = true; s = s[0..s.len() - 1].trim().clone() }
-        let ty = if s.starts_with("(") && s.ends_with(")") { blood_name(s[1..s.len() - 1]) } else {
-            match s { "number" => "f64", "integer" => "i64", "string" => "str", "boolean" => "bool", _ => "" }
+        let ty = match s { "number" => "f64", "integer" => "i64", "string" => "str", "boolean" => "bool", _ => "" }
+        if ty == "" {
+            if s.starts_with("(") && s.ends_with(")") { ty = c.type_of(s[1..s.len() - 1], mut inside) }
+            else if s.ends_with("[]") {
+                let in_list: Vec<str> = []
+                let item = c.type_of(s[0..s.len() - 2], mut in_list)
+                // Lua can't tell how long a list with `nil` in it is.
+                if item != "" && !item.starts_with("Option<") { ty = "Vec<$item>" }
+            } else if c.fields(s).len() > 0 {
+                if !c.used.contains(s) { c.used.push(s.clone()) }
+                inside.push(s.clone())
+                ty = blood_word(c.names.lookup(s) ?? "")
+            }
         }
         if ty == "" || one != "" && one != ty { return "" }
         one = ty
     }
     if one.starts_with("Option<") || one == "" || !maybe { one } else { "Option<$one>" }
+}
+
+/// Why there is no type in Blood for `lua`.
+fn Classes.why_not(c: Classes, lua: str) -> str {
+    let name = lua.clone()
+    while name.ends_with("?") || name.ends_with("[]") { name = name[0..name.len() - (if name.ends_with("?") { 1 } else { 2 })].clone() }
+    if c.all.get_view(name) is .Some(_) && c.fields(name).len() == 0 { "'$lua', a class without ---@field" } else { "'$lua', which moonbind doesn't know" }
+}
+
+/// All fields of a class, its parents' first. One with the same name counts instead of theirs.
+fn Classes.fields(c: Classes, name: str) -> Vec<FieldNote> {
+    let order: Vec<str> = []
+    c.with_parents(name, mut order)
+    let out: Vec<FieldNote> = []
+    for n in order {
+        let .Some(x) = c.all.get_cloned(n) else { continue }
+        for f in x.fields {
+            let at = out.len()
+            for i in 0..out.len() { if out[i].name == f.name { at = i } }
+            if at < out.len() { out[at] = f.clone() } else { out.push(f.clone()) }
+        }
+    }
+    out
+}
+
+fn Classes.with_parents(c: Classes, name: str, mut order: Vec<str>) {
+    let seen: Vec<str> = [name.clone()]
+    let next: u64 = 0
+    while next < seen.len() {
+        if c.all.get_cloned(seen[next]) is .Some(x) { for p in x.parents { if !seen.contains(p) { seen.push(p.clone()) } } }
+        next += 1
+    }
+    for i in 0..seen.len() { order.push(seen[seen.len() - 1 - i].clone()) }
+}
+
+/// Whether the struct `from` has `to` inside.
+fn Classes.reaches(c: Classes, from: str, to: str) -> bool {
+    let seen: Vec<str> = [from.clone()]
+    let next: u64 = 0
+    while next < seen.len() {
+        if seen[next] == to { return true }
+        for n in c.holds.get_cloned(seen[next]) ?? [] { if !seen.contains(n) { seen.push(n.clone()) } }
+        next += 1
+    }
+    false
+}
+
+/// The structs for all classes in use.
+pub fn Classes.write(mut c: Classes, mut says: Vec<str>) -> str {
+    let out = ""
+    let next: u64 = 0
+    while next < c.used.len() {
+        let name = c.used[next].clone()
+        next += 1
+        let .Some(x) = c.all.get_cloned(name) else { continue }
+        for p in x.parents { if c.all.get_view(p) is .None { says.push("${x.file}:${x.line}: '$name' is based on '$p', which is no class in these scripts") } }
+        let own = c.names.lookup(name) ?? ""
+        if own != name { says.push("${x.file}:${x.line}: the class '$name' is '$own' in Blood") }
+        let own_type = blood_word(own)
+        let fields = ""
+        let puts = ""
+        let gets: Vec<str> = []
+        for f in c.fields(name) {
+            let missing = "${f.file}:${f.line}: '$own' in Blood has no field '${f.name}'"
+            if f.name != word_of(f.name) || f.name == "_" { says.push("$missing: Blood can't have a name like that"); continue }
+            let inside: Vec<str> = []
+            let ty = c.type_of(if f.maybe { "(${f.lua})?" } else { f.lua }, mut inside)
+            if ty == "" { says.push("$missing: it is ${c.why_not(f.lua)}"); continue }
+            let round = false
+            for n in inside { round = round || c.reaches(n, name) }
+            if round { says.push("$missing: a struct can't have itself inside, only in a list"); continue }
+            for n in inside { c.holds.push_entry(name.clone(), n.clone()) }
+            let word = blood_word(f.name)
+            if f.text != "" { fields.push("    /// ${f.text}\n") }
+            fields.push("    pub $word: $ty${if ty.starts_with("Option<") { " = .None" } else { "" }}\n")
+            puts.push("        moonbind_run.put(mut vm, t, ${quoted(f.name)}, x.$word)?\n")
+            gets.push("            $word: moonbind_run.get(mut vm, t, ${quoted(f.name)}, depth)?\n")
+        }
+        out.push("\n")
+        for t in x.text { out.push(if t == "" { "///\n" } else { "/// $t\n" }) }
+        out.push("@derive(Show, Eq)\npub struct $own_type {\n$fields}\n\nimpl moonbind_run.ToLua for $own_type {\n")
+        out.push("    fn to_lua(x: $own_type, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {\n")
+        out.push("        let t = moonbind_run.new_table(mut vm, ${gets.len()}, \"\")?\n$puts        .Table(t)\n    }\n}\n\nimpl moonbind_run.FromLua for $own_type {\n")
+        out.push("    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> $own_type fails { moonbind_run.Wrong } {\n")
+        out.push("        let t = moonbind_run.table_of(mut vm, v, ${quoted(name)}, depth)?\n        $own_type {\n${std.text.join(gets, "")}        }\n    }\n}\n")
+    }
+    out
+}
+
+/// `name` with `_` for all that a name in Blood can't have.
+pub fn word_of(name: str) -> str {
+    let out = ""
+    for c in name.chars() { if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' { std.text.push_scalar(mut out, c) } else { out.push("_") } }
+    if out == "" || out.byte(0) >= '0' && out.byte(0) <= '9' { "_$out" } else { out }
 }
 
 /// The parts between each `|` that isn't in brackets.
@@ -104,11 +294,38 @@ fn choices(lua: str) -> Vec<str> {
 }
 
 test "types in comments" {
+    let says: Vec<str> = []
+    let taken: Set<str> = Set.new()
+    let c = new_classes([LuaClass { name: "Empty", file: "", line: 1 }, LuaClass { name: "my.P", file: "", line: 2, fields: [field_note("a integer", "", 3)] }], mut taken, mut says)
     for (lua, want) in [
         ("number", "f64"), ("integer", "i64"), ("string", "str"), ("boolean", "bool"), ("string?", "Option<str>"), ("nil|number", "Option<f64>"),
-        ("integer | nil", "Option<i64>"), ("(string)?", "Option<str>"), ("(string|nil)?", "Option<str>"), ("string|number", ""), ("string[]", ""),
-        ("table<string, number>", ""), ("Player", ""), ("fun(a: number): string", ""), ("any", ""), ("nil", ""), ("", ""), ("string|string", "str"), ("\"a\"|\"b\"", "")
-    ] { assert blood_name(lua) == want }
+        ("integer | nil", "Option<i64>"), ("(string)?", "Option<str>"), ("(string|nil)?", "Option<str>"), ("string|number", ""), ("table<string, number>", ""),
+        ("Player", ""), ("fun(a: number): string", ""), ("any", ""), ("nil", ""), ("", ""), ("string|string", "str"), ("\"a\"|\"b\"", ""),
+        ("string[]", "Vec<str>"), ("number[][]", "Vec<Vec<f64>>"), ("string[]?", "Option<Vec<str>>"), ("string?[]", ""), ("(string|nil)[]", ""), ("(string)[]", "Vec<str>"),
+        ("string|integer[]", ""), ("any[]", ""), ("[]", ""), ("Empty", ""), ("my.P", "my_P"), ("my.P[]?", "Option<Vec<my_P>>")
+    ] { let inside: Vec<str> = []; assert c.type_of(lua, mut inside) == want }
+    assert c.used == ["my.P"]
+}
+
+test "classes in comments" {
+    let lines = [
+        (1u64, " A player"), (2, "@class Player: Thing, Other text"), (3, "@field name string  the name"), (4, "@field private hp? integer # points"), (5, "@field package string"), (6, "@field [string] any"),
+        (8, "@field lost string"), (10, "@class (exact) Thing : Player"), (11, "@field name integer"), (12, "@field all Player[]"), (13, "@field one Player?")
+    ]
+    let all = read_classes("s.lua", [(n, t.clone()) for (n, t) in lines])
+    assert all.len() == 2 && all[0].text == ["A player"] && all[0].parents == ["Thing", "Other"] && all[1].name == "Thing" && all[1].parents == ["Player"]
+    let shown = ["${f.name} ${f.maybe} ${f.lua} ${f.text}" for f in all[0].fields]
+    assert shown == ["name false string the name", "hp true integer points", "package false string ", "[string] false any "]
+    let says: Vec<str> = []
+    let taken: Set<str> = Set.new()
+    let _ = taken.insert("Thing")
+    let c = new_classes(all, mut taken, mut says)
+    let inside: Vec<str> = []
+    assert c.type_of("Player", mut inside) == "Player"
+    let code = c.write(mut says)
+    assert code.contains("pub struct Player {\n    pub name: str\n") == false
+    assert code.contains("    pub all: Vec<Player>\n") && !code.contains("pub one") && !code.contains("lost")
+    assert says.len() == 3
 }
 
 test "lines" {
@@ -120,8 +337,7 @@ test "lines" {
     for i in 0..lines.len() { n.read(lines[i], i) }
     assert n.text == ["What it does"]
     assert std.text.join([p.name.clone() for p in n.params], ";") == "a;b;c;f;..."
-    assert std.text.join([p.ty.clone() for p in n.params], ";") == "f64;Option<str>;;;"
-    assert n.params[3].lua == "fun(x: number, y: number): string"
-    assert std.text.join([r.ty.clone() for r in n.results], ";") == "f64;Option<str>;i64;Option<str>;"
+    assert std.text.join(["${p.lua} ${p.maybe}" for p in n.params], ";") == "number false;string|nil true; false;fun(x: number, y: number): string false;any false"
+    assert std.text.join([r.lua.clone() for r in n.results], ";") == "number;string?;integer;string | nil;table<string, number>"
     assert n.results[2].line == 6
 }

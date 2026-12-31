@@ -1,4 +1,7 @@
-# moonbind: Blood packages in Lua
+# moonbind: Blood packages in Lua, and Lua in Blood
+
+- `moonbind build`: a Lua script uses Blood packages. That is the first part of this page.
+- `moonbind package`: a Blood program calls the functions of a Lua script, see [Lua functions in Blood](#lua-functions-in-blood).
 
 A script in Blood Moon can use any Blood package. Write `require("blood/...")`, and build:
 
@@ -127,6 +130,88 @@ moonbind build game.lua --allow fs,net
 - Bound functions in compute tasks, which run in a VM of their own
 - Only Linux on x86-64 is tested
 
+## Lua functions in Blood
+
+```lua
+-- rules.lua
+local rules = {}
+
+---@class Player
+---@field name string
+---@field hp integer
+
+---@param p Player
+---@param points integer
+---@return Player
+function rules.hit(p, points) p.hp = p.hp - points; return p end
+
+function rules.greet(name) return "Hello " .. name end
+
+return rules
+```
+
+```bash
+moonbind package rules.lua -o lua/rules
+```
+
+```blood
+let lua = moonbind_run.new_lua()?
+let ann = rules.hit(mut lua, rules.Player { name: "Ann", hp: 100 }, 30)?   // checked when it compiles
+let text: str = rules.greet(mut lua, "Ann")?                              // no comments: checked when it runs
+```
+
+`moonbind package` writes an ordinary Blood package with the script inside, and prints the lines to add to your `workspace.blood` and
+`package.blood`. A whole example is in [`examples/moonbind/rules`](../../examples/moonbind/rules): `blood run rules_app.main`.
+
+- After a change in Lua, run it again. It overwrites only what it made itself.
+- Blood takes only packages inside your project, so `bloodmoon` and `moonbind_run` are copied beside the new package, unless Blood Moon is
+  in your project already.
+- Scripts beside it that it gets with `require("utils")` are put inside, too.
+- Scripts share one Lua as long as you pass the same `lua`. Each `new_lua()` has variables of its own. It has no files and no network.
+- `lua.output()` returns what `print` has written.
+
+### Which functions
+
+Those in the table that the script returns, if they are put there at the top level: `function rules.f`, `rules.f = f`, `{ f = f }`.
+Skipped, with a message: methods (`rules:f`), functions with `...`, those in a table inside the table, and the names `main`, `Option`,
+`Vec` and `moonbind_run`.
+
+### Types
+
+| Comment in Lua | Blood |
+|---|---|
+| `number`, `integer`, `string`, `boolean` | `f64`, `i64`, `str`, `bool` |
+| `T?`, `T\|nil`, `---@param x? T` | `Option<T>`. At the end it can be left out of the call |
+| `T[]` | `Vec<T>` |
+| `---@class` with `---@field` | a struct with these fields, and those of its parents |
+| several `---@return` | a tuple |
+| none, or another type | anything that fits, checked when it runs |
+
+- The comments have to be directly above the function. moonbind says which types it doesn't know, and where.
+- **Comments aren't trusted.** Each result is checked. One that doesn't fit is a failure, such as
+  `bad result of 'rules.hit' (field 'hp': number expected, got nil)`.
+- **Without a comment**, Blood needs to know the types from your side: `5i64`, `["a", "b"].to_vec()`, `let s: str = ...`. For a result that
+  you don't need: `let _: moonbind_run.Unused = ...`.
+- **Lists and structs are copies.** If Lua changes one, Blood sees that only in what the function returns.
+- A struct has no methods in Lua, so `p:heal()` doesn't work on it. In the other direction, fields can come from the class, through tables in
+  `__index`. `__index` functions don't run.
+- A field with an unknown type is missing in the struct, and moonbind says so. Lua doesn't get it, either.
+- A list with a gap is a failure, too: `{ 1, nil, 3 }`. Other fields in it, such as `n`, are ignored. Lists with `nil` (`string?[]`) have no type in Blood.
+- A struct can have itself only in a list. Results can be 100 tables deep.
+
+### Errors
+
+Everything that goes wrong in Lua is a `moonbind_run.LuaError`. `message` has the position: `rules.lua:23: Ann can't take -1 points`. The next
+call works as usual.
+
+### What it can't do
+
+- `require("blood/...")` in these scripts, files and the network
+- Maps, methods, `...`, Blood closures for Lua functions, and Lua tables or functions that Blood keeps
+- Two packages in one Lua whose scripts have the same name and different text. That is an error when the second one is called
+
+A call takes about 90 ns, about 360 ns with text, and about 2.4 µs with a small struct there and back.
+
 ## Tests
 
 ```bash
@@ -137,5 +222,9 @@ python3 tests/moonbind/build.py ./moonbind "$(which blood)"
 python3 tests/moonbind/list.py ./moonbind "$(which blood)"
 ```
 
-The first one builds about 20 programs. [`run.py`](../../tests/moonbind/run.py) and `speed.py` test one program with the package
+```bash
+python3 tests/moonbind/lua.py ./moonbind "$(which blood)"
+```
+
+The first one builds about 20 programs, and the last one tests `moonbind package`. [`run.py`](../../tests/moonbind/run.py) and `speed.py` test one program with the package
 [`physics`](../../examples/moonbind/physics), which can also be [the one with wrappers written by hand](../../examples/moonbind/app).

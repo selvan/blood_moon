@@ -26,6 +26,7 @@
 - **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs on other threads).
 - **Pre-Execution Static Auditing (`caps`)**: statically inspect every reachable prototype and nested closure in compiled bytecode to see which globals, libraries, and methods a script touches *before* running a single instruction.
 - **Blood packages with `require`**: `require("blood/physics")` in a script is enough. [`moonbind`](tools/moonbind/README.md) writes the wrappers and builds one program.
+- **Lua functions in Blood**: `rules.hit(mut lua, ann, 30)` calls a function of `rules.lua`. With `---@param` comments, Blood checks the types when it compiles. [`moonbind package`](tools/moonbind/README.md#lua-functions-in-blood) makes the package.
 - **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: in your own Blood program, expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
 - **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~571 KB, zero JS host imports).
 
@@ -583,10 +584,10 @@ bloodmoon/
 │   ├── tables.lua             # Table reads and writes, metatables, methods and results, checked against a slow way
 │   └── lua55_conformance.lua  # 175-check Lua 5.5 conformance suite
 ├── tools/
-│   └── moonbind/              # Lets Lua scripts use any Blood package
+│   └── moonbind/              # Lets Lua scripts use Blood packages, and Blood call Lua scripts
 ├── examples/
 │   ├── host_calls/            # A Blood program whose Lua code calls C, at once and in the background
-│   ├── moonbind/              # A package for moonbind, and a program with wrappers written by hand
+│   ├── moonbind/              # A package for moonbind, a program with wrappers written by hand, and one with rules in Lua
 │   └── showcase.lua           # Feature showcase
 └── web/
     └── index.html             # Browser Wasm demo

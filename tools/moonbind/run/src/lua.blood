@@ -95,7 +95,8 @@ fn load_module(mut vm: bloodmoon.vm.Vm, name: str, file: str, text: str) -> bloo
 // --- Values whose type only Blood knows ---
 
 pub trait ToLua { fn to_lua(x: Self, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value from {} fails { bloodmoon.vm.VmError } }
-pub trait FromLua { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> Self from {} fails { Wrong } }
+/// `depth` counts the tables around `v`, since a table in Lua can contain itself.
+pub trait FromLua { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> Self from {} fails { Wrong } }
 
 /// The argument `param` of `f`.
 pub fn Lua.give<T: ToLua>(mut l: Lua, x: T, param: str, f: str) -> bloodmoon.runtime.Value fails { LuaError } {
@@ -104,7 +105,7 @@ pub fn Lua.give<T: ToLua>(mut l: Lua, x: T, param: str, f: str) -> bloodmoon.run
 
 /// Result `i` of `f`, from 0.
 pub fn Lua.take<T: FromLua>(mut l: Lua, vals: Vec<bloodmoon.runtime.Value>, i: u64, f: str) -> T fails { LuaError } {
-    try { FromLua.from_lua(arg(vals, i), mut l.vm)? } catch { Wrong { why } => fail LuaError { message: "bad result${if i == 0 { "" } else { " #${i + 1}" }} of '$f' ($why)" } }
+    try { FromLua.from_lua(arg(vals, i), mut l.vm, 0)? } catch { Wrong { why } => fail LuaError { message: "bad result${if i == 0 { "" } else { " #${i + 1}" }} of '$f' ($why)" } }
 }
 
 impl ToLua for i64 { fn to_lua(x: i64, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Int(x) } }
@@ -123,23 +124,86 @@ impl<T: ToLua> ToLua for Option<T> {
     fn to_lua(x: Option<T>, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { match x { .Some(v) => ToLua.to_lua(v, mut vm)?, .None => .Nil } }
 }
 
-impl FromLua for i64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> i64 fails { Wrong } { to_i64(mut vm, v)? } }
-impl FromLua for i32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> i32 fails { Wrong } { to_i32(mut vm, v)? } }
-impl FromLua for i16 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> i16 fails { Wrong } { to_i16(mut vm, v)? } }
-impl FromLua for i8 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> i8 fails { Wrong } { to_i8(mut vm, v)? } }
-impl FromLua for u64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> u64 fails { Wrong } { to_u64(mut vm, v)? } }
-impl FromLua for u32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> u32 fails { Wrong } { to_u32(mut vm, v)? } }
-impl FromLua for u16 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> u16 fails { Wrong } { to_u16(mut vm, v)? } }
-impl FromLua for u8 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> u8 fails { Wrong } { to_u8(mut vm, v)? } }
-impl FromLua for f64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> f64 fails { Wrong } { to_f64(mut vm, v)? } }
-impl FromLua for f32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> f32 fails { Wrong } { to_f32(mut vm, v)? } }
-impl FromLua for bool { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> bool fails { Wrong } { to_bool(mut vm, v)? } }
-impl FromLua for str { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> str fails { Wrong } { to_text(mut vm, v)? } }
+impl FromLua for i64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> i64 fails { Wrong } { to_i64(mut vm, v)? } }
+impl FromLua for i32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> i32 fails { Wrong } { to_i32(mut vm, v)? } }
+impl FromLua for i16 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> i16 fails { Wrong } { to_i16(mut vm, v)? } }
+impl FromLua for i8 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> i8 fails { Wrong } { to_i8(mut vm, v)? } }
+impl FromLua for u64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> u64 fails { Wrong } { to_u64(mut vm, v)? } }
+impl FromLua for u32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> u32 fails { Wrong } { to_u32(mut vm, v)? } }
+impl FromLua for u16 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> u16 fails { Wrong } { to_u16(mut vm, v)? } }
+impl FromLua for u8 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> u8 fails { Wrong } { to_u8(mut vm, v)? } }
+impl FromLua for f64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> f64 fails { Wrong } { to_f64(mut vm, v)? } }
+impl FromLua for f32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> f32 fails { Wrong } { to_f32(mut vm, v)? } }
+impl FromLua for bool { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> bool fails { Wrong } { to_bool(mut vm, v)? } }
+impl FromLua for str { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, _depth: u64) -> str fails { Wrong } { to_text(mut vm, v)? } }
 impl<T: FromLua> FromLua for Option<T> {
-    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> Option<T> fails { Wrong } { if v is .Nil { return .None }; .Some(FromLua.from_lua(v, mut vm)?) }
+    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> Option<T> fails { Wrong } { if v is .Nil { return .None }; .Some(FromLua.from_lua(v, mut vm, depth)?) }
+}
+
+// --- Lists and structs. Both sides get copies ---
+
+impl<T: ToLua> ToLua for Vec<T> {
+    fn to_lua(x: Vec<T>, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {
+        let t = vm.alloc_table_raw(x.len(), 0, .YoungSuspect)
+        for i in 0..x.len() { let v = ToLua.to_lua(x[i], mut vm)?; vm.table_raw_set(t, .Int(i.to_i64() + 1), v)? }
+        .Table(t)
+    }
+}
+impl<T: FromLua> FromLua for Vec<T> {
+    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> Vec<T> fails { Wrong } {
+        let .Table(t) = v else { fail wrong_type(mut vm, v, "list") }
+        not_too_deep(depth)?
+        let n = try { vm.table_raw_len(t)? } catch { bloodmoon.vm.VmError { msg, .. } => fail Wrong { why: msg } }
+        if has_more(vm.table_data[t.index.to_u64()], n) { fail Wrong { why: "list expected, got a table without item ${n + 1}" } }
+        let out: Vec<T> = []
+        for i in 1..n + 1 {
+            let item = (try vm.table_raw_get(t, .Int(i))).ok() ?? .Nil
+            out.push(try { FromLua.from_lua(item, mut vm, depth + 1)? } catch { Wrong { why } => fail Wrong { why: "item $i: $why" } })
+        }
+        out
+    }
+}
+
+/// Whether a table has items after a gap, which its length `n` doesn't count, or no items but fields.
+fn has_more(t: bloodmoon.runtime.Table, n: i64) -> bool {
+    for i in n.to_u64()..t.array.len() { if !(t.array[i] is .Nil) { return true } }
+    for x in t.nodes {
+        if x.val is .Nil || x.key is .Nil { continue }
+        if n == 0 || (x.key is .Int(i) && (i < 1 || i > n)) { return true }
+    }
+    false
+}
+
+const MOST_TABLES: u64 = 100
+
+fn not_too_deep(depth: u64) fails { Wrong } { if depth >= MOST_TABLES { fail Wrong { why: "more than $MOST_TABLES tables inside each other" } } }
+
+/// Gives the table for a struct the field `name`.
+pub fn put<T: ToLua>(mut vm: bloodmoon.vm.Vm, t: bloodmoon.mem.Handle, name: str, x: T) fails { bloodmoon.vm.VmError } {
+    let v = ToLua.to_lua(x, mut vm)?
+    set(mut vm, t, name, v)?
+}
+
+/// The table for the struct `ty`.
+pub fn table_of(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value, ty: str, depth: u64) -> bloodmoon.mem.Handle fails { Wrong } {
+    not_too_deep(depth)?
+    to_table(mut vm, v, ty)?
+}
+
+/// The field `name` of the table for a struct. It can come from its class: from tables in `__index`. No function in Lua runs.
+pub fn get<T: FromLua>(mut vm: bloodmoon.vm.Vm, t: bloodmoon.mem.Handle, name: str, depth: u64) -> T fails { Wrong } {
+    let at = t
+    let v = field(mut vm, at, name)?
+    for _ in 0..MOST_TABLES {
+        if !(v is .Nil) { break }
+        let .Table(next) = (try vm.metafield(.Table(at), "__index")).ok() ?? .Nil else { break }
+        at = next
+        v = field(mut vm, at, name)?
+    }
+    try { FromLua.from_lua(v, mut vm, depth + 1)? } catch { Wrong { why } => fail in_field(name, why) }
 }
 
 /// For a result that isn't needed, whatever it is: `let _: moonbind_run.Unused = rules.greet(mut lua, "Ann")?`
 pub struct Unused {}
 
-impl FromLua for Unused { fn from_lua(_v: bloodmoon.runtime.Value, mut _vm: bloodmoon.vm.Vm) -> Unused fails { Wrong } { Unused {} } }
+impl FromLua for Unused { fn from_lua(_v: bloodmoon.runtime.Value, mut _vm: bloodmoon.vm.Vm, _depth: u64) -> Unused fails { Wrong } { Unused {} } }

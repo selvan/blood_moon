@@ -1,0 +1,8 @@
+Package {
+    name: "rules_app"
+    entry: "rules_app.main"
+    deps: [
+        Dep { name: "rules" }
+        Dep { name: "moonbind_run", allow_ffi: true }
+    ]
+}

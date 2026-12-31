@@ -1,0 +1,61 @@
+/// The functions of rules.lua. Made by moonbind: after a change in the script, run `moonbind package` again.
+namespace rules
+
+/// Someone who plays.
+@derive(Show, Eq)
+pub struct Player {
+    pub name: str
+    /// points left
+    pub hp: i64
+    pub max: i64
+    pub title: Option<str> = .None
+}
+
+impl moonbind_run.ToLua for Player {
+    fn to_lua(x: Player, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {
+        let t = moonbind_run.new_table(mut vm, 4, "")?
+        moonbind_run.put(mut vm, t, "name", x.name)?
+        moonbind_run.put(mut vm, t, "hp", x.hp)?
+        moonbind_run.put(mut vm, t, "max", x.max)?
+        moonbind_run.put(mut vm, t, "title", x.title)?
+        .Table(t)
+    }
+}
+
+impl moonbind_run.FromLua for Player {
+    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> Player fails { moonbind_run.Wrong } {
+        let t = moonbind_run.table_of(mut vm, v, "Player", depth)?
+        Player {
+            name: moonbind_run.get(mut vm, t, "name", depth)?
+            hp: moonbind_run.get(mut vm, t, "hp", depth)?
+            max: moonbind_run.get(mut vm, t, "max", depth)?
+            title: moonbind_run.get(mut vm, t, "title", depth)?
+        }
+    }
+}
+
+pub fn new_player(mut lua: moonbind_run.Lua, name: str, max: Option<i64> = .None) -> Player fails { moonbind_run.LuaError } {
+    let f = lua.function("rules", scripts, "new_player")?
+    let r = lua.call(f, [lua.give(name, "name", "rules.new_player")?, lua.give(max, "max", "rules.new_player")?])?
+    lua.take(r, 0, "rules.new_player")?
+}
+
+/// The player after a hit, or after a rest if `points` is left out.
+pub fn hit(mut lua: moonbind_run.Lua, p: Player, points: Option<i64> = .None) -> Player fails { moonbind_run.LuaError } {
+    let f = lua.function("rules", scripts, "hit")?
+    let r = lua.call(f, [lua.give(p, "p", "rules.hit")?, lua.give(points, "points", "rules.hit")?])?
+    lua.take(r, 0, "rules.hit")?
+}
+
+/// One line for each player, the lowest score first.
+pub fn ranking(mut lua: moonbind_run.Lua, names: Vec<str>, scores: Vec<i64>) -> Vec<str> fails { moonbind_run.LuaError } {
+    let f = lua.function("rules", scripts, "ranking")?
+    let r = lua.call(f, [lua.give(names, "names", "rules.ranking")?, lua.give(scores, "scores", "rules.ranking")?])?
+    lua.take(r, 0, "rules.ranking")?
+}
+
+fn scripts() -> Vec<(str, str)> {
+    [
+        ("rules.lua", "-- Rules of a game, which the Blood program in src/main.blood calls.\nlocal rules = {}\n\n--- Someone who plays.\n---@class Player\n---@field name string\n---@field hp integer points left\n---@field max integer\n---@field title? string\n\n---@param name string\n---@param max? integer 100 if there is none\n---@return Player\nfunction rules.new_player(name, max)\n    return { name = name, hp = max or 100, max = max or 100 }\nend\n\n--- The player after a hit, or after a rest if `points` is left out.\n---@param p Player\n---@param points? integer\n---@return Player\nfunction rules.hit(p, points)\n    if points and points < 0 then error(p.name .. \" can't take \" .. points .. \" points\") end\n    p.hp = points and math.max(p.hp - points, 0) or p.max\n    return p\nend\n\n--- One line for each player, the lowest score first.\n---@param names string[]\n---@param scores integer[]\n---@return string[]\nfunction rules.ranking(names, scores)\n    local order, lines = {}, {}\n    for i = 1, #names do order[i] = i end\n    table.sort(order, function(a, b) return scores[a] < scores[b] end)\n    for i, k in ipairs(order) do lines[i] = names[k] .. \": \" .. scores[k] end\n    return lines\nend\n\nreturn rules\n")
+    ]
+}

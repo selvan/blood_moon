@@ -4,6 +4,8 @@
 - calls: right and wrong values, errors in Lua, memory and speed (lua/app), with the package that moonbind makes of rules.lua
 - refused: calls that must not compile
 - odd: unusual functions, names and comments, and a script that needs others (odd-names.lua, lua/odd)
+- shapes: lists and structs (shapes.lua, lua/shapes)
+- example: examples/moonbind/rules works, and its package is what moonbind makes of rules.lua
 - together: two packages in one program
 - within: a project with Blood Moon in it
 - again: a package is made anew, and folders of others stay as they are
@@ -35,7 +37,7 @@ REFUSED = [
 
 
 # What moonbind says to the odd script
-NOTES = """odd-names.lua:52: 'list' of 'unknown' is 'string[]', which moonbind doesn't know. The type is checked when it runs
+NOTES = """odd-names.lua:52: 'list' of 'unknown' is 'table<string, string>', which moonbind doesn't know. The type is checked when it runs
 odd-names.lua:53: 'who' of 'unknown' is 'Player', which moonbind doesn't know. The type is checked when it runs
 odd-names.lua:54: 'unknown' has no parameter 'nmae'
 odd-names.lua:55: 'unknown' returns 'Player', which moonbind doesn't know. The type is checked when it runs
@@ -46,6 +48,13 @@ odd-names.lua:82: Blood doesn't get 'main': in Blood, `main` is the start of a p
 odd-names.lua:83: Blood doesn't get 'Option': in Blood, `Option` is something else
 odd-names.lua:84: Blood doesn't get 'moonbind_run': in Blood, `moonbind_run` is something else
 odd-names.lua:86: Blood doesn't get 'sub.f': it is in a table inside the table
+"""
+
+SHAPES = """shapes.lua:30: 'none' returns 'Bare', a class without ---@field. The type is checked when it runs
+shapes.lua:16: 'Player' in Blood has no field 'bag': it is 'table<string, integer>', which moonbind doesn't know
+shapes.lua:17: 'Player' in Blood has no field '[integer]': Blood can't have a name like that
+shapes.lua:21: the class 'my.node' is 'my_node' in Blood
+parts/items.lua:7: 'Item' in Blood has no field 'owner': a struct can't have itself inside, only in a list
 """
 
 MISTAKES = [
@@ -124,6 +133,37 @@ def odd(root):
     assert text.replace(LUA + "/", "").endswith("\n" + NOTES), text
     start(root, "odd_app")
 
+
+def shapes(root):
+    project(root, "shapes")
+    text = make(root, os.path.join(LUA, "shapes.lua"), "lua/shapes")
+    assert text.replace(LUA + "/", "").endswith("\n" + SHAPES), text
+    return start(root, "shapes_app")
+
+
+def example(root):
+    folder = os.path.join(ROOT, "examples/moonbind/rules")
+    for part in ["src", "tools/moonbind/run/src", "examples/moonbind/rules"]:
+        shutil.copytree(os.path.join(ROOT, part), os.path.join(root, part))
+    for name in ["package.blood", "tools/moonbind/run/package.blood"]:
+        shutil.copy(os.path.join(ROOT, name), os.path.join(root, name))
+    write(root, "workspace.blood", 'Workspace { members: [".", "tools/moonbind/run", "examples/moonbind/rules", "examples/moonbind/rules/lua"] }\n')
+    path = os.path.join(root, "examples/moonbind/rules")
+    status, text = run(path, MOONBIND, "package", "rules.lua", "-o", "lua", "--bloodmoon", root)
+    assert status == 0 and text == "rules: 3 functions\n", text
+    for name in ["lua/package.blood", "lua/src/rules.blood"]:
+        with open(os.path.join(folder, name)) as old, open(os.path.join(path, name)) as new:
+            assert old.read() == new.read(), name + " is old. Run moonbind package again"
+    status, text = run(root, BLOOD, "run", "rules_app.main")
+    assert status == 0 and text == EXAMPLE, text
+
+
+EXAMPLE = """Ann has 70 of 100 points
+Ann has 100 of 100 points
+Bob: 5
+Ann: 12
+rules.lua:23: Ann can't take -1 points
+"""
 
 TOGETHER = """namespace app
 pub fn main() -> u8 {
@@ -211,7 +251,7 @@ def attempt(test):
 def main():
     # What measures the speed runs alone.
     results = [attempt(("calls", calls))]
-    tests = [("odd", odd), ("together", together), ("within", within), ("again", again)]
+    tests = [("odd", odd), ("shapes", shapes), ("example", example), ("together", together), ("within", within), ("again", again)]
     tests += [("refused: " + line, refused, line, want) for line, want in REFUSED]
     tests += [("mistake: " + want.strip(), mistake, name, text, want) for name, text, want in MISTAKES]
     with concurrent.futures.ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:

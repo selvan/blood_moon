@@ -49,7 +49,7 @@ function M.maybe(a, b, c, d) return a or b, c, d end
 ---@return integer
 function M.gap(first, last) return (first or 0) + last end
 
----@param list string[]
+---@param list table<string, string>
 ---@param who Player
 ---@param nmae string
 ---@return Player
