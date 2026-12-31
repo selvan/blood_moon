@@ -85,7 +85,7 @@ fn load_service(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_cor
         for p in op.params {
             let (ty, binder) = match p.binder { .View { ty } => (ty, blood.Binder.View), .Mut { ty } => (ty, blood.Binder.Mut), .Move { ty } => (ty, blood.Binder.Move) }
             let known = written(mut w, mut read, full, id, d, ty)? ?? Ty.Unit
-            if t.gap == "" && (known is .Unit || binder is .Mut) { t.gap = "a service function with this parameter" }
+            if t.gap == "" && (known is .Unit || binder is .Mut || holds_array(w, known)) { t.gap = "a service function with this parameter" }
             t.params.push(Formal { ty: known, binder })
         }
         match written(mut w, mut read, full, id, d, op.ret)? {

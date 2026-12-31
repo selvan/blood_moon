@@ -1,0 +1,245 @@
+/// Arrays of numbers that are worked on all at once, with the processor's SIMD instructions:
+///
+///     x.add_scaled(vx, dt)      // each x += vx * dt
+///
+/// In Blood Moon these are calls of its `simd` library. Other Lua gets loops that give the same numbers.
+/// A wrong size or index stops the program.
+namespace pulse
+
+// --- F32s ---
+
+/// Numbers of 32 bits, about 7 digits: half the memory of [[F64s]], and twice as fast in long arrays.
+pub struct F32s { priv numbers: Vec<f32> }
+
+/// `size` numbers, each of them `start`.
+pub fn F32s.new(size: u64, start: f64) -> F32s { F32s { numbers: Vec.filled<f32>(size, start.to_f32()) } }
+
+pub fn F32s.from_list(list: Vec<f64>) -> F32s {
+    let numbers = Vec.with_capacity<f32>(list.len())
+    for x in list { numbers.push(x.to_f32()) }
+    F32s { numbers }
+}
+
+pub fn F32s.to_list(a: F32s) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(a.numbers.len())
+    for x in a.numbers { out.push(x.to_f64()) }
+    out
+}
+
+pub fn F32s.len(a: F32s) -> u64 { a.numbers.len() }
+pub fn F32s.get(a: F32s, i: u64) -> f64 { a.numbers[i].to_f64() }
+pub fn F32s.set(mut a: F32s, i: u64, x: f64) { a.numbers[i] = x.to_f32() }
+
+/// Does `op` with the first `n` numbers of `a` and `b`.
+priv fn F32s.with_array(mut a: F32s, b: F32s, n: u64, op: NumOp, p: f64) {
+    assert(n <= a.numbers.len() && n <= b.numbers.len())
+    calculate32(mut a.numbers, b.numbers, n, op, .Array, 0.0, p.to_f32(), 0.0)
+}
+
+/// Does `op` with the first `n` numbers of `a` and the number `k`.
+priv fn F32s.with_number(mut a: F32s, k: f64, n: u64, op: NumOp, p: f64, q: f64) {
+    assert(n <= a.numbers.len())
+    calculate32(mut a.numbers, [], n, op, .Number, k.to_f32(), p.to_f32(), q.to_f32())
+}
+
+/// The number of numbers in both.
+priv fn F32s.same_len(a: F32s, b: F32s) -> u64 {
+    assert(a.numbers.len() == b.numbers.len())
+    a.numbers.len()
+}
+
+// With another array of the same size. `_first`: only the first `n` numbers, and the sizes may differ.
+
+/// Each `x` becomes `x + y`, with the number `y` at the same place in `b`.
+pub fn F32s.add(mut a: F32s, b: F32s) { let n = a.same_len(b); a.with_array(b, n, .Add, 0.0) }
+pub fn F32s.add_first(mut a: F32s, b: F32s, n: u64) { a.with_array(b, n, .Add, 0.0) }
+/// `x - y`.
+pub fn F32s.sub(mut a: F32s, b: F32s) { let n = a.same_len(b); a.with_array(b, n, .Sub, 0.0) }
+pub fn F32s.sub_first(mut a: F32s, b: F32s, n: u64) { a.with_array(b, n, .Sub, 0.0) }
+/// `x * y`.
+pub fn F32s.mul(mut a: F32s, b: F32s) { let n = a.same_len(b); a.with_array(b, n, .Mul, 0.0) }
+pub fn F32s.mul_first(mut a: F32s, b: F32s, n: u64) { a.with_array(b, n, .Mul, 0.0) }
+/// `x / y`.
+pub fn F32s.div(mut a: F32s, b: F32s) { let n = a.same_len(b); a.with_array(b, n, .Div, 0.0) }
+pub fn F32s.div_first(mut a: F32s, b: F32s, n: u64) { a.with_array(b, n, .Div, 0.0) }
+/// The smaller of `x` and `y`.
+pub fn F32s.min(mut a: F32s, b: F32s) { let n = a.same_len(b); a.with_array(b, n, .Min, 0.0) }
+pub fn F32s.min_first(mut a: F32s, b: F32s, n: u64) { a.with_array(b, n, .Min, 0.0) }
+/// The greater of `x` and `y`.
+pub fn F32s.max(mut a: F32s, b: F32s) { let n = a.same_len(b); a.with_array(b, n, .Max, 0.0) }
+pub fn F32s.max_first(mut a: F32s, b: F32s, n: u64) { a.with_array(b, n, .Max, 0.0) }
+/// `x + y * k`.
+pub fn F32s.add_scaled(mut a: F32s, b: F32s, k: f64) { let n = a.same_len(b); a.with_array(b, n, .AddScaled, k) }
+pub fn F32s.add_scaled_first(mut a: F32s, b: F32s, k: f64, n: u64) { a.with_array(b, n, .AddScaled, k) }
+/// `x + (y - x) * t`: from `x` to `y` as `t` goes from 0 to 1.
+pub fn F32s.lerp(mut a: F32s, b: F32s, t: f64) { let n = a.same_len(b); a.with_array(b, n, .Lerp, t) }
+pub fn F32s.lerp_first(mut a: F32s, b: F32s, t: f64, n: u64) { a.with_array(b, n, .Lerp, t) }
+/// `y`.
+pub fn F32s.copy_from(mut a: F32s, b: F32s) { let n = a.same_len(b); a.with_array(b, n, .Put, 0.0) }
+pub fn F32s.copy_from_first(mut a: F32s, b: F32s, n: u64) { a.with_array(b, n, .Put, 0.0) }
+
+// With one number.
+
+pub fn F32s.add_number(mut a: F32s, k: f64) { a.with_number(k, a.numbers.len(), .Add, 0.0, 0.0) }
+pub fn F32s.add_number_first(mut a: F32s, k: f64, n: u64) { a.with_number(k, n, .Add, 0.0, 0.0) }
+pub fn F32s.sub_number(mut a: F32s, k: f64) { a.with_number(k, a.numbers.len(), .Sub, 0.0, 0.0) }
+pub fn F32s.sub_number_first(mut a: F32s, k: f64, n: u64) { a.with_number(k, n, .Sub, 0.0, 0.0) }
+pub fn F32s.mul_number(mut a: F32s, k: f64) { a.with_number(k, a.numbers.len(), .Mul, 0.0, 0.0) }
+pub fn F32s.mul_number_first(mut a: F32s, k: f64, n: u64) { a.with_number(k, n, .Mul, 0.0, 0.0) }
+pub fn F32s.div_number(mut a: F32s, k: f64) { a.with_number(k, a.numbers.len(), .Div, 0.0, 0.0) }
+pub fn F32s.div_number_first(mut a: F32s, k: f64, n: u64) { a.with_number(k, n, .Div, 0.0, 0.0) }
+pub fn F32s.min_number(mut a: F32s, k: f64) { a.with_number(k, a.numbers.len(), .Min, 0.0, 0.0) }
+pub fn F32s.min_number_first(mut a: F32s, k: f64, n: u64) { a.with_number(k, n, .Min, 0.0, 0.0) }
+pub fn F32s.max_number(mut a: F32s, k: f64) { a.with_number(k, a.numbers.len(), .Max, 0.0, 0.0) }
+pub fn F32s.max_number_first(mut a: F32s, k: f64, n: u64) { a.with_number(k, n, .Max, 0.0, 0.0) }
+pub fn F32s.lerp_number(mut a: F32s, k: f64, t: f64) { a.with_number(k, a.numbers.len(), .Lerp, t, 0.0) }
+pub fn F32s.lerp_number_first(mut a: F32s, k: f64, t: f64, n: u64) { a.with_number(k, n, .Lerp, t, 0.0) }
+pub fn F32s.fill(mut a: F32s, k: f64) { a.with_number(k, a.numbers.len(), .Put, 0.0, 0.0) }
+pub fn F32s.fill_first(mut a: F32s, k: f64, n: u64) { a.with_number(k, n, .Put, 0.0, 0.0) }
+
+// Each number by itself.
+
+/// Not less than `low` and not more than `high`.
+pub fn F32s.clamp(mut a: F32s, low: f64, high: f64) { a.clamp_first(low, high, a.numbers.len()) }
+pub fn F32s.clamp_first(mut a: F32s, low: f64, high: f64, n: u64) { assert(low <= high); a.with_number(0.0, n, .Clamp, low, high) }
+pub fn F32s.neg(mut a: F32s) { a.with_number(0.0, a.numbers.len(), .Neg, 0.0, 0.0) }
+pub fn F32s.neg_first(mut a: F32s, n: u64) { a.with_number(0.0, n, .Neg, 0.0, 0.0) }
+pub fn F32s.abs(mut a: F32s) { a.with_number(0.0, a.numbers.len(), .Abs, 0.0, 0.0) }
+pub fn F32s.abs_first(mut a: F32s, n: u64) { a.with_number(0.0, n, .Abs, 0.0, 0.0) }
+pub fn F32s.sqrt(mut a: F32s) { a.with_number(0.0, a.numbers.len(), .Sqrt, 0.0, 0.0) }
+pub fn F32s.sqrt_first(mut a: F32s, n: u64) { a.with_number(0.0, n, .Sqrt, 0.0, 0.0) }
+pub fn F32s.floor(mut a: F32s) { a.with_number(0.0, a.numbers.len(), .Floor, 0.0, 0.0) }
+pub fn F32s.floor_first(mut a: F32s, n: u64) { a.with_number(0.0, n, .Floor, 0.0, 0.0) }
+
+// Results. `sum` and `dot` add in an order of their own, so their last digits can differ from a loop's.
+
+pub fn F32s.sum(a: F32s) -> f64 { total32(a.numbers, [], a.numbers.len()) }
+pub fn F32s.sum_first(a: F32s, n: u64) -> f64 { assert(n <= a.numbers.len()); total32(a.numbers, [], n) }
+/// The sum of all `x * y`.
+pub fn F32s.dot(a: F32s, b: F32s) -> f64 { let n = a.same_len(b); a.dot_first(b, n) }
+pub fn F32s.dot_first(a: F32s, b: F32s, n: u64) -> f64 { assert(n <= a.numbers.len() && n <= b.numbers.len()); total32(a.numbers, b.numbers, n) }
+/// The least number. NaN doesn't count. `None`: there are no numbers.
+pub fn F32s.lowest(a: F32s) -> Option<f64> { a.lowest_first(a.numbers.len()) }
+pub fn F32s.lowest_first(a: F32s, n: u64) -> Option<f64> { assert(n <= a.numbers.len()); if n == 0 { .None } else { .Some(extreme32(a.numbers, n, false).to_f64()) } }
+/// The greatest number.
+pub fn F32s.highest(a: F32s) -> Option<f64> { a.highest_first(a.numbers.len()) }
+pub fn F32s.highest_first(a: F32s, n: u64) -> Option<f64> { assert(n <= a.numbers.len()); if n == 0 { .None } else { .Some(extreme32(a.numbers, n, true).to_f64()) } }
+
+// --- F64s ---
+
+/// Numbers of 64 bits, as exact as `f64`.
+pub struct F64s { priv numbers: Vec<f64> }
+
+/// `size` numbers, each of them `start`.
+pub fn F64s.new(size: u64, start: f64) -> F64s { F64s { numbers: Vec.filled<f64>(size, start) } }
+
+pub fn F64s.from_list(list: Vec<f64>) -> F64s {
+    let numbers = Vec.with_capacity<f64>(list.len())
+    for x in list { numbers.push(x) }
+    F64s { numbers }
+}
+
+pub fn F64s.to_list(a: F64s) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(a.numbers.len())
+    for x in a.numbers { out.push(x) }
+    out
+}
+
+pub fn F64s.len(a: F64s) -> u64 { a.numbers.len() }
+pub fn F64s.get(a: F64s, i: u64) -> f64 { a.numbers[i] }
+pub fn F64s.set(mut a: F64s, i: u64, x: f64) { a.numbers[i] = x }
+
+/// Does `op` with the first `n` numbers of `a` and `b`.
+priv fn F64s.with_array(mut a: F64s, b: F64s, n: u64, op: NumOp, p: f64) {
+    assert(n <= a.numbers.len() && n <= b.numbers.len())
+    calculate64(mut a.numbers, b.numbers, n, op, .Array, 0.0, p, 0.0)
+}
+
+/// Does `op` with the first `n` numbers of `a` and the number `k`.
+priv fn F64s.with_number(mut a: F64s, k: f64, n: u64, op: NumOp, p: f64, q: f64) {
+    assert(n <= a.numbers.len())
+    calculate64(mut a.numbers, [], n, op, .Number, k, p, q)
+}
+
+/// The number of numbers in both.
+priv fn F64s.same_len(a: F64s, b: F64s) -> u64 {
+    assert(a.numbers.len() == b.numbers.len())
+    a.numbers.len()
+}
+
+// With another array of the same size. `_first`: only the first `n` numbers, and the sizes may differ.
+
+/// Each `x` becomes `x + y`, with the number `y` at the same place in `b`.
+pub fn F64s.add(mut a: F64s, b: F64s) { let n = a.same_len(b); a.with_array(b, n, .Add, 0.0) }
+pub fn F64s.add_first(mut a: F64s, b: F64s, n: u64) { a.with_array(b, n, .Add, 0.0) }
+/// `x - y`.
+pub fn F64s.sub(mut a: F64s, b: F64s) { let n = a.same_len(b); a.with_array(b, n, .Sub, 0.0) }
+pub fn F64s.sub_first(mut a: F64s, b: F64s, n: u64) { a.with_array(b, n, .Sub, 0.0) }
+/// `x * y`.
+pub fn F64s.mul(mut a: F64s, b: F64s) { let n = a.same_len(b); a.with_array(b, n, .Mul, 0.0) }
+pub fn F64s.mul_first(mut a: F64s, b: F64s, n: u64) { a.with_array(b, n, .Mul, 0.0) }
+/// `x / y`.
+pub fn F64s.div(mut a: F64s, b: F64s) { let n = a.same_len(b); a.with_array(b, n, .Div, 0.0) }
+pub fn F64s.div_first(mut a: F64s, b: F64s, n: u64) { a.with_array(b, n, .Div, 0.0) }
+/// The smaller of `x` and `y`.
+pub fn F64s.min(mut a: F64s, b: F64s) { let n = a.same_len(b); a.with_array(b, n, .Min, 0.0) }
+pub fn F64s.min_first(mut a: F64s, b: F64s, n: u64) { a.with_array(b, n, .Min, 0.0) }
+/// The greater of `x` and `y`.
+pub fn F64s.max(mut a: F64s, b: F64s) { let n = a.same_len(b); a.with_array(b, n, .Max, 0.0) }
+pub fn F64s.max_first(mut a: F64s, b: F64s, n: u64) { a.with_array(b, n, .Max, 0.0) }
+/// `x + y * k`.
+pub fn F64s.add_scaled(mut a: F64s, b: F64s, k: f64) { let n = a.same_len(b); a.with_array(b, n, .AddScaled, k) }
+pub fn F64s.add_scaled_first(mut a: F64s, b: F64s, k: f64, n: u64) { a.with_array(b, n, .AddScaled, k) }
+/// `x + (y - x) * t`: from `x` to `y` as `t` goes from 0 to 1.
+pub fn F64s.lerp(mut a: F64s, b: F64s, t: f64) { let n = a.same_len(b); a.with_array(b, n, .Lerp, t) }
+pub fn F64s.lerp_first(mut a: F64s, b: F64s, t: f64, n: u64) { a.with_array(b, n, .Lerp, t) }
+/// `y`.
+pub fn F64s.copy_from(mut a: F64s, b: F64s) { let n = a.same_len(b); a.with_array(b, n, .Put, 0.0) }
+pub fn F64s.copy_from_first(mut a: F64s, b: F64s, n: u64) { a.with_array(b, n, .Put, 0.0) }
+
+// With one number.
+
+pub fn F64s.add_number(mut a: F64s, k: f64) { a.with_number(k, a.numbers.len(), .Add, 0.0, 0.0) }
+pub fn F64s.add_number_first(mut a: F64s, k: f64, n: u64) { a.with_number(k, n, .Add, 0.0, 0.0) }
+pub fn F64s.sub_number(mut a: F64s, k: f64) { a.with_number(k, a.numbers.len(), .Sub, 0.0, 0.0) }
+pub fn F64s.sub_number_first(mut a: F64s, k: f64, n: u64) { a.with_number(k, n, .Sub, 0.0, 0.0) }
+pub fn F64s.mul_number(mut a: F64s, k: f64) { a.with_number(k, a.numbers.len(), .Mul, 0.0, 0.0) }
+pub fn F64s.mul_number_first(mut a: F64s, k: f64, n: u64) { a.with_number(k, n, .Mul, 0.0, 0.0) }
+pub fn F64s.div_number(mut a: F64s, k: f64) { a.with_number(k, a.numbers.len(), .Div, 0.0, 0.0) }
+pub fn F64s.div_number_first(mut a: F64s, k: f64, n: u64) { a.with_number(k, n, .Div, 0.0, 0.0) }
+pub fn F64s.min_number(mut a: F64s, k: f64) { a.with_number(k, a.numbers.len(), .Min, 0.0, 0.0) }
+pub fn F64s.min_number_first(mut a: F64s, k: f64, n: u64) { a.with_number(k, n, .Min, 0.0, 0.0) }
+pub fn F64s.max_number(mut a: F64s, k: f64) { a.with_number(k, a.numbers.len(), .Max, 0.0, 0.0) }
+pub fn F64s.max_number_first(mut a: F64s, k: f64, n: u64) { a.with_number(k, n, .Max, 0.0, 0.0) }
+pub fn F64s.lerp_number(mut a: F64s, k: f64, t: f64) { a.with_number(k, a.numbers.len(), .Lerp, t, 0.0) }
+pub fn F64s.lerp_number_first(mut a: F64s, k: f64, t: f64, n: u64) { a.with_number(k, n, .Lerp, t, 0.0) }
+pub fn F64s.fill(mut a: F64s, k: f64) { a.with_number(k, a.numbers.len(), .Put, 0.0, 0.0) }
+pub fn F64s.fill_first(mut a: F64s, k: f64, n: u64) { a.with_number(k, n, .Put, 0.0, 0.0) }
+
+// Each number by itself.
+
+/// Not less than `low` and not more than `high`.
+pub fn F64s.clamp(mut a: F64s, low: f64, high: f64) { a.clamp_first(low, high, a.numbers.len()) }
+pub fn F64s.clamp_first(mut a: F64s, low: f64, high: f64, n: u64) { assert(low <= high); a.with_number(0.0, n, .Clamp, low, high) }
+pub fn F64s.neg(mut a: F64s) { a.with_number(0.0, a.numbers.len(), .Neg, 0.0, 0.0) }
+pub fn F64s.neg_first(mut a: F64s, n: u64) { a.with_number(0.0, n, .Neg, 0.0, 0.0) }
+pub fn F64s.abs(mut a: F64s) { a.with_number(0.0, a.numbers.len(), .Abs, 0.0, 0.0) }
+pub fn F64s.abs_first(mut a: F64s, n: u64) { a.with_number(0.0, n, .Abs, 0.0, 0.0) }
+pub fn F64s.sqrt(mut a: F64s) { a.with_number(0.0, a.numbers.len(), .Sqrt, 0.0, 0.0) }
+pub fn F64s.sqrt_first(mut a: F64s, n: u64) { a.with_number(0.0, n, .Sqrt, 0.0, 0.0) }
+pub fn F64s.floor(mut a: F64s) { a.with_number(0.0, a.numbers.len(), .Floor, 0.0, 0.0) }
+pub fn F64s.floor_first(mut a: F64s, n: u64) { a.with_number(0.0, n, .Floor, 0.0, 0.0) }
+
+// Results. `sum` and `dot` add in an order of their own, so their last digits can differ from a loop's.
+
+pub fn F64s.sum(a: F64s) -> f64 { total64(a.numbers, [], a.numbers.len()) }
+pub fn F64s.sum_first(a: F64s, n: u64) -> f64 { assert(n <= a.numbers.len()); total64(a.numbers, [], n) }
+/// The sum of all `x * y`.
+pub fn F64s.dot(a: F64s, b: F64s) -> f64 { let n = a.same_len(b); a.dot_first(b, n) }
+pub fn F64s.dot_first(a: F64s, b: F64s, n: u64) -> f64 { assert(n <= a.numbers.len() && n <= b.numbers.len()); total64(a.numbers, b.numbers, n) }
+/// The least number. NaN doesn't count. `None`: there are no numbers.
+pub fn F64s.lowest(a: F64s) -> Option<f64> { a.lowest_first(a.numbers.len()) }
+pub fn F64s.lowest_first(a: F64s, n: u64) -> Option<f64> { assert(n <= a.numbers.len()); if n == 0 { .None } else { .Some(extreme64(a.numbers, n, false)) } }
+/// The greatest number.
+pub fn F64s.highest(a: F64s) -> Option<f64> { a.highest_first(a.numbers.len()) }
+pub fn F64s.highest_first(a: F64s, n: u64) -> Option<f64> { assert(n <= a.numbers.len()); if n == 0 { .None } else { .Some(extreme64(a.numbers, n, true)) } }

@@ -1566,8 +1566,8 @@ fn for_loop(x: Input, mut o: Output, e: std.meta.Expr, each: std.meta.ForExpr) -
     let wanted = if slot is .None { "_" } else { slot_name(x, slot) }
     let small = is_small(x, o, start) && is_small(x, o, limit)
     if !big || small && !inclusive || is_constant(x, start) && value(x, mut o, start)?.level == ATOM && !vs[0].text.starts_with("0x") {
-        let last = if is_constant(x, limit) && !inclusive && !vs[1].text.starts_with("0x") && !vs[1].text.starts_with("math") {
-            let n = (try std.num.parse_i64(vs[1].text)).ok() ?? return gap(limit, "this loop")?
+        let fixed = if is_constant(x, limit) && !inclusive { (try std.num.parse_i64(vs[1].text)).ok() } else { Option<i64>.None }
+        let last = if fixed is .Some(n) {
             "${n - 1}"
         } else if inclusive {
             if big { call(use_helper(mut o, "upto_u64"), [Lua { text: vs[1].text.clone(), level: vs[1].level }]).text } else { vs[1].text.clone() }

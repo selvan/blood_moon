@@ -90,12 +90,18 @@ fn small(n: u8) -> i64 { let s = 0; for i in 0..n { s += i.to_i64() }; for i in 
 
 fn count(a: i64, b: i64) -> i64 { let c = 0; for _ in a..b { c += 1 }; for _ in a..=b { c += 100 }; c }
 
+const FEW: i64 = 5
+const NONE: u64 = 0
+const TINY: u8 = 3
+
+fn fixed() -> i64 { let s = 0; for i in 0..FEW { s += i }; for _ in 0..NONE { s += 100 }; for i in 1..TINY { s += i.to_i64() * 10 }; for i in FEW..std.i32.MAX.to_i64() { s += i; if i > 7 { break } }; s }
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${sum_to(100)} ${sum_to(0)} ${sum_to(-5)} ${skipping(9)} ${skipping(50)}\n")?
     std.sys.Stdio.write_out("${factorial(20)} ${swap(30)} ${plain(9)} ${plain(0)}\n")?
     std.sys.Stdio.write_out("${find(91)} ${find(97)} ${grid(6, 5)} ${grid(12, 12)}\n")?
     std.sys.Stdio.write_out("${returns_after_jump(9)} ${returns_after_jump(1)} ${returns_after_jump(0)}\n")?
-    std.sys.Stdio.write_out("${first_gone(9)} ${first_gone(2)} ${changed(5)} ${small(255)} ${small(3)}\n")?
+    std.sys.Stdio.write_out("${first_gone(9)} ${first_gone(2)} ${changed(5)} ${fixed()} ${small(255)} ${small(3)}\n")?
     std.sys.Stdio.write_out("${count(-3, 4)} ${count(4, -3)} ${count(-9223372036854775808, -9223372036854775806)}\n")?
     std.sys.Stdio.write_out("${count(-9223372036854775808, -9223372036854775808)} ${count(9223372036854775806, 9223372036854775807)}\n")?
 }

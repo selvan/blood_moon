@@ -1,0 +1,169 @@
+/// Every function of `pulse.F32s` and `pulse.F64s`, with ordinary numbers and with those that are hard to round.
+/// A number's text reads back as the same number, so equal lines mean equal bits.
+namespace services.arrays
+
+fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+fn change_f32s(mut a: pulse.F32s, b: pulse.F32s, k: f64, n: u64, op: u64) {
+    match op {
+        0 => a.add(b)
+        1 => a.add_first(b, n)
+        2 => a.sub(b)
+        3 => a.sub_first(b, n)
+        4 => a.mul(b)
+        5 => a.mul_first(b, n)
+        6 => a.div(b)
+        7 => a.div_first(b, n)
+        8 => a.min(b)
+        9 => a.min_first(b, n)
+        10 => a.max(b)
+        11 => a.max_first(b, n)
+        12 => a.add_scaled(b, k)
+        13 => a.add_scaled_first(b, k, n)
+        14 => a.lerp(b, k)
+        15 => a.lerp_first(b, k, n)
+        16 => a.copy_from(b)
+        17 => a.copy_from_first(b, n)
+        18 => a.add_number(k)
+        19 => a.add_number_first(k, n)
+        20 => a.sub_number(k)
+        21 => a.sub_number_first(k, n)
+        22 => a.mul_number(k)
+        23 => a.mul_number_first(k, n)
+        24 => a.div_number(k)
+        25 => a.div_number_first(k, n)
+        26 => a.min_number(k)
+        27 => a.min_number_first(k, n)
+        28 => a.max_number(k)
+        29 => a.max_number_first(k, n)
+        30 => a.lerp_number(k, 0.3)
+        31 => a.lerp_number_first(k, 0.3, n)
+        32 => a.fill(k)
+        33 => a.fill_first(k, n)
+        34 => a.clamp(-1.5, 2.1)
+        35 => a.clamp_first(-0.0, k.abs(), n)
+        36 => a.neg()
+        37 => a.neg_first(n)
+        38 => a.abs()
+        39 => a.abs_first(n)
+        40 => a.sqrt()
+        41 => a.sqrt_first(n)
+        42 => a.floor()
+        43 => a.floor_first(n)
+        _ => ()
+    }
+}
+
+fn read_f32s(a: pulse.F32s, b: pulse.F32s, n: u64) -> str {
+    "${a.sum()} ${a.sum_first(n)} ${a.dot(b)} ${a.dot_first(b, n)} ${a.dot(a)} ${a.lowest()} ${a.lowest_first(n)} ${a.highest()} ${a.highest_first(n)} ${a.len()}"
+}
+
+fn change_f64s(mut a: pulse.F64s, b: pulse.F64s, k: f64, n: u64, op: u64) {
+    match op {
+        0 => a.add(b)
+        1 => a.add_first(b, n)
+        2 => a.sub(b)
+        3 => a.sub_first(b, n)
+        4 => a.mul(b)
+        5 => a.mul_first(b, n)
+        6 => a.div(b)
+        7 => a.div_first(b, n)
+        8 => a.min(b)
+        9 => a.min_first(b, n)
+        10 => a.max(b)
+        11 => a.max_first(b, n)
+        12 => a.add_scaled(b, k)
+        13 => a.add_scaled_first(b, k, n)
+        14 => a.lerp(b, k)
+        15 => a.lerp_first(b, k, n)
+        16 => a.copy_from(b)
+        17 => a.copy_from_first(b, n)
+        18 => a.add_number(k)
+        19 => a.add_number_first(k, n)
+        20 => a.sub_number(k)
+        21 => a.sub_number_first(k, n)
+        22 => a.mul_number(k)
+        23 => a.mul_number_first(k, n)
+        24 => a.div_number(k)
+        25 => a.div_number_first(k, n)
+        26 => a.min_number(k)
+        27 => a.min_number_first(k, n)
+        28 => a.max_number(k)
+        29 => a.max_number_first(k, n)
+        30 => a.lerp_number(k, 0.3)
+        31 => a.lerp_number_first(k, 0.3, n)
+        32 => a.fill(k)
+        33 => a.fill_first(k, n)
+        34 => a.clamp(-1.5, 2.1)
+        35 => a.clamp_first(-0.0, k.abs(), n)
+        36 => a.neg()
+        37 => a.neg_first(n)
+        38 => a.abs()
+        39 => a.abs_first(n)
+        40 => a.sqrt()
+        41 => a.sqrt_first(n)
+        42 => a.floor()
+        43 => a.floor_first(n)
+        _ => ()
+    }
+}
+
+fn read_f64s(a: pulse.F64s, b: pulse.F64s, n: u64) -> str {
+    "${a.sum()} ${a.sum_first(n)} ${a.dot(b)} ${a.dot_first(b, n)} ${a.dot(a)} ${a.lowest()} ${a.lowest_first(n)} ${a.highest()} ${a.highest_first(n)} ${a.len()}"
+}
+
+const OPS: u64 = 44
+
+/// Numbers that are ordinary, or at the edges of `f32` and `f64`.
+fn hard() -> Vec<f64> {
+    [
+        0.0, -0.0, 1.0, -1.0, 0.1, -2.5, 3.5, 1e-40, -1e-45, 7e-46, 1e-320, 1.1754943e-38, -1.17549421e-38, 1.7e38, -3.4028234e38, 3.4028236e38, 1e39, -1e300,
+        16777216.0, 16777217.0, 16777219.0, 1.0000000596046448, 1.00000005960464, 0.3333333333333333, 1e-20, 1e20, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN, 9007199254740993.0,
+    ]
+}
+
+/// `n` numbers. One in `rare` is from `hard`.
+fn numbers(mut r: std.rand.Rng, n: u64, rare: u64) -> Vec<f64> {
+    let special = hard()
+    let out: Vec<f64> = []
+    for _ in 0..n { out.push(if r.below(rare) == 0 { special[r.below(special.len())] } else { (r.unit() - 0.5) * 200.0 }) }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = std.rand.seeded(5)
+    let rarities: Vec<u64> = [1, 5, 1000000]
+    let sizes: Vec<u64> = [1000]
+    for n in 0u64..21 { sizes.push(n) }
+    for n in sizes {
+        for rare in rarities {
+            let xs = numbers(mut r, n, rare)
+            let ys = numbers(mut r, n, rare)
+            let (a, b) = (pulse.F32s.from_list(xs), pulse.F32s.from_list(ys))
+            let (c, d) = (pulse.F64s.from_list(xs), pulse.F64s.from_list(ys))
+            say("$n: ${read_f32s(a, b, n / 2)}")?
+            say("$n: ${read_f64s(c, d, n / 2)}")?
+            for op in 0..OPS {
+                let k = numbers(mut r, 1, rare + 1)[0]
+                if k.is_nan() && op == 35 { k = 2.0 }
+                let few = r.below(n + 1)
+                let e = a.clone()
+                change_f32s(mut e, b, k, few, op)
+                say("$n $op $few $k ${e.to_list()}")?
+                let f = c.clone()
+                change_f64s(mut f, d, k, few, op)
+                say("$n $op $few $k ${f.to_list()}")?
+            }
+            say("${a.to_list() == pulse.F32s.from_list(xs).to_list()} ${c.to_list() == xs}")?
+        }
+    }
+    // One number at a time, and new arrays.
+    let special = hard()
+    let (a, b) = (pulse.F32s.new(special.len(), 0.1), pulse.F64s.new(special.len(), 0.1))
+    for i in 0..special.len() {
+        a.set(i, special[i])
+        b.set(i, special[i])
+        say("${a.get(i)} ${b.get(i)} ${pulse.F32s.new(1, special[i]).get(0)} ${a.get(special.len() - 1)}")?
+    }
+    say("${pulse.F32s.new(0, 1.0).to_list()} ${pulse.F64s.new(2, 1.5).to_list()}")?
+}

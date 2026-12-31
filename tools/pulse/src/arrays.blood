@@ -1,0 +1,215 @@
+/// `pulse.F32s` and `pulse.F64s`. In Lua they are the arrays of Blood Moon's `simd` library:
+///   x.add_scaled(vx, dt)     x:add_scaled(vx, dt)
+/// Other Lua has no such library, so the file brings what it uses of it, with plain loops.
+namespace pulse;
+
+/// `f32` or `f64` for a type of the package, else "".
+fn array_kind(full: str) -> str { match full { "pulse.F32s" => "f32", "pulse.F64s" => "f64", _ => "" } }
+
+/// Whether there is an array in a value of this type. An engine can't get one: it is different in each Lua.
+fn holds_array(w: World, t: Ty) -> bool {
+    let inside: Set<u64> = Set.new()
+    gather(w, t, mut inside)
+    for i in inside.items_view() { if w.rows[i].form is .Array { return true } }
+    false
+}
+
+fn is_array_std(name: str) -> bool { name.starts_with("pulse.F32s.") || name.starts_with("pulse.F64s.") }
+
+/// A function's name without `_first`.
+fn array_label(name: str) -> str {
+    let label = last_label(name)
+    if label.ends_with("_first") { label[0..label.len - 6].clone() } else { label }
+}
+
+fn array_manner(name: str) -> Option<Manner> {
+    match array_label(name) {
+        "new" | "from_list" | "to_list" | "len" | "get" | "sum" | "dot" | "lowest" | "highest" => .Some(.Value)
+        "add" | "sub" | "mul" | "div" | "min" | "max" | "add_scaled" | "lerp" | "copy_from" => .Some(.Step)
+        "add_number" | "sub_number" | "mul_number" | "div_number" | "min_number" | "max_number" | "lerp_number" | "fill" => .Some(.Step)
+        "clamp" | "neg" | "abs" | "sqrt" | "floor" | "set" => .Some(.Step)
+        _ => .None
+    }
+}
+
+fn changes_array(name: str) -> bool { is_array_std(name) && array_manner(name) is .Some(m) && m == .Step }
+
+fn array_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    let kind = if name.starts_with("pulse.F32s.") { "f32" } else { "f64" }
+    let what = array_label(name)
+    let es: Vec<std.meta.Expr> = []
+    let simple = true
+    for a in args { es.push(a.value); if !inline(x, a.value) { simple = false } }
+    let vs = values_of(x, mut o, es, false, read_late(x, e, es.len()))?
+    let _ = o.helpers.insert("simd")
+    if what is "new" | "from_list" { return call("simd.$kind", vs) }
+    let a = wrapped(vs[0], ATOM)
+    if what == "len" { return Lua { text: "#$a", level: UNARY } }
+    if what is "get" | "set" {
+        let at = if simple { from_one(x, mut o, es[1])? } else { "${wrapped(vs[1], ADD)} + 1" }
+        if what == "get" { return infix(atom("$a[$at]"), "or", call(use_helper(mut o, "bad_index"), []), OR) }
+        // Blood Moon's arrays round what is written into them, a table does not.
+        if kind == "f32" { let _ = o.helpers.insert("simd/f32/set"); line(mut o, "f32_set($a, $at, ${vs[2].text})") }
+        else { statement_line(mut o, "$a[$at] = ${vs[2].text}") }
+        return atom("nil")
+    }
+    let (method, needs): (str, str) = match what {
+        "to_list" => ("to_table", "to_table")
+        "copy_from" => ("copy", "copy")
+        "add" | "sub" | "mul" | "div" | "min" | "max" | "lerp" => (what.clone(), "$what/array")
+        _ => if what.ends_with("_number") { let m = what[0..what.len - 7].clone(); (m, "$m/number") } else { (what.clone(), what) }
+    }
+    let _ = o.helpers.insert("simd/$kind/$needs")
+    let rest: Vec<Lua> = []
+    for i in 1..vs.len() { rest.push(Lua { text: vs[i].text.clone(), level: vs[i].level }) }
+    let made = call("$a:$method", rest)
+    if array_manner(name) is .Some(m) && m == .Value { return made }
+    statement_line(mut o, made.text)
+    atom("nil")
+}
+
+/// Lua would take a bracket at the start of a line for a call of what stands before it.
+fn statement_line(mut o: Output, text: str) { line(mut o, if text.starts_with("(") { ";$text" } else { text.clone() }) }
+
+// The library for other Lua.
+
+/// Lines that set the new local `to` to `value`, rounded to the type of the array.
+fn rounded(kind: str, to: str, value: str) -> str {
+    if kind == "f64" { return "      local $to = $value\n" }
+    // Cuts off all but 24 bits. Very small and very large numbers have fewer.
+    "      local x = $value\n      local $to = x * 536870913.0\n      $to = $to - ($to - x)\n      if not ($to > 0x1p-126 and $to < 0x1p128 or $to < -0x1p-126 and $to > -0x1p128 or x == 0) then $to = exact(x) end\n"
+}
+
+/// The loop of an operation. `y`: the second operand, `b[i]` or `b`.
+fn array_loop(kind: str, what: str, y: str) -> str {
+    let body = match what {
+        "add" => "${rounded(kind, "r", "a[i] + $y")}      a[i] = r\n"
+        "sub" => "${rounded(kind, "r", "a[i] - $y")}      a[i] = r\n"
+        "mul" => "${rounded(kind, "r", "a[i] * $y")}      a[i] = r\n"
+        "div" => "${rounded(kind, "r", "a[i] / $y")}      a[i] = r\n"
+        "min" => "      if $y < a[i] then a[i] = $y end\n"
+        "max" => "      if $y > a[i] then a[i] = $y end\n"
+        "add_scaled" => "${rounded(kind, "y", "$y * k")}${rounded(kind, "r", "a[i] + y")}      a[i] = r\n"
+        "lerp" => "${rounded(kind, "far", "$y - a[i]")}${rounded(kind, "part", "far * k")}${rounded(kind, "r", "a[i] + part")}      a[i] = r\n"
+        "fill" => "      a[i] = b\n"
+        "clamp" => "      local v = a[i]\n      if low > v then v = low end\n      if high < v then v = high end\n      a[i] = v\n"
+        "neg" => "      a[i] = -a[i]\n"
+        "abs" => "      a[i] = math.abs(a[i])\n"
+        "sqrt" => "${rounded(kind, "r", "math.sqrt(a[i])")}      a[i] = r\n"
+        _ => "      a[i] = a[i] // 1.0\n"
+    }
+    "    for i = 1, n do\n$body    end\n"
+}
+
+/// `s1 = s1 + a[i]` and so on, for `lanes` numbers at once and for the rest: the order in which
+/// native Blood does it. `step` makes the line for lane `k` and the number at `at`.
+fn in_lanes(lanes: u64, start: str, step: |u64, str| -> str) -> str {
+    let names: Vec<str> = []
+    let starts: Vec<str> = []
+    let whole = ""
+    for k in 0..lanes {
+        names.push("s${k + 1}")
+        starts.push(start.clone())
+        whole.push("      ${step(k, if k == 0 { "i" } else { "i + $k" })}\n")
+    }
+    "    local ${listed(names)} = ${listed(starts)}\n    local whole = n - n % $lanes\n    for i = 1, whole, $lanes do\n$whole    end\n"
+}
+
+fn term(product: bool, at: str) -> str { if product { "a[$at] * b[$at]" } else { "a[$at]" } }
+
+fn total_text(product: bool) -> str {
+    let out = in_lanes(4, "0.0") { k, at => "s${k + 1} = s${k + 1} + ${term(product, at)}" }
+    for k in 1u64..4 { out.push("    if n - whole >= $k then s$k = s$k + ${term(product, "whole + $k")} end\n") }
+    out.push("    return s1 + s2 + (s3 + s4)\n")
+    out
+}
+
+fn extreme_text(kind: str, greatest: bool) -> str {
+    let sign = if greatest { ">" } else { "<" }
+    let lanes: u64 = if kind == "f32" { 4 } else { 2 }
+    let out = "    if n == 0 then return nil end\n"
+    out.push(in_lanes(lanes, if greatest { "-math.huge" } else { "math.huge" }) { k, at => "if a[$at] $sign s${k + 1} then s${k + 1} = a[$at] end" })
+    for k in 1..lanes { out.push("    if s${k + 1} $sign s1 then s1 = s${k + 1} end\n") }
+    out.push("    for i = whole + 1, n do\n      if a[i] $sign s1 then s1 = a[i] end\n    end\n    return s1\n")
+    out
+}
+
+/// The function `what` of an array, if the program uses it.
+fn array_method(kind: str, what: str, used: Set<str>) -> str {
+    let key = "simd/$kind/$what"
+    let round_b = if kind == "f32" { "    b = fit(b)\n" } else { "" }
+    let round_k = if kind == "f32" { "    k = fit(k)\n" } else { "" }
+    let head = "\n  function $kind.$what("
+    match what {
+        "add" | "sub" | "mul" | "div" | "min" | "max" | "lerp" => {
+            let (array, number) = (used.contains("$key/array"), used.contains("$key/number"))
+            if !array && !number { return "" }
+            let k = if what == "lerp" { ", k" } else { "" }
+            let first = if what == "lerp" { round_k } else { "" }
+            let own = "    n = count(a, n)\n$round_b${array_loop(kind, what, "b")}"
+            let other = "    n = count(a, n, b)\n${array_loop(kind, what, "b[i]")}"
+            let body = if array && number { "    if type(b) == \"number\" then\n${indented(own)}    else\n${indented(other)}    end\n" } else if array { other } else { own }
+            "${head}a, b$k, n)\n$first$body  end\n"
+        }
+        _ if !used.contains(key) => ""
+        "add_scaled" => "${head}a, b, k, n)\n    n = count(a, n, b)\n$round_k${array_loop(kind, what, "b[i]")}  end\n"
+        "copy" => "${head}a, b, n)\n    table.move(b, 1, count(a, n, b), 1, a)\n  end\n"
+        "fill" => "${head}a, b, n)\n    n = count(a, n)\n$round_b${array_loop(kind, what, "b")}  end\n"
+        "clamp" => {
+            let fit = if kind == "f32" { "    low, high = fit(low), fit(high)\n" } else { "" }
+            "${head}a, low, high, n)\n    n = count(a, n)\n    if not (low <= high) then error(\"the upper limit is less than the lower one\", 2) end\n$fit${array_loop(kind, what, "")}  end\n"
+        }
+        "neg" | "abs" | "sqrt" | "floor" => "${head}a, n)\n    n = count(a, n)\n${array_loop(kind, what, "")}  end\n"
+        "sum" => "${head}a, n)\n    n = count(a, n)\n${total_text(false)}  end\n"
+        "dot" => "${head}a, b, n)\n    n = count(a, n, b)\n${total_text(true)}  end\n"
+        "lowest" | "highest" => "${head}a, n)\n    n = count(a, n)\n${extreme_text(kind, what == "highest")}  end\n"
+        "to_table" => "${head}a)\n    return table.move(a, 1, #a, 1, {})\n  end\n"
+        _ => ""
+    }
+}
+
+fn indented(text: str) -> str {
+    let out = ""
+    for l in text.lines() { out.push("  $l\n") }
+    out
+}
+
+/// The type itself: how an array is made.
+fn array_type(kind: str) -> str {
+    let fit = if kind == "f32" { "fit(from[i])" } else { "from[i]" }
+    let start = if kind == "f32" { "fit(start)" } else { "start" }
+    "\n  local $kind = { __newindex = outside }\n  $kind.__index = $kind\n\n  function simd.$kind(from, start)\n    local a = {}\n    if getmetatable(from) == $kind then table.move(from, 1, #from, 1, a)\n    elseif type(from) == \"table\" then for i = 1, #from do a[i] = $fit end\n    else\n      if from < 0 then error(\"the size is negative\", 2) end\n      start = $start\n      for i = 1, from do a[i] = start end\n    end\n    return setmetatable(a, $kind)\n  end\n"
+}
+
+/// The Lua of `simd` for a program that uses these functions (`simd/f32/add/array`) and types.
+fn array_library(used: Set<str>, kinds: Set<str>) -> str {
+    let out = "-- Arrays of numbers. Blood Moon has them built in, other Lua gets them here.\nlocal simd = simd or (function()\n  local simd = {}\n"
+    let body = ""
+    for kind in ["f32", "f64"] {
+        if !kinds.contains(kind) { continue }
+        body.push(array_type(kind))
+        for what in ["add", "sub", "mul", "div", "min", "max", "add_scaled", "lerp", "copy", "fill", "clamp", "neg", "abs", "sqrt", "floor", "sum", "dot", "lowest", "highest", "to_table"] { body.push(array_method(kind, what, used)) }
+    }
+    if body.contains("count(") {
+        out.push("\n  -- How many numbers to work on: n, or all.\n  local function count(a, n, b)\n    if not n then\n      if b and #b ~= #a then error(\"an array has \" .. #b .. \" numbers, not \" .. #a, 3) end\n      return #a\n    end\n    if n < 0 or n > #a or b and n > #b then error(\"an array has fewer numbers than \" .. n, 3) end\n    return n\n  end\n")
+    }
+    if kinds.contains("f32") {
+        out.push("\n  local function exact(x) return (string.unpack(\"<f\", string.pack(\"<f\", x))) end\n\n  -- The nearest number of 32 bits.\n  local function fit(value)\n${rounded("f32", "r", "value").replace("      ", "    ")}    return r\n  end\n")
+    }
+    out.push("\n  local function outside() error(\"the index is outside the array\", 2) end\n")
+    out.push(body)
+    if used.contains("simd/f32/set") { out.push("\n  function simd.set(a, i, v)\n    if not a[i] then outside() end\n    a[i] = fit(v)\n  end\n") }
+    out.push("  return simd\nend)()")
+    if used.contains("simd/f32/set") { out.push("\nlocal f32_set = simd.set or function(a, i, v) a[i] = v end") }
+    out
+}
+
+/// Makes the library ready for a program with these helpers.
+fn load_arrays(mut w: World, fs: Vec<Function>) {
+    let used: Set<str> = Set.new()
+    let kinds: Set<str> = Set.new()
+    for r in w.rows { let kind = array_kind(r.full); if kind != "" { let _ = kinds.insert(kind) } }
+    if kinds.len() == 0 { return }
+    for f in fs { for h in f.helpers { if h.starts_with("simd/") { let _ = used.insert(h.clone()) } } }
+    w.engines.insert("simd", Engine { uses: [], text: array_library(used, kinds) })
+}

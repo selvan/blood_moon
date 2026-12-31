@@ -279,7 +279,7 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
             continue(at + 1)
         }
         for s in x.slots {
-            if at_name.get_cloned(s) is .Some(j) && !s.starts_with("$VALUE.") { work.push(j) }
+            if at_name.get_cloned(s) is .Some(j) && !s.starts_with("$VALUE.") && !is_array_std(s) { work.push(j) }
             if services.remove(s) is .Some(id) { load_service(mut world, mut read, full, id, mut taken)? }
         }
         world.targets.insert(blood.declared_join(names[i].ns, names[i].label), describe(x, ids[i], lua[i]))
@@ -334,6 +334,7 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     }
     if gaps > 0 { return 1 }
     fs = needed(fs, main, exports)
+    load_arrays(mut world, fs)
     let helpers: Vec<str> = []
     let done: Set<str> = Set.new()
     // The engine's tables stand first.

@@ -17,7 +17,10 @@ service Plain { fn go() }
     @pulse.method fn lonely()
     @pulse.method fn number(n: i64)
     fn risky() fails { std.NotFound }
+    fn array(a: pulse.F32s)
+    fn arrays(a: services.refused.Pair)
 }
+struct Pair { n: i64, all: Vec<pulse.F64s> }
 layer Quiet: Plain { fn go() {} }
 
 pub fn plain() needs { Plain } { Plain.go() } // refused: a service without `@pulse.lua` or `@pulse.require`
@@ -37,4 +40,6 @@ pub fn number() needs { Engine } { Engine.number(1) } // refused: `@pulse.method
 pub fn made() -> pulse.Value { pulse.Value.stand_in(1) } // refused: a call of `pulse.Value.stand_in`
 pub fn seen(v: pulse.Value) -> u64 { v.id() } // refused: a call of `pulse.Value.id`
 pub fn risky() needs { Engine } fails { std.NotFound } { Engine.risky()? } // refused: a service function that fails with `std.NotFound`
+pub fn array(a: pulse.F32s) needs { Engine } { Engine.array(a) } // refused: a service function with this parameter
+pub fn arrays(a: Pair) needs { Engine } { Engine.arrays(a) } // refused: a service function with this parameter
 pub fn provided() { provide { Quiet } { plain() } } // refused: `provide`

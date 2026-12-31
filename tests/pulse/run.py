@@ -9,7 +9,7 @@
 3. A program that Blood refuses gives Blood's own error, and a file with two `main`s an error of Pulse's own.
    After any error, no Lua file is written.
 4. The programs in `services` call a stand-in game engine in Lua, natively a layer that writes the same lines.
-   So does the game in `examples/pulse`, with its own engine. In `services/wrong.blood`, the engine returns wrong types, which gives the message in each comment.
+   So does the game in `examples/pulse`, with its own engine. `services/arrays.blood` tries every function of the package's arrays. In `services/wrong.blood`, the engine returns wrong types, which gives the message in each comment.
 """
 import argparse
 import concurrent.futures
@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
 # These call the stand-in game engine in services/engine.lua.
-SERVICES = ["calls", "values", "clock"]
+SERVICES = ["calls", "values", "clock", "arrays"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
 ONLY_BLOODMOON = ["std_exact", "std_normal"]
 
@@ -59,6 +59,25 @@ STOPS = {
     "missing_place": "let m: Map<i64, i64> = Map.new(); m.insert(1, 2); say(m.keys_view()[n - 2])?",
     "zero": "say(7 / (n.to_i64() - 3))?",
 }
+# The same with the arrays of the package. `a` has 3 numbers, `n` is 3.
+ARRAY_STOPS = {
+    "array_get": "say(a.get(n))?",
+    "array_set": "a.set(n, 1.0); say(1.0)?",
+    "array_set_double": "let d = pulse.F64s.new(n, 1.0); d.set(n, 1.0); say(1.0)?",
+    "array_sizes": "a.add(pulse.F32s.new(n - 1, 1.0)); say(1.0)?",
+    "array_sizes_dot": "say(a.dot(pulse.F32s.new(n + 1, 1.0)))?",
+    "array_first": "a.neg_first(n + 1); say(1.0)?",
+    "array_first_huge": "a.neg_first(0 - n * 0 + 18446744073709551615); say(1.0)?",
+    "array_first_other": "a.copy_from_first(pulse.F32s.new(1, 1.0), n - 1); say(1.0)?",
+    "array_first_sum": "say(a.sum_first(n + 1))?",
+    "array_clamp": "a.clamp(n.to_f64(), 1.0); say(1.0)?",
+    "array_clamp_nan": "a.clamp(std.f64.NAN, 1.0); say(1.0)?",
+}
+ARRAY_STOP_HEAD = """namespace array_stops.%s
+fn say(n: f64) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$n\\n")? }
+fn go(mut a: pulse.F32s, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } { say(a.get(n - 1))?; %s }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { let a = pulse.F32s.new(3, 0.5); go(mut a, 3)? }
+"""
 STOP_HEAD = """namespace stops.%s
 @derive(Copy) struct D { x: i64 }
 fn change(mut d: D) { d.x += 1 }
@@ -572,6 +591,80 @@ def with_engine(base):
     return Engine
 
 
+ARRAYS = """
+struct Field { x: pulse.F32s, y: pulse.F64s, parts: Vec<pulse.F32s>, kept: Option<pulse.F64s> }
+fn whole(x: f64) -> i64 { if x > -1e6 && x < 1e6 { x.to_i64() % 1000 } else { 5 } }
+fn ramp(n: i64) -> pulse.F32s { let a = pulse.F32s.new(5, n.to_f64()); for i in 0u64..5 { a.set(i, (n + i.to_i64()).to_f64() * 0.3) }; a }
+fn double(l: Vec<i64>) -> pulse.F64s { let out: Vec<f64> = []; for i in 0u64..5 { out.push(if i < l.len() { l[i].to_f64() * 0.7 } else { 1.5 }) }; pulse.F64s.from_list(out) }
+fn push_on(mut a: pulse.F32s, by: i64) -> i64 { a.add_number(by.to_f64() * 0.1); whole(a.sum()) }
+fn Field.move_on(mut f: Field, k: i64) { f.x.add_scaled(f.parts[0], k.to_f64() * 0.01); f.y.lerp_number(k.to_f64(), 0.25); f.x.clamp(-900.0, 900.0) }
+fn bigger(a: pulse.F32s, b: pulse.F32s) -> pulse.F32s { let c = a.clone(); c.max(b); c }
+"""
+
+
+def with_arrays(base):
+    """The same random functions, which also work on arrays of the package."""
+
+    class Arrays(base):
+        NAME = base.NAME + "_arrays"
+        BUILD = True
+        HEAD = base.HEAD.replace("namespace " + base.NAME, "namespace " + base.NAME + "_arrays") + ARRAYS
+
+        def single(self):
+            return self.r.choice(["fa", "fb", "fl.x", "fl.parts[0]", f"fl.parts[{self.r.choice('nm')}.to_u64() % 2]"])
+
+        def single_value(self, d):
+            r = self.r
+            return r.choice([self.single, self.single, lambda: f"ramp({self.int(d - 1)})", lambda: f"bigger({self.single()}, {self.single()})", lambda: f"pulse.F32s.new(5, {self.number(d - 1)})", lambda: f"(if {self.bool(0)} {{ ramp(n) }} else {{ {self.single()}.clone() }})"])()
+
+        def double(self):
+            return self.r.choice(["fd", "fl.y"])
+
+        def number(self, d):
+            return self.r.choice([lambda: f"({self.int(d)}.to_f64() * 0.1)", lambda: f"{self.single()}.get({self.r.randint(0, 4)})", lambda: f"{self.double()}.get({self.int(0)}.to_u64() % 5)", lambda: f"({self.single()}.{self.r.choice(['lowest', 'highest'])}() ?? 0.5)"])()
+
+        def change(self, d):
+            """A call that changes an array, sometimes only its first numbers."""
+            r = self.r
+            first, count = r.choice([("", ""), ("_first", str(r.randint(0, 5)))])
+            comma = lambda s: ", ".join(p for p in (s, count) if p)
+            a, b = r.choice([(self.single(), lambda: self.single_value(d)), (self.double(), lambda: r.choice(["fd", "fl.y", f"double({self.list()})"]))])
+            return r.choice([
+                lambda: f"{a}.{r.choice(['add', 'sub', 'mul', 'min', 'max', 'copy_from'])}{first}({comma(b())})", lambda: f"{a}.{r.choice(['add_scaled', 'lerp'])}{first}({b()}, {comma(self.number(d))})",
+                lambda: f"{a}.{r.choice(['add', 'sub', 'mul', 'div', 'min', 'max'])}_number{first}({comma(self.number(d))})", lambda: f"{a}.{r.choice(['neg', 'abs', 'floor', 'sqrt'])}{first}({comma('')})", lambda: f"{a}.fill{first}({comma(self.number(d))})",
+                lambda: f"{a}.clamp{first}(-50.0, {comma('70.5')})", lambda: f"{a}.set({self.int(1)}.to_u64() % 5, {self.number(d)})",
+            ])()
+
+        def int(self, d=2):
+            r = self.r
+            if d <= 0 or r.random() < 0.75:
+                return super().int(d)
+            return r.choice([
+                lambda: f"whole({self.number(d - 1)})", lambda: f"whole({self.single_value(d)}.sum())", lambda: f"whole({self.single()}.dot({self.single_value(d)}))", lambda: f"push_on(mut {self.single()}, {self.int(d - 1)})",
+                lambda: f"whole({self.double()}.dot(double({self.list()})))", lambda: f"{{ {self.change(d - 1)}; {self.int(d - 1)} }}", lambda: f"whole({self.single_value(d)}.get({self.int(d - 1)}.to_u64() % 5))",
+                lambda: f"(match {self.single()}.lowest_first({r.randint(0, 2)}) {{ .Some(k) => whole(k), .None => {self.int(d - 1)} }})", lambda: f"(if fl.kept is .Some(k) {{ whole(k.get(1)) }} else {{ {self.int(d - 1)} }})",
+            ])()
+
+        def statement(self, d):
+            r = self.r
+            if r.random() < 0.7:
+                return super().statement(d)
+            return r.choice([
+                lambda: self.change(2), lambda: self.change(2), lambda: self.change(1), lambda: f"fl.move_on({self.int()})", lambda: f"let c = {self.single()}.clone(); {self.change(1)}; m = whole(c.sum()); {self.single()} = c",
+                lambda: f"{self.single()} = {r.choice(['fa.clone()', 'bigger(fa, fb)', 'ramp(m)'])}", lambda: f"fl.parts = [ramp({self.int(1)}), {self.single()}.clone(), fb.clone()]", lambda: f"fl.kept = {r.choice(['.None', '.Some(fd.clone())', '.Some(double(l))'])}",
+                lambda: f"for a in mut fl.parts {{ a.add_number({self.calm('n', 0)}.to_f64()); {r.choice(['', 'm = whole(a.sum())'])} }}", lambda: f"for a in fl.parts {{ m = (m + whole(a.get(2))) % 1000 }}", lambda: f"for i in 0..fa.len() {{ {self.change(1)}; fa.set(i, fb.get(i) * 0.5) }}",
+                lambda: f"let c = Vec.filled(2, {self.single()}.clone()); c[1].neg(); fl.parts = c",
+            ])()
+
+        def function(self, i):
+            start = "\n    let fa = ramp(a); let fb = pulse.F32s.new(5, 0.1); let fd = double(l); let fl = Field { x: ramp(3), y: double([a]), parts: [fa.clone(), ramp(1)], kept: .None }\n"
+            text = re.sub(r"(let rg = std\.rand\.seeded\([^\n]*\n)", lambda m: m[1] + start[1:], super().function(i), count=1)
+            assert "let fa" in text
+            return re.sub(r'"\$n \$m', '"${fa.to_list()} ${fb.to_list()} ${fd.to_list()} ${fl.x.to_list()} ${fl.y.to_list()} ${fl.parts[1].to_list()} $n $m', text)
+
+    return Arrays
+
+
 def run(cmd, cwd=None, env=None, stdout=None):
     if stdout:
         with open(stdout, "w") as out:
@@ -643,17 +736,26 @@ def main():
         with open(os.path.join(game, part, "package.blood"), "w") as h:
             h.write(text)
     engine = os.path.join(game, "services/engine.lua")
-    random_engine = [with_engine(kind)(a.seed, min(a.random, most)) for kind, most in ((RandomData, 40), (RandomFails, 34))]
-    for kind in random_engine:
-        folder = os.path.join(game, kind.NAME)
+    random_engine = [extra(kind)(a.seed, min(a.random, most)) for extra in (with_engine, with_arrays) for kind, most in ((RandomData, 40), (RandomFails, 34))]
+
+    def member(name):
+        """A package in a workspace of its own, with a copy of `pulse`. So several can be checked at once."""
+        space = os.path.join(work, name + "-game")
+        shutil.rmtree(os.path.join(space, "pulse"), ignore_errors=True)
+        shutil.copytree(os.path.join(game, "pulse"), os.path.join(space, "pulse"))
+        folder = os.path.join(space, name)
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, "package.blood"), "w") as h:
-            h.write(f'Package {{ name: "{kind.NAME}", deps: [Dep {{ name: "pulse", source: .Path {{ path: "../pulse" }} }}] }}\n')
-        with open(os.path.join(game, "workspace.blood")) as h:
-            members = h.read().replace("] }", f', "{kind.NAME}"] }}')
-        with open(os.path.join(game, "workspace.blood"), "w") as h:
-            h.write(members)
-        kind.program(blood, folder)
+            h.write(f'Package {{ name: "{name}", deps: [Dep {{ name: "pulse", source: .Path {{ path: "../pulse" }} }}] }}\n')
+        with open(os.path.join(space, "workspace.blood"), "w") as h:
+            h.write(f'Workspace {{ members: ["pulse", "{name}"] }}\n')
+        return folder
+
+    folders = {kind.NAME: member(kind.NAME) for kind in random_engine}
+    array_stops = member("array_stops")
+    for n, body in ARRAY_STOPS.items():
+        with open(os.path.join(array_stops, n + ".blood"), "w") as h:
+            h.write(ARRAY_STOP_HEAD % (n, body))
 
     def in_engine(path, engine=engine):
         """Runs the Lua file with the engine. Blood Moon may read only a folder that is named."""
@@ -665,11 +767,12 @@ def main():
     made = package("random", [("random", Random(a.seed, a.random).program())])
     data = package("random_data", [])
     kinds = RandomData(a.seed, min(a.random, 70))
-    kinds.program(blood, data)
     failing = package("random_fails", [])
     # Each of these is two functions, and one Lua file holds about 190.
     fails = RandomFails(a.seed, min(a.random, 40))
-    fails.program(blood, failing)
+    folders.update({kinds.NAME: data, fails.NAME: failing})
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda k: k.program(blood, folders[k.NAME]), random_engine + [kinds, fails]))
     last = package("ends", [(n, ENDS_HEAD % (n, "needs { std.sys.Stdio } " + text if not text.startswith("-> u8") else "-> u8 needs { std.sys.Stdio }" + text[5:])) for n, text in ENDS.items()])
     stops = package("stops", [(n, STOP_HEAD % (n, body)) for n, body in STOPS.items()])
 
@@ -679,13 +782,15 @@ def main():
         services = [pool.submit(lambda n: (n, compare(os.path.join(game, "services", n + ".blood"), "db-services-" + n, n)), n) for n in SERVICES + ["wrong"]]
         builds += [pool.submit(native, os.path.join(game, "stars"), ["stars.native"])]
         stars = pool.submit(compare, os.path.join(game, "stars/stars.blood"), "db-stars", "stars")
-        builds += [pool.submit(native, os.path.join(game, k.NAME), [k.NAME]) for k in random_engine]
-        services += [pool.submit(lambda n: (n, compare(os.path.join(game, n, n + ".blood"), "db-" + n, n)), k.NAME) for k in random_engine]
+        builds += [pool.submit(native, folders[k.NAME], [k.NAME]) for k in random_engine]
+        builds += [pool.submit(native, array_stops, ["array_stops." + n for n in ARRAY_STOPS])] if ARRAY_STOPS else []
+        services += [pool.submit(lambda n: (n, compare(os.path.join(folders[n], n + ".blood"), "db-" + n, n)), k.NAME) for k in random_engine]
         for b in builds:
             b.result()
         luas = [pool.submit(lambda n, db, path: (n, compare(path, db, n)), n, db, path) for n, db, path in
                 [("cases." + n, "db-" + n, os.path.join(cases, n + ".blood")) for n in CASES] + [("random", "db-random", os.path.join(made, "random.blood")), ("random_data", "db-random-data", os.path.join(data, "random_data.blood")), ("random_fails", "db-random-fails", os.path.join(failing, "random_fails.blood"))]]
-        ends = [pool.submit(lambda n: (n, compare(os.path.join(stops, n + ".blood"), "db-stop-" + n, n)), n) for n in STOPS]
+        ends = [pool.submit(lambda n: ("stops." + n, compare(os.path.join(stops, n + ".blood"), "db-stop-" + n, n)), n) for n in STOPS]
+        ends += [pool.submit(lambda n: ("array_stops." + n, compare(os.path.join(array_stops, n + ".blood"), "db-stop-" + n, n)), n) for n in ARRAY_STOPS]
         finals = [pool.submit(lambda n: (n, compare(os.path.join(last, n + ".blood"), "db-end-" + n, n)), n) for n in ENDS]
         finals = [f.result() for f in finals]
         programs = [l.result() for l in luas]
@@ -694,12 +799,12 @@ def main():
         stars = stars.result()
     stopped = 0
     for name, path in ends:
-        if not path or not os.path.exists(os.path.join(work, "stops." + name)):
+        if not path or not os.path.exists(os.path.join(work, name)):
             continue
-        want = run([os.path.join(work, "stops." + name)])
+        want = run([os.path.join(work, name)])
         got = [run([moon, "run", path]), run([lua, path])]
         if want[0] == 0 or any(g[0] == 0 or g[1] != want[1] for g in got):
-            fail("stops." + name, f"native {want[:2]}, Blood Moon {got[0]}, C Lua {got[1]}")
+            fail(name, f"native {want[:2]}, Blood Moon {got[0]}, C Lua {got[1]}")
         else:
             stopped += 1
     ended = 0

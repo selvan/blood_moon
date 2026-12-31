@@ -28,7 +28,7 @@ fn manner(name: str) -> Option<Manner> {
         "std.rand.seeded" | "std.rand.Rng.next" | "std.rand.Rng.below" | "std.rand.Rng.unit" | "std.rand.Rng.normal" => .Some(.Value)
         "std.rand.Rng.range_i32" | "std.rand.Rng.range_i64" | "std.rand.Rng.range_u64" | "std.rand.Rng.range_f64" => .Some(.Value)
         "std.rand.Rng.shuffle" => .Some(.Step)
-        _ => if is_map_std(name) { map_manner(name) } else { .None }
+        _ => if is_array_std(name) { array_manner(name) } else if is_map_std(name) { map_manner(name) } else { .None }
     }
 }
 
@@ -91,11 +91,11 @@ fn std_constant(name: str) -> Option<str> {
 
 /// Whether the call changes the list that it is about.
 fn changes_list(name: str) -> bool {
-    match last_label(name) { "insert" | "remove" | "swap_remove" | "swap" | "reverse" | "truncate" | "sort" | "sort_by" | "retain" => name.starts_with("std.Vec."), "shuffle" => true, _ => acts(name) }
+    match last_label(name) { "insert" | "remove" | "swap_remove" | "swap" | "reverse" | "truncate" | "sort" | "sort_by" | "retain" => name.starts_with("std.Vec."), "shuffle" => true, _ => acts(name) || changes_array(name) }
 }
 
 /// Whether a small function can have the call: it is one expression, and works on numbers or text.
-fn is_plain_std(name: str) -> bool { manner(name) is .Some(m) && m == .Value && !name.starts_with("std.Vec.") && !is_map_std(name) && !name.starts_with("std.rand.") }
+fn is_plain_std(name: str) -> bool { manner(name) is .Some(m) && m == .Value && !name.starts_with("std.Vec.") && !is_map_std(name) && !is_array_std(name) && !name.starts_with("std.rand.") }
 
 /// Whether a text can stand twice in an expression.
 fn is_short(v: Lua) -> bool { is_name(v.text) || v.text.starts_with("-") && is_digits(v.text[1..v.text.len]) }
@@ -124,6 +124,7 @@ fn copy_helper(x: Input, mut o: Output, t: Ty) -> Option<str> {
 
 fn std_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
     if is_map_std(name) && !(manner(name) is .Some(m) && m == .Loop) { return map_call(x, mut o, e, name, args)? }
+    if is_array_std(name) { return array_call(x, mut o, e, name, args)? }
     if name.starts_with("std.rand.") { return random_call(x, mut o, e, name, args)? }
     if manner(name) is .Some(m) && m == .Loop { return closure_loop(x, mut o, e, name, args, .None)? }
     if name == "std.Vec.sort_by" { return sort_call(x, mut o, e, args)? }

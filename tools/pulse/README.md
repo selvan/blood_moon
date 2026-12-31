@@ -99,6 +99,7 @@ A seed gives the same random numbers in Blood and in Lua. `std.sys.Random`, the 
 | `Vec<T>`, `[T; N]` | a table that counts from 1 |
 | `Map<K, V>`, `Set<K>` | `{ keys = ..., values = ..., at = ... }`, `{ keys = ..., at = ... }` |
 | `std.rand.Rng` | `{ state = 42 }` |
+| `pulse.F32s`, `pulse.F64s` | an array of the `simd` library |
 | `Result<T, E>` | `{ tag = "Ok", value = v }` or `{ tag = "Err", error = e }` |
 
 Blood copies a `Copy` struct, Lua shares its table. Pulse writes a copy, unless nothing can tell the difference.
@@ -214,6 +215,38 @@ Or let `blood pkg lock` fetch it. `.Clock` is for `pulse.Os`, and `rev` a commit
 ```blood
 Dep { name: "pulse", source: .Git { url: "https://github.com/selvan/bloodmoon.git", rev: "...", path: "tools/pulse/package" }, caps: [.Clock] }
 ```
+
+## Arrays of numbers
+
+`pulse.F32s` and `pulse.F64s`, from the same package, work on all their numbers in one call:
+
+```blood
+struct Dust { x: pulse.F32s, vx: pulse.F32s }
+
+fn Dust.update(mut d: Dust, dt: f64) {
+    d.x.add_scaled(d.vx, dt)      // each x += vx * dt
+    d.x.clamp(0.0, 800.0)
+}
+```
+
+Native Blood does this with SIMD instructions, and Blood Moon with its own `simd` library, which these calls become:
+`d.x:add_scaled(d.vx, dt)`. C Lua has no such library. There the file brings the functions that it uses, with plain loops.
+All three give exactly the same numbers.
+
+| | |
+|---|---|
+| Make | `F32s.new(size, start)`, `F32s.from_list(list)`, `a.clone()` |
+| With an array of the same size | `add(b)`, `sub(b)`, `mul(b)`, `div(b)`, `min(b)`, `max(b)`, `add_scaled(b, k)`, `lerp(b, t)`, `copy_from(b)` |
+| With a number | `add_number(k)`, `sub_number`, `mul_number`, `div_number`, `min_number`, `max_number`, `lerp_number(k, t)`, `fill(k)` |
+| Each number by itself | `clamp(low, high)`, `neg()`, `abs()`, `sqrt()`, `floor()` |
+| Results | `sum()`, `dot(b)`, `lowest()`, `highest()` (`.None` for an empty array), `len()`, `to_list()` |
+| One number | `get(i)`, `set(i, x)` |
+
+- To work on only the first `n` numbers, put `_first` after the name and `n` at the end: `x.add_scaled_first(vx, dt, alive)`.
+  This goes for all functions in the rows from "With an array" to "Each number", and for `sum`, `dot`, `lowest` and `highest`.
+- Numbers go in and out as `f64`. `F32s` rounds them to about 7 digits, needs half the memory and is faster.
+- A wrong size, count or index stops the program, and so does a `clamp` whose lower limit is not below or equal to the upper one.
+- An array can't go to a function of the engine, because it is something else in each Lua. Give it `a.to_list()`.
 
 ## Where Lua differs
 

@@ -105,7 +105,7 @@ fn most_locals(params: u64, lines: Vec<str>) -> u64 {
 
 /// Names a translated local or function must not take: keywords, the globals used here, helpers.
 fn reserved(name: str) -> bool {
-    keyword(name) || name is "math" | "string" | "table" | "io" | "os" | "error" | "assert" | "tostring" | "tonumber" | "_" | "_G" | "_ENV" || helper(name) is .Some
+    keyword(name) || name is "math" | "string" | "table" | "io" | "os" | "error" | "assert" | "tostring" | "tonumber" | "_" | "_G" | "_ENV" | "simd" | "f32_set" || helper(name) is .Some
 }
 
 /// A Lua helper by name: the helpers it uses itself, and its text.

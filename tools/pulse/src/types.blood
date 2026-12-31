@@ -6,6 +6,7 @@
 ///   Option              the value or nil
 ///   Vec, array, slice   { a, b, c }
 ///   Map, Set            { keys = { "a" }, values = { 1 }, at = { a = 1 } }, without `values` for a Set
+///   pulse.F32s, F64s    an array of the `simd` library
 ///   Result              { tag = "Ok", value = v } or { tag = "Err", error = e }
 namespace pulse;
 
@@ -26,6 +27,8 @@ enum Form {
     Maybe { elem: Ty }
     /// `value`: `Unit` for a set.
     Map { key: Ty, value: Ty }
+    /// An array of the package. `kind`: `f32` or `f64`.
+    Array { kind: str }
 }
 
 struct Row {
@@ -145,7 +148,7 @@ fn is_key(w: World, t: Ty) -> bool {
         Ty.Bool | Ty.Int | Ty.Text => true
         Ty.Shape(i) => {
             if w.own_impls.contains("std.Eq ${w.rows[i].full}") || w.own_impls.contains("std.Hash ${w.rows[i].full}") { return false }
-            if w.rows[i].form is .List | .Map { return false }
+            if w.rows[i].form is .List | .Map | .Array { return false }
             for h in held(w.rows[i]) { if !is_key(w, h) { return false } }
             true
         }
@@ -249,6 +252,11 @@ fn named(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId
     if w.by_key.get_cloned(name) is .Some(i) { return .Some(Ty.Shape(i)) }
     // One value without parts, like an enum without data.
     if name == VALUE { return .Some(add_row(mut w, name, name, "Value", Form.Enum { variants: [], plain: true }, true)) }
+    if array_kind(name) != "" {
+        let t = add_row(mut w, name, name, last_label(name), Form.Array { kind: array_kind(name) }, false)
+        if t is .Shape(i) { w.rows[i].changed = true }
+        return .Some(t)
+    }
     // A type that holds itself comes back here while it is being made.
     if args.len() > 0 || w.refused.contains(name) || w.making.contains(name) { return .None }
     let _ = w.making.insert(name.clone())
@@ -399,6 +407,7 @@ fn held(r: Row) -> Vec<Ty> {
         .Tuple { items } => { for f in items { out.push(f.ty) } }
         .List { elem, .. } | .Maybe { elem } => out.push(elem)
         .Map { key, value } => { out.push(key); out.push(value) }
+        .Array => ()
     }
     out
 }
@@ -438,7 +447,7 @@ fn is_table(w: World, t: Ty) -> bool {
 /// Whether `name` (`std.Eq` or `std.Show`) is derived all the way down.
 fn is_derived(w: World, name: str, t: Ty) -> bool {
     let Ty.Shape(i) = t else { return true }
-    if w.own_impls.contains("$name ${w.rows[i].full}") { return false }
+    if w.own_impls.contains("$name ${w.rows[i].full}") || w.rows[i].form is .Array { return false }
     for h in held(w.rows[i]) { if !is_derived(w, name, h) { return false } }
     true
 }
@@ -640,6 +649,7 @@ fn type_helper(w: World, key: str) -> Option<(Vec<str>, str)> {
             else { out.push("  if v == nil then return \"Option.None\" end\n  return \"Option.Some { value: \" .. ${wrapped(shown(w, elem, atom("v"), false, mut uses), CONCAT + 1)} .. \" }\"\n") }
         }
         .Map { key, value } => map_helper(w, what, key, value, mut out, mut uses)
+        .Array { kind } => { uses.push("simd"); out.push("  return simd.$kind(v)\n") }
         .List { elem, .. } => {
             if what == "copy" && !unshared(w, elem) { out.push("  return table.move(v, 1, #v, 1, {})\n") }
             else if what == "copy" { out.push("  local out = {}\n  for i = 1, #v do out[i] = ${copied(w, elem, atom("v[i]"), mut uses).text} end\n  return out\n") }
