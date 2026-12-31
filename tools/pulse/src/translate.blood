@@ -1328,8 +1328,12 @@ fn bind(x: Input, mut o: Output, v: std.meta.Expr, slot: Option<u32>, body: std.
         let name = fresh(mut o, slot_name(x, slot))
         line(mut o, "local $name = ${l.text}")
         line(mut o, "if $name == nil then")
-        let _ = inner(x, mut o, fallback, Dest.Set(name.clone()), false)?
-        line(mut o, "end")
+        let left = inner(x, mut o, fallback, Dest.Set(name.clone()), false)?
+        // Copying the `Option` alone doesn't copy what is inside it.
+        let own = if is_place(x, first) && !stays(x, v, slot, body) && value_ty(x, v) is .Some(t) { copy_of(x, mut o, t, atom(name)).text } else { name.clone() }
+        if own != name && !left { line(mut o, "else") }
+        if own == name || left { line(mut o, "end") }
+        if own != name { line(mut o, "$name = $own"); if !left { line(mut o, "end") } }
         if slot is .Some(i) { o.names.insert(i.to_u64(), name) }
         return false
     }

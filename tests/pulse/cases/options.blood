@@ -1,0 +1,22 @@
+/// A struct out of an `Option` in a field is a copy.
+namespace cases.options
+@derive(Copy, Eq, Show) struct P { a: i64, b: f64 = 0.5 }
+@derive(Show) struct Q { o: Option<P>, l: Vec<P>, n: i64 }
+fn made(mut w: Q) -> P { w.n += 1; P { a: w.n } }
+fn one(mut w: Q) -> i64 { let p = w.o ?? return -1; p.a += 1; p.a }
+fn two(mut w: Q) -> i64 { let p = w.o ?? { w.n += 1; P { a: 4 } }; p.a += 1; w.o = .Some(P { a: 90 }); p.a }
+fn three(mut w: Q) -> P { let p = P { a: 0 }; p = w.o ?? return p; p.a += 1; p }
+fn four(mut w: Q) -> P { let p = P { a: 0 }; p = w.o ?? { w.n += 5; made(mut w) }; p.a += 1; p }
+fn five(mut w: Q) -> P { let p = w.o ?? return P { a: 1 }; if w.o is .Some(_) { w.o = .None }; p }
+fn six(mut w: Q) -> Option<P> { let p = w.o?; p.a += 7; .Some(p) }
+fn seven(mut w: Q) -> i64 { let p = w.o ?? return -2; for i in 0i64..3 { w.l.push(p); p.a += i }; w.l[0].a }
+fn eight(mut w: Q) -> P { { let k = w.o ?? made(mut w); k.a += 3; k } }
+fn nine(mut w: Q) -> i64 { let .Some(p) = w.o else { return 5 }; let q = p; q.a += 1; q.a }
+fn ten(w: Q) -> i64 { let p = w.o ?? return 0; p.a * 2 }
+fn show(mut w: Q) -> str { "${one(mut w)} $w | ${three(mut w)} $w | ${four(mut w)} $w | ${six(mut w)} $w | ${seven(mut w)} $w | ${eight(mut w)} $w | ${nine(mut w)} ${ten(w)} | ${two(mut w)} $w | ${five(mut w)} $w | ${one(mut w)}" }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = Q { o: .Some(P { a: 1 }), l: [], n: 0 }
+    std.sys.Stdio.write_out("${show(mut w)}\n")?
+    w.o = .None
+    std.sys.Stdio.write_out("${show(mut w)}\n")?
+}
