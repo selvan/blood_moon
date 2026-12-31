@@ -600,6 +600,59 @@ end"#
   end
   return true
 end"#
+        "rng_next" => r#"-- SplitMix64, as in Blood: the same seed gives the same numbers.
+local function rng_next(r)
+  local x = r.state + 0x9e3779b97f4a7c15
+  r.state = x
+  x = (x ~ x >> 30) * 0xbf58476d1ce4e5b9
+  x = (x ~ x >> 27) * 0x94d049bb133111eb
+  return x ~ x >> 31
+end"#
+        "rng_below" => r#"-- A u64 below n. The lowest 2^64 % n numbers are thrown away, so that each result is equally likely.
+local function rng_below(r, n)
+  local x = rng_next(r)
+  if ult(x, n) then
+    local skip = rem_u64(-n, n)
+    while ult(x, skip) do x = rng_next(r) end
+  end
+  return rem_u64(x, n)
+end"#
+        "rng_unit" => r#"local function rng_unit(r)
+  return (rng_next(r) >> 11) * 0x1p-53
+end"#
+        "rng_range" => r#"local function rng_range(r, lo, hi)
+  if lo >= hi then return lo end
+  return lo + rng_below(r, hi - lo)
+end"#
+        "rng_range_u64" => r#"local function rng_range_u64(r, lo, hi)
+  if not ult(lo, hi) then return lo end
+  return lo + rng_below(r, hi - lo)
+end"#
+        "rng_range_f64" => r#"local function rng_range_f64(r, lo, hi)
+  if not (lo < hi) or lo == -math.huge or hi == math.huge then return lo end
+  local u, span = rng_unit(r), hi - lo
+  local v
+  if span < math.huge then v = lo + span * u else v = lo * (1.0 - u) + hi * u end
+  if v < hi then return v end
+  -- Rounding gave the end itself. The largest number below it:
+  if hi == 0.0 then return -0x0.0000000000001p-1022 end
+  local bits = string.unpack("<i8", string.pack("<d", hi))
+  return (string.unpack("<d", string.pack("<i8", hi > 0.0 and bits - 1 or bits + 1)))
+end"#
+        "rng_normal" => r#"local function rng_normal(r)
+  while true do
+    local u = 2.0 * rng_unit(r) - 1.0
+    local v = 2.0 * rng_unit(r) - 1.0
+    local s = u * u + v * v
+    if s > 0.0 and s < 1.0 then return u * sqrt(-2.0 * math_log(s) / s) end
+  end
+end"#
+        "rng_shuffle" => r#"local function rng_shuffle(r, list)
+  for i = #list, 2, -1 do
+    local j = rng_below(r, i) + 1
+    list[i], list[j] = list[j], list[i]
+  end
+end"#
         _ => return .None
     }
     let uses: Vec<str> = match name {
@@ -616,6 +669,12 @@ end"#
         "set_intersection" | "set_difference" => ["set_filter"]
         "set_symmetric_difference" => ["set_remove", "set_insert"]
         "set_is_superset" => ["set_is_subset"]
+        "rng_below" => ["rng_next", "rem_u64", "ult"]
+        "rng_unit" => ["rng_next"]
+        "rng_range" | "rng_shuffle" => ["rng_below"]
+        "rng_range_u64" => ["rng_below", "ult"]
+        "rng_range_f64" => ["rng_unit"]
+        "rng_normal" => ["rng_unit", "sqrt", "math_log"]
         "text_replace" => ["text_split"]
         _ => []
     }

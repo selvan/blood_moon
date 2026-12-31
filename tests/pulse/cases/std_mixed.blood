@@ -1,0 +1,101 @@
+/// Maps, sets and random numbers together: in fields, in each other, and changed while a loop runs.
+namespace cases.std_mixed
+@derive(Copy, Eq, Show) struct P { a: i64, b: f64 = 0.5 }
+struct Q { o: Option<P>, l: Vec<P> }
+struct G { m: Map<i64, P>, s: Set<(i64, i64)>, names: Map<i64, str>, pos: Map<str, (i64, i64)>, nest: Map<str, Set<i64>>, n: i64, vs: Map<i64, Vec<P>> }
+@derive(Copy, Eq, Hash, Show) enum D { L, R }
+@derive(Copy, Eq, Hash, Show) struct One { v: i64 }
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+fn opt(mut w: Q) -> i64 { let p = w.o ?? return -1; p.a += 1; p.a }
+fn opt2(mut w: Q) -> i64 { if w.o is .Some(p) { let q = p; q.a += 5; return q.a }; let q = w.l.get(0) ?? return 3; q.a += 1; q.a }
+fn opt3(mut g: G, k: i64) -> i64 { let p = g.m.get(k) ?? return -1; p.a += 1; g.n += 1; p.a }
+fn opt4(g: G, k: i64) -> P fails { std.NotFound } { let p = g.m.get(k)?; p.a *= 2; p }
+fn both(g: G) -> P { let p = g.m.lookup(1); let q = p ?? P { a: 0 }; q.a = 1234; q }
+fn give(g: G, k: i64) -> Option<P> { g.m.lookup(k) }
+fn fresh(n: i64) -> G { let m: Map<i64, P> = Map.new(); for i in 0..n { m.insert(i, P { a: i }) }; G { m, s: Set.new(), names: Map.new(), pos: Map.new(), nest: Map.new(), n: 0, vs: Map.new() } }
+fn wipe(mut g: G) { g.m.clear() }
+fn swap(mut m: Map<i64, P>) { let n: Map<i64, P> = Map.new(); n.insert(9, P { a: 9 }); m = n }
+fn into(move m: Map<i64, P>) -> Map<i64, P> { m.insert(50, P { a: 50 }); m }
+fn risk(n: i64) -> i64 fails { std.NotFound } { if n > 3 { fail std.NotFound {} }; n }
+fn tries(mut m: Map<i64, i64>) -> i64 fails { std.NotFound } { m.insert(risk(1)?, risk(2)?); m.insert(m.len().to_i64(), risk(9) ?? 7); let _ = m.put(5, risk(8)?); 1 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = Q { o: .Some(P { a: 1 }), l: [P { a: 7 }] }
+    say("${opt(mut w)} ${opt(mut w)} ${opt2(mut w)} ${opt2(mut w)} ${w.o}")?
+    w.o = .None
+    say("${opt(mut w)} ${opt2(mut w)} ${opt2(mut w)} ${w.l}")?
+    let g = fresh(4)
+    say("${opt3(mut g, 2)} ${opt3(mut g, 2)} ${opt4(g, 3) ?? P { a: 0 }} ${opt4(g, 3) ?? P { a: 0 }} ${opt4(g, 33) ?? P { a: 0 }} ${both(g)} ${g.m}")?
+    let r = give(g, 1)
+    if r is .Some(p) { let q = p; q.a = 88 }
+    let r2 = give(g, 1) ?? P { a: 5 }
+    r2.a = 77
+    g.m.insert(1, P { a: 1000 })
+    say("$r $r2 ${g.m}")?
+    let sum = 0i64
+    for i in 0i64..12 {
+        let v = g.m.get(i % 5) ?? P { a: -1 }
+        v.a += 1
+        sum = sum * 3 + v.a
+        if i == 3 { wipe(mut g) }
+        if i == 5 { g.m = fresh(3).m }
+        if i == 7 { swap(mut g.m) }
+        if i == 9 { g.m = into(g.m.clone()) }
+        g.m.insert(i, v)
+        if i % 4 == 1 { g.m.retain { k, _ => k % 2 == 0 } }
+        for k in g.m.keys_view() { sum += k }
+    }
+    say("$sum ${g.m}")?
+    for i in 0i64..6 { for j in 0i64..3 { if !g.s.contains((i, j)) && g.s.insert((j, i)) { g.n += 1 } }; if i == 3 { g.s = g.s.clone().difference({ let t: Set<(i64, i64)> = Set.new(); t.insert((0, 1)); t }) } }
+    say("${g.s} ${g.n}")?
+    for (a, b) in g.s.items_view() { g.n += a * b }
+    for (a, b) in g.s.items() { if a > b { let _ = g.s.remove((a, b)) } }
+    g.s.retain { p => p.0 != 1 }
+    say("${g.s} ${g.n}")?
+    g.pos.insert("x", (1, 2))
+    g.pos.insert("y", (3, 4))
+    let (x, y) = g.pos.get("x") ?? (0, 0)
+    let t = g.pos.get_cloned("y") ?? (5, 5)
+    t.0 = 9
+    for (n, (a, b)) in g.pos.entries() { g.names.insert(a, "$n$b") }
+    for (n, p) in g.pos.entries() { g.names.insert(p.1, n.clone()) }
+    for v in g.pos.values_view() { g.n += v.0 }
+    g.pos.for_each { k, p => g.n += p.0 * p.1 }
+    g.pos.for_each_mut { k, mut p => p.0 += 100 }
+    say("$x $y $t ${g.pos} ${g.names} ${g.n}")?
+    for i in 0i64..5 { g.nest.update_or_insert("k${i % 2}", { => Set.new() }) { mut s => let _ = s.insert(i) }; g.nest.modify("k0") { mut s => let _ = s.insert(i * 10) } }
+    let c = g.nest.get_cloned("k0") ?? Set.new()
+    c.insert(-1)
+    say("${g.nest} $c")?
+    for i in 0i64..4 { g.vs.update_or_insert(i % 2, { => [P { a: i }] }) { mut l => l.push(P { a: i * 2 }) } }
+    let l = g.vs.get(1) ?? []
+    l.push(P { a: 5 })
+    l[0].a = 99
+    say("$l ${g.vs} ${g.vs.get_view(0)}")?
+    let xs: Vec<i64> = [3i64, 1, 4, 1, 5, 9, 2, 6, 5, 3]
+    let seen: Set<i64> = Set.new()
+    let uniq = xs.filter { x => seen.insert(x) }
+    let once = xs.filter { x => seen.contains(x + 1) }
+    let ds: Map<D, Map<One, D>> = Map.new()
+    for x in xs { ds.update_or_insert(if x > 3 { .L } else { .R }, { => Map.new() }) { mut m => m.insert(One { v: x }, if x % 2 == 0 { .L } else { .R }) } }
+    say("$uniq $once $ds ${ds.get_cloned(.L)} ${ds.get_view(.R) is .Some(m) && m.contains(One { v: 1 })} ${ds == ds.clone()}")?
+    let m: Map<i64, i64> = Map.new()
+    let t1 = tries(mut m) ?? -1
+    let k = m.keys()
+    k.sort()
+    let i = 0u64
+    let acc = 0i64
+    while i < m.len() { acc = acc * 7 + k[i] * (m.get(k[i]) ?? 0); i += 1 }
+    for i in 0..m.len() { acc = acc * 7 + m.keys_view()[i] - m.values_view()[m.len() - 1 - i] }
+    say("$t1 $m $k $acc ${m.values().contains(7)} ${m.keys().map { x => x * 2 }} ${m.values().fold(0) { a, b => a + b }} ${m.entries().len()}")?
+    let words: Map<str, u64> = Map.new()
+    for w in "the cat and the dog and the bird".split(" ") { words.insert(w.clone(), (words.get(w) ?? 0) + 1) }
+    let es = words.entries()
+    es.sort_by { a, b => match b.1.cmp(a.1) { .Equal => a.0.cmp(b.0), o => o } }
+    es[0].1 = 50
+    say("$words $es")?
+    let r = std.rand.seeded(3)
+    let q = r.clone()
+    let pick: Vec<u64> = [r.below(5), r.below(5)]
+    let z = r.range_i64(0, 5) - r.range_i64(0, 5) * r.range_i64(1, 9)
+    say("$pick $z ${if r.unit() < 0.5 { r.next() } else { 0 }} $r ${q == r} ${xs[r.below(xs.len())]} $q")?
+}

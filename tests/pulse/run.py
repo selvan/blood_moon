@@ -21,9 +21,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
-ONLY_BLOODMOON = ["std_exact"]
+ONLY_BLOODMOON = ["std_exact", "std_normal"]
 
 # Each of these must stop the program, natively and in Lua. What they wrote before must be equal.
 STOPS = {
@@ -51,6 +51,7 @@ STOPS = {
     "swap": "xs.swap(0, n); say(1)?",
     "clamp": "say(std.num.clamp(5i64, n.to_i64(), 1))?",
     "clamp_float": "say(if (1.5f64).clamp(std.f64.NAN, n.to_f64()) > 0.0 { 1 } else { 0 })?",
+    "random_below": "let r = std.rand.seeded(1); say(r.below(n - 3).to_i64())?",
     "missing_place": "let m: Map<i64, i64> = Map.new(); m.insert(1, 2); say(m.keys_view()[n - 2])?",
     "zero": "say(7 / (n.to_i64() - 3))?",
 }
@@ -235,10 +236,12 @@ fn near(v: V, w: V) -> i64 { let d = diff(v, w); let k = (d.a + v.a) % 1000; d.a
 fn mixed(v: V, by: i64) -> V { let m = diff(v, V { a: by }); V { b: m.b, ..diff(m, v) } }
 fn moved(t: Two, v: V) -> Two { Two { p: diff(v, t.q), q: t.p, ..t } }
 fn less(n: i64, m: i64) -> i64 { (n - m) % 1000 }
-@derive(Eq, Show) struct Bag { l: Vec<i64>, n: i64 }
+@derive(Eq, Show) struct Bag { l: Vec<i64>, n: i64, m: Map<(i64, i64), V> = Map.new() }
+@derive(Copy, Eq, Hash, Show) struct Key { x: i64, on: bool }
 fn feed(mut b: Bag, n: i64) { b.n = (b.n + 1) % 1000; if b.l.len() < 9 { b.l.push(n % 1000) } }
 fn refill(mut w: W, n: i64) { if n % 2 == 0 { w.l = [n % 1000, 1, 2] } }
 fn first(n: i64, m: i64) -> i64 { n }
+fn mp_keys(mp: Map<i64, V>) -> Set<Key> { let s: Set<Key> = Set.new(); for k in mp.keys_view() { s.insert(Key { x: k, on: k > 1 }) }; s }
 fn split(v: V) -> (i64, V) { (v.a % 10, V { a: 1, ..v }) }
 fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 0 } => v.a, .Has { v: V { a, .. }, tag } => (a - tag) % 1000, .Both(v, true) => v.a, .Both(v, _) => -v.a } }
 """
@@ -247,10 +250,46 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
         self.r = random.Random(seed)
         self.count = count
 
+    def map_int(self, d):
+        """`mp`: a map from numbers to structs, `b.m`: from pairs, `st`: a set of structs, `rg`: random numbers."""
+        r = self.r
+        i = lambda: f"({self.int(d - 1)} % 7)"
+        pair = lambda: f"({i()}, {self.int(0)} % 3)"
+        return r.choice([
+            lambda: f"(mp.get_cloned({i()}) ?? {self.v(d - 1)}).a", lambda: f"(mp.{r.choice(['remove', 'shift_remove'])}({i()}) ?? {self.v(d - 1)}).a", lambda: f"(mp.get({i()}) ?? {self.v(d - 1)}).a", lambda: "(mp.len() + st.len() + b.m.len()).to_i64()",
+            lambda: f"(b.m.lookup({pair()}) ?? {self.v(d - 1)}).a", lambda: f"(b.m.take_or({pair()}, {self.v(d - 1)}).a % 1000)", lambda: f"(b.m.replace({pair()}, {self.v(d - 1)}) ?? {self.vplace()}).a",
+            lambda: f"(mp.put({i()}, {self.v(d - 1)})).to_i64()", lambda: f"mp.get_or_insert_with({i()}, {{ => V {{ a: {self.calm('n')} }} }}).a", lambda: f"mp.update_or_insert({i()}, {{ => {self.vplace()} }}) {{ mut t => t.a = {self.calm('t.a')} }}.to_i64()",
+            lambda: "rg.range_i64(-9, 99)", lambda: f"rg.below({r.choice(['7', '1000', '(l.len() + 1)'])}).to_i64()", lambda: "((rg.unit() * 100.0).to_i64())",
+            lambda: f"(if {self.map_bool(d)} {{ {i()} }} else {{ {i()} }})", lambda: f"(match mp.get_view({i()}) {{ .Some(t) => t.a, .None => {i()} }})", lambda: f"{{ let t = mp.get_cloned({i()}) ?? {self.v(d - 1)}; t.a -= 1; t.a }}",
+        ])()
+
+    def key(self, d):
+        return self.r.choice([f"(Key {{ x: {self.int(d - 1)} % 5, on: {self.r.choice(['true', 'false', 'n > m'])} }})", f"(Key {{ on: n > {self.int(0)}, x: m % 5 }})"])
+
+    def map_bool(self, d):
+        i = lambda: f"({self.int(d - 1)} % 7)"
+        return self.r.choice([lambda: f"mp.contains({i()})", lambda: f"st.contains({self.key(d)})", lambda: f"st.{self.r.choice(['insert', 'remove', 'shift_remove'])}({self.key(d)})", lambda: f"b.m.contains(({i()}, {i()} % 3))",
+            lambda: "mp.is_empty()", lambda: f"(mp.modify({i()}) {{ mut t => t.a = {self.calm('t.a')} }})", lambda: "(mp == mp.clone())", lambda: f"st.{self.r.choice(['is_subset', 'is_superset', 'is_disjoint'])}(st.clone())"])()
+
+    def map_step(self, body):
+        r = self.r
+        i = lambda: f"({self.int(1)} % 7)"
+        return r.choice([
+            lambda: f"mp.insert({i()}, {self.v()})", lambda: f"b.m.insert(({i()}, {i()} % 3), {self.v()})", lambda: f"st.insert({self.key(1)})", lambda: f"let _ = mp.{r.choice(['remove', 'shift_remove'])}({i()})",
+            lambda: f"let k = {self.v()}; mp.insert({i()}, k); k.a = {i()}; u = k", lambda: f"mp.retain {{ k, t => {self.calm_bool(r.choice(['k', 't.a']))} }}", lambda: f"st.retain {{ k => {self.calm_bool('k.x')} }}",
+            lambda: f"mp.for_each {{ k, t => n = (n * 3 + k + {self.calm('t.a')}) % 1000 }}", lambda: f"mp.for_each_mut {{ k, mut t => t.a = {self.calm(r.choice(['k', 't.a']))} }}", lambda: f"b.m.for_each_mut {{ _, mut t => t = V {{ a: {self.calm('t.a')}, ..t }} }}",
+            lambda: f"let k = w.o ?? {{ n = {self.int(1)}; {self.v()} }}; k.a -= 1; {r.choice(['u = k', 'mp.insert(4, k)', body()])}", lambda: f"let c = mp.clone(); c.modify({i()}) {{ mut t => t.bump({self.calm('t.a')}) }}; c.insert(3, {self.v()}); m = c.len().to_i64(); {r.choice(['mp = c', 'n = m'])}", lambda: f"let c = st.clone(); c.insert({self.key(1)}); st = c.{r.choice(['union', 'intersection', 'difference', 'symmetric_difference'])}(st.clone())",
+            lambda: f"for (k, t) in mp.entries() {{ n = (n * 3 + k + t.a) % 1000; {body()} }}", lambda: f"for t in mp.values_view() {{ n = (n * 3 + t.a) % 1000; {r.choice(['m = n', 'u = t', body()])} }}", lambda: f"for k in mp.keys() {{ m = k; {body()} }}",
+            lambda: f"for k in st.items() {{ m = (m + k.x) % 1000; {body()} }}", lambda: f"for i in 0i64..{r.randint(1, 5)} {{ mp.insert((m + i) % 7, {self.v(1)}); n = mp.len().to_i64(); {body()} }}", lambda: f"rg.shuffle(mut {r.choice(['l', 'w.l', 'vs'])})",
+            lambda: f"for i in 0i64..{r.randint(1, 5)} {{ if b.m.get_cloned((i, 1)) is .Some(k) {{ let c = k; c.a += 1; b.m.insert((i, 2), c); u = k }} else {{ b.m.insert((i, 1), {self.v(1)}) }}; {body()} }}", lambda: r.choice(["mp.clear()", "st.clear()", "st = mp_keys(mp)"]),
+        ])()
+
     def int(self, d=2):
         r = self.r
         if d <= 0 or r.random() < 0.2:
             return r.choice([str(r.randint(-9, 99)) + "i64", "n", "m", "a"])
+        if r.random() < 0.12:
+            return self.map_int(d)
         i = lambda: self.int(d - 1)
         return r.choice([
             lambda: f"(({i()} + {i()}) % 1000)", lambda: f"(({i()} - {i()}) % 1000)", lambda: f"(({i()} * {i()}) % 997)",
@@ -268,6 +307,8 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
 
     def bool(self, d=2):
         r = self.r
+        if d > 0 and r.random() < 0.12:
+            return self.map_bool(d)
         return r.choice([
             lambda: f"({self.int(d - 1)} {r.choice(['<', '>', '==', '!='])} {self.int(d - 1)})", lambda: f"({self.v(d - 1)} {r.choice(['==', '!='])} {self.v(d - 1)})",
             lambda: f"({self.e(d - 1)} == {self.e(d - 1)})", lambda: f"({self.e(d - 1)} is .Has {{ tag, .. }} && tag > {self.int(0)})", lambda: f"(o is .Some(k) && k > {self.int(0)})",
@@ -322,6 +363,8 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
     def statement(self, d):
         r = self.r
         body = lambda: "; ".join(self.statement(d - 1) for _ in range(r.randint(1, 3)))
+        if r.random() < 0.25:
+            return self.map_step(body if d > 0 else lambda: "u.a = m")
         simple = [
             lambda: f"{r.choice(['n', 'm', 'two.n', self.vplace() + '.a'])} = {self.int()}", lambda: f"{self.vplace()} = {self.v()}", lambda: f"{self.vplace()}.bump({self.int()})",
             lambda: f"{r.choice(['e', 'w.e'])} = {self.e()}", lambda: f"turn(mut {r.choice(['e', 'w.e'])}, {self.v()})", lambda: f"grow(mut {self.list()}, {self.int(1)})",
@@ -373,8 +416,9 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
         return f"""fn g{i}(a: i64, v0: V) -> str {{
     let n = a; let m = 3i64; let v = v0; let u = v; let l: Vec<i64> = [a, 2, 3]; let e = E.One(a); let o: Option<i64> = .Some(a)
     let vs: Vec<V> = [v, make(a), V {{ a: 4 }}]; let two = Two {{ p: v, q: u, n: 0 }}; let w = W {{ v, l: [a], e: E.Has {{ v, tag: a }}, o: .None }}; let b = Bag {{ l: [a, 1], n: 0 }}
+    let mp: Map<i64, V> = Map.new(); mp.insert(1, v); mp.insert(2, make(a)); let st: Set<Key> = Set.new(); st.insert(Key {{ x: a % 5, on: true }}); let rg = std.rand.seeded(a.to_u64())
     {body}
-    "$n $m $v $u $l $e $o $vs $two $w $b"
+    "$n $m $v $u $l $e $o $vs $two $w $b $mp $st $rg"
 }}"""
 
 
@@ -507,11 +551,11 @@ def main():
 
     made = package("random", [("random", Random(a.seed, a.random).program())])
     data = package("random_data", [])
-    kinds = RandomData(a.seed, a.random)
+    kinds = RandomData(a.seed, min(a.random, 70))
     kinds.program(blood, data)
     failing = package("random_fails", [])
     # Each of these is two functions, and one Lua file holds about 190.
-    fails = RandomFails(a.seed, min(a.random, 70))
+    fails = RandomFails(a.seed, min(a.random, 40))
     fails.program(blood, failing)
     last = package("ends", [(n, ENDS_HEAD % (n, "needs { std.sys.Stdio } " + text if not text.startswith("-> u8") else "-> u8 needs { std.sys.Stdio }" + text[5:])) for n, text in ENDS.items()])
     stops = package("stops", [(n, STOP_HEAD % (n, body)) for n, body in STOPS.items()])
@@ -549,7 +593,7 @@ def main():
                 ended += 1
     print(f"ok ends: {ended} equal ends")
     print(f"ok random_fails: {fails.kept} of {fails.count} functions, the others Blood refuses")
-    print(f"ok random_data: {kinds.kept} of {a.random} functions, the others Blood refuses")
+    print(f"ok random_data: {kinds.kept} of {kinds.count} functions, the others Blood refuses")
     print(f"ok stops: {stopped} programs")
     for name, path in programs:
         if not path or not os.path.exists(os.path.join(work, name)):

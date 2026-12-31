@@ -136,3 +136,5 @@ fn ordered(a: std.OrderedMap<i64, i64>) -> u64 { a.len() } // refused: a paramet
 fn place(a: Map<i64, i64>) -> u64 {
     a.index_of(1) ?? 0 // refused: a call of `std.Map.index_of`
 }
+
+fn chance() -> bool needs { std.sys.Random } { (try std.sys.Random.bytes(4)) is .Ok } // refused: a value of this type

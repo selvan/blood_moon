@@ -1,0 +1,92 @@
+/// Seeded random numbers: the same in Blood and in Lua.
+namespace cases.std_random
+
+struct Game { rng: std.rand.Rng, hits: i64 }
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+fn mix(h: u64, v: u64) -> u64 { ((h ^ v).wrapping_mul(1099511628211)) ^ (h >> 29) }
+
+/// A sum over many numbers of each function, and the first few.
+fn numbers(seed: u64) -> str {
+    let r = std.rand.seeded(seed)
+    let out = "$r"
+    for _ in 0i64..4 { out.push(" ${r.next()} ${r.below(6)} ${r.unit()} ${r.range_i64(-3, 4)} ${r.range_i32(1, 7)} ${r.range_u64(10, 12)} ${r.range_f64(-1.0, 1.0)}") }
+    let h = 0u64
+    let f = 0.0f64
+    for i in 0u64..12000 {
+        h = mix(h, r.next())
+        h = mix(h, r.below(i + 1))
+        h = mix(h, r.below((1u64 << 63) + i))
+        h = mix(h, r.below(std.u64.MAX - i))
+        h = mix(h, r.range_i64(std.i64.MIN, std.i64.MAX).to_u64())
+        h = mix(h, r.range_i64(-5, 6).to_u64())
+        h = mix(h, r.range_i32(-2147483648, 2147483647).to_i64().to_u64())
+        h = mix(h, r.range_u64(i, std.u64.MAX))
+        f = f * 0.5 + r.unit() + r.range_f64(-1e308, 1.7e308) / 1e308 + r.range_f64(3.0, 4.0)
+    }
+    "$out | $h $f $r"
+}
+
+fn edges() -> str {
+    let r = std.rand.seeded(std.u64.MAX)
+    let a = r.range_i64(5, 5)
+    let b = r.range_i64(5, -5)
+    let c = r.range_u64(std.u64.MAX, 3)
+    let d = r.range_f64(2.0, 2.0)
+    let e = r.range_f64(1.0, std.f64.INFINITY)
+    let f = r.range_f64(std.f64.NAN, 1.0)
+    let g = r.range_i32(3, 2)
+    let same = r == std.rand.seeded(std.u64.MAX)
+    let one = r.below(1)
+    // Close to the end, rounding would give the end itself.
+    let next = 0i64
+    let low = 2.0f64
+    for _ in 0i64..200 {
+        if r.range_f64(1.0, 1.0000000000000002) == 1.0 { next += 1 }
+        if r.range_f64(-1.0000000000000002, -1.0) < -1.0 { next += 100 }
+        if r.range_f64(-5e-324, 0.0) < 0.0 { next += 10000 }
+        low = std.f64.min(low, r.range_f64(-1e-300, 1e-300))
+    }
+    let empty: Vec<i64> = []
+    r.shuffle(mut empty)
+    let single: Vec<i64> = [4]
+    r.shuffle(mut single)
+    "$a $b $c $d $e $f $g $same $one $next $low $empty $single $r"
+}
+
+/// Rounded, as C's `ln` differs from Blood's in the last digits.
+fn normals_and_shuffle(seed: u64) -> str {
+    let r = std.rand.seeded(seed)
+    let sum = 0.0f64
+    for _ in 0i64..10000 { sum = sum * 0.75 + r.normal() }
+    let xs = deck(mut r, 10001)
+    let h = 0u64
+    for x in xs { h = mix(h, x.to_u64()) }
+    "${(sum * 1e9).round()} ${(r.normal() * 1e9).round()} $h $r"
+}
+
+fn deck(mut r: std.rand.Rng, n: i64) -> Vec<i64> { let xs: Vec<i64> = []; for i in 0..n { xs.push(i) }; r.shuffle(mut xs); xs }
+
+fn roll(mut g: Game, sides: i64) -> i64 { let v = g.rng.range_i64(1, sides + 1); if v == sides { g.hits += 1 }; v }
+
+fn game() -> str {
+    let g = Game { rng: std.rand.seeded(42), hits: 0 }
+    let sum = 0i64
+    for _ in 0i64..100 { sum = sum * 3 % 10007 + roll(mut g, 6) }
+    let a = deck(mut g.rng, 20)
+    let b = deck(mut g.rng, 3)
+    let copy = g.rng.clone()
+    let words: Vec<str> = ["a", "b", "c", "d"]
+    copy.shuffle(mut words)
+    let both = g.rng.next() == copy.next()
+    g.rng.next()
+    let order = g.rng.range_i64(0, 100) * 1000 + g.rng.range_i64(0, 100)
+    "$sum ${g.hits} $a $b $words $both $order ${g.rng}"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for s in [0u64, 1, 42, 1 << 63, std.u64.MAX, 9007199254740993, 123456789, 77, 5, 1000000007] { say(numbers(s))?; say(normals_and_shuffle(s))? }
+    say(edges())?
+    say(game())?
+}

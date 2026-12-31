@@ -42,6 +42,7 @@ Otherwise it returns a table of the file's `pub` functions.
 | `Map` | `new with_capacity len is_empty contains insert put replace remove shift_remove take_or clear get lookup get_cloned get_view keys values keys_view values_view entries` |
 | `Map`, with a closure | `for_each for_each_mut retain modify update_or_insert get_or_insert_with` |
 | `Set` | `new with_capacity len is_empty contains insert remove shift_remove clear items items_view for_each retain append union intersection difference symmetric_difference is_subset is_superset is_disjoint` |
+| random numbers | `std.rand.seeded`, `next below unit range_i32 range_i64 range_u64 range_f64 normal shuffle` |
 
 `sort` works for integers, `f64` and `str`; `contains` and `index_of` for everything with a derived `Eq`.
 
@@ -85,6 +86,8 @@ Integers, `bool`, text and enums without data are keys as they are. A struct, tu
 `at`, such as `"3,-7"`. Text in it gets its length in front (`"3:a,b,1:c"`), so different keys never give the same text.
 A key can't have an `f64`, a list, or an `Eq` or `Hash` of your own.
 
+A seed gives the same random numbers in Blood and in Lua. `std.sys.Random`, the system's own, is refused.
+
 | Blood | Lua |
 |---|---|
 | integers, `f64`, `bool`, `str` | numbers, booleans, strings |
@@ -95,6 +98,7 @@ A key can't have an `f64`, a list, or an `Eq` or `Hash` of your own.
 | `Option<T>` | the value or `nil` |
 | `Vec<T>`, `[T; N]` | a table that counts from 1 |
 | `Map<K, V>`, `Set<K>` | `{ keys = ..., values = ..., at = ... }`, `{ keys = ..., at = ... }` |
+| `std.rand.Rng` | `{ state = 42 }` |
 | `Result<T, E>` | `{ tag = "Ok", value = v }` or `{ tag = "Err", error = e }` |
 
 Blood copies a `Copy` struct, Lua shares its table. Pulse writes a copy, unless nothing can tell the difference.
@@ -128,6 +132,7 @@ around, and smaller ones become too large for their type. If a program never ove
 
 **`sin` and similar functions** give the same as Blood in Blood Moon. C Lua has the C library's, whose last digits can
 differ: of 20,000 values, 3 to 6% of `sin`, `cos`, `tan`, `atan`, `atan2` and `ln`, and less than 1% of `exp` and `pow`.
+The same goes for `normal` of the random numbers, which uses `ln`.
 This matters if a replay or a network game must agree with a native one. `sqrt`, `hypot` and `lerp` are exact in both.
 Only a `lerp` whose own steps get too large for an `f64` may differ in its last digits.
 
@@ -174,7 +179,8 @@ One operation on a map with 1,000 text keys, next to a plain Lua table written b
 | one step of a loop over all items | 17 ns | 37 ns | 5 ns | 25 ns |
 | look up a struct of two numbers | 203 ns | | 128 ns | |
 
-If you don't need the order and keys are numbers from 0, a list is faster than a map.
+If you don't need the order and keys are numbers from 0, a list is faster than a map. A random number takes 0.12 µs
+(`next`), 0.17 µs (`unit`), 0.48 µs (`range_i64`) and 0.69 µs (`normal`) in Blood Moon, and 0.04 to 0.19 µs in C Lua.
 
 ## Tests
 
