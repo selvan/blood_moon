@@ -24,9 +24,21 @@ pub fn first(n: i64, f: |i64| -> bool fails E) -> i64 fails { Problem, E } {
     fail .At { n }
 }
 pub fn all(n: i64, f: |i64| -> bool fails E) -> bool fails E { for i in 0..n { if !f(i)? { return false } }; true }
-/// Blood 0.0.26 doesn't let the caller of such a function have the failure of `f`.
+// With `@inline`, Blood 0.0.26 refuses a `?` after the call if `E` is the only failure. The loops only end if an
+// error in `f` ends them.
 @inline
 pub fn all_inline(n: i64, f: |i64| -> bool fails E) -> bool fails E { for i in 0..n { if !f(i)? { return false } }; true }
+@inline
+pub fn until_inline(f: |i64| -> bool fails E) -> i64 fails E { let n = 0; while !f(n)? { n = std.i64.wrapping_add(n, 1) }; n }
+@inline
+pub fn until_inline_or(ready: bool, f: |i64| -> bool fails E) -> i64 fails { Problem, E } {
+    if !ready { fail Problem.None }
+    let n = 0
+    while !f(n)? { n = std.i64.wrapping_add(n, 1) }
+    n
+}
+@inline
+pub fn nothing_inline(f: || -> () fails E) fails E { for _ in 0..2 { f()? } }
 pub fn view_of(s: str, f: |view str| -> str) -> str { f(s) }
 pub fn small(f: |u8| -> u8) -> u8 { f(200) }
 pub fn half(n: i64, f: |i64| -> i64) -> i64 requires n < 100 { f(n / 2) }
@@ -45,6 +57,10 @@ pub fn Tree.for_each(t: Tree, f: |i64| -> ()) { for v in t.values { f(v) } }
 pub fn Tree.find(t: Tree, f: |i64| -> bool fails E) -> i64 fails { Problem, E } { for v in t.values { if f(v)? { return v } }; fail Problem.None }
 pub fn Tree.change(mut t: Tree, f: |i64| -> i64) { for i in 0..t.values.len() { t.values[i] = f(t.values[i]) } }
 pub fn Tree.change_or(mut t: Tree, f: |i64| -> i64 fails E) fails E { for i in 0..t.values.len() { t.values[i] = f(t.values[i])? } }
+@inline
+pub fn Tree.change_inline(mut t: Tree, f: |i64| -> i64 fails E) fails E { for i in 0..t.values.len() { t.values[i] = f(t.values[i])? } }
+@inline
+pub fn Tree.until_inline(t: Tree, f: |u64| -> bool fails E) -> u64 fails E { let n = t.values.len(); while !f(n)? { n = std.u64.wrapping_add(n, 1) }; n }
 pub fn Tree.into(move t: Tree, f: |str| -> str) -> Tree { Tree { name: f(t.name), values: t.values.clone() } }
 pub fn Tree.with(a: Tree, b: Tree, f: |i64, i64| -> i64) -> i64 { let all = 0; for i in 0..std.num.min(a.len(), b.len()) { all += f(a.values[i], b.values[i]) }; all }
 pub fn Tree.look(t: Tree, f: |Tree, Point| -> str) -> str { f(t, Point { x: 1, y: t.values.len().to_i64() }) }

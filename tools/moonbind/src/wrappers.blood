@@ -128,7 +128,7 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
     let stops = false
     let fails: Vec<Type> = []
     for f in s.fails {
-        if lua_function is .Some(i) && b.params[i] is .Function { fails: row, .. } && f is .Named { name, .. } && name == row { stops = !c.types.inlined.contains(s.path) } else { fails.push(f.clone()) }
+        if lua_function is .Some(i) && b.params[i] is .Function { fails: row, .. } && f is .Named { name, .. } && name == row { stops = true } else { fails.push(f.clone()) }
     }
     let after = ""
     let asks = ""
@@ -214,7 +214,8 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
     } else {
         if fails.len() > 0 { out.push("        let err: $LUA = .Nil\n") }
         let none = if fails.len() > 0 { "[.Nil, err]" } else { "[]" }
-        let good = if b.result is .Some(_) { "Option.Some(${owned(s.result, "$call?")})" } else { "$call?; true" }
+        let raises = if fails.len() == 0 && c.types.inlined.contains(s.path) { "" } else { "?" }
+        let good = if b.result is .Some(_) { "Option.Some(${owned(s.result, "$call$raises")})" } else { "$call$raises; true" }
         let bad = if b.result is .Some(_) { "Option.None" } else { "false" }
         let ty = if b.result is .Some(v) { "Option<${blood_type(v)}>" } else { "bool" }
         out.push("        let r: $ty = try { $good } catch {\n${if stops { "            moonbind_run.Stop {} => $bad\n" } else { "" }}${c.failures(s, fails, bad)}        }\n$back")

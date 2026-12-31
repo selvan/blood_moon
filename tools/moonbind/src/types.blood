@@ -25,7 +25,8 @@ pub struct Types {
     pub known: Map<str, TypeInfo> = Map.new()
     /// Those that `"$x"` can print.
     pub shown: Set<str> = Set.new()
-    /// Functions with `@inline` and a closure that can fail. Blood 0.0.26 doesn't let their callers have that failure.
+    /// Functions with `@inline` and a closure that can fail. If that is their only failure, Blood 0.0.26 refuses a `?`
+    /// after a call. The failure comes without it.
     pub inlined: Set<str> = Set.new()
     asked: Set<str> = Set.new()
 }
@@ -100,6 +101,12 @@ fn names_in(ty: Type, scope: str, mut out: Vec<(str, str)>) {
     }
 }
 
+/// Whether the source of a function has `@inline`, and not only a comment about it.
+fn is_inlined(source: str) -> bool {
+    for line in source.split("\n") { if line.trim() == "@inline" || line.trim().starts_with("@inline ") { return true } }
+    false
+}
+
 /// Asks `blood` about the types in these signatures, and those inside of them.
 pub fn Types.load(mut t: Types, b: Blood, sigs: Vec<Signature>) needs { std.sys.Process } fails { Problem } {
     let wanted: Vec<(str, str)> = []
@@ -129,7 +136,7 @@ pub fn Types.load(mut t: Types, b: Blood, sigs: Vec<Signature>) needs { std.sys.
         let sources: Map<str, str> = Map.new()
         for i in with_source { sources.insert(i.name.clone(), i.text.clone()) }
         for i in with_source {
-            if functions.contains(i.name) && i.text.contains("@inline\n") { let _ = t.inlined.insert(i.name.clone()) }
+            if functions.contains(i.name) && is_inlined(i.text) { let _ = t.inlined.insert(i.name.clone()) }
         }
         for i in items {
             let info = type_info(i, sources.get_cloned(i.name) ?? "") ?? continue
@@ -289,4 +296,10 @@ test "names" {
 test "copy" {
     assert derives_copy(tokens("/// @derive(Copy)\n@derive(Eq,\n std.Copy)\npub struct A { }"))
     assert !derives_copy(tokens("/// @derive(Copy)\n@derive(Eq)\npub struct A { x: Copy }"))
+}
+
+test "a comment about @inline doesn't count" {
+    assert is_inlined("/// Text\n@inline\npub fn f() {}")
+    assert is_inlined("@inline pub fn f() {}")
+    assert !is_inlined("/// Not @inline\n/// @inline\npub fn f() {}")
 }

@@ -182,6 +182,20 @@ end
 local freed = tree("freed", 1, 2)
 freed:for_each(function() if freed then mem.free(freed); freed = nil end; for i = 1, 100 do assert(tree("x", i):len() == 1) end end)
 for i = 1, 100 do assert(tree("x", i):len() == 1) end
+-- With @inline: the same, and an error stops these, too
+assert(calls.until_inline(function(i) return i == 3 end) == 3 and calls.until_inline_or(true, function(i) return i == 4 end) == 4)
+assert(select(2, calls.until_inline_or(false, print)).kind == "None" and select("#", calls.nothing_inline(function() end)) == 0)
+for _, f in ipairs { calls.until_inline, function(g) return calls.until_inline_or(true, g) end, calls.nothing_inline, function(g) return t:until_inline(g) end } do
+    local n = 0
+    local ok, err = pcall(f, function() n = n + 1; error(mine) end)
+    assert(not ok and err == mine and n == 1)
+end
+left = tree("left", 7, 8, 9)
+assert(left:until_inline(function(n) return n == 5 end) == 5)
+assert(select(2, pcall(left.change_inline, left, function(v) if v == 8 then error(mine) end; return v + 1 end)) == mine)
+assert(left:look(function(copy) return tostring(copy:find(function(v) return v == 9 end) and copy:find(function(v) return v == 8 end)) end) == "8", "8, 8, 9: nothing after the error has changed")
+assert(left:find(function(v) return v == 0 end) == nil)
+
 collectgarbage()
 assert(calls.made(1, print and function() return 1 end):len() == 1)
 assert(not pcall(require, "moonbind") and _G["moonbind.next"] == nil, "scripts can't have what moonbind uses itself")
