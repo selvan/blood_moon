@@ -31,7 +31,7 @@ pub fn Store.give<T>(mut s: Store<T>, mut vm: bloodmoon.vm.Vm, move item: T) -> 
     .Table(h)
 }
 
-pub fn Store.add<T>(mut s: Store<T>, owner: bloodmoon.mem.Handle, move item: T) {
+fn Store.add<T>(mut s: Store<T>, owner: bloodmoon.mem.Handle, move item: T) {
     s.items.push(move item)
     s.owners.push(owner)
     while s.places.len() <= owner.index.to_u64() { s.places.push(0) }
@@ -78,9 +78,11 @@ pub fn Store.sweep<T>(mut s: Store<T>, vm: bloodmoon.vm.Vm) {
     }
 }
 
-/// What the program keeps for the VM: the stores, and how to answer host calls. moonbind writes it.
+/// Puts it back. While Lua ran, its table can have been freed, and another one can have its place.
+pub fn Store.put_back<T>(mut s: Store<T>, vm: bloodmoon.vm.Vm, h: bloodmoon.mem.Handle, move item: T) { if vm.tables.is_alive(h) { s.add(h, move item) } }
+
+/// What the program keeps for the VM: the stores. moonbind writes it.
 pub trait Bound {
-    fn call(mut b: Self, mut vm: bloodmoon.vm.Vm, name: str, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError>
     fn sweep(mut b: Self, vm: bloodmoon.vm.Vm)
 }
 

@@ -4,6 +4,7 @@
 - list/shapes has a function for each rule. The comments in its source, "// Direct" and so on, say what is right.
 - physics must be bound as in examples/moonbind/app, which was written by hand.
 - semver and std/json: some functions that were checked by hand, and that none is missing. Needs the network once.
+- http, with each choice of --allow. Needs the network once.
 - Scripts and packages with mistakes give an error with the file and line.
 """
 import concurrent.futures
@@ -91,7 +92,34 @@ def others():
         want = {n.removeprefix(scope + ".") for n in re.findall(r"^  pub (?:fn|const) ([\w.]+)", text, re.M)}
         assert {n for n in want if n} == set(all[name]), name
         for label in re.findall(r"^  (?:direct|host call) +(.*)", next(p for p in out.split("\n\n") if p.startswith(name + ":")), re.M):
-            assert not re.search(r"\[|\b(Vec|Map|Set|buf|Cursor|Pull|Doc|DocNode)\b|\||needs|\w<\w+: ", label), label
+            assert not re.search(r"\[|\b(Vec|Map|Set|buf|Cursor|Pull|Doc|DocNode)\b|needs|\w<\w+: ", label), label
+
+
+def allowed():
+    """Blood's own package http needs others with access to files and the network."""
+    with tempfile.TemporaryDirectory() as d:
+        def listed(allow):
+            script = os.path.join(d, "http_%s.lua" % allow.replace(",", "_"))
+            with open(script, "w") as f:
+                f.write('require("blood/http")')
+            status, out, err = moonbind(script, *(["--allow", allow] if allow else []))
+            assert status == 0, err
+            return lists(out)["blood/http"]
+
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            choices = ["", "fs", "net", "fs,net"]
+            kinds = dict(zip(choices, pool.map(listed, choices)))
+        names = set(kinds[""])
+        assert len(names) > 1000, len(names)
+        assert all(set(k) == names for k in kinds.values())
+        for allow, fs in kinds.items():
+            for n, (kind, why) in fs.items():
+                # What --allow doesn't name can't change.
+                if kind != kinds["fs,net"][n][0]:
+                    assert kind == "Skipped" and "--allow" in why, (allow, n, why)
+        got = {a: sum(k != "Skipped" for k, _ in fs.values()) for a, fs in kinds.items()}
+        print("functions of http with --allow:", got)
+        assert got[""] <= got["fs"] < got["fs,net"] and got[""] < got["net"], got
 
 
 def mistakes():
@@ -114,7 +142,8 @@ def mistakes():
             "other": ('require("blood/other")', "is named 'x', not 'other'"),
             "dep": ('require("blood/dep")', "needs the package 'gone'"),
             "broken": ('require("blood/broken")', os.path.join(os.path.realpath(d), "broken/bad.blood:2:23")),
-            "http": ('require("blood/http")', "http.lua:1: the package 'http' uses Clock, Fs, Net"),
+            "walk": ('require("blood/walk")', "the package 'walk' runs C code"),
+            "git": ('require("blood/git")', "the package 'git' needs 'diff', which runs C code"),
             "type": ('\n\nrequire("blood/std/json/Nope")', "type.lua:3: the package 'std' has no public 'std.json.Nope'"),
             "dots": ('require("blood/../x")', "dots.lua:1: 'blood/../x' is no package name"),
             "lua": ('x = "abc', "lua.lua:1: unfinished string"),
@@ -132,7 +161,7 @@ def mistakes():
 
 
 bad = 0
-for test in [shapes, physics, others, mistakes]:
+for test in [shapes, physics, others, allowed, mistakes]:
     try:
         test()
         print("ok  ", test.__name__)

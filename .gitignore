@@ -3,6 +3,7 @@
 
 # Compiled binaries & Wasm artifacts
 /bloodmoon
+/moonbind
 *.wasm
 *.exe
 *.dll

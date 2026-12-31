@@ -6,6 +6,8 @@
   and memory stays level over a million calls that return text or tables.
 - handles: the scripts of run.py do the same as with wrappers written by hand.
 - bags: handles in all ways that a function can take or return them (bags.lua).
+- calls: Lua functions that Blood calls, inside direct calls and host calls (calls.lua), and how fast they are.
+- access: files and the network work only with --allow (access.lua), also in a package that another one needs.
 - shapes: all functions that aren't skipped by --list work.
 - std: all functions of eight modules of Blood's std that aren't skipped compile, and Lua gets each of them.
 - json: Blood's std.json gives the same results in Lua (json.lua) and in native Blood.
@@ -16,9 +18,11 @@ import concurrent.futures
 import os
 import re
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -103,6 +107,65 @@ def bags(tmp):
     assert good(run(os.path.join(tmp, "b"))) == "ok\n"
 
 
+SPEED = """local calls = require("blood/calls")
+local n, mode = %d, "%s"
+local t = calls.Tree.new("t")
+for i = 1, 1000 do t:add(i) end
+local count = 0
+if mode == "direct" then calls.sum(n, function(i) count = count + 1; return i end)
+elseif mode == "host call" then for i = 1, n // 1000 do t:for_each(function() count = count + 1 end) end
+else local one = calls.Tree.new("one"); one:add(1); for i = 1, n do one:for_each(function() count = count + 1 end) end end
+assert(count == n)
+"""
+
+
+def calls(tmp):
+    shutil.copytree(os.path.join(HERE, "calls"), os.path.join(tmp, "calls"))
+    script = shutil.copy(os.path.join(HERE, "calls.lua"), tmp)
+    app = os.path.join(tmp, "c")
+    assert moonbind(script, "-o", app) == (0, "", "")
+    assert good(run(app)) == "ok\n"
+    # A Blood function that never ends after an error has to end the program.
+    status, _, err = run(app, write(tmp, "endless.lua", "require('blood/calls')['until'](function() error('x') end)"))
+    assert status == 101 and "still_called_after_an_error" in err, err
+    for mode in ["direct", "host call", "host call for each"]:
+        took = {}
+        for n in [1000, 1000000]:
+            start = time.monotonic()
+            p = subprocess.Popen([app, write(tmp, "speed.lua", SPEED % (n, mode))])
+            _, status, usage = os.wait4(p.pid, 0)
+            took[n] = time.monotonic() - start
+            assert status == 0 and usage.ru_maxrss < 40000, usage.ru_maxrss
+        print("%s: %.0f ns for each Lua function" % (mode, (took[1000000] - took[1000]) * 1000))
+
+
+class Upper(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(self.request.recv(1000).upper())
+
+
+def access(tmp):
+    for name in ["outside", "inside"]:
+        shutil.copytree(os.path.join(HERE, "access", name), os.path.join(tmp, name))
+    text = open(os.path.join(HERE, "access.lua")).read()
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Upper) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        for allowed in ["", "fs", "net", "fs,net"]:
+            script = write(tmp, "access.lua", "local PORT, FOLDER, ALLOWED = %d, %r, %r " % (server.server_address[1], tmp, allowed) + text)
+            app = os.path.join(tmp, "app")
+            status, _, err = moonbind(script, "-o", app, *(["--allow", allowed] if allowed else []))
+            assert status == 0, err
+            assert ("outside.read: needs files. Allow them with --allow fs" in err) == ("fs" not in allowed), err
+            assert ("outside.ask: needs the network. Allow it with --allow net" in err) == ("net" not in allowed), err
+            assert "outside.now: needs std.sys.Clock" in err and "outside.home: needs std.sys.Env" in err, err
+            assert good(run(app)) == "ok\n", allowed
+            # Whatever another script says, the program can't do more.
+            other = write(tmp, "other.lua", "local o = require('blood/outside') print(o.read ~= nil, o.ask ~= nil, #arg)")
+            out = run(app, other, "--allow", "fs,net")[1]
+            assert out.startswith("%s\t%s" % (str("fs" in allowed).lower(), str("net" in allowed).lower())) or out == "", out
+        server.shutdown()
+
+
 def json(tmp):
     shutil.copytree(os.path.join(HERE, "native_json"), os.path.join(tmp, "native_json"))
     script = shutil.copy(os.path.join(HERE, "json.lua"), tmp)
@@ -139,6 +202,7 @@ assert(s.w == 3 and s:area() == 9)
 local p = shapes.nested({ at = { x = 1, y = 2 }, color = "Red" })
 assert(p.x == 1 and getmetatable(p) == nil, "its package isn't required, so it has no methods")
 assert(shapes.first("abc") == "a")
+assert(shapes.closure(function(a, b) return a + b end) == 3)
 assert(shapes.half(4) == 2 and select(2, shapes.half(3)) == "Red" and not pcall(shapes.half, 100))
 assert(shapes.shape(1) ~= shapes.find_shape(1) and shapes.secret() and shapes.list == nil)
 assert(not pcall(shapes.pen, {}) and not pcall(shapes.use_up, {}) and not pcall(shapes.view_of, {}))
@@ -152,11 +216,11 @@ def shapes(tmp):
     script = write(tmp, "s.lua", SHAPES)
     status, _, err = moonbind(script, "-o", os.path.join(tmp, "s"))
     assert status == 0, err
-    assert re.findall(r":(\d+): Lua doesn't get shapes\.(\w+): (.*)", err) == [("14", "list", "`xs` is a list")], err
+    assert re.findall(r":(\d+): Lua doesn't get shapes\.(\w+): (.*)", err) == [("15", "list", "`xs` is a list")], err
     assert good(run(os.path.join(tmp, "s"))) == "fine\n"
     bound = set(re.findall(r"^  (?:direct|host call) +([\w.]+)", good(moonbind(script, "--list")), re.M))
     unused = {n for n in bound if not re.search(r"[.:]%s\(|\.%s, " % ((n.split(".")[-1],) * 2), SHAPES)}
-    assert len(bound) == 16 and not unused, unused
+    assert len(bound) == 17 and not unused, unused
 
 
 STD = ["json", "num", "text", "path", "time", "hash", "bytes", "url"]
@@ -240,7 +304,7 @@ def memory(app, tmp):
 
 
 def main():
-    tests = [std, handles, bags, json, physics, values, shapes, texts, mistakes]
+    tests = [std, handles, bags, calls, access, json, physics, values, shapes, texts, mistakes]
     wanted = sys.argv[3:]
     failed = 0
 

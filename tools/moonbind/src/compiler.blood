@@ -16,7 +16,7 @@ pub struct Item { name: str, sig: str = "", text: str = "", member_docs: Vec<Mem
 struct ShowAnswer { items: Vec<Item> = [], message: str = "" }
 
 @derive(std.Json)
-struct Listed { name: str, caps: Vec<str> = [] }
+struct Listed { name: str }
 @derive(std.Json)
 struct SearchAnswer { packages: Vec<Listed> = [] }
 
@@ -66,6 +66,23 @@ pub fn Blood.items(b: Blood, scopes: Vec<str>) -> Vec<Option<Vec<PublicItem>>> n
     all
 }
 
+/// The names of all items there are, except private ones, and which types have a `Show`.
+pub fn Blood.names(b: Blood) -> (Set<str>, Set<str>) needs { std.sys.Process } fails { Problem } {
+    let names: Set<str> = Set.new()
+    let shown: Set<str> = Set.new()
+    for out in b.run_all([["map", "--sig", "--json"], ["map", "--sig", "--json", "std"]])? {
+        let a: MapAnswer = answer<MapAnswer>(out)?
+        if a.message != "" { fail Problem { text: "blood: ${a.message}" } }
+        for s in a.sigs {
+            let _ = names.insert(s.name.clone())
+            if s.kind != "impl" { continue }
+            let parts = s.sig.split(" for ")
+            if parts.len() == 2 && (parts[0].ends_with(" Show") || parts[0].ends_with(" std.Show")) { let _ = shown.insert(parts[1].trim().clone()) }
+        }
+    }
+    (names, shown)
+}
+
 /// Those of `names` that exist: with their members, and with their source as text.
 pub fn Blood.show(b: Blood, names: Vec<str>) -> (Vec<Item>, Vec<Item>) needs { std.sys.Process } fails { Problem } {
     // For a single one, blood answers in another form. These two always exist.
@@ -79,12 +96,26 @@ pub fn Blood.show(b: Blood, names: Vec<str>) -> (Vec<Item>, Vec<Item>) needs { s
     (a.items, answer<ShowAnswer>(outs[1])?.items)
 }
 
-/// What a package of Blood's own may do outside of itself, or `.None` if there is none with this name.
-pub fn Blood.own_package(b: Blood, name: str) -> Option<Vec<str>> needs { std.sys.Process } fails { Problem } {
-    let c = b.run(["--json", "pkg", "search", name.clone()])?
-    let a: SearchAnswer = answer<SearchAnswer>(c)?
-    for p in a.packages { if p.name == name { return .Some(p.caps.clone()) } }
-    .None
+/// Whether Blood has a package of its own with this name.
+pub fn Blood.own_package(b: Blood, name: str) -> bool needs { std.sys.Process } fails { Problem } {
+    let a: SearchAnswer = answer<SearchAnswer>(b.run(["--json", "pkg", "search", name.clone()])?)?
+    for p in a.packages { if p.name == name { return true } }
+    false
+}
+
+/// What one package may do outside of itself. `snippet`: the line for it in `package.blood` or `workspace.blood`.
+@derive(std.Json)
+pub struct Right { name: str, direct: bool = false, caps: Vec<str> = [], allow_ffi: bool = false, allow_callbacks: Vec<str> = [], snippet: str = "" }
+@derive(std.Json)
+struct AddAnswer { ok: bool = false, code: str = "", error: str = "", required: Vec<Right> = [] }
+
+/// What Blood's own package `name`, and those that it needs, have to be allowed. `app` is the folder of the
+/// package that would use it.
+pub fn Blood.rights(b: Blood, app: str, name: str) -> Vec<Right> needs { std.sys.Process } fails { Problem } {
+    let there = Blood { program: b.program.clone(), folder: app.clone() }
+    let a: AddAnswer = answer<AddAnswer>(there.run(["--json", "pkg", "add", name.clone(), "--dry-run"])?)?
+    if !a.ok && a.code != "authority_required" { fail Problem { text: "blood can't add the package '$name': ${a.error}" } }
+    a.required
 }
 
 pub fn Blood.lock(b: Blood) needs { std.sys.Process } fails { Problem } {

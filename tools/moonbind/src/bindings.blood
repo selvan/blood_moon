@@ -4,7 +4,7 @@ namespace moonbind
 pub enum How {
     /// All values can be converted. Works everywhere in Lua.
     Direct
-    /// A handle is involved: Lua waits while the program does it.
+    /// It needs a handle, files or the network: Lua waits while the program does it.
     HostCall
     Skipped { why: str }
 }
@@ -23,7 +23,8 @@ pub struct Binding {
 pub struct Package { pub found: Found, pub bindings: Vec<Binding>, pub types: Vec<(str, Value)> }
 
 /// The packages in the order of `found`, `.None` for one without anything public, and all types in them.
-pub fn read_packages(b: Blood, found: Vec<Found>) -> (Vec<Option<Package>>, Types) needs { std.sys.Process } fails { Problem } {
+/// `allowed`: what functions may use, such as `fs`.
+pub fn read_packages(b: Blood, found: Vec<Found>, allowed: Vec<str>) -> (Vec<Option<Package>>, Types) needs { std.sys.Process } fails { Problem } {
     let scopes: Vec<str> = []
     for f in found { scopes.push(f.scope.clone()) }
     let all = b.items(scopes)?
@@ -34,11 +35,11 @@ pub fn read_packages(b: Blood, found: Vec<Found>) -> (Vec<Option<Package>>, Type
     let types = Types {}
     types.load(b, sigs)?
     let out: Vec<Option<Package>> = []
-    for i in 0..found.len() { out.push(match all[i] { .Some(items) => .Some(bind_package(found[i], items, types)), .None => .None }) }
+    for i in 0..found.len() { out.push(match all[i] { .Some(items) => .Some(bind_package(found[i], items, types, allowed)), .None => .None }) }
     (out, types)
 }
 
-fn bind_package(found: Found, items: Vec<PublicItem>, types: Types) -> Package {
+fn bind_package(found: Found, items: Vec<PublicItem>, types: Types, allowed: Vec<str>) -> Package {
     let p = Package { found: found.clone(), bindings: [], types: [] }
     let used: Map<str, Value> = Map.new()
     for i in items {
@@ -46,13 +47,13 @@ fn bind_package(found: Found, items: Vec<PublicItem>, types: Types) -> Package {
         let b = Binding { path: i.path.clone(), label: label(i, found.scope), how: .Skipped("a constant") }
         if i.kind == "fn" {
             match parse_signature(i.path, i.sig) {
-                .Some(s) => { try { how_to_call(types, s, mut b)? } catch { Unfit { why } => { b.how = .Skipped(why) } } }
+                .Some(s) => { try { how_to_call(types, s, allowed, mut b)? } catch { Unfit { why } => { b.how = .Skipped(why) } } }
                 .None => { b.how = .Skipped("moonbind can't read its signature") }
             }
         }
         if !(b.how is .Skipped(_)) {
-            for v in b.params { if type_in(v) is .Some(name) { used.insert(name, inner(v)) } }
-            if b.result is .Some(v) { if type_in(v) is .Some(name) { used.insert(name, inner(v)) } }
+            for v in b.params { types_in(v, mut used) }
+            if b.result is .Some(v) { types_in(v, mut used) }
         }
         p.bindings.push(b)
     }
@@ -61,32 +62,53 @@ fn bind_package(found: Found, items: Vec<PublicItem>, types: Types) -> Package {
     p
 }
 
-fn how_to_call(t: Types, s: Signature, mut b: Binding) fails { Unfit } {
+fn how_to_call(t: Types, s: Signature, allowed: Vec<str>, mut b: Binding) fails { Unfit } {
     if s.generic { fail Unfit { why: "generic. Write a function with fixed types" } }
-    for n in s.needs { fail Unfit { why: service(n) } }
-    let handles = false
+    let known = false
+    for n in s.needs { known = known || allows(allowed, n) }
+    for n in s.needs { if !allows(allowed, n) && !(known && WITH_THEM.to_vec().contains(n)) { fail Unfit { why: service(n) } } }
+    // Lua waits while the program does what the VM can't.
+    let host = s.needs.len() > 0
+    let functions: u64 = 0
     for p in s.params {
-        let v = try { t.convert(s.path, p.ty)? } catch { Unfit { why } => fail Unfit { why: "`${p.name}` $why" } }
+        let is_function = p.ty is .Closure { .. }
+        let v = try { if is_function { t.function(s.path, p.ty)? } else { t.convert(s.path, p.ty)? } } catch { Unfit { why } => fail Unfit { why: "`${p.name}` $why" } }
+        if is_function {
+            functions += 1
+            if p.mode != .Read { fail Unfit { why: "keeps the closure `${p.name}`" } }
+            // Blood lets only one closure at a time use the VM.
+            if functions > 1 { fail Unfit { why: "takes more than one closure" } }
+        }
         if p.mode == .Mut && !(v is .Handle(_) | .Table(_)) { fail Unfit { why: "changes `${p.name}`, but Lua passes only a copy" } }
         if v is .Maybe(of) && has_handle(of) { fail Unfit { why: "`${p.name}` is an Option of a handle" } }
-        handles = handles || has_handle(v)
+        host = host || has_handle(v)
         b.params.push(v)
     }
     if !(s.result is .Unit) {
         let v = try { t.convert(s.path, s.result)? } catch { Unfit { why } => fail Unfit { why: "the result $why" } }
-        handles = handles || has_handle(v)
+        host = host || has_handle(v)
         b.result = .Some(v)
     }
     b.sig = .Some(s.clone())
-    b.how = if handles { .HostCall } else { .Direct }
+    b.how = if host { .HostCall } else { .Direct }
 }
 
-fn inner(v: Value) -> Value { match v { .Maybe(of) => inner(of), _ => v.clone() } }
+/// What `--allow` can name, and the service for each. Blood makes sure that a signature has all that a
+/// function needs.
+pub const SERVICES: [(str, str); 2] = [("fs", "std.sys.Fs"), ("net", "std.sys.Net")]
+
+/// What a function with files or the network can use, too: it waits, looks at the time, and makes keys.
+const WITH_THEM: [str; 3] = ["std.sys.Poll", "std.sys.Clock", "std.sys.Random"]
+
+fn allows(allowed: Vec<str>, service: str) -> bool {
+    for (name, full) in SERVICES { if full == service && allowed.contains(name) { return true } }
+    false
+}
 
 fn service(name: str) -> str {
     match name {
-        "std.sys.Fs" => "needs files ($name)"
-        "std.sys.Net" => "needs the network ($name)"
+        "std.sys.Fs" => "needs files. Allow them with --allow fs"
+        "std.sys.Net" => "needs the network. Allow it with --allow net"
         _ => "needs $name"
     }
 }

@@ -11,7 +11,11 @@ pub enum Place {
 }
 
 /// A package that a script asks for. `scope` is the whole name that it asks for, such as `physics.World`.
-pub struct Found { pub package: str, pub place: Place, pub scope: str }
+pub struct Found {
+    pub package: str
+    pub place: Place
+    pub scope: str
+}
 
 /// Come with `std`.
 fn is_std(name: str) -> bool { name == "std" || name == "cli" || name == "bind" }
@@ -27,8 +31,7 @@ pub fn find(b: Blood, folders: Vec<str>, i: Import) -> Found needs { std.sys.Fs,
     }
     for n in 0..i.parts.len() {
         let name = std.text.join(i.parts.slice(0, i.parts.len() - n), ".")
-        let .Some(caps) = b.own_package(name)? else { continue }
-        if caps.len() > 0 { fail Problem { text: "the package '$name' uses ${std.text.join(caps, ", ")}, which moonbind can't allow yet" } }
+        if !b.own_package(name)? { continue }
         return Found { package: name, place: .Own, scope }
     }
     fail Problem { text: "no package '${i.parts[0]}' in ${std.text.join(folders, ", ")} or among Blood's own" }
@@ -52,7 +55,7 @@ fn find_folder(folders: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs }
 
 /// A dependency without `path` and `elsewhere` is another package of the workspace, by name.
 struct LocalDep { name: str, path: Option<str>, elsewhere: bool, source: str = "" }
-struct Manifest { name: str, deps: Vec<LocalDep> = [] }
+struct Manifest { name: str, deps: Vec<LocalDep> = [], caps: Vec<str> = [] }
 
 fn read_manifest(file: str) -> Manifest needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let text = try { std.sys.Fs.read_text(file)? } catch { std.Malformed { .. } => fail Problem { text: "$file isn't UTF-8" }, _ => ? }
@@ -65,6 +68,13 @@ fn parse_manifest(text: str) -> Option<Manifest> {
     let end = closed(ts, open)
     if open >= ts.len() { return .None }
     let m = Manifest { name: field_text(ts, open + 1, end - 1, "name")? }
+    for i in open..end {
+        if ts[i] == "Dep" || ts[i] == "deps" { break }
+        if ts[i] == "caps" && i + 2 < end && ts[i + 2] == "[" {
+            for (from, _) in parts(ts, i + 3, closed(ts, i + 2) - 1) { m.caps.push(ts[from].replace(".", "")) }
+            break
+        }
+    }
     for i in open..end {
         if ts[i] != "Dep" || i + 1 >= end || ts[i + 1] != "{" { continue }
         let stop = closed(ts, i + 1) - 1
@@ -114,17 +124,17 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon:
     std.sys.write_text(std.path.join(b.folder, ".gitignore"), "*\n")?
     let todo: Vec<str> = []
     let deps = ""
+    // All packages, with the rest of their `Dep`. Functions can have types from what their package needs.
+    let needed: Map<str, str> = Map.new()
+    let here: Map<str, str> = Map.new()
     for f in found {
-        if f.place is .Std || deps.contains("\"${f.package}\"") { continue }
-        deps.push(if f.place is .Own { "        Dep { name: \"${f.package}\", source: .Blood }\n" } else { "        Dep { name: \"${f.package}\" }\n" })
-        if f.place is .Folder(path) { todo.push(path.clone()) }
+        if f.place is .Own { needed.insert(f.package.clone(), "source: .Blood") }
+        if f.place is .Folder(path) && !todo.contains(path) { todo.push(path.clone()) }
     }
     if bloodmoon != "" {
         deps.push("        Dep { name: \"bloodmoon\", allow_ffi: true }\n        Dep { name: \"moonbind_run\" }\n")
         todo.push(std.path.join(bloodmoon, "tools/moonbind/run"))
     }
-    // Functions can have types from what their package needs.
-    let needed: Map<str, str> = Map.new()
     let members = "\"app\""
     let names: Map<str, str> = Map.new()
     let next: u64 = 0
@@ -135,6 +145,7 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon:
         let m = read_manifest(file)?
         if names.get_cloned(m.name) is .Some(other) { fail Problem { text: "two packages are named '${m.name}': $other and $path" } }
         names.insert(m.name.clone(), path.clone())
+        if m.name != "bloodmoon" && m.name != "moonbind_run" { here.insert(m.name.clone(), if m.caps.len() == 0 { "" } else { "caps: [.${std.text.join(m.caps, ", .")}]" }) }
         members.push(", \"packages/${m.name}\"")
         let copy = std.path.join(copies, m.name)
         if path == bloodmoon {
@@ -143,7 +154,7 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon:
         } else { copy_package(path, copy)? }
         let text = std.sys.Fs.read_text(file) ?? ""
         for d in m.deps {
-            if d.elsewhere { needed.insert(d.name.clone(), d.source.clone()); continue }
+            if d.elsewhere { needed.insert(d.name.clone(), "source: ${d.source}"); continue }
             let other = match d.path {
                 .Some(p) => std.sys.Fs.resolve(std.path.join(path, p))?
                 .None => find_folder(folders, d.name)? ?? fail Problem { text: "$path needs the package '${d.name}', which isn't in ${std.text.join(folders, ", ")}" }
@@ -153,13 +164,28 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon:
         }
         std.sys.write_text(std.path.join(copy, "package.blood"), text)?
     }
-    for name in names.keys() { needed.insert(name.clone(), "") }
-    for (name, source) in needed.entries() {
-        if !deps.contains("\"$name\"") { deps.push("        Dep { name: \"$name\"${if source == "" { "" } else { ", source: $source" }} }\n") }
-    }
+    for (name, dep) in here.entries() { needed.insert(name.clone(), dep.clone()) }
+    let app = std.path.join(b.folder, "app")
     std.sys.write_text(std.path.join(b.folder, "workspace.blood"), "Workspace { members: [$members] }\n")?
-    std.sys.write_text(std.path.join(b.folder, "app/package.blood"), "Package {\n    name: \"$APP\"\n    deps: [\n$deps    ]\n}\n")?
-    std.sys.write_text(std.path.join(b.folder, "app/src/main.blood"), "namespace $APP\n\npub fn main() {}\n")?
+    std.sys.write_text(std.path.join(app, "package.blood"), "Package { name: \"$APP\" }\n")?
+    std.sys.write_text(std.path.join(app, "src/main.blood"), "namespace $APP\n\npub fn main() {}\n")?
+    // What Blood's own packages do with files and more, and what those do that they need. They can't hide
+    // it from their callers, so it is enough to look at each function.
+    let grants: Map<str, str> = Map.new()
+    for (name, dep) in needed.entries() {
+        if !dep.starts_with("source: .Blood") { continue }
+        for r in b.rights(app, name)? {
+            // No signature says what C code does.
+            if r.allow_ffi || r.allow_callbacks.len() > 0 { fail Problem { text: "the package '$name' ${if r.name == name { "" } else { "needs '${r.name}', which " }}runs C code. moonbind can't tell what that does" } }
+            let caps = "caps: [.${std.text.join(r.caps, ", .")}]"
+            if r.direct { needed.insert(r.name.clone(), "source: .Blood, $caps") } else { grants.insert(r.name.clone(), r.snippet.clone()) }
+        }
+    }
+    let lines = ""
+    for (name, line) in grants.entries() { if needed.get_view(name) is .None { lines.push("        $line\n") } }
+    if lines != "" { std.sys.write_text(std.path.join(b.folder, "workspace.blood"), "Workspace {\n    members: [$members]\n    grants: [\n$lines    ]\n}\n")? }
+    for (name, dep) in needed.entries() { deps.push("        Dep { name: \"$name\"${if dep == "" { "" } else { ", $dep" }} }\n") }
+    std.sys.write_text(std.path.join(app, "package.blood"), "Package {\n    name: \"$APP\"\n    deps: [\n$deps    ]\n}\n")?
     b.lock()?
     // Without this, what is in a file with an error would just be missing, and all other questions to
     // `blood` would take much longer.

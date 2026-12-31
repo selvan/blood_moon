@@ -1,0 +1,29 @@
+/// Functions that need files, the network and more, for tests/moonbind/access.lua.
+namespace outside
+
+pub fn double(n: i64) -> i64 { 2 * n }
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+pub fn size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { inside.size(path)? }
+/// Calls `f` for each line, until it returns `false`.
+pub fn lines(path: str, f: |str| -> bool fails E) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, E } {
+    let n: u64 = 0
+    for line in std.sys.Fs.read_text(path)?.split("\n") { n += 1; if !f(line)? { break } }
+    n
+}
+/// Sends a line to a server on this computer, and returns its answer.
+pub fn ask(port: u16, line: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(line))?
+    let into = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(fd, mut into)?
+    std.text.from_utf8(into.view_of().to_vec())?
+}
+pub fn both(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let _ = std.sys.Clock.now()
+    ask(port, std.sys.Fs.read_text(path)?)?
+}
+/// Only the time, without files or the network.
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.now().to_i64() }
+pub fn home() -> bool needs { std.sys.Env } { std.sys.Env.var("HOME") is .Some(_) }

@@ -10,7 +10,8 @@ pub enum Type {
     Array { item: Type }
     View { item: Type }
     Tuple { items: Vec<Type> }
-    Closure
+    /// `|A, mut B| -> R fails E`. `stored`: written `fn(A) -> R`, which can't capture anything.
+    Closure { params: Vec<(Mode, Type)>, result: Type, fails: str, stored: bool }
 }
 
 @derive(Copy, Eq, Show)
@@ -80,7 +81,7 @@ pub fn plain_name(n: str) -> str { if n.starts_with("r#") { n[2..n.len()].clone(
 pub fn parse_type(ts: Vec<str>, from: u64, to: u64) -> Type {
     if from >= to { return .Unit }
     let t = ts[from]
-    if t == "|" || t == "fn" || first_of(ts, from, to, ["->"]) < to { return .Closure }
+    if t == "|" || t == "fn" || first_of(ts, from, to, ["->"]) < to { return parse_closure(ts, from, to) }
     if t == "view" { return .View(parse_type(ts, from + 1, to)) }
     if t == "[" {
         let semi = first_of(ts, from + 1, to - 1, [";"])
@@ -92,16 +93,38 @@ pub fn parse_type(ts: Vec<str>, from: u64, to: u64) -> Type {
     .Named { name: t.clone(), args }
 }
 
+/// Also `A -> R` and `(A, B) -> R`.
+fn parse_closure(ts: Vec<str>, from: u64, to: u64) -> Type {
+    let stored = ts[from] == "fn"
+    let start = if stored { from + 1 } else { from }
+    let arrow = first_of(ts, start, to, ["->"])
+    let listed = start < to && (ts[start] == "|" || ts[start] == "(" && closed(ts, start) == arrow)
+    let params: Vec<(Mode, Type)> = []
+    let places: Vec<(u64, u64)> = if listed { parts(ts, start + 1, arrow - 1) } else { [(start, arrow)] }
+    for (a, b) in places {
+        let mode = if ts[a] == "mut" { Mode.Mut } else if ts[a] == "move" { Mode.Move } else { Mode.Read }
+        params.push((mode, parse_type(ts, if mode == .Read { a } else { a + 1 }, b)))
+    }
+    let end = first_of(ts, arrow + 1, to, ["from", "fails"])
+    let row = first_of(ts, arrow + 1, to, ["fails"])
+    .Closure { params, result: parse_type(ts, arrow + 1, end), fails: if row + 1 < to { ts[row + 1].clone() } else { "" }, stored }
+}
+
 fn types(ts: Vec<str>, from: u64, to: u64) -> Vec<Type> {
     let out: Vec<Type> = []
     for (a, b) in parts(ts, from, to) { out.push(parse_type(ts, a, b)) }
     out
 }
 
-/// The fields in what `blood show` gives as the type of an enum's variant: `{ cmd: CmdId, name: str }`.
+/// The fields in what `blood show` gives as the type of an enum's variant: `{ cmd: CmdId, name: str }`, or
+/// `(CmdId, str)`, whose fields have numbers as names.
 pub fn payload(text: str) -> Vec<(str, Type)> {
     let ts = tokens(text)
     let out: Vec<(str, Type)> = []
+    if ts.len() > 0 && ts[0] == "(" {
+        for (from, to) in parts(ts, 1, closed(ts, 0) - 1) { out.push(("${out.len()}", parse_type(ts, from, to))) }
+        return out
+    }
     if ts.len() == 0 || ts[0] != "{" { return out }
     for (from, to) in parts(ts, 1, closed(ts, 0) - 1) { out.push((plain_name(ts[from]), parse_type(ts, from + 2, to))) }
     out
@@ -112,11 +135,28 @@ test "signatures" {
     assert s.path == "a.T.f" && !s.generic && s.params.len() == 4 && s.condition == "xs.len > 0"
     assert s.params[0].mode == .Mut && s.params[3].mode == .Move
     assert s.params[1].ty is .Array(_)
-    assert s.params[2].ty is .Closure
+    assert s.params[2].ty is .Closure { params, result, fails, stored } && params.len() == 2 && (params[1].1 is .View(_)) && (result is .Unit) && fails == "E" && !stored
     assert s.params[3].ty is .Named { name, args } && name == "std.Option" && args.len() == 1 && args[0] is .Tuple(_)
     assert s.result is .View(_)
     assert s.needs == ["std.sys.Fs", "B"]
     assert s.fails.len() == 2
+}
+
+test "variants" {
+    assert payload("").len() == 0
+    assert payload("{ a: u8, r#b: Map<str, u8> }")[1].0 == "b"
+    let two = payload("(Vec<u8>, str)")
+    assert two.len() == 2 && two[1].0 == "1" && (two[1].1 is .Named { name, .. } && name == "str")
+}
+
+test "closures" {
+    let .Some(s) = parse_signature("a.f", "pub fn a.f(a: || -> u8, b: str -> bool, c: (mut T, Map<str, u8>) -> str from { c } fails E, d: fn(u64) -> u64, e: |move T| -> Option<u8>)") else { assert false; return }
+    let counts: Vec<u64> = []
+    for p in s.params { if p.ty is .Closure { params, .. } { counts.push(params.len()) } }
+    assert counts == [0, 1, 2, 1, 1]
+    assert s.params[2].ty is .Closure { params, result, fails, .. } && params[0].0 == .Mut && (result is .Named { name, .. } && name == "str") && fails == "E"
+    assert s.params[3].ty is .Closure { stored, .. } && stored
+    assert s.params[4].ty is .Closure { params, result, .. } && params[0].0 == .Move && (result is .Named { name, .. } && name == "Option")
 }
 
 test "short signatures" {

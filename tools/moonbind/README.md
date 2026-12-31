@@ -1,0 +1,141 @@
+# moonbind: Blood packages in Lua
+
+A script in Blood Moon can use any Blood package. Write `require("blood/...")`, and build:
+
+```lua
+local physics = require("blood/physics")
+local w = physics.World.new(10.0)
+w:add(2.0)
+w:step(0.1)
+print(physics.distance(1.0, 4.0), w:height(0))
+```
+
+```bash
+moonbind build game.lua -o game
+```
+
+```bash
+./game
+```
+
+`moonbind` finds the package, writes the wrappers and builds one program with Blood Moon, the packages and the scripts inside.
+The real Blood code runs in it. It works like gomobile, where Go code imports Java classes. Blood Moon only: C Lua can't use it.
+
+## Build moonbind
+
+In Blood Moon's folder, with [Blood](https://github.com/anomalyco/blood) 0.0.26 as `blood`:
+
+```bash
+blood build moonbind.main -o moonbind
+```
+
+It needs Blood Moon's folder later, too. If you move it out of there, use `--bloodmoon FOLDER`.
+
+## Use
+
+```
+moonbind build SCRIPT.lua [-o PROGRAM] [--list] [--path FOLDER]... [--allow fs,net] [--blood FILE] [--bloodmoon FOLDER]
+```
+
+| Option | |
+|---|---|
+| `-o PROGRAM` | The program's name. Without it: `game` for `game.lua` |
+| `--list` | Builds nothing. Shows for each function how Lua can call it, or why it can't |
+| `--path FOLDER` | Another place to look for packages |
+| `--allow fs,net` | Also functions that use files or the network, see [below](#files-and-the-network) |
+
+- `blood/physics` is the package `physics`, and `blood/physics/World` only a type or a namespace in it.
+- `blood/std/json` is part of Blood's `std`. Other packages are folders beside the script or in `--path`, or Blood's own, such as
+  `blood/semver`.
+- `./game other.lua` runs another script with the same packages, so a change in Lua needs no new build. After a change in Blood,
+  build again.
+- Work files are in `.moonbind`, beside the script. Your own folders aren't changed.
+- If a script mentions a function that Lua doesn't get, `build` says why.
+
+## What becomes what
+
+| Blood | Lua |
+|---|---|
+| integers, `f32`, `f64` | numbers. One that doesn't fit is an error |
+| `str`, `bool`, `Option` | text, `true`/`false`, a value or `nil` |
+| enum without data | its name as text: `"Open"` |
+| struct with `@derive(Copy)` whose fields are all public and in this table | a table with a copy, and with methods. `mut` changes are written back |
+| any other struct, enum with data | a handle with methods: `w:step(0.1)`. Lua can't see its fields |
+| failure | `nil` and the error: a table with the fields, or text. `true` if it worked and there is no result |
+| closure `\|i64\| -> bool` | a Lua function |
+
+These functions are skipped: generic ones, and those with lists, maps, tuples, memory of something else, or something that has to
+be closed. Write a function in a package of your own that hides them.
+
+- A function that gets a struct with `move` takes it from Lua. Its handle is an error afterwards.
+- A struct is dropped once Lua has no handle to it.
+- A wrong argument is a Lua error. A Blood **trap**, such as an overflow, ends the program, and `pcall` can't catch it.
+
+## Direct calls and host calls
+
+`--list` shows which one a function is:
+
+- **Direct**: numbers, text and tables only. It works everywhere in Lua and takes about 60 ns.
+- **Host call**: with a handle, files or the network. Lua waits while the program around it does the work, which takes about 280 ns.
+  In a task, the others go on. It is an error where Lua can't wait: in `mem.scope`, a `table.sort` comparison, a `string.gsub`
+  function, `__gc`, and the top level of a file that `require` loads. A program can have 1,000 of these functions.
+
+## Lua functions for closures
+
+```lua
+local sum = 0
+bag:each(function(n) sum = sum + n; return n < 10 end)
+```
+
+Captured variables and globals work as usual. The function can call other Blood functions.
+
+- **Errors.** An error in the function comes back from the call, with the same value and position. The function isn't called again.
+- If the Blood function passes failures on (`f: |i64| -> bool fails E`), it stops at the error. If not, it can't be stopped: it
+  goes on and gets `0`, `""`, `false` or the like from each further call, and only then comes the error. It can have changed
+  something with these. After a million such calls, the program ends (`still_called_after_an_error`).
+- **The struct itself.** During `bag:each(f)`, `bag` is in use, and using it in `f` is an error. Other handles work.
+- `f` gets a copy of a struct that Blood only lends it.
+- **Yields.** `f` can't yield out of the Blood function, as in `table.sort`. Coroutines and tasks that begin and end in `f` work.
+- **In a host call**, `f` runs in a coroutine of its own, so `coroutine.running()` is another one. In a direct call it is the same, and `f`
+  can't make host calls there.
+- **Depth.** A host call in `f` that calls a Lua function again, and so on, works 20 levels deep. Direct calls: 199. More is an error.
+- Skipped: closures that change what they get (`|mut T|`) or return a handle, two closures in one function, and `fn(T) -> R`, which
+  the package could keep.
+
+## Files and the network
+
+A function that needs files or the network says so in Blood: `needs { std.sys.Fs }`. Lua doesn't get it unless you allow it:
+
+```bash
+moonbind build game.lua --allow fs,net
+```
+
+- Blood checks `needs`, also through all packages below, so a package can't hide what it does.
+- The choice is fixed in the program. No script can change it.
+- **`fs` is the whole disk**, and `net` every address, not one folder or server.
+- With one of them, a function can also wait, look at the time and use random numbers, as most network code does. All else, such as
+  starting programs or reading the environment, can't be allowed.
+- Packages that run C code can't be used, as no signature says what that does.
+- The operations of a service itself, such as `std.sys.Fs.read_text`, aren't functions of a package. Write one that calls it.
+
+## What it can't do
+
+- Lists, maps, generic functions, Lua types that extend Blood's
+- Names that a script puts together while it runs: `require("blood/" .. name)`
+- `os`, `io.read`, `debug` and threads for compute tasks in the built program. `print` works, but its text appears when Lua waits
+  or ends
+- Bound functions in compute tasks, which run in a VM of their own
+- Only Linux on x86-64 is tested
+
+## Tests
+
+```bash
+python3 tests/moonbind/build.py ./moonbind "$(which blood)"
+```
+
+```bash
+python3 tests/moonbind/list.py ./moonbind "$(which blood)"
+```
+
+The first one builds about 20 programs. [`run.py`](../../tests/moonbind/run.py) and `speed.py` test one program with the package
+[`physics`](../../examples/moonbind/physics), which can also be [the one with wrappers written by hand](../../examples/moonbind/app).

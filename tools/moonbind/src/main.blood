@@ -1,9 +1,9 @@
 /// Blood packages for Lua scripts in Blood Moon: a script asks for one with `require("blood/physics")`.
 namespace moonbind
 
-const USAGE: str = "usage: moonbind build FILE.lua [-o PROGRAM | --list] [--path FOLDER]... [--blood FILE] [--bloodmoon FOLDER]"
+const USAGE: str = "usage: moonbind build FILE.lua [-o PROGRAM | --list] [--path FOLDER]... [--allow fs,net] [--blood FILE] [--bloodmoon FOLDER]"
 
-struct Options { script: str = "", paths: Vec<str> = [], blood: str = "blood", bloodmoon: str = "", out: str = "", list: bool = false }
+struct Options { script: str = "", paths: Vec<str> = [], blood: str = "blood", bloodmoon: str = "", out: str = "", list: bool = false, allow: Vec<str> = [] }
 
 fn options(args: Vec<str>) -> Option<Options> {
     if args.len() == 0 || args[0] != "build" { return .None }
@@ -13,9 +13,10 @@ fn options(args: Vec<str>) -> Option<Options> {
         let a = args[i]
         i += 1
         if a == "--list" { o.list = true; continue }
-        if a == "--path" || a == "--blood" || a == "--bloodmoon" || a == "-o" {
+        if a == "--path" || a == "--blood" || a == "--bloodmoon" || a == "-o" || a == "--allow" {
             if i >= args.len() { return .None }
             let v = args[i].clone()
+            if a == "--allow" { for name in v.split(",") { if !can_allow(name) { return .None }; o.allow.push(name.clone()) }; i += 1; continue }
             if a == "--path" { o.paths.push(v) } else if a == "--blood" { o.blood = v } else if a == "-o" { o.out = v } else { o.bloodmoon = v }
             i += 1
             continue
@@ -25,6 +26,8 @@ fn options(args: Vec<str>) -> Option<Options> {
     }
     if o.script == "" || o.list && o.out != "" { .None } else { .Some(o) }
 }
+
+fn can_allow(name: str) -> bool { for (known, _) in SERVICES { if known == name { return true } }; false }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -68,7 +71,7 @@ fn build(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails 
     if found.len() == 0 && o.list { return }
     let out = if o.list { "" } else { program_path(o, s)? }
     make_workspace(blood, folders, found, if o.list { "" } else { bloodmoon_folder(o.bloodmoon)? })?
-    let (all, types) = read_packages(blood, found)?
+    let (all, types) = read_packages(blood, found, o.allow)?
     let packages: Vec<Package> = []
     for i in 0..found.len() {
         let .Some(p) = all[i] else { fail Problem { text: "${places[i]}: the package '${found[i].package}' has no public '${found[i].scope}'" } }
@@ -110,5 +113,7 @@ fn with_line(i: Import, b: Blood, folders: Vec<str>) -> Found needs { std.sys.Fs
 test "command line" {
     let .Some(o) = options(["build", "a.lua", "--path", "x", "--list", "--path", "y"]) else { assert false; return }
     assert o.script == "a.lua" && o.list && o.paths == ["x", "y"]
-    for bad in ["", "build", "build a.lua b.lua", "build a.lua --path", "build a.lua --nope", "build a.lua --list -o b"] { assert options(bad.split(" ")) is .None }
+    let .Some(p) = options(["build", "a.lua", "--allow", "net,fs"]) else { assert false; return }
+    assert p.allow == ["net", "fs"]
+    for bad in ["", "build", "build a.lua b.lua", "build a.lua --path", "build a.lua --nope", "build a.lua --list -o b", "build a.lua --allow", "build a.lua --allow fs,all"] { assert options(bad.split(" ")) is .None }
 }

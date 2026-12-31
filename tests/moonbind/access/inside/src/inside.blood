@@ -1,0 +1,4 @@
+/// A package that `outside` needs.
+namespace inside
+
+pub fn size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)?.len() }

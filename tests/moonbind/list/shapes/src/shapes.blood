@@ -16,6 +16,7 @@ pub type Percent = u64 where self <= 100
 pub const LIMIT: u64 = 5
 
 // Direct
+pub fn closure(f: |u64, u64| -> u64) -> u64 { f(1, 2) }
 pub fn numbers(a: i8, b: u64, c: f32) -> f64 { a.to_f64() + b.to_f64() + c.to_f64() }
 pub fn nothing() {}
 pub fn maybe(s: Option<str>, b: bool) -> Option<str> { if b { s.clone() } else { .None } }
@@ -42,7 +43,6 @@ pub fn fixed() -> [u8; 2] { [1, 2] }
 pub fn map() -> Map<str, u64> { Map.new() }
 pub fn set(s: Set<u64>) -> u64 { s.len() }
 pub fn tuple() -> (u64, u64) { (1, 2) }
-pub fn closure(f: |u64, u64| -> u64) -> u64 { f(1, 2) }
 pub fn stored(f: fn(u64) -> u64) -> u64 { f(1) }
 pub fn generic<T>(x: T) -> u64 { let _ = x; 1 }
 pub fn pair(p: Pair<u64>) -> u64 { p.a }

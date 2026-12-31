@@ -14,6 +14,8 @@ pub struct TypeInfo {
     pub generic: bool
     /// Has to be closed by the program.
     pub linear: bool
+    /// `@interior_mut`: Blood doesn't lend one that is in a list.
+    pub alone: bool = false
     pub copy: bool
     pub parts: Vec<Part>
 }
@@ -23,6 +25,8 @@ pub struct Types {
     pub known: Map<str, TypeInfo> = Map.new()
     /// Those that `"$x"` can print.
     pub shown: Set<str> = Set.new()
+    /// Functions with `@inline` and a closure that can fail. Blood 0.0.26 doesn't let their callers have that failure.
+    pub inlined: Set<str> = Set.new()
     asked: Set<str> = Set.new()
 }
 
@@ -37,6 +41,9 @@ pub enum Value {
     /// A table with the fields of a struct.
     Table { ty: str }
     Handle { ty: str }
+    /// A Lua function. `fails`: the Blood function stops at once after an
+    /// error in it.
+    Function { params: Vec<Value>, modes: Vec<Mode>, result: Option<Value>, fails: str }
 }
 
 /// Why a type can't be used, to stand after its name: `is a list`.
@@ -74,14 +81,6 @@ fn candidates(scope: str, name: str) -> Vec<str> {
     out
 }
 
-/// The name of the item that says that `name` has `Show`.
-fn show_item(name: str) -> str {
-    let p = name.split(".")
-    let last = p.len() - 1
-    p[last] = "Show_for_${p[last]}"
-    std.text.join(p, ".")
-}
-
 pub fn Types.find(t: Types, scope: str, name: str) -> Option<view TypeInfo> {
     for c in candidates(scope, name) { if t.known.get_view(c) is .Some(i) { return .Some(i) } }
     .None
@@ -96,37 +95,48 @@ fn names_in(ty: Type, scope: str, mut out: Vec<(str, str)>) {
         }
         .Slice(item) | .Array(item) | .View(item) => names_in(item, scope, mut out)
         .Tuple(items) => for i in items { names_in(i, scope, mut out) }
-        .Unit | .Closure => {}
+        .Unit => {}
+        .Closure { params, result, .. } => { for (_, p) in params { names_in(p, scope, mut out) }; names_in(result, scope, mut out) }
     }
 }
 
 /// Asks `blood` about the types in these signatures, and those inside of them.
 pub fn Types.load(mut t: Types, b: Blood, sigs: Vec<Signature>) needs { std.sys.Process } fails { Problem } {
     let wanted: Vec<(str, str)> = []
+    let functions: Vec<str> = []
     for s in sigs {
+        for p in s.params { if p.ty is .Closure { fails, .. } && fails != "" && !functions.contains(s.path) { functions.push(s.path.clone()) } }
         for p in s.params { names_in(p.ty, s.path, mut wanted) }
         names_in(s.result, s.path, mut wanted)
         for f in s.fails { names_in(f, s.path, mut wanted) }
     }
-    while wanted.len() > 0 {
+    // `blood` takes long to say that there is no such name, so it isn't asked for more than it needs.
+    let (names, shown) = b.names()?
+    t.shown = move shown
+    while wanted.len() > 0 || functions.len() > 0 {
         let ask: Vec<str> = []
         for (scope, name) in wanted {
-            for c in candidates(scope, name) { if t.asked.insert(c.clone()) { ask.push(show_item(c)); ask.push(c.clone()) } }
+            for c in candidates(scope, name) {
+                if t.asked.insert(c.clone()) { ask.push(c.clone()) }
+                // The first one counts. Before it, there can be a private one, which `names` doesn't have.
+                if names.contains(c) { break }
+            }
         }
         wanted = []
+        ask.append_cloned(functions)
         if ask.len() == 0 { return }
         let (items, with_source) = b.show(ask)?
         let sources: Map<str, str> = Map.new()
         for i in with_source { sources.insert(i.name.clone(), i.text.clone()) }
         for i in with_source {
-            let name = i.name.replace("Show_for_", "")
-            if name != i.name { let _ = t.shown.insert(name.clone()) }
+            if functions.contains(i.name) && i.text.contains("@inline\n") { let _ = t.inlined.insert(i.name.clone()) }
         }
         for i in items {
             let info = type_info(i, sources.get_cloned(i.name) ?? "") ?? continue
             for p in info.parts { for (_, ty) in p.types { names_in(ty, info.name, mut wanted) } }
             t.known.insert(info.name.clone(), move info)
         }
+        functions = []
     }
 }
 
@@ -139,6 +149,7 @@ fn type_info(i: Item, source: str) -> Option<TypeInfo> {
         name: i.name.clone(), kind, copy: derives_copy(tokens(source)), parts: []
         generic: at + 2 < ts.len() && ts[at + 2] == "<"
         linear: ts.slice(0, at).contains("linear")
+        alone: source.contains("@interior_mut")
     }
     for m in i.member_docs {
         let types: Vec<(str, Type)> = if kind == .Enum { payload(m.ty) } else { let f = tokens(m.ty); [("", parse_type(f, 0, f.len()))] }
@@ -161,13 +172,23 @@ fn derives_copy(ts: Vec<str>) -> bool {
 
 pub fn no_data(i: TypeInfo) -> bool { for p in i.parts { if p.types.len() > 0 { return false } }; true }
 
+/// Whether the program has to close a value of this type, or something inside of it.
+fn Types.closes(t: Types, i: TypeInfo, mut seen: Set<str>) -> bool {
+    if i.linear { return true }
+    if !seen.insert(i.name.clone()) { return false }
+    let inside: Vec<(str, str)> = []
+    for p in i.parts { for (_, ty) in p.types { names_in(ty, i.name, mut inside) } }
+    for (scope, name) in inside { if t.find(scope, name) is .Some(of) { if t.closes(of, mut seen) { return true } } }
+    false
+}
+
 /// Whether a value of this type can point into memory of another, which may be gone before it.
 fn Types.borrows(t: Types, scope: str, ty: Type, mut seen: Set<str>) -> bool {
     match ty {
         .Slice(_) | .View(_) => true
         .Array(item) => t.borrows(scope, item, mut seen)
         .Tuple(items) => { for i in items { if t.borrows(scope, i, mut seen) { return true } }; false }
-        .Unit | .Closure => false
+        .Unit | .Closure { .. } => false
         .Named { name, args } => {
             for a in args { if t.borrows(scope, a, mut seen) { return true } }
             if built_in(name) { return false }
@@ -187,7 +208,7 @@ pub fn Types.convert(t: Types, scope: str, ty: Type) -> Value fails { Unfit } {
         .View(item) => return t.convert(scope, item)?
         .Slice(_) | .Array(_) => fail Unfit { why: "is a list" }
         .Tuple(_) => fail Unfit { why: "is a tuple" }
-        .Closure => fail Unfit { why: "is a closure" }
+        .Closure { .. } => fail Unfit { why: "is a closure" }
         .Unit => fail Unfit { why: "is ()" }
     }
     let plain = short(name)
@@ -204,11 +225,29 @@ pub fn Types.convert(t: Types, scope: str, ty: Type) -> Value fails { Unfit } {
     if info.generic { fail Unfit { why: "is of a generic type" } }
     if info.kind == .Refined { fail Unfit { why: "is of a type with a condition" } }
     if info.kind == .Other { fail Unfit { why: "is neither a struct nor an enum" } }
-    if info.linear { fail Unfit { why: "has to be closed by the program" } }
+    if t.closes(info, mut Set.new()) { fail Unfit { why: "has to be closed by the program" } }
     if info.kind == .Enum && no_data(info) { return .Name(info.name.clone()) }
     if t.borrows(scope, ty, mut Set.new()) { fail Unfit { why: "points into memory of something else" } }
     if info.kind == .Struct && info.copy && t.all_plain(info) { return .Table(info.name.clone()) }
     .Handle(info.name.clone())
+}
+
+/// What a closure that a function takes is in Lua.
+pub fn Types.function(t: Types, scope: str, ty: Type) -> Value fails { Unfit } {
+    let .Closure { params, result, fails, stored } = ty else { fail Unfit { why: "is no closure" } }
+    if stored { fail Unfit { why: "is a function that the package may keep, so it can't be one of Lua" } }
+    let ps: Vec<Value> = []
+    let modes: Vec<Mode> = []
+    for (mode, p) in params {
+        if mode == .Mut { fail Unfit { why: "is a closure that changes what it gets" } }
+        ps.push(try { t.convert(scope, p)? } catch { Unfit { why } => fail Unfit { why: "is a closure, and what it gets $why" } })
+        modes.push(mode)
+    }
+    if result is .Unit { return .Function { params: ps, modes, result: .None, fails: fails.clone() } }
+    if result is .View(_) { fail Unfit { why: "is a closure that returns a view" } }
+    let r = try { t.convert(scope, result)? } catch { Unfit { why } => fail Unfit { why: "is a closure, and its result $why" } }
+    if has_handle(r) { fail Unfit { why: "is a closure that returns a struct with a handle" } }
+    .Function { params: ps, modes, result: .Some(r), fails: fails.clone() }
 }
 
 /// Whether all fields are public and can be converted without a handle.
@@ -220,11 +259,26 @@ pub fn Types.all_plain(t: Types, i: TypeInfo) -> bool {
     true
 }
 
-pub fn has_handle(v: Value) -> bool { match v { .Handle(_) => true, .Maybe(of) => has_handle(of), _ => false } }
+/// Whether Lua can have all fields, if only as text.
+pub fn Types.readable(t: Types, i: TypeInfo) -> bool {
+    for p in i.parts {
+        if p.hidden { return false }
+        if (try t.convert(i.name, p.types[0].1)) is .Ok(v) && !has_handle(v) { continue }
+        if !(p.types[0].1 is .Named { name, .. } && t.find(i.name, name) is .Some(of) && t.shown.contains(of.name)) { return false }
+    }
+    true
+}
 
-/// The name of the struct or enum in `v`.
-pub fn type_in(v: Value) -> Option<str> {
-    match v { .Name(ty) | .Table(ty) | .Handle(ty) => .Some(ty.clone()), .Maybe(of) => type_in(of), _ => .None }
+pub fn has_handle(v: Value) -> bool { match v { .Handle(_) => true, .Maybe(of) => has_handle(of), .Function { params, .. } => { for p in params { if has_handle(p) { return true } }; false }, _ => false } }
+
+/// The structs and enums in `v`, each with its name.
+pub fn types_in(v: Value, mut out: Map<str, Value>) {
+    match v {
+        .Name(ty) | .Table(ty) | .Handle(ty) => out.insert(ty.clone(), v.clone())
+        .Maybe(of) => types_in(of, mut out)
+        .Function { params, result, .. } => { for p in params { types_in(p, mut out) }; if result is .Some(r) { types_in(r, mut out) } }
+        _ => {}
+    }
 }
 
 test "names" {

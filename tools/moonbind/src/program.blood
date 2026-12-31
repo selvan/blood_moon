@@ -53,8 +53,43 @@ pub fn build_program(b: Blood, s: Scripts, packages: Vec<Package>, types: Types,
     let src = std.path.join(b.folder, "app/src")
     std.sys.write_text(std.path.join(src, "scripts.blood"), "/// Made by moonbind.\nnamespace $APP\n\npub fn scripts() -> Vec<(str, str)> {\n    let out: Vec<(str, str)> = []\n$list    out\n}\n$texts")?
     std.sys.write_text(std.path.join(src, "wrappers.blood"), wrappers(packages, types))?
-    std.sys.write_text(std.path.join(src, "main.blood"), "/// Made by moonbind.\nnamespace $APP\n\npub fn main() -> u8 {\n    provide { std.sys.Host } { moonbind_run.run(std.os.args(), scripts(), bind) }\n}\n")?
+    std.sys.write_text(std.path.join(src, "main.blood"), main_file(packages))?
     if b.build("$APP.main", out)? is .Some(errors) { fail Problem { text: "blood can't build the program:\n$errors" } }
+}
+
+fn main_file(packages: Vec<Package>) -> str {
+    let needs: Vec<str> = ["std.sys.Fs", "std.sys.Stdio"]
+    for f in callable(packages) { if f.sig is .Some(s) { for n in s.needs { if !needs.contains(n) { needs.push(n.clone()) } } } }
+    "/// Made by moonbind.
+namespace $APP
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let all = scripts()
+        let path = if args.len() > 0 { args[0].clone() } else { all[0].0.clone() }
+        try { start(args, all, path)?; 0 } catch {
+            bloodmoon.vm.VmError { msg, .. } => { std.sys.Stdio.eprintln(msg); 1 }
+            bloodmoon.compiler.CompileError { msg, line } => { std.sys.Stdio.eprintln(\"$$path:$$line: $$msg\"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln(\"$$path: $$kind\"); 1 }
+        }
+    }
+}
+
+fn start(args: Vec<str>, all: Vec<(str, str)>, path: str) needs { ${std.text.join(needs, ", ")} } fails { std.sys.IoError, bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())?
+    let q = moonbind_run.new_calls(mut vm)?
+    let s = bind(mut vm, q)?
+    let job = moonbind_run.load(mut vm, args, all, path)?
+    while vm.open_jobs() > 0 {
+        let served = try serve(mut s, mut q, mut vm)
+        moonbind_run.write_output(mut vm)?
+        let _ = served?
+    }
+    let result = vm.job_result(job)
+    if move result is .Some(.Failed { err }) { fail err }
+}
+"
 }
 
 /// A line for each name that a script mentions and that Lua can't call, though the package has it.

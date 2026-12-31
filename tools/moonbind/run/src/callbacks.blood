@@ -1,0 +1,212 @@
+/// Lua functions that Blood code calls.
+///
+/// A direct call runs inside Lua, so it can call the function as `table.sort` does. A host call runs while
+/// Lua waits. There the function runs in a job of its own, which stays for all calls that one Blood
+/// function makes: after each, it asks for the next arguments with a host call, `moonbind.next`.
+namespace moonbind_run
+
+const DRIVER: str = "local next, create, resume, close, error = ...
+local function finish(ok, ...)
+    if ok then return ... end
+    if ok == nil then error((...), 2) end
+    error((...), 0)
+end
+local function wrap(call) return function(...) return finish(call(...)) end end
+local function run(f, token)
+    local function loop(...) return loop(next(token, f(...))) end
+    local co = create(function() return loop(next(token)) end)
+    local ok, err = resume(co)
+    if not ok then return err end
+    close(co)
+    return 'attempt to yield across a C-call boundary'
+end
+return wrap, run"
+
+/// How many of the VM's nested native calls one level of Blood calling Lua counts for. The VM allows 200, and
+/// each level needs more of the stack than one of those.
+const LEVEL: u64 = 10
+
+const NEXT: str = "moonbind.next"
+
+/// The host calls that nobody has answered yet, and what goes on around them.
+pub struct Calls {
+    /// Makes errors of a host call out of its first result. `finish` says how.
+    pub wrap: bloodmoon.runtime.Value
+    run: bloodmoon.runtime.Value
+    open: std.VecDeque<bloodmoon.vm.HostCall> = std.VecDeque<bloodmoon.vm.HostCall>.new()
+    /// Those that others made before a Lua function started. They would only make the stack higher, so they wait
+    /// until it is done, or can't go on without them.
+    held: Vec<bloodmoon.vm.HostCall> = []
+    /// Lua functions that have returned.
+    ready: Vec<bloodmoon.vm.HostCall> = []
+    last: i64 = 0
+    /// How many Lua functions are in use by Blood functions that call each other through Lua.
+    level: u64 = 0
+    collector: Collector = Collector {}
+}
+
+pub fn new_calls(mut vm: bloodmoon.vm.Vm) -> Calls fails { bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
+    let proto = bloodmoon.compiler.compile_chunk(mut vm, DRIVER, "=moonbind")?
+    vm.register_host_call("", NEXT)?
+    let args: Vec<bloodmoon.runtime.Value> = [vm.get_global(NEXT)?]
+    vm.set_global(NEXT, .Nil)?
+    if vm.get_global("coroutine")? is .Table(co) {
+        for name in ["create", "resume", "close"] { args.push(vm.table_raw_get(co, .Str(vm.intern_str(name)))?) }
+    }
+    args.push(vm.get_global("error")?)
+    let env = vm.alloc_upvalue_raw(.Closed(.Table(vm.env)), .Pinned)
+    let made = vm.call_value(.Closure(vm.alloc_closure_raw(proto, [env], .Pinned)), args)?
+    // Nothing in Lua refers to these two, and scripts must not have them. This table keeps them.
+    let keep = vm.alloc_table_raw(2, 0, .Pinned)
+    set(mut vm, keep, "wrap", arg(made, 0))?
+    set(mut vm, keep, "run", arg(made, 1))?
+    Calls { wrap: arg(made, 0), run: arg(made, 1) }
+}
+
+/// How many Lua functions are in use by Blood functions, one inside the other.
+pub fn Calls.level(q: Calls) -> u64 { q.level }
+
+/// The next call to answer. If all have answers, Lua runs until there is one, or until it can't go on.
+pub fn Calls.step<B: Bound>(mut q: Calls, mut vm: bloodmoon.vm.Vm, mut b: B) -> Option<bloodmoon.vm.HostCall> fails { bloodmoon.vm.VmError } {
+    if q.open.len() == 0 {
+        q.collector.run(mut vm, mut b)
+        let calls = q.run_jobs(mut vm)?
+        if calls.len() == 1 { return (try calls.pop()).ok() }
+        for c in calls { q.open.push_back(c.clone()) }
+    }
+    q.open.pop_front()
+}
+
+/// Runs Lua until all of it waits, and returns the new calls.
+fn Calls.run_jobs(mut q: Calls, mut vm: bloodmoon.vm.Vm) -> Vec<bloodmoon.vm.HostCall> fails { bloodmoon.vm.VmError } {
+    let depth = vm.native_depth
+    vm.native_depth += q.level * LEVEL
+    let calls = try vm.run_jobs()
+    vm.native_depth = depth
+    if q.level == 0 { return calls? }
+    let out: Vec<bloodmoon.vm.HostCall> = []
+    for c in calls? { if c.name == NEXT { q.ready.push(c.clone()) } else { out.push(c.clone()) } }
+    out
+}
+
+/// `held` from `from` on goes back to the start of `open`.
+fn Calls.release(mut q: Calls, from: u64) {
+    while q.held.len() > from { q.open.push_front(q.held.pop() catch { _ => return }) }
+}
+
+/// A Lua function while a host call uses it.
+pub struct Running {
+    token: i64
+    job: u64
+    /// The `moonbind.next` that waits for arguments, or 0.
+    call: u64 = 0
+    /// How many calls were held before it.
+    held: u64
+    /// How often nothing at all could go on.
+    idle: u64 = 0
+}
+
+pub fn Calls.start(mut q: Calls, mut vm: bloodmoon.vm.Vm, f: bloodmoon.runtime.Value) -> Running fails { bloodmoon.vm.VmError } {
+    if (q.level + 2) * LEVEL > vm.max_native_depth { fail failure("stack overflow (too many Blood functions that call Lua inside each other)") }
+    q.last += 1
+    let job = vm.start_job(q.run, [f, .Int(q.last)])?
+    q.level += 1
+    let held = q.held.len()
+    while q.open.pop_front() is .Some(c) { q.held.push(c) }
+    // The function doesn't run yet, so all new calls are of others.
+    for c in q.run_jobs(mut vm)? { q.held.push(c.clone()) }
+    Running { token: q.last, job, held }
+}
+
+/// Whether the function takes arguments now.
+pub fn Running.waits(k: Running) -> bool { k.call != 0 }
+
+/// Calls the function. `result` has the answer, later.
+pub fn Running.give(mut k: Running, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) {
+    let _ = vm.answer(k.call, args)
+    k.call = 0
+}
+
+/// Whether `result` has something, if the function hasn't ended.
+pub fn Running.returned(k: Running, q: Calls) -> bool {
+    for c in q.ready { if c.args[0] is .Int(t) && t == k.token { return true } }
+    false
+}
+
+/// To call if `step` has nothing. The function can wait for a task that needs an answer first, or even what the
+/// Blood function has.
+pub fn Running.nothing_to_do(mut k: Running, mut q: Calls, mut vm: bloodmoon.vm.Vm) fails { bloodmoon.vm.VmError } {
+    if q.held.len() > 0 { q.release(0); return }
+    // It may wait for a compute task.
+    if vm.wait_for_worker()? { return }
+    k.idle += 1
+    if k.idle > 1000 { fail failure("the function waits for something that can't happen while it runs") }
+}
+
+/// What the function returned, if it has. An error in it is one here.
+pub fn Running.result(mut k: Running, mut q: Calls, mut vm: bloodmoon.vm.Vm) -> Option<Vec<bloodmoon.runtime.Value>> fails { bloodmoon.vm.VmError } {
+    for i in 0..q.ready.len() {
+        if !(q.ready[i].args[0] is .Int(t) && t == k.token) { continue }
+        let c = q.ready.swap_remove(i) catch { _ => return .None }
+        k.call = c.id
+        k.idle = 0
+        return .Some(c.args.slice(1, c.args.len()))
+    }
+    match vm.job_result(k.job) {
+        .Some(.Done { vals }) => fail raised(mut vm, arg(vals, 0))
+        .Some(.Failed { err }) => fail err
+        .None => .None
+    }
+}
+
+pub fn Running.stop(mut k: Running, mut q: Calls, mut vm: bloodmoon.vm.Vm) {
+    let _ = vm.cancel_job(k.job)
+    k.call = 0
+    q.level -= 1
+    q.release(k.held)
+}
+
+/// The error for a result that Blood can't use. `param` is the function's name in `f`.
+pub fn bad_result(f: str, param: str, why: str) -> bloodmoon.vm.VmError { failure("bad result of function '$param' in '$f' ($why)") }
+
+/// The error with the value `v`, as it is.
+fn raised(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> bloodmoon.vm.VmError {
+    let e = failure((try vm.value_to_str(v)).ok() ?? "?")
+    e.value = .Some(v)
+    e.located = true
+    e
+}
+
+/// The answer to a host call that Lua makes through `wrap`.
+pub fn marked(mut vm: bloodmoon.vm.Vm, r: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    .Ok(match r {
+        .Ok(vals) => { let out: Vec<bloodmoon.runtime.Value> = [.Bool(true)]; for v in vals { out.push(v) }; out }
+        .Err(e) => match e.value {
+            .Some(v) => [.Bool(false), v]
+            .None => [if e.located { .Bool(false) } else { .Nil }, .Str(vm.intern_str(e.msg))]
+        }
+    })
+}
+
+pub fn to_function(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { Wrong } {
+    if v is .Closure(_) || v is .NativeFn(_) { return v }
+    fail wrong_type(mut vm, v, "function")
+}
+
+/// An error in a Lua function, on its way through the Blood function that called it. The program has the
+/// error itself.
+pub struct Stop {}
+
+/// Gives Lua the error that was kept while Blood ran.
+pub fn raise(move problem: Option<bloodmoon.vm.VmError>) fails { bloodmoon.vm.VmError } { if move problem is .Some(e) { fail e } }
+
+/// After an error in a Lua function, a Blood function without `fails E` still goes on, and gets `false`, 0 or
+/// something like that from each further call. If it never ends, the program has to.
+pub fn still_called_after_an_error(mut n: u64) requires n < 1_000_000 { n += 1 }
+
+/// The same as `host_call`, but Lua gets it through `wrap`.
+pub fn host_call_with_function(mut vm: bloodmoon.vm.Vm, mut numbers: Map<str, u64>, q: Calls, module: bloodmoon.mem.Handle, path: str, name: str, n: u64) fails { bloodmoon.vm.VmError } {
+    host_call(mut vm, mut numbers, module, path, name, n)?
+    let f = vm.table_raw_get(module, .Str(vm.intern_str(name)))?
+    set(mut vm, module, name, arg(vm.call_value(q.wrap, [f])?, 0))?
+}
