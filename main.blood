@@ -7,13 +7,12 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
         "bloodmoon — Lua 5.5 85-opcode VM in Blood (Zero-GC Arenas + Incremental Suspect Tracer)\n"
     )?
     std.sys.Stdio.write_out("Usage:\n")?
-    std.sys.Stdio.write_out("  bloodmoon run [options] <file.lua|file.pls>  Compile and execute Lua 5.5 or PulseScript\n")?
-    std.sys.Stdio.write_out("  bloodmoon disasm <file.lua|file.pls>         Disassemble bytecode\n")?
-    std.sys.Stdio.write_out("  bloodmoon export-lua <in.pls> <out.lua>  Write PulseScript as Lua source for C Lua 5.5\n")?
+    std.sys.Stdio.write_out("  bloodmoon run [options] <file.lua>           Compile and execute Lua 5.5\n")?
+    std.sys.Stdio.write_out("  bloodmoon disasm <file.lua>                  Disassemble bytecode\n")?
     std.sys.Stdio.write_out("  bloodmoon check <in.luac> [--allow <os,io.write>]  List suspicious code; exit status 2 if there is any\n")?
     std.sys.Stdio.write_out("  bloodmoon lint <file.lua> [--frame <a,b>] [--fix [--in-place]]  Suggest changes to Lua source that create less garbage\n")?
-    std.sys.Stdio.write_out("  bloodmoon caps <file.lua|file.pls>           Inspect static capabilities before running\n")?
-    std.sys.Stdio.write_out("  bloodmoon -e [options] [--lang pls] <code>   Evaluate inline code\n")?
+    std.sys.Stdio.write_out("  bloodmoon caps <file.lua>                    Inspect static capabilities before running\n")?
+    std.sys.Stdio.write_out("  bloodmoon -e [options] <code>                Evaluate inline code\n")?
     std.sys.Stdio.write_out("  bloodmoon repl [options]                 Start interactive REPL\n")?
     std.sys.Stdio.write_out("Options:\n")?
     std.sys.Stdio.write_out("  --sandbox                                 Shorthand for --preset sandbox\n")?
@@ -143,13 +142,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
             return bloodmoon.cli.disasm_script_file(args[1].clone())?
         }
-        if cmd == "export-lua" {
-            if args.len() < 3 {
-                print_usage()?
-                return 1
-            }
-            return bloodmoon.cli.export_lua_file(args[1].clone(), args[2].clone())?
-        }
         if cmd == "check" {
             let allowed: Vec<str> = []
             let files: Vec<str> = []
@@ -227,9 +219,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     if pos.len() < 1 {
                         print_usage()?
                         return 1
-                    }
-                    if pos.len() >= 3 && pos[0] == "--lang" && pos[1] == "pls" {
-                        return bloodmoon.cli.eval_pls_source_cfg(pos[2].clone(), "<eval>", cfg)?
                     }
                     return bloodmoon.cli.eval_source_cfg(pos[0].clone(), "<eval>", cfg)?
                 }

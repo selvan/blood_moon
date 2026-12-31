@@ -71,40 +71,6 @@ pub fn eval_source(src: str, name: str, sandbox: bool) -> u8 needs { std.sys.Fs,
     eval_source_cfg(src, name, cfg)?
 }
 
-pub fn eval_pls_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
-    run_with_console(.EvalPls { src: src.clone(), name: name.clone() }, cfg)?
-}
-
-priv fn eval_pls(mut vm: bloodmoon.vm.Vm, src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (pid, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, src, name) catch {
-        e => {
-            std.sys.Stdio.eprintln("PulseScript compile error ($name): ${e.display()}")
-            return 1
-        }
-    }
-    let violations = bloodmoon.pls.check_pls_policy(eff_rep, cfg)
-    if violations.len() > 0 {
-        for v in violations {
-            std.sys.Stdio.eprintln("Capability denied (${v.symbol}): ${v.reason}")
-        }
-        return 1
-    }
-    let res = vm.run_proto(pid) catch {
-        e => return end_with_error(mut vm, e)?
-    }
-    vm.sync_output()
-    if res.len() > 0 && name == "<eval>" {
-        let out: str = ""
-        for i in 0..res.len() {
-            if i > 0 { out.push("\t") }
-            let s = (try vm.value_to_str(res[i])).ok() ?? "?"
-            out.push(s)
-        }
-        std.sys.Stdio.write_out("$out\n")?
-    }
-    0
-}
-
 pub fn eval_source_cfg(src: str, name: str, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
     run_with_console(.Eval { src: src.clone(), name: name.clone() }, cfg)?
 }
@@ -153,45 +119,15 @@ priv fn script_dir(path: str) -> str {
     if dir.is_empty() { "." } else { dir }
 }
 
-priv fn is_same_file(dir: str, name: str, path: str) -> bool {
-    path == name || path == std.path.join(dir, name)
+/// Says that `path` is a PulseScript file, which Blood Moon no longer runs.
+priv fn is_old_pulsescript(path: str) -> bool needs { std.sys.Stdio } {
+    if !path.ends_with(".pls") { return false }
+    std.sys.Stdio.eprintln("PulseScript (.pls) is no longer supported: $path")
+    true
 }
 
-priv fn load_sibling_pls_decls(path: str) -> str needs { std.sys.Fs } {
-    let dir = script_dir(path)
-    let entries = std.sys.Fs.list(dir) catch { _ => [] }
-    let out = ""
-    for ent in entries {
-        if ent.name.ends_with(".d.pls") && !is_same_file(dir, ent.name, path) {
-            let full = std.path.join(dir, ent.name)
-            if (try std.sys.Fs.read_text(full)).ok() is .Some(dsrc) {
-                out.push(dsrc)
-                out.push("\n")
-            }
-        }
-    }
-    out
-}
-
-priv fn load_sibling_pls_modules(path: str) -> Map<str, str> needs { std.sys.Fs } {
-    let dir = script_dir(path)
-    let entries = std.sys.Fs.list(dir) catch { _ => [] }
-    let out: Map<str, str> = Map.new()
-    for ent in entries {
-        if ent.name.ends_with(".pls") && !ent.name.ends_with(".d.pls") && !is_same_file(dir, ent.name, path) {
-            let full = std.path.join(dir, ent.name)
-            if (try std.sys.Fs.read_text(full)).ok() is .Some(msrc) {
-                let mod_name = ent.name[0..ent.name.len() - 4].clone()
-                out.insert(mod_name, msrc)
-            }
-        }
-    }
-    out
-}
-
-/// A program's text. Lua may hold any bytes, PulseScript only UTF-8.
-priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    if path.ends_with(".pls") { return std.sys.Fs.read_text(path)? }
+/// A program's text, which may hold any bytes.
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     bloodmoon.runtime.text_of_bytes(std.sys.Fs.read(path)?.view_of())
 }
 
@@ -200,22 +136,19 @@ pub fn run_script_file_cfg(path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibCo
 }
 
 priv fn run_script(mut vm: bloodmoon.vm.Vm, path: str, args: Vec<str>, cfg: bloodmoon.vm.StdlibConfig, grants: Vec<FolderGrant>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    if is_old_pulsescript(path) { return 1 }
     let src = read_source(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Failed to read file: $path")
             return 1
         }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("File is not valid UTF-8: $path")
-            return 1
-        }
     }
     if cfg.io || cfg.package {
-        // Load sibling `.lua` and `.pls` modules in script directory so `require` / `import` work on disk!
+        // Load sibling `.lua` modules in script directory so `require` works on disk!
         let dir = script_dir(path)
         let entries = std.sys.Fs.list(dir) catch { _ => [] }
         for ent in entries {
-            if ent.name.ends_with(".lua") || (ent.name.ends_with(".pls") && !ent.name.ends_with(".d.pls") && !is_same_file(dir, ent.name, path)) {
+            if ent.name.ends_with(".lua") {
                 let full = std.path.join(dir, ent.name)
                 if (try read_source(full)).ok() is .Some(msrc) {
                     vm.add_module_source(ent.name.clone(), msrc)
@@ -230,31 +163,11 @@ priv fn run_script(mut vm: bloodmoon.vm.Vm, path: str, args: Vec<str>, cfg: bloo
             return 1
         }
     }
-    let pid = if path.ends_with(".pls") {
-        let decls = load_sibling_pls_decls(path)
-        let full_src = if decls.is_empty() { src.clone() } else { "$decls\n$src" }
-        let mod_sources = load_sibling_pls_modules(path)
-        let (p, eff_rep) = bloodmoon.pls.compile_pls_chunk_with_modules(mut vm, full_src, path, mod_sources) catch {
-            e => {
-                std.sys.Stdio.eprintln("PulseScript compile error ($path): ${e.display()}")
-                return 1
-            }
-        }
-        let violations = bloodmoon.pls.check_pls_policy(eff_rep, cfg)
-        if violations.len() > 0 {
-            for v in violations {
-                std.sys.Stdio.eprintln("Capability denied (${v.symbol}): ${v.reason}")
-            }
+    let cname = bloodmoon.isa.chunk_id("@$path").clone()
+    let pid = bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {
+        bloodmoon.compiler.CompileError { msg, line } => {
+            std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
             return 1
-        }
-        p
-    } else {
-        let cname = bloodmoon.isa.chunk_id("@$path").clone()
-        bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {
-            bloodmoon.compiler.CompileError { msg, line } => {
-                std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
-                return 1
-            }
         }
     }
     let given: Vec<bloodmoon.runtime.Value> = []
@@ -271,77 +184,11 @@ priv fn run_script(mut vm: bloodmoon.vm.Vm, path: str, args: Vec<str>, cfg: bloo
     if save_folders(vm, snap) { 0 } else { 1 }
 }
 
-/// Writes a PulseScript program as Lua source, with each `.pls` module it imports beside it.
-/// Only replaces files that an earlier export wrote.
-pub fn export_lua_file(in_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if !in_path.ends_with(".pls") {
-        std.sys.Stdio.eprintln("export-lua expects a PulseScript file (.pls): $in_path")
-        return 1
-    }
-    if !out_path.ends_with(".lua") {
-        std.sys.Stdio.eprintln("export-lua writes a .lua file, not: $out_path")
-        return 1
-    }
-    let src = std.sys.Fs.read_text(in_path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("Failed to read file: $in_path")
-            return 1
-        }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("File is not valid UTF-8: $in_path")
-            return 1
-        }
-    }
-    let decls = load_sibling_pls_decls(in_path)
-    let full_src = if decls.is_empty() { src.clone() } else { "$decls\n$src" }
-    let files = bloodmoon.pls.export_pls_to_lua(full_src, load_sibling_pls_modules(in_path)) catch {
-        e => {
-            std.sys.Stdio.eprintln("PulseScript export error ($in_path): ${e.display()}")
-            return 1
-        }
-    }
-    let out_dir = std.path.parent(out_path) catch { _ => "." }
-    let paths: Vec<str> = []
-    for (name, _) in files {
-        let path = if name.is_empty() { out_path.clone() } else { std.path.join(out_dir, "$name.lua") }
-        for p in paths {
-            if p == path {
-                std.sys.Stdio.eprintln("The program and its module '$name' would both be written to $path: choose another output name")
-                return 1
-            }
-        }
-        // Check every file before writing the first one.
-        if (try std.sys.Fs.exists(path)).ok() ?? true {
-            let old = (try std.sys.Fs.read_text(path)).ok() ?? ""
-            if !old.starts_with(bloodmoon.pls.lua_export_marker()) {
-                std.sys.Stdio.eprintln("Not overwriting $path: export-lua did not write it")
-                return 1
-            }
-        }
-        paths.push(path)
-    }
-    for i in 0..files.len() {
-        std.sys.write_text(paths[i], files[i].1.text) catch {
-            _ => {
-                std.sys.Stdio.eprintln("Failed to write output: ${paths[i]}")
-                return 1
-            }
-        }
-        for m in files[i].1.missing {
-            std.sys.Stdio.eprintln("Note: ${paths[i]} calls '$m', which C Lua does not have")
-        }
-    }
-    0
-}
-
 pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if is_old_pulsescript(path) { return 1 }
     let src = read_source(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Failed to read file: $path")
-            return 1
-        }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("File is not valid UTF-8: $path")
             return 1
         }
     }
@@ -351,20 +198,11 @@ pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
             return 1
         }
     }
-    if path.ends_with(".pls") {
-        let _ = bloodmoon.pls.compile_pls_chunk(mut vm, src, path) catch {
-            e => {
-                std.sys.Stdio.eprintln("PulseScript compile error ($path): ${e.display()}")
-                return 1
-            }
-        }
-    } else {
-        let cname = bloodmoon.isa.chunk_id("@$path").clone()
-        let _ = bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {
-            bloodmoon.compiler.CompileError { msg, line } => {
-                std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
-                return 1
-            }
+    let cname = bloodmoon.isa.chunk_id("@$path").clone()
+    let _ = bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {
+        bloodmoon.compiler.CompileError { msg, line } => {
+            std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
+            return 1
         }
     }
     for i in 0..vm.protos.len() {
@@ -375,13 +213,10 @@ pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
 }
 
 pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if is_old_pulsescript(path) { return 1 }
     let src = read_source(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Failed to read file: $path")
-            return 1
-        }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("File is not valid UTF-8: $path")
             return 1
         }
     }
@@ -390,22 +225,6 @@ pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
             std.sys.Stdio.eprintln("VM init error: $msg")
             return 1
         }
-    }
-    if path.ends_with(".pls") {
-        let (_, eff_rep) = bloodmoon.pls.compile_pls_chunk(mut vm, src, path) catch {
-            e => {
-                std.sys.Stdio.eprintln("PulseScript compile error ($path): ${e.display()}")
-                return 1
-            }
-        }
-        let rep = bloodmoon.isa.inspect_capabilities(vm.protos.clone())
-        std.sys.Stdio.write_out("Capabilities for $path (PulseScript):\n")?
-        std.sys.Stdio.write_out("  needs:       ${std.text.join(eff_rep.needs, ", ")}\n")?
-        std.sys.Stdio.write_out("  fails:       ${std.text.join(eff_rep.fails, ", ")}\n")?
-        std.sys.Stdio.write_out("  globals:     ${std.text.join(rep.globals, ", ")}\n")?
-        std.sys.Stdio.write_out("  methods:     ${std.text.join(rep.methods, ", ")}\n")?
-        std.sys.Stdio.write_out("  dynamic_env: ${rep.uses_dynamic_env}\n")?
-        return 0
     }
     let cname = bloodmoon.isa.chunk_id("@$path").clone()
     let _ = bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {

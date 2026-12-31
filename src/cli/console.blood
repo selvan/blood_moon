@@ -66,7 +66,6 @@ priv fn serve_console(
 /// What to run with a console.
 priv enum Job {
     Eval { src: str, name: str }
-    EvalPls { src: str, name: str }
     Script { path: str, args: Vec<str>, grants: Vec<FolderGrant> }
     Repl
 }
@@ -76,7 +75,6 @@ priv fn run_job(mut vm: bloodmoon.vm.Vm, job: Job, cfg: bloodmoon.vm.StdlibConfi
 } fails { std.sys.IoError } {
     match job {
         .Eval { src, name } => eval_lua(mut vm, src, name)?
-        .EvalPls { src, name } => eval_pls(mut vm, src, name, cfg)?
         .Script { path, args, grants } => run_script(mut vm, path, args, cfg, grants)?
         .Repl => repl_loop(mut vm)?
     }

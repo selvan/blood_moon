@@ -1,1 +1,0 @@
-fn bad<T>(x: T): T { return x + 1; }

@@ -1627,12 +1627,6 @@ priv fn vm_compile_hook(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> Result<
     }
 }
 
-pub fn attach_compile_hook(mut vm: bloodmoon.vm.Vm) {
-    if vm.compile_hook is .None {
-        vm.compile_hook = .Some(vm_compile_hook)
-    }
-}
-
 pub fn compile_chunk(mut vm: bloodmoon.vm.Vm, src: str, name: str) -> u32 fails { CompileError } {
     if vm.compile_hook is .None {
         vm.compile_hook = .Some(vm_compile_hook)

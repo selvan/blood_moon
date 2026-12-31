@@ -302,11 +302,7 @@ pub fn call_package_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Valu
             let path = path_field(mut vm, "path")?
             match search_path(vm, name, path, ".", "/") {
                 .Ok(found) => module_loader(mut vm, name, found)?
-                .Err(why) => {
-                    // PulseScript modules are looked for after all others.
-                    if search_path(vm, name, "./?.pls;./?/init.pls", ".", "/") is .Ok(found) { return module_loader(mut vm, name, found)? }
-                    [.Str(vm.intern_str(why))]
-                }
+                .Err(why) => [.Str(vm.intern_str(why))]
             }
         }
         NAT_SEARCH_C => {

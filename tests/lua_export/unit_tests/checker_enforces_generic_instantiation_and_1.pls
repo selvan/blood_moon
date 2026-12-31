@@ -1,2 +1,0 @@
-fn id<T>(x: T): T { return x; }
-fn main(): i64 { return id(42); }

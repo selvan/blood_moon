@@ -25,8 +25,8 @@ def check(name, ok, got=""):
         print(f"FAILED {name}\n  got {got!r}")
 
 
-def script(text, ext="lua"):
-    path = os.path.join(tmp.name, f"t.{ext}")
+def script(text):
+    path = os.path.join(tmp.name, "t.lua")
     with open(path, "w") as f: f.write(text)
     return path
 
@@ -67,11 +67,10 @@ class Live:
             return "still running"
 
 
-def talk(name, text, steps, terminal=True, ext="lua", code=0, cmds=None):
+def talk(name, text, steps, terminal=True, code=0, cmds=None):
     """`steps`: bytes to wait for, or ("say", bytes)."""
     for who, cmd in (cmds or PROGRAMS).items():
-        if ext == "pls" and who == "lua": continue
-        live = Live(cmd + ([script(text, ext)] if text else []), terminal)
+        live = Live(cmd + ([script(text)] if text else []), terminal)
         for step in steps:
             if step == RUNNING:
                 check(f"{name} ({who}): shows before the end", live.p.poll() is None)
@@ -111,7 +110,6 @@ talk("input in a coroutine", 'local c = coroutine.wrap(function() while true do 
      [("say", b"p\n"), b"1\tp", ("say", b"q\n"), b"2\tq"])
 talk("debug.debug", 'x = 1 debug.debug() print("x is", x)',
      [b"lua_debug> ", ("say", b"x = 7\n"), b"lua_debug> ", ("say", b"cont\n"), b"x is\t7"])
-talk("wait for input in PulseScript", 'fn ask(): void needs { std.sys.Stdio } { print("name?"); let n = io.read(); print("hi", n); } ask();', [b"name?", ("say", b"Bo\n"), b"hi\tBo"], ext="pls")
 
 # Output shows while the program runs. Each of these goes on only when it was told to.
 WAIT = " io.read() "

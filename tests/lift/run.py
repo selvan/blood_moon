@@ -3,8 +3,8 @@
 
     tests/lift/run.py --bloodmoon ./bloodmoon --lua lua5.5 [--random N] [--damaged N] [--seed S] [--more DIR]
 
-1. Every valid program is accepted, with and without debug information: the Lua conformance file, the PulseScript
-   tests exported as Lua, N random ones, and the `.lua` files in DIR.
+1. Every valid program is accepted, with and without debug information: the Lua conformance file, the programs
+   in `exported` (Lua that another compiler wrote), N random ones, and the `.lua` files in DIR.
 2. `check/plain.lua`, `check/hidden.lua` and `check/handed.lua` mark what `check` must find. In harmless programs it must find nothing.
 3. What `check` works out about random expressions is what C Lua gives.
 4. Damaged files give a clear result: exit status 0, 1 or 2, and never a crash or an endless run.
@@ -48,13 +48,9 @@ def sources(args, work):
     out = [("conformance", os.path.join(ROOT, "tests/lua55_conformance.lua"))]
     for f in ("../lint/game.lua", "../lint/traps.lua", "../lint/syntax.lua", "check/plain.lua", "check/hidden.lua", "check/handed.lua", "check/clean.lua"):
         out.append((f, os.path.join(HERE, f)))
-    cases = os.path.join(ROOT, "tests/lua_export/cases")
-    for f in sorted(os.listdir(cases)):
-        if f.endswith(".pls"):
-            lua = os.path.join(work, "pls_" + f[:-4], f[:-4] + ".lua")
-            os.makedirs(os.path.dirname(lua))
-            if run([args.bloodmoon, "export-lua", os.path.join(cases, f), lua])[0] == 0:
-                out.append((f, lua))
+    exported = os.path.join(HERE, "exported")
+    for f in sorted(os.listdir(exported)):
+        out.append(("exported " + f, os.path.join(exported, f)))
     if args.more:
         for f in sorted(os.listdir(args.more)):
             if f.endswith(".lua"):

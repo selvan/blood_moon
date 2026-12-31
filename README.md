@@ -35,7 +35,7 @@
 ### Build & Run (Native)
 
 ```bash
-# Type-check & run all 132 Blood unit/e2e tests
+# Type-check & run all 95 Blood unit/e2e tests
 blood check
 blood test
 
@@ -144,7 +144,7 @@ One `add_scaled` call, compared with the same loop over a table (Blood Moon on a
 - Reading or writing a single `a[i]` is slower than in a table. Use `simd` where one call does the work of a loop.
 - Matrices are for column vectors and stored column after column: `m[13]`, `m[14]` and `m[15]` are the movement. `rotate` and the others apply before what `m` already does. Depth goes from -1 to 1, as in OpenGL. `invert` returns `nil` if there is no inverse.
 - `mem.scope` frees arrays made inside it, `<close>` one array, and the collector the rest. Compute tasks get copies.
-- C Lua doesn't have this library, and PulseScript has no types for it.
+- C Lua doesn't have this library.
 
 [`examples/particles.lua`](examples/particles.lua) moves 20,000 particles. `tests/simd.lua` compares every function with a plain loop.
 
@@ -308,7 +308,7 @@ In a job, a task that isn't ready doesn't hold up your program: `run_jobs` retur
 
 Blood Moon ships with two layers of automated verification:
 
-1. **Blood Unit & End-to-End Suite (`blood test` — 134 tests)**:
+1. **Blood Unit & End-to-End Suite (`blood test` — 95 tests)**:
    Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, static capability auditing, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
 2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 175 checks)**:
    Exercises end-to-end Lua 5.5 semantics across the entire language and standard library:
@@ -559,52 +559,6 @@ Blood Moon achieves **~1.6x–4.5x of official PUC-Rio C Lua 5.5.0 (`-O2`)** acr
 Read the full benchmark methodology, optimization breakdown, and C Lua 5.5.0 / LuaJIT comparisons in **[PERFORMANCE.md](PERFORMANCE.md)**.
 
 ---
-
-## PulseScript (`.pls`)
-
-**PulseScript** is a memory-safe, TypeScript-inspired scripting language bundled with Blood Moon that compiles to **standard Lua 5.5 opcodes (`0..84`)** for the **Blood Moon VM** (native + zero-import Wasm). To run it in unmodified **PUC-Rio C Lua 5.5**, export it as readable Lua source: `./bloodmoon export-lua app.pls app.lua`.
-
-### Highlights
-- **Strict Static Types & Generics:** `int`, `float`, `uint`, `bool`, `string`, `Array<T>`, `struct`, `impl<T>`, generic `enum<T>`, explicit call-site `<T>`, and opaque `T` checks.
-- **Explicit Safety & Effects:** immutable by default (`const`/`let` vs `let mut`), flow-sensitive `move` ownership, lightweight aliasing checks, Blood-style `needs { ... }` capabilities & `fails { ... }` errors-as-values (`fail` / `?` / typed `try ... catch`), and definite return checking.
-- **Modern Ergonomics:** `fn` keyword, optional semicolons, Go-style struct embedding, Dart-style named/optional params (`title?: string`, `b: int = 10`), `?.` / `??` / postfix `!`, Kotlin-style `.let` / `.also`, Elixir-style `enum` + `match` with guards & exhaustiveness, and runtime `fn.call(mut receiver, ...)` with `Method<Struct, Fn>` checks.
-- **Compile-Time Executed Macros (`macro`):** run pure PulseScript inside a sandboxed comptime sub-VM with `comptime.fieldsOf`, `comptime.variantsOf`, `comptime.hasStruct`, `comptime.hasEnum`, and `comptime.error` — supported at top level (`derive_eq!(User)`), inside `impl` bodies (`impl User { derive_getters!(User) }`), statements, and expressions (`factorial!(5)` → literal `120`).
-- **Compiler-Level Zero-GC & Speed:** deterministic Tier 0 `Tbc`/`Close` escape analysis (`src/pls/drop.blood`), **scalar replacement (SROA)** onto Lua stack registers, numeric `FORPREP`/`FORLOOP`, and compiler-instrumented `spawn<io|compute>` / `yield` / `await` over standard Lua 5.5 `coroutine.*`.
-
-### Quick Commands
-```bash
-# Run, inspect, disassemble, or export PulseScript as Lua source for C Lua 5.5
-./bloodmoon run examples/hello.pls
-./bloodmoon caps examples/hello.pls
-./bloodmoon disasm examples/hello.pls
-./bloodmoon export-lua examples/hello.pls hello.lua
-./bloodmoon -e --lang pls 'fn add(a: int, b: int): int { return a + b } return add(20, 22)'
-```
-
-### Running PulseScript in C Lua 5.5
-`export-lua` writes Lua that behaves as the program does in Blood Moon:
-
-```bash
-./bloodmoon export-lua app.pls app.lua
-lua5.5 app.lua
-```
-
-- Imported `.pls` modules are written beside the output file. Lua modules are not copied: put them there yourself.
-- It only replaces `.lua` files that an earlier export wrote.
-- Arrays still start at 0, and typed errors become `true, value` or `false, error` results.
-- `no_alloc` is checked, but C Lua may still allocate in those functions. Temporary tables are left to its collector.
-- `fs.readText` and `env.get` don't exist in C Lua. The export prints a note when a program calls something like that.
-- A function with too many variables for C Lua's limit of 200 is an error.
-
-`tests/lua_export/run.py --bloodmoon ./bloodmoon --lua lua5.5` runs the test programs both ways and compares them. Add `--speed` to time exported against hand-written Lua.
-
-### PulseScript vs. Lua 5.5 on Blood Moon (`--opt 3`, median of 7 runs)
-| Benchmark | Lua 5.5 (`.lua`) | PulseScript (`.pls`) | Ratio (`pls / lua`) |
-| :--- | ---: | ---: | ---: |
-| **20k tables alloc + rw** (SROA: 0 heap allocs) | 5.63 ms | **3.60 ms** | **0.64x** (1.56x faster) |
-| **500k integer loop** | 8.39 ms | **5.44 ms** | **0.65x** (1.54x faster) |
-| **`fib(25)` recursion** | 17.83 ms | **16.63 ms** | **0.93x** (1.07x faster) |
-| **Shared compute** | 20.40 ms | **17.75 ms** | **0.87x** (1.15x faster) |
 
 ## License
 

@@ -8,5 +8,4 @@ say "building Blood Moon with $("$seed/blood" --version)"
 "$seed/blood" build --opt 3 --lto thin -o "$WORK/bm-current"
 "$seed/blood" test | tail -1
 "$WORK/bm-current" run tests/lua55_conformance.lua | tail -1
-"$WORK/bm-current" run tests/pls_conformance.pls | tail -1
 say "done: $WORK/bm-current run file.lua"
