@@ -26,6 +26,11 @@ struct Rules {
     allowed: Vec<str>
 }
 
+/// Blood Moon's own libraries. They reach nothing outside of the VM.
+priv fn is_own_table(name: str) -> bool {
+    name == "mem" || name == "task" || name == "simd"
+}
+
 priv fn is_guarded(name: str) -> bool {
     match name {
         "os" | "io" | "debug" | "package" | "require" | "load" | "loadfile" | "dofile" => true
@@ -192,6 +197,7 @@ priv fn Program.see_read(g: Program, mut s: Search, f: Func, pc: u32, from: u32,
             .None => s.add(f.id, pc, "reads a global whose name is only known while it runs")
             .Some(.Str(name)) => {
                 if name != "_G" && !is_std_global(name) {
+                    if g.from_source && is_own_table(name) { return }
                     if !g.writes_global(name) && !s.out.host.contains(name) { s.out.host.push(name.clone()) }
                     return
                 }

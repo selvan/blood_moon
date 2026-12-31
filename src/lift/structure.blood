@@ -323,7 +323,7 @@ priv fn needs_the_one_before(x: Ins) -> bool {
     }
 }
 
-priv fn short_name(p: bloodmoon.isa.Proto, i: u64) -> bool {
+fn short_name(p: bloodmoon.isa.Proto, i: u64) -> bool {
     if i >= p.consts.len() { return false }
     match p.consts[i] {
         .Str(s) => bloodmoon.runtime.bytes_of_text(std.bytes.of_str(s).view_of()).len() <= 40

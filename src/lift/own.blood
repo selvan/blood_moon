@@ -1,0 +1,272 @@
+namespace bloodmoon.lift
+
+// Blood Moon's compiler leaves out what only C Lua needs. The analysis reads code as C Lua's compiler writes it,
+// so this adds the missing steps to code from source. The result is only for the analysis, and never runs.
+
+/// A function while its code is written anew.
+struct Rewrite {
+    code: Vec<u32> = []
+    lines: Vec<u32> = []
+    /// Where each old instruction starts in the new code. One more for the end.
+    at: Vec<u64> = []
+    /// The line of the instruction that is being replaced.
+    line: u32 = 0
+    /// The highest number of registers.
+    regs: u64 = 0
+}
+
+priv fn Rewrite.put(mut w: Rewrite, inst: u32) {
+    w.code.push(inst)
+    w.lines.push(w.line)
+}
+
+/// A register above all others, to use between two instructions. `i` is 0 or 1.
+priv fn Rewrite.spare(mut w: Rewrite, p: bloodmoon.isa.Proto, i: u64) -> u8 {
+    let r = p.max_stack.to_u64() + i
+    w.regs = std.num.max(w.regs, r + 1)
+    // One that doesn't fit makes `check_function` refuse the code.
+    std.num.min(r, 255).to_u8()
+}
+
+/// The parts of the code with a variable to close, or in a loop over an iterator. C Lua has no tail calls there.
+priv fn closing_parts(p: bloodmoon.isa.Proto) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for pc in 0..p.code.len() {
+        let x = ins_at(p, pc)
+        if x.op == .TForPrep { out.push((pc, pc + 1 + x.bx)) }
+        if x.op != .Tbc || x.b == 0 { continue }
+        for l in p.locals {
+            if l.reg.to_u64() == x.a && l.start_pc <= pc + 1 && pc < l.end_pc { out.push((pc, l.end_pc)) }
+        }
+    }
+    out
+}
+
+/// Loads the text `k` into a spare register.
+priv fn Rewrite.load_text(mut w: Rewrite, p: bloodmoon.isa.Proto, k: u64, i: u64) -> u8 {
+    let r = w.spare(p, i)
+    w.put(bloodmoon.isa.encode_abx(.LoadK, r, k.to_u32()))
+    r
+}
+
+/// Writes the instruction at `pc`. Jumps still have their old distance.
+priv fn Rewrite.instruction(mut w: Rewrite, p: bloodmoon.isa.Proto, pc: u64, kind: u8, closing: Vec<(u64, u64)>) {
+    let inst = p.code[pc]
+    let x = ins_at(p, pc)
+    let a = x.a.to_u8()
+    let b = x.b.to_u8()
+    let c = x.c.to_u8()
+    // How many registers a return takes away, for C Lua's extra arguments on the stack.
+    let drop: u8 = if kind == 1 { p.num_params + 1 } else { 0 }
+    let op = x.op
+    if is_arith(op) {
+        w.put(inst)
+        let n = op.to_u8()
+        // C Lua's numbers for the metamethods start at 6.
+        w.put(match op {
+            .AddI => bloodmoon.isa.encode_abc(.MmBinI, b, c, 6, false)
+            .ShlI => bloodmoon.isa.encode_abc(.MmBinI, b, c, 16, true)
+            .ShrI => bloodmoon.isa.encode_abc(.MmBinI, b, c, 17, false)
+            _ => if n < 34 { bloodmoon.isa.encode_abc(.MmBinK, b, c, n - 16, false) } else { bloodmoon.isa.encode_abc(.MmBin, b, c, n - 28, false) }
+        })
+        return
+    }
+    match op {
+        .NewTable => {
+            w.put(inst)
+            w.put(bloodmoon.isa.encode_ax(.ExtraArg, 0))
+        }
+        // The compiler frees some tables early. The source has nothing of that.
+        .Tbc => if b != 0 { w.put(bloodmoon.isa.encode_abc(.Tbc, a, 0, 0, false)) }
+        .Return => w.put(bloodmoon.isa.encode_abc(.Return, a, b, drop, true))
+        .Return0 => w.put(bloodmoon.isa.encode_abc(.Return, a, 1, drop, true))
+        .Return1 => w.put(bloodmoon.isa.encode_abc(.Return, a, 2, drop, true))
+        .TailCall => {
+            for (from, to) in closing {
+                if pc >= from && pc < to {
+                    // The `Return` behind it takes the results.
+                    w.put(bloodmoon.isa.encode_abc(.Call, a, b, 0, false))
+                    return
+                }
+            }
+            w.put(bloodmoon.isa.encode_abc(.TailCall, a, b, drop, true))
+        }
+        .TForCall => {
+            w.regs = std.num.max(w.regs, x.a + std.num.max(6, x.c + 3))
+            w.put(inst)
+        }
+        // C Lua has only short names in these.
+        .GetField => {
+            if short_name(p, x.c) {
+                w.put(inst)
+            } else {
+                let k = w.load_text(p, x.c, 0)
+                w.put(bloodmoon.isa.encode_abc(.GetTable, a, b, k, false))
+            }
+        }
+        .SetField => {
+            if short_name(p, x.b) {
+                w.put(inst)
+            } else {
+                let k = w.load_text(p, x.b, 0)
+                w.put(bloodmoon.isa.encode_abc(.SetTable, a, k, c, x.k))
+            }
+        }
+        .GetTabUp => {
+            if short_name(p, x.c) {
+                w.put(inst)
+            } else {
+                let k = w.load_text(p, x.c, 0)
+                let t = w.spare(p, 1)
+                w.put(bloodmoon.isa.encode_abc(.GetUpval, t, b, 0, false))
+                w.put(bloodmoon.isa.encode_abc(.GetTable, a, t, k, false))
+            }
+        }
+        .SetTabUp => {
+            if short_name(p, x.b) {
+                w.put(inst)
+            } else {
+                let k = w.load_text(p, x.b, 0)
+                let t = w.spare(p, 1)
+                w.put(bloodmoon.isa.encode_abc(.GetUpval, t, a, 0, false))
+                w.put(bloodmoon.isa.encode_abc(.SetTable, t, k, c, x.k))
+            }
+        }
+        .OpSelf => {
+            if x.k && short_name(p, x.c) {
+                w.put(inst)
+            } else {
+                let k = if x.k { w.load_text(p, x.c, 0) } else { c }
+                let t = w.spare(p, 1)
+                w.put(bloodmoon.isa.encode_abc(.Move, t, b, 0, false))
+                w.put(bloodmoon.isa.encode_abc(.GetTable, a, t, k, false))
+                w.put(bloodmoon.isa.encode_abc(.Move, a + 1, t, 0, false))
+            }
+        }
+        _ => w.put(inst)
+    }
+}
+
+/// Where the jump at `pc` leads. For `a and b or c` the compiler tests the same value twice. If the jump belongs
+/// to the first test, the second one's result is known.
+priv fn after_tests(p: bloodmoon.isa.Proto, pc: u64) -> u64 {
+    let to = (pc.to_i64() + 1 + ins_at(p, pc).sj).to_u64()
+    if pc == 0 { return to }
+    let first = ins_at(p, pc - 1)
+    if first.op != .Test { return to }
+    // Only forward, so this ends.
+    while to > pc {
+        let next = ins_at(p, to)
+        if next.op != .Test || next.a != first.a { break }
+        // A test goes on to its jump if the value is as `k` says, and else over it.
+        to = if next.k == first.k { (to.to_i64() + 2 + ins_at(p, to + 1).sj).to_u64() } else { to + 2 }
+    }
+    to
+}
+
+/// Gives the jump at the old place `pc` its new distance.
+priv fn Rewrite.jump(mut w: Rewrite, p: bloodmoon.isa.Proto, pc: u64) {
+    let x = ins_at(p, pc)
+    let a = x.a.to_u8()
+    let from = w.at[pc]
+    match x.op {
+        .Jmp => {
+            let to = w.at[after_tests(p, pc)]
+            w.code[from] = bloodmoon.isa.encode_sj(.Jmp, (to.to_i64() - from.to_i64() - 1).to_i32())
+        }
+        .ForPrep | .TForPrep => w.code[from] = bloodmoon.isa.encode_abx(x.op, a, (w.at[pc + 1 + x.bx] - from - 1).to_u32())
+        .ForLoop | .TForLoop => w.code[from] = bloodmoon.isa.encode_abx(x.op, a, (from + 1 - w.at[pc + 1 - x.bx]).to_u32())
+        _ => {}
+    }
+}
+
+/// The function `p` from Blood Moon's compiler as C Lua's would write it. `main` for the whole file.
+priv fn as_c_lua(p: bloodmoon.isa.Proto, main: bool) -> bloodmoon.isa.Proto {
+    // C Lua: 1 for extra arguments on the stack, 2 in a table. A file always takes some.
+    let first = ins_at(p, 0)
+    let kind: u8 = if main { 1 } else if first.op != .VarArgPrep { 0 } else if first.k { 2 } else { 1 }
+    let w = Rewrite { regs: std.num.max(p.max_stack.to_u64(), p.num_params.to_u64() + 1) }
+    if main && first.op != .VarArgPrep {
+        w.put(bloodmoon.isa.encode_abc(.VarArgPrep, 0, 0, 0, false))
+    }
+    let closing = closing_parts(p)
+    for pc in 0..p.code.len() {
+        w.at.push(w.code.len())
+        w.line = p.lines[pc]
+        w.instruction(p, pc, kind, closing)
+    }
+    w.at.push(w.code.len())
+    for pc in 0..p.code.len() { w.jump(p, pc) }
+
+    let out = p.clone()
+    for i in 0..out.locals.len() {
+        // A parameter is there from the start.
+        if out.locals[i].start_pc > 0 { out.locals[i].start_pc = w.at[out.locals[i].start_pc] }
+        out.locals[i].end_pc = w.at[std.num.min(out.locals[i].end_pc, p.code.len())]
+    }
+    out.vararg_kind = kind
+    out.is_vararg = kind != 0
+    out.max_stack = std.num.min(w.regs, 255).to_u8()
+    out.code = move w.code
+    out.lines = move w.lines
+    out
+}
+
+/// Source without what a file may have in front of it: a byte order mark, and a first line with `#`. The line break
+/// stays, so that lines count from the file's start.
+priv fn program_text(text: str) -> str {
+    let bytes = bloodmoon.runtime.bytes_of_text(text)
+    let at: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+    if at < bytes.len() && bytes[at] == '#' {
+        while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+    }
+    if at == 0 { return text.clone() }
+    let rest: Vec<u8> = []
+    for i in at..bytes.len() { rest.push(bytes[i]) }
+    bloodmoon.runtime.text_of_bytes(rest.view_of())
+}
+
+/// Analyses Lua source. The error is for text that isn't a program, with its place in `name`.
+pub fn load_source(text: str, name: str) -> Result<Program, str> {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full()) catch {
+        bloodmoon.vm.VmError { msg, .. } => return .Err(msg.clone())
+    }
+    let root = bloodmoon.compiler.compile_chunk(mut vm, program_text(text), name) catch {
+        bloodmoon.compiler.CompileError { msg, line } => return .Err("$name:$line: $msg")
+    }
+    let g = Program { root, from_source: true }
+    for i in 0..vm.protos.len() { g.protos.push(as_c_lua(vm.protos[i], i == root.to_u64())) }
+    g.protos[root.to_u64()].source = name.clone()
+    g.analyse()
+    if g.faults.len() > 0 {
+        return .Err("$name: Blood Moon can't check this program. That is a mistake in Blood Moon, not in the program: ${g.fault_text(g.faults[0])}")
+    }
+    .Ok(move g)
+}
+
+priv fn found_in(src: str) -> str {
+    match load_source(src, "t") {
+        .Err(e) => e.clone()
+        .Ok(g) => {
+            let texts: Vec<str> = []
+            for x in g.suspects([]).findings { texts.push("${g.line(x.func, x.pc)} ${x.text}") }
+            std.text.join(texts, "; ")
+        }
+    }
+}
+
+test "suspicious code in source" {
+    assert found_in("local e = _ENV\ne['o' .. 's'].execute('a')") == "2 uses os.execute(\"a\"), with a hidden name"
+    assert found_in("print(string.rep('x', 3), ...)") == ""
+    assert found_in("os.execute((x < y) and 'a' or 'a')") == "1 uses os.execute(\"a\")"
+    assert found_in("#!/usr/bin/lua\nos.exit()") == "2 uses os.exit()"
+    assert found_in("x = = 1").starts_with("t:1: ")
+}
+
+test "source with what C Lua writes in another way" {
+    let long = "x".repeat(50)
+    assert found_in("local t = { $long = 1 } t.$long = t.$long + 1 $long = $long t:$long()") == ""
+    assert found_in("local function f(a, ...args) args[1] = a return #args, ... end return f(1)") == ""
+    assert found_in("for k in pairs({}) do local x <close> = nil return tostring(k) end") == ""
+    assert found_in("while x do local t = {} t[1] = function() return t end end") == ""
+}

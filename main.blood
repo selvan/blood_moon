@@ -9,7 +9,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("Usage:\n")?
     std.sys.Stdio.write_out("  bloodmoon run [options] <file.lua>           Compile and execute Lua 5.5\n")?
     std.sys.Stdio.write_out("  bloodmoon disasm <file.lua>                  Disassemble bytecode\n")?
-    std.sys.Stdio.write_out("  bloodmoon check <in.luac> [--allow <os,io.write>]  List suspicious code; exit status 2 if there is any\n")?
+    std.sys.Stdio.write_out("  bloodmoon check <file> [--allow <os,io.write>]  List suspicious code; exit status 2 if there is any\n")?
     std.sys.Stdio.write_out("  bloodmoon lint <file.lua> [--frame <a,b>] [--fix [--in-place]]  Suggest changes to Lua source that create less garbage\n")?
     std.sys.Stdio.write_out("  bloodmoon caps <file.lua>                    Inspect static capabilities before running\n")?
     std.sys.Stdio.write_out("  bloodmoon -e [options] <code>                Evaluate inline code\n")?

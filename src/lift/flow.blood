@@ -58,6 +58,8 @@ pub struct Program {
     pub root: u32 = 0
     /// By number of the function. One that nothing creates has no blocks.
     pub funcs: Vec<Func> = []
+    /// From Lua source, and not from a file of C Lua.
+    pub from_source: bool = false
     /// What is wrong with the file. If there is anything, the rest is not complete.
     pub faults: Vec<Fault> = []
     pub origins: Vec<Vec<Origin>> = []
@@ -97,6 +99,12 @@ pub fn load_program(move data: Vec<u8>) -> Result<Program, str> {
         .Ok(id) => g.root = id
         .Err(e) => return .Err(e.clone())
     }
+    g.analyse()
+    .Ok(g)
+}
+
+/// Works out what the functions in `protos` do.
+fn Program.analyse(mut g: Program) {
     let n = g.protos.len()
     for i in 0..n {
         g.funcs.push(Func { id: i.to_u32() })
@@ -139,14 +147,13 @@ pub fn load_program(move data: Vec<u8>) -> Result<Program, str> {
             work.push(child)
         }
     }
-    if g.faults.len() > 0 { return .Ok(g) }
+    if g.faults.len() > 0 { return }
     g.note_child_writes()
     g.check_sources()
     if g.faults.len() == 0 {
         g.follow()
         g.name_functions()
     }
-    .Ok(g)
 }
 
 priv fn Program.note_child_writes(mut g: Program) {

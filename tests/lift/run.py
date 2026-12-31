@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Tests `bloodmoon check`, the analysis of C Lua 5.5 bytecode.
+"""Tests `bloodmoon check`, the analysis of Lua source and C Lua 5.5 bytecode.
 
     tests/lift/run.py --bloodmoon ./bloodmoon --lua lua5.5 [--random N] [--damaged N] [--seed S] [--more DIR]
 
-1. Every valid program is accepted, with and without debug information: the Lua conformance file, the programs
+1. Every valid program is accepted, as source, and as bytecode with and without debug information. The findings
+   for the source are those for the bytecode: the Lua conformance file, the programs
    in `exported` (Lua that another compiler wrote), N random ones, and the `.lua` files in DIR.
-2. `check/plain.lua`, `check/hidden.lua` and `check/handed.lua` mark what `check` must find. In harmless programs it must find nothing.
+2. `check/plain.lua`, `check/hidden.lua`, `check/handed.lua` and `check/source.lua` mark what `check` must find. In harmless programs it must find nothing.
 3. What `check` works out about random expressions is what C Lua gives.
 4. Damaged files give a clear result: exit status 0, 1 or 2, and never a crash or an endless run.
 """
@@ -23,6 +24,7 @@ sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+MARKED = ("check/plain.lua", "check/hidden.lua", "check/handed.lua", "check/source.lua")
 DUMP = """local f, e = loadfile(arg[1])
 if not f then io.stderr:write(e, "\\n") os.exit(3) end
 local o = assert(io.open(arg[2], "wb")) o:write(string.dump(f, arg[3] == "1")) o:close()"""
@@ -46,7 +48,7 @@ def random_program(seed):
 def sources(args, work):
     """Names and paths of the valid programs."""
     out = [("conformance", os.path.join(ROOT, "tests/lua55_conformance.lua"))]
-    for f in ("../lint/game.lua", "../lint/traps.lua", "../lint/syntax.lua", "check/plain.lua", "check/hidden.lua", "check/handed.lua", "check/clean.lua"):
+    for f in ("../lint/game.lua", "../lint/traps.lua", "../lint/syntax.lua", "check/plain.lua", "check/hidden.lua", "check/handed.lua", "check/source.lua", "check/clean.lua"):
         out.append((f, os.path.join(HERE, f)))
     exported = os.path.join(HERE, "exported")
     for f in sorted(os.listdir(exported)):
@@ -63,10 +65,23 @@ def sources(args, work):
     return out
 
 
+def report(args, path):
+    """Status and report of `check`, without the file's name."""
+    r = run([args.bloodmoon, "check", path])
+    text = r[1].partition("\n")[2]
+    # Only in bytecode are Blood Moon's own libraries those of an unknown host.
+    host = re.search(r"^What these globals of the host can do is not checked: (.*)\.$", text, re.M)
+    if host:
+        names = [n for n in host[1].split(", ") if n not in ("mem", "task", "simd")]
+        text = text.replace(host[0], "Host: " + ", ".join(names) if names else "").rstrip("\n")
+    return r[0], text.rstrip("\n"), r[2]
+
+
 def accepted(args, work, item):
     """Errors for one valid program."""
     name, path = item
     errors = []
+    source = report(args, path)
     for strip in "01":
         luac = os.path.join(work, re.sub(r"\W", "_", name) + strip + ".luac")
         c = run([args.lua, os.path.join(work, "dump.lua"), path, luac, strip])
@@ -77,11 +92,13 @@ def accepted(args, work, item):
         good = (0,) if is_harmless(name) else (0, 2) if name.startswith("more ") else (2,)
         if r[0] not in good:
             errors.append(f"{name}, {'no ' if strip == '1' else ''}debug information: status {r[0]}: " + (r[2] or r[1]).strip()[:300])
+        if strip == "0" and report(args, luac) != source:
+            errors.append(f"{name}: the source gives {source}, its bytecode {report(args, luac)}"[:900])
     return errors
 
 
 def is_harmless(name):
-    return not name.startswith("more ") and name not in ("conformance", "check/plain.lua", "check/hidden.lua", "check/handed.lua")
+    return not name.startswith("more ") and name not in ("conformance",) + MARKED
 
 
 def check_marks(args, work, name):
@@ -191,7 +208,10 @@ def worked_out(args, work, seed):
         return [f"expressions, seed {seed}: C Lua does not compile them: {c[2][:200]}"], 0, 0
     real = dict(line.split(" ", 1) for line in run([args.lua, os.path.join(work, "record.lua"), lua])[1].split("\n") if " " in line)
     errors, known = [], 0
-    for m in re.finditer(r"^  line (\d+): uses os\.execute\((.*)\)$", run([args.bloodmoon, "check", luac])[1], re.M):
+    text = report(args, luac)[1]
+    if report(args, lua)[1] != text:
+        errors.append(f"expressions, seed {seed}: `check` says other things about the source")
+    for m in re.finditer(r"^  line (\d+): uses os\.execute\((.*)\)$", text, re.M):
         # An error before the call keeps it from running.
         if m[2] == "?" or m[1] not in real:
             continue
@@ -253,8 +273,8 @@ def main():
         items = sources(args, work)
         for e in pool.map(lambda i: accepted(args, work, i), items):
             errors += e
-        print(f"valid programs: {len(items)}, each with and without debug information")
-        for f in ("check/plain.lua", "check/hidden.lua", "check/handed.lua"):
+        print(f"valid programs: {len(items)}, each as source, and as bytecode with and without debug information")
+        for f in MARKED:
             errors += check_marks(args, work, f)
         with open(os.path.join(work, "record.lua"), "w") as h:
             h.write(RECORD)
