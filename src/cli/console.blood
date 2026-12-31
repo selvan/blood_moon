@@ -22,11 +22,13 @@ priv fn write_waiting(mut out: Vec<u8>, mut failed: Option<std.sys.IoError>) nee
     out.clear()
 }
 
-/// Does what the VM asks for, until `asks` is closed. Returns the first failed write.
+/// Does what the VM asks for, until `asks` is closed. Raises `ready` once it runs. Returns the first failed write.
 priv fn serve_console(
     asks: std.sync.Channel<bloodmoon.vm.HostAsk>,
-    replies: std.sync.Sink<bloodmoon.vm.HostReply>
+    replies: std.sync.Sink<bloodmoon.vm.HostReply>,
+    ready: std.sync.WaitFlag
 ) -> Option<std.sys.IoError> needs { std.sys.Stdio, ProcessClock } {
+    ready.notify_all()
     let out: Vec<u8> = []
     let failed: Option<std.sys.IoError> = .None
     while (try asks.recv()).ok() is .Some(first) {
@@ -124,9 +126,12 @@ priv fn run_with_console(job: Job, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs {
     vm.connect_workers(tasks.sink(), move results)
     let failed: Option<std.sys.IoError> = .None
     let code: Result<u8, std.sys.IoError> = .Ok(1)
+    let ready = std.sync.WaitFlag.new()
     scope {
         let crew = fork { run_crew(worker_count(cfg), tasks, done) }
-        let server = fork { serve_console(asks, answers) }
+        let server = fork { serve_console(asks, answers, ready) }
+        // Compute tasks can take every thread that is free. One that starts later would wait for them.
+        let _ = ready.wait_cancel(.None)
         code = try run_job(mut vm, job, cfg)
         vm.disconnect_workers()
         std.sync.Channel.close(tasks)
@@ -135,6 +140,7 @@ priv fn run_with_console(job: Job, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs {
         std.tasks.Task.join_ok(move crew)
         failed = std.tasks.Task.join_ok(move server)
     }
+    std.sync.WaitFlag.close(move ready)
     bloodmoon.vm.drop_tasks(move tasks)
     std.sync.Sink.release(move done)
     std.sync.Channel.release(move asks)
