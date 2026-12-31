@@ -5,10 +5,12 @@
 - refused: calls that must not compile
 - odd: unusual functions, names and comments, and a script that needs others (odd-names.lua, lua/odd)
 - shapes: lists and structs (shapes.lua, lua/shapes)
-- example: examples/moonbind/rules works, and its package is what moonbind makes of rules.lua
+- example: examples/moonbind/rules and orders work, and their packages are what moonbind makes of the scripts
 - uses: a script that uses Blood packages itself (uses.lua, lua/uses), with handles, errors, memory and speed
 - inside: the scripts for `moonbind build` do the same inside a function that Blood calls
 - folders: packages inside and outside of the project that need each other, and one without handles
+- access: with each --allow, which functions with files and the network there are, what Blood says about them, and errors
+- own: a script with one of Blood's own packages. Needs the network once
 - together: two packages in one program
 - within: a project with Blood Moon in it
 - again: a package is made anew, and folders of others stay as they are
@@ -18,9 +20,11 @@ import concurrent.futures
 import os
 import re
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -181,6 +185,105 @@ def inside(root, name):
     start(root, "app")
 
 
+class Upper(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(self.request.recv(1000).upper())
+
+
+ACCESS = """local o = require("blood/outside")
+local M = {}
+local function good(v, e) return v or error(e.path .. ": " .. e.kind, 0) end
+---@param path string
+---@return string
+function M.read(path) return good(o.read(path)) end
+---@param port integer
+---@param line string
+---@return string
+function M.ask(port, line) return (o.ask(port, line)) or error("no answer", 0) end
+---@return integer
+function M.double() return o.double(4) end
+---@return boolean
+function M.never() return o.now == nil and o.home == nil end
+return M
+"""
+
+ACCESS_APP = """namespace app
+fn error_of(r: Result<str, moonbind_run.LuaError>) -> str { match r { .Ok(t) => t.clone(), .Err(e) => e.message.clone() } }
+fn go()%s fails { moonbind_run.LuaError } {
+    let lua = access.new_lua()?
+    assert access.double(mut lua)? == 8 && access.never(mut lua)?
+    std.sys.Stdio.eprintln(error_of(try access.read(mut lua, %s)))
+    std.sys.Stdio.eprintln(error_of(try access.read(mut lua, "/nothing/there")))
+    std.sys.Stdio.eprintln(error_of(try access.ask(mut lua, %d, "hello")))
+    std.sys.Stdio.eprintln(error_of(try access.ask(mut lua, 1, "hello")))
+    assert access.double(mut lua)? == 8
+}
+pub fn main() { provide { std.sys.Host } { try { go()? } catch { moonbind_run.LuaError { message } => std.sys.Stdio.eprintln(message) } } }
+"""
+
+
+def access(root, allow):
+    fs, net = "fs" in allow, "net" in allow
+    needs = [n for n, there in [("std.sys.Fs", fs), ("std.sys.Net", net), ("std.sys.Clock", fs and net)] if there]
+    more = ["--path", os.path.join(HERE, "access"), "--blood", BLOOD] + (["--allow", allow] if allow else [])
+    write(root, "access.lua", ACCESS)
+    write(root, "text", "some text")
+    write(root, "workspace.blood", 'Workspace { members: ["app"] }\n')
+    text = make(root, "access.lua", "lua/access", more=more)
+    assert ("Lua doesn't get outside.read: needs files. Allow them with --allow fs" in text) == (not fs), text
+    assert ("Lua doesn't get outside.ask: needs the network. Allow it with --allow net" in text) == (not net), text
+    dep = re.search(r'Dep { name: "access".*}', text)[0]
+    assert dep == 'Dep { name: "access", caps: [.Clock, .Fs, .Net] }', text
+    with open(os.path.join(root, "lua/access/src/access.blood")) as f:
+        code = f.read()
+    rows = re.findall(r"\npub fn (\w+)\(mut lua: Lua.*?(?: needs { (.*?) })? fails", code)
+    assert [n for n, _ in rows] == ["read", "ask", "double", "never"], rows
+    assert all(sorted(filter(None, r.split(", "))) == sorted(needs) for _, r in rows), rows
+    assert "pub fn new_lua() -> Lua fails" in code
+    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [%s, Dep { name: "moonbind_run", allow_ffi: true }] }\n' % dep)
+    if "\n    blood pkg lock\n" in text:
+        status, said = run(root, BLOOD, "pkg", "lock")
+        assert status == 0, said
+    none = "attempt to call a nil value (field '%s')"
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Upper) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        values = '"%s"' % os.path.join(root, "text"), server.server_address[1]
+        write(root, "app/src/main.blood", ACCESS_APP % (" needs { %s }" % ", ".join(needs + ["std.sys.Stdio"]), *values))
+        status, said = run(root, BLOOD, "run", "app.main")
+        server.shutdown()
+    want = ["some text", "/nothing/there: No such file or directory"] if fs else ["access.lua:6: " + none % "read"] * 2
+    want += ["HELLO", "no answer"] if net else ["access.lua:10: " + none % "ask"] * 2
+    assert status == 0 and said.splitlines() == want, said
+    for n in needs:
+        write(root, "app/src/main.blood", ACCESS_APP % (" needs { %s }" % ", ".join([o for o in needs if o != n] + ["std.sys.Stdio"]), *values))
+        status, said = run(root, BLOOD, "check")
+        assert status != 0 and "this call needs `%s`" % n in said, said
+    if allow:
+        status, said = run(root, MOONBIND, "package", "access.lua", "-o", "lua/access", "--bloodmoon", ROOT, *more[:-2])
+        assert status == 0, said
+        for name in ["access", "blood_packages"]:
+            with open(os.path.join(root, "lua/access/src/%s.blood" % name)) as f:
+                assert " needs {" not in f.read(), name
+
+
+def own(root):
+    write(root, "whole.lua", """local v = require("blood/semver").Version
+local M = {}
+function M.all() assert(v.parse("1.2.3-a"):is_prerelease() and v.parse("1.2.3"):formatted_len() == 5) end
+return M""")
+    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "moonbind_run", allow_ffi: true }] }\n')
+    write(root, "app/src/main.blood", INSIDE)
+    write(root, "workspace.blood", 'Workspace { members: ["app"] }\n')
+    text = make(root, "whole.lua", "lua/whole", more=["--blood", BLOOD, "--allow", "fs"])
+    assert text.endswith("\nThen, as it needs one of Blood's own packages:\n    blood pkg lock\n"), text
+    status, text = run(root, BLOOD, "pkg", "lock")
+    assert status == 0, text
+    start(root, "app")
+    write(root, "plain.lua", "return { f = function() end }")
+    status, text = run(root, MOONBIND, "package", "plain.lua", "-o", "lua/plain", "--bloodmoon", ROOT, "--allow", "fs")
+    assert status == 0 and "--allow does nothing: plain.lua uses no Blood package\n" in text, text
+
+
 def folders(root):
     here = os.path.join(root, "project")
     write(root, "far/util/package.blood", 'Package { name: "util", caps: [], deps: [Dep { name: "base", source: .Path { path: "../base" } }, Dep { name: "near", source: .Path { path: "../../project/near" } }] }\n')
@@ -205,22 +308,32 @@ def folders(root):
     assert status == 0 and os.listdir(os.path.join(here, "lua/whole/src")) == ["whole.blood"], text
 
 
-def example(root):
-    folder = os.path.join(ROOT, "examples/moonbind/rules")
-    for part in ["src", "tools/moonbind/run/src", "examples/moonbind/rules"]:
+def example(root, name, functions, want, *more):
+    folder = os.path.join(ROOT, "examples/moonbind", name)
+    for part in ["src", "tools/moonbind/run/src"]:
         shutil.copytree(os.path.join(ROOT, part), os.path.join(root, part))
-    for name in ["package.blood", "tools/moonbind/run/package.blood"]:
-        shutil.copy(os.path.join(ROOT, name), os.path.join(root, name))
-    write(root, "workspace.blood", 'Workspace { members: [".", "tools/moonbind/run", "examples/moonbind/rules", "examples/moonbind/rules/lua"] }\n')
-    path = os.path.join(root, "examples/moonbind/rules")
-    status, text = run(path, MOONBIND, "package", "rules.lua", "-o", "lua", "--bloodmoon", root)
-    assert status == 0 and text == "rules: 3 functions\n", text
-    for name in ["lua/package.blood", "lua/src/rules.blood"]:
-        with open(os.path.join(folder, name)) as old, open(os.path.join(path, name)) as new:
-            assert old.read() == new.read(), name + " is old. Run moonbind package again"
-    status, text = run(root, BLOOD, "run", "rules_app.main")
-    assert status == 0 and text == EXAMPLE, text
+    # The work folder of moonbind isn't in git.
+    shutil.copytree(folder, os.path.join(root, "examples/moonbind", name), ignore=shutil.ignore_patterns(".moonbind"))
+    for part in ["package.blood", "tools/moonbind/run/package.blood"]:
+        shutil.copy(os.path.join(ROOT, part), os.path.join(root, part))
+    write(root, "workspace.blood", 'Workspace { members: [".", "tools/moonbind/run", "examples/moonbind/%s", "examples/moonbind/%s/lua"] }\n' % (name, name))
+    path = os.path.join(root, "examples/moonbind", name)
+    status, text = run(path, MOONBIND, "package", name + ".lua", "-o", "lua", "--bloodmoon", root, *more)
+    assert status == 0 and text == "%s: %d functions\n" % (name, functions), text
+    files = ["package.blood"] + ["src/" + f for f in os.listdir(os.path.join(path, "lua/src"))]
+    assert sorted(os.listdir(os.path.join(folder, "lua/src"))) == sorted(os.listdir(os.path.join(path, "lua/src")))
+    for f in files:
+        with open(os.path.join(folder, "lua", f)) as old, open(os.path.join(path, "lua", f)) as new:
+            assert old.read() == new.read(), f + " is old. Run moonbind package again"
+    status, text = run(root, BLOOD, "run", name + "_app.main")
+    assert status == 0 and text == want, text
 
+
+ORDERS = """2 bread: 6.4
+20 apple: 8.0
+no price for tea
+this is no JSON: {"item"
+"""
 
 EXAMPLE = """Ann has 70 of 100 points
 Ann has 100 of 100 points
@@ -315,8 +428,9 @@ def attempt(test):
 def main():
     # What measures the speed runs alone.
     results = [attempt(("calls", calls)), attempt(("uses", uses))]
-    tests = [("odd", odd), ("shapes", shapes), ("example", example), ("together", together), ("within", within), ("again", again)]
-    tests += [("folders", folders)]
+    tests = [("odd", odd), ("shapes", shapes), ("example: rules", example, "rules", 3, EXAMPLE), ("example: orders", example, "orders", 2, ORDERS, "--blood", BLOOD), ("together", together), ("within", within), ("again", again)]
+    tests += [("folders", folders), ("own", own)]
+    tests += [("access: " + (allow or "nothing"), access, allow) for allow in ["", "fs", "net", "fs,net"]]
     tests += [("inside: " + name, inside, name) for name in ["calls", "bags", "handles", "values", "json"]]
     tests += [("refused: " + line, refused, line, want) for line, want in REFUSED]
     tests += [("mistake: " + want.strip(), mistake, name, text, want) for name, text, want in MISTAKES]

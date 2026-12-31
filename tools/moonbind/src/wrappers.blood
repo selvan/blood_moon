@@ -232,8 +232,15 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
     "$head    try {\n$out    }\n}\n$check$asks"
 }
 
+/// What the functions need that Lua gets, all together.
+pub fn all_needs(packages: Vec<Package>) -> Vec<str> {
+    let all: Vec<str> = []
+    for f in callable(packages) { if f.sig is .Some(s) { for n in s.needs { if !all.contains(n) { all.push(n.clone()) } } } }
+    all
+}
+
 /// ` needs { A, B }`, or nothing.
-fn row(needs: Vec<str>) -> str { if needs.len() == 0 { "" } else { " needs { ${std.text.join(needs, ", ")} }" } }
+pub fn row(needs: Vec<str>) -> str { if needs.len() == 0 { "" } else { " needs { ${std.text.join(needs, ", ")} }" } }
 
 /// Which of the parameters is a Lua function.
 fn function_of(b: Binding) -> Option<u64> {
@@ -469,9 +476,7 @@ pub fn wrappers(packages: Vec<Package>, types: Types, namespace_: str) -> str {
     let fs = callable(packages)
     let out = ""
     // Of all host calls together, as a Lua function in one can make any other.
-    let all: Vec<str> = []
-    for f in fs { if f.sig is .Some(s) { for n in s.needs { if !all.contains(n) { all.push(n.clone()) } } } }
-    let needs = row(all)
+    let needs = row(all_needs(packages))
     for n in 0..fs.len() { out.push(c.wrapper(n, fs[n], needs)) }
     // These can ask for more of their kind.
     let r: u64 = 0

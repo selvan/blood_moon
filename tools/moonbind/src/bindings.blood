@@ -23,8 +23,8 @@ pub struct Binding {
 pub struct Package { pub found: Found, pub bindings: Vec<Binding>, pub types: Vec<(str, Value)> }
 
 /// The packages in the order of `found`, `.None` for one without anything public, and all types in them.
-/// `allowed`: what functions may use, such as `fs`.
-pub fn read_packages(b: Blood, found: Vec<Found>, allowed: Vec<str>) -> (Vec<Option<Package>>, Types) needs { std.sys.Process } fails { Problem } {
+/// `allowed`: what functions may use, such as `fs`. `packages`: the names of the program's dependencies.
+pub fn read_packages(b: Blood, found: Vec<Found>, allowed: Vec<str>, packages: Vec<str>) -> (Vec<Option<Package>>, Types) needs { std.sys.Process } fails { Problem } {
     let scopes: Vec<str> = []
     for f in found { scopes.push(f.scope.clone()) }
     let all = b.items(scopes)?
@@ -33,6 +33,7 @@ pub fn read_packages(b: Blood, found: Vec<Found>, allowed: Vec<str>) -> (Vec<Opt
         if items is .Some(list) { for i in list { if i.kind == "fn" { if parse_signature(i.path, i.sig) is .Some(s) { sigs.push(s) } } } }
     }
     let types = Types {}
+    for p in packages { let _ = types.packages.insert(p.clone()) }
     types.load(b, sigs)?
     let out: Vec<Option<Package>> = []
     for i in 0..found.len() { out.push(match all[i] { .Some(items) => .Some(bind_package(found[i], items, types, allowed)), .None => .None }) }

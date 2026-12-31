@@ -1,7 +1,7 @@
 /// Blood packages for Lua scripts in Blood Moon: a script asks for one with `require("blood/physics")`.
 namespace moonbind
 
-const USAGE: str = "usage: moonbind build FILE.lua [-o PROGRAM | --list] [--path FOLDER]... [--allow fs,net] [--blood FILE] [--bloodmoon FOLDER]\n       moonbind package FILE.lua -o FOLDER [--path FOLDER]... [--blood FILE] [--bloodmoon FOLDER]"
+const USAGE: str = "usage: moonbind build FILE.lua [-o PROGRAM | --list] [--path FOLDER]... [--allow fs,net] [--blood FILE] [--bloodmoon FOLDER]\n       moonbind package FILE.lua -o FOLDER [--path FOLDER]... [--allow fs,net] [--blood FILE] [--bloodmoon FOLDER]"
 
 struct Options { package: bool = false, script: str = "", paths: Vec<str> = [], blood: str = "blood", bloodmoon: str = "", out: str = "", list: bool = false, allow: Vec<str> = [] }
 
@@ -12,7 +12,7 @@ fn options(args: Vec<str>) -> Option<Options> {
     while i < args.len() {
         let a = args[i]
         i += 1
-        if o.package && (a == "--list" || a == "--allow") { return .None }
+        if o.package && a == "--list" { return .None }
         if a == "--list" { o.list = true; continue }
         if a == "--path" || a == "--blood" || a == "--bloodmoon" || a == "-o" || a == "--allow" {
             if i >= args.len() { return .None }
@@ -86,7 +86,7 @@ fn use_packages(o: Options, s: Scripts, bloodmoon: str) -> Used needs { std.sys.
     }
     if wrong.len() > 0 { fail Problem { text: std.text.join(wrong, "\n") } }
     let needed = make_workspace(blood, folders, found, bloodmoon)?
-    let (all, types) = read_packages(blood, found, o.allow)?
+    let (all, types) = read_packages(blood, found, o.allow, [name.clone() for (name, _) in needed.deps.entries()])?
     let packages: Vec<Package> = []
     for i in 0..found.len() {
         let .Some(p) = all[i] else { fail Problem { text: "${places[i]}: the package '${found[i].package}' has no public '${found[i].scope}'" } }

@@ -1,0 +1,1094 @@
+/// Made by moonbind.
+namespace orders.blood_packages
+
+pub struct State {
+    numbers: Map<str, u64>
+    h0: moonbind_run.Store<r#std.r#json.r#Bad>
+    h1: moonbind_run.Store<r#std.r#json.r#KeyNeedle>
+    h2: moonbind_run.Store<r#std.r#json.r#ObjectBuilder>
+    h3: moonbind_run.Store<r#std.r#json.r#Value>
+    h4: moonbind_run.Store<r#std.r#bytes.r#Bytes>
+    h5: moonbind_run.Store<r#std.r#json.r#Framer>
+    h6: moonbind_run.Store<r#std.r#json.r#FeedResult>
+    h7: moonbind_run.Store<r#std.r#json.r#Writer>
+}
+
+impl moonbind_run.Bound for State {
+    fn sweep(mut s: State, vm: bloodmoon.vm.Vm) {
+        let _ = (s.numbers.len(), vm.exit is .None)
+        s.h0.sweep(vm)
+        s.h1.sweep(vm)
+        s.h2.sweep(vm)
+        s.h3.sweep(vm)
+        s.h4.sweep(vm)
+        s.h5.sweep(vm)
+        s.h6.sweep(vm)
+        s.h7.sweep(vm)
+    }
+}
+
+fn call(mut s: State, mut q: moonbind_run.Calls, mut vm: bloodmoon.vm.Vm, name: str, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    match s.numbers.get_cloned(name) {
+        .Some(0) => f0(mut s, mut vm, args)
+        .Some(1) => f1(mut s, mut vm, args)
+        .Some(2) => f2(mut s, mut vm, args)
+        .Some(3) => f3(mut s, mut vm, args)
+        .Some(4) => f4(mut s, mut vm, args)
+        .Some(5) => f5(mut s, mut vm, args)
+        .Some(6) => f6(mut s, mut vm, args)
+        .Some(7) => f7(mut s, mut vm, args)
+        .Some(8) => f8(mut s, mut vm, args)
+        .Some(11) => f11(mut s, mut vm, args)
+        .Some(12) => f12(mut s, mut vm, args)
+        .Some(13) => f13(mut s, mut vm, args)
+        .Some(14) => f14(mut s, mut vm, args)
+        .Some(16) => f16(mut s, mut vm, args)
+        .Some(17) => f17(mut s, mut vm, args)
+        .Some(18) => f18(mut s, mut vm, args)
+        .Some(19) => f19(mut s, mut vm, args)
+        .Some(20) => f20(mut s, mut vm, args)
+        .Some(21) => f21(mut s, mut vm, args)
+        .Some(22) => f22(mut s, mut vm, args)
+        .Some(23) => f23(mut s, mut vm, args)
+        .Some(26) => f26(mut s, mut vm, args)
+        .Some(27) => f27(mut s, mut vm, args)
+        .Some(28) => f28(mut s, mut vm, args)
+        .Some(29) => f29(mut s, mut vm, args)
+        .Some(30) => f30(mut s, mut vm, args)
+        .Some(31) => f31(mut s, mut vm, args)
+        .Some(32) => f32(mut s, mut vm, args)
+        .Some(33) => f33(mut s, mut vm, args)
+        .Some(34) => f34(mut s, mut vm, args)
+        .Some(35) => f35(mut s, mut vm, args)
+        .Some(36) => f36(mut s, mut vm, args)
+        .Some(37) => f37(mut s, mut vm, args)
+        .Some(38) => f38(mut s, mut vm, args)
+        .Some(39) => f39(mut s, mut vm, args)
+        .Some(40) => f40(mut s, mut vm, args)
+        .Some(41) => f41(mut s, mut vm, args)
+        .Some(42) => f42(mut s, mut vm, args)
+        .Some(43) => f43(mut s, mut vm, args)
+        .Some(44) => f44(mut s, mut vm, args)
+        .Some(45) => f45(mut s, mut vm, args)
+        .Some(46) => f46(mut s, mut vm, args)
+        .Some(47) => f47(mut s, mut vm, args)
+        .Some(48) => f48(mut s, mut vm, args)
+        .Some(49) => f49(mut s, mut vm, args)
+        .Some(50) => f50(mut s, mut vm, args)
+        .Some(51) => f51(mut s, mut vm, args)
+        .Some(52) => f52(mut s, mut vm, args)
+        .Some(53) => f53(mut s, mut vm, args)
+        .Some(54) => f54(mut s, mut vm, args)
+        .Some(55) => f55(mut s, mut vm, args)
+        .Some(56) => f56(mut s, mut vm, args)
+        .Some(57) => f57(mut s, mut vm, args)
+        .Some(58) => f58(mut s, mut vm, args)
+        .Some(59) => f59(mut s, mut vm, args)
+        .Some(60) => f60(mut s, mut vm, args)
+        .Some(61) => f61(mut s, mut vm, args)
+        .Some(62) => f62(mut s, mut vm, args)
+        .Some(63) => f63(mut s, mut vm, args)
+        .Some(64) => f64(mut s, mut vm, args)
+        .Some(65) => f65(mut s, mut vm, args)
+        .Some(66) => f66(mut s, mut vm, args)
+        .Some(67) => f67(mut s, mut vm, args)
+        .Some(68) => f68(mut s, mut vm, args)
+        .Some(69) => f69(mut s, mut vm, args)
+        .Some(70) => f70(mut s, mut vm, args)
+        .Some(71) => f71(mut s, mut vm, args)
+        .Some(72) => f72(mut s, mut vm, args)
+        .Some(73) => f73(mut s, mut vm, args)
+        .Some(74) => f74(mut s, mut vm, args)
+        .Some(75) => f75(mut s, mut vm, args)
+        .Some(76) => f76(mut s, mut vm, args)
+        .Some(77) => f77(mut s, mut vm, args)
+        .Some(78) => f78(mut s, mut vm, args)
+        .Some(79) => f79(mut s, mut vm, args)
+        .Some(80) => f80(mut s, mut vm, args)
+        _ => { let _ = (args.len(), vm.exit is .None, q.level()); .Err(moonbind_run.failure("unknown function $name")) }
+    }
+}
+
+/// Answers one host call. Returns whether there was one.
+pub fn serve(mut s: State, mut q: moonbind_run.Calls, mut vm: bloodmoon.vm.Vm) -> bool fails { bloodmoon.vm.VmError } {
+    let .Some(c) = q.step(mut vm, mut s)? else { return false }
+    match call(mut s, mut q, mut vm, c.name, c.args) {
+        .Ok(vals) => { let _ = vm.answer(c.id, vals) }
+        .Err(e) => { let _ = vm.answer_error(c.id, e.msg) }
+    }
+    true
+}
+
+pub fn bind(mut vm: bloodmoon.vm.Vm, q: moonbind_run.Calls) -> Result<State, bloodmoon.vm.VmError> {
+    try {
+        let numbers: Map<str, u64> = Map.new()
+        let m0 = moonbind_run.module(mut vm, "blood/std/json", Option.None, "json")?
+        let m1 = moonbind_run.module(mut vm, "blood/std/json/Bad", Option.Some(m0), "Bad")?
+        let m2 = moonbind_run.module(mut vm, "blood/std/json/Framer", Option.Some(m0), "Framer")?
+        let m3 = moonbind_run.module(mut vm, "blood/std/json/KeyNeedle", Option.Some(m0), "KeyNeedle")?
+        let m4 = moonbind_run.module(mut vm, "blood/std/json/ObjectBuilder", Option.Some(m0), "ObjectBuilder")?
+        let m5 = moonbind_run.module(mut vm, "blood/std/json/Value", Option.Some(m0), "Value")?
+        let m6 = moonbind_run.module(mut vm, "blood/std/json/Writer", Option.Some(m0), "Writer")?
+        moonbind_run.host_call(mut vm, mut numbers, m1, "std.json.Bad.format", "format", 0)?
+        moonbind_run.host_call(mut vm, mut numbers, m1, "std.json.Bad.offset", "offset", 1)?
+        moonbind_run.host_call(mut vm, mut numbers, m1, "std.json.Bad.path", "path", 2)?
+        moonbind_run.host_call(mut vm, mut numbers, m3, "std.json.KeyNeedle.new", "new", 3)?
+        moonbind_run.host_call(mut vm, mut numbers, m4, "std.json.ObjectBuilder.finish", "finish", 4)?
+        moonbind_run.host_call(mut vm, mut numbers, m4, "std.json.ObjectBuilder.push", "push", 5)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.at", "at", 6)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.get", "get", 7)?
+        moonbind_run.host_call(mut vm, mut numbers, m0, "std.json.object", "object", 8)?
+        moonbind_run.function(mut vm, m0, "format_pretty", f9)?
+        moonbind_run.function(mut vm, m0, "format_pretty_with", f10)?
+        moonbind_run.host_call(mut vm, mut numbers, m0, "std.json.push_escape_byte", "push_escape_byte", 11)?
+        moonbind_run.host_call(mut vm, mut numbers, m0, "std.json.push_escape_byte_with", "push_escape_byte_with", 12)?
+        moonbind_run.host_call(mut vm, mut numbers, m0, "std.json.push_str", "push_str", 13)?
+        moonbind_run.host_call(mut vm, mut numbers, m0, "std.json.push_str_with", "push_str_with", 14)?
+        moonbind_run.function(mut vm, m0, "str_encoded_len", f15)?
+        moonbind_run.host_call(mut vm, mut numbers, m2, "std.json.Framer.buffered_len", "buffered_len", 16)?
+        moonbind_run.host_call(mut vm, mut numbers, m2, "std.json.Framer.depth", "depth", 17)?
+        moonbind_run.host_call(mut vm, mut numbers, m2, "std.json.Framer.finish", "finish", 18)?
+        moonbind_run.host_call(mut vm, mut numbers, m2, "std.json.Framer.is_idle", "is_idle", 19)?
+        moonbind_run.host_call(mut vm, mut numbers, m2, "std.json.Framer.new", "new", 20)?
+        moonbind_run.host_call(mut vm, mut numbers, m2, "std.json.Framer.reset", "reset", 21)?
+        moonbind_run.host_call(mut vm, mut numbers, m2, "std.json.Framer.stream_offset", "stream_offset", 22)?
+        moonbind_run.host_call(mut vm, mut numbers, m2, "std.json.Framer.with_options", "with_options", 23)?
+        moonbind_run.function(mut vm, m0, "is_simple_escape", f24)?
+        moonbind_run.function(mut vm, m0, "is_ws", f25)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.as_bool", "as_bool", 26)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.as_f64", "as_f64", 27)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.as_i64", "as_i64", 28)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.as_str", "as_str", 29)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.as_str_view", "as_str_view", 30)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.as_u64", "as_u64", 31)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.at_view", "at_view", 32)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.encode", "encode", 33)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.from_f64", "from_f64", 34)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.from_i64", "from_i64", 35)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.from_u64", "from_u64", 36)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.get_first_view", "get_first_view", 37)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.get_view", "get_view", 38)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.is_array", "is_array", 39)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.is_bool", "is_bool", 40)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.is_null", "is_null", 41)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.is_number", "is_number", 42)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.is_object", "is_object", 43)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.is_str", "is_str", 44)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.kind", "kind", 45)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.len", "len", 46)?
+        moonbind_run.host_call(mut vm, mut numbers, m5, "std.json.Value.parse", "parse", 47)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.begin_array", "begin_array", 48)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.begin_object", "begin_object", 49)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.bool", "bool", 50)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.clear", "clear", 51)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.depth", "depth", 52)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.end_array", "end_array", 53)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.end_object", "end_object", 54)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.f32", "f32", 55)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.f64", "f64", 56)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.field_bool", "field_bool", 57)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.field_f32", "field_f32", 58)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.field_f64", "field_f64", 59)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.field_i64", "field_i64", 60)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.field_null", "field_null", 61)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.field_raw", "field_raw", 62)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.field_str", "field_str", 63)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.field_u64", "field_u64", 64)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.finish", "finish", 65)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.finish_bytes", "finish_bytes", 66)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.from_bytes", "from_bytes", 67)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.i64", "i64", 68)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.is_empty", "is_empty", 69)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.key", "key", 70)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.len", "len", 71)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.new", "new", 72)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.newline", "newline", 73)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.null", "null", 74)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.raw", "raw", 75)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.reserve", "reserve", 76)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.str", "str", 77)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.str_with", "str_with", 78)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.u64", "u64", 79)?
+        moonbind_run.host_call(mut vm, mut numbers, m6, "std.json.Writer.with_capacity", "with_capacity", 80)?
+        let _ = m0
+        let _ = m1
+        let _ = m2
+        let _ = m3
+        let _ = m4
+        let _ = m5
+        let _ = m6
+        let _ = q.level()
+        State {
+            numbers
+            h0: moonbind_run.new_store<r#std.r#json.r#Bad>(mut vm, "std.json.Bad", Option.Some(m1))?
+            h1: moonbind_run.new_store<r#std.r#json.r#KeyNeedle>(mut vm, "std.json.KeyNeedle", Option.Some(m3))?
+            h2: moonbind_run.new_store<r#std.r#json.r#ObjectBuilder>(mut vm, "std.json.ObjectBuilder", Option.Some(m4))?
+            h3: moonbind_run.new_store<r#std.r#json.r#Value>(mut vm, "std.json.Value", Option.Some(m5))?
+            h4: moonbind_run.new_store<r#std.r#bytes.r#Bytes>(mut vm, "std.bytes.Bytes", Option.None)?
+            h5: moonbind_run.new_store<r#std.r#json.r#Framer>(mut vm, "std.json.Framer", Option.Some(m2))?
+            h6: moonbind_run.new_store<r#std.r#json.r#FeedResult>(mut vm, "std.json.FeedResult", Option.None)?
+            h7: moonbind_run.new_store<r#std.r#json.r#Writer>(mut vm, "std.json.Writer", Option.Some(m6))?
+        }
+    }
+}
+
+/// std.json.Bad.format
+fn f0(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h0.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Bad.format", "b", why) }
+        let r: str = r#std.r#json.r#Bad.r#format(s.h0.items[s.h0.at(o0)])
+        [moonbind_run.text_value(mut vm, r)]
+    }
+}
+
+/// std.json.Bad.offset
+fn f1(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h0.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Bad.offset", "b", why) }
+        let r: u64 = r#std.r#json.r#Bad.r#offset(s.h0.items[s.h0.at(o0)])
+        [moonbind_run.u64_value(r)?]
+    }
+}
+
+/// std.json.Bad.path
+fn f2(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h0.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Bad.path", "b", why) }
+        let r: Option<str> = r#std.r#json.r#Bad.r#path(s.h0.items[s.h0.at(o0)])
+        [match r { .Some(v) => moonbind_run.text_value(mut vm, v), .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.KeyNeedle.new
+fn f3(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: str = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/KeyNeedle.new", "want", why) }
+        let r: r#std.r#json.r#KeyNeedle = r#std.r#json.r#KeyNeedle.r#new(a0)
+        [s.h1.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.ObjectBuilder.finish
+fn f4(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h2.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/ObjectBuilder.finish", "o", why) }
+        let t0 = s.h2.take(o0)?
+        let r: r#std.r#json.r#Value = r#std.r#json.r#ObjectBuilder.r#finish(move t0)
+        [s.h3.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.ObjectBuilder.push
+fn f5(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h2.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/ObjectBuilder.push", "o", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/ObjectBuilder.push", "key", why) }
+        let o2 = s.h3.owner(mut vm, moonbind_run.arg(args, 2)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/ObjectBuilder.push", "value", why) }
+        r#std.r#json.r#ObjectBuilder.r#push(mut s.h2.items[s.h2.at(o0)], a1, s.h3.items[s.h3.at(o2)])
+        []
+    }
+}
+
+/// std.json.Value.at
+fn f6(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.at", "v", why) }
+        let a1: u64 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Value.at", "i", why) }
+        let err: bloodmoon.runtime.Value = .Nil
+        let r: Option<r#std.r#json.r#Value> = try { Option.Some(r#std.r#json.r#Value.r#at(s.h3.items[s.h3.at(o0)], a1)?) } catch {
+            e => { err = moonbind_run.text_value(mut vm, "$e"); Option.None }
+        }
+        match move r { .Some(v) => [s.h3.give(mut vm, move v)?], .None => [.Nil, err] }
+    }
+}
+
+/// std.json.Value.get
+fn f7(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.get", "v", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Value.get", "key", why) }
+        let err: bloodmoon.runtime.Value = .Nil
+        let r: Option<r#std.r#json.r#Value> = try { Option.Some(r#std.r#json.r#Value.r#get(s.h3.items[s.h3.at(o0)], a1)?) } catch {
+            e => { err = moonbind_run.text_value(mut vm, "$e"); Option.None }
+        }
+        match move r { .Some(v) => [s.h3.give(mut vm, move v)?], .None => [.Nil, err] }
+    }
+}
+
+/// std.json.object
+fn f8(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let r: r#std.r#json.r#ObjectBuilder = r#std.r#json.r#object()
+        [s.h2.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.format_pretty
+fn f9(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: str = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse(args, 0, why) }
+        let err: bloodmoon.runtime.Value = .Nil
+        let r: Option<str> = try { Option.Some(r#std.r#json.r#format_pretty(a0)?) } catch {
+            r#std.r#json.r#Bad { r#at: x0, r#field: x1, r#expected: x2, r#found: x3 } => { let t = moonbind_run.new_table(mut vm, 5, "")?; moonbind_run.set(mut vm, t, "at", moonbind_run.u64_value(x0)?)?; moonbind_run.set(mut vm, t, "field", match x1 { .Some(v) => moonbind_run.text_value(mut vm, v), .None => bloodmoon.runtime.Value.Nil })?; moonbind_run.set(mut vm, t, "expected", moonbind_run.text_value(mut vm, x2))?; moonbind_run.set(mut vm, t, "found", write_std_json_Token(mut vm, x3)?)?; err = .Table(t); Option.None }
+        }
+        match r { .Some(v) => [moonbind_run.text_value(mut vm, v)], .None => [.Nil, err] }
+    }
+}
+
+/// std.json.format_pretty_with
+fn f10(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: str = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse(args, 0, why) }
+        let a1: r#std.r#json.r#PrettyOptions = try { let v = moonbind_run.arg(args, 1); read_std_json_PrettyOptions(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse(args, 1, why) }
+        let err: bloodmoon.runtime.Value = .Nil
+        let r: Option<str> = try { Option.Some(r#std.r#json.r#format_pretty_with(a0, a1)?) } catch {
+            r#std.r#json.r#Bad { r#at: x0, r#field: x1, r#expected: x2, r#found: x3 } => { let t = moonbind_run.new_table(mut vm, 5, "")?; moonbind_run.set(mut vm, t, "at", moonbind_run.u64_value(x0)?)?; moonbind_run.set(mut vm, t, "field", match x1 { .Some(v) => moonbind_run.text_value(mut vm, v), .None => bloodmoon.runtime.Value.Nil })?; moonbind_run.set(mut vm, t, "expected", moonbind_run.text_value(mut vm, x2))?; moonbind_run.set(mut vm, t, "found", write_std_json_Token(mut vm, x3)?)?; err = .Table(t); Option.None }
+        }
+        match r { .Some(v) => [moonbind_run.text_value(mut vm, v)], .None => [.Nil, err] }
+    }
+}
+
+/// std.json.push_escape_byte
+fn f11(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h4.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json.push_escape_byte", "out", why) }
+        let a1: u8 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_u8(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json.push_escape_byte", "c", why) }
+        r#std.r#json.r#push_escape_byte(mut s.h4.items[s.h4.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.push_escape_byte_with
+fn f12(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h4.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json.push_escape_byte_with", "out", why) }
+        let a1: u8 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_u8(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json.push_escape_byte_with", "c", why) }
+        let a2: bool = try { let v = moonbind_run.arg(args, 2); moonbind_run.to_bool(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json.push_escape_byte_with", "escape_del", why) }
+        r#std.r#json.r#push_escape_byte_with(mut s.h4.items[s.h4.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.push_str
+fn f13(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h4.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json.push_str", "out", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json.push_str", "s", why) }
+        r#std.r#json.r#push_str(mut s.h4.items[s.h4.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.push_str_with
+fn f14(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h4.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json.push_str_with", "out", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json.push_str_with", "s", why) }
+        let a2: r#std.r#json.r#PutStrOptions = try { let v = moonbind_run.arg(args, 2); read_std_json_PutStrOptions(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json.push_str_with", "options", why) }
+        r#std.r#json.r#push_str_with(mut s.h4.items[s.h4.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.str_encoded_len
+fn f15(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: str = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse(args, 0, why) }
+        let r: u64 = r#std.r#json.r#str_encoded_len(a0)
+        [moonbind_run.u64_value(r)?]
+    }
+}
+
+/// std.json.Framer.buffered_len
+fn f16(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h5.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Framer.buffered_len", "f", why) }
+        let r: u64 = r#std.r#json.r#Framer.r#buffered_len(s.h5.items[s.h5.at(o0)])
+        [moonbind_run.u64_value(r)?]
+    }
+}
+
+/// std.json.Framer.depth
+fn f17(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h5.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Framer.depth", "f", why) }
+        let r: u64 = r#std.r#json.r#Framer.r#depth(s.h5.items[s.h5.at(o0)])
+        [moonbind_run.u64_value(r)?]
+    }
+}
+
+/// std.json.Framer.finish
+fn f18(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h5.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Framer.finish", "f", why) }
+        let r: r#std.r#json.r#FeedResult = r#std.r#json.r#Framer.r#finish(mut s.h5.items[s.h5.at(o0)])
+        [s.h6.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.Framer.is_idle
+fn f19(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h5.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Framer.is_idle", "f", why) }
+        let r: bool = r#std.r#json.r#Framer.r#is_idle(s.h5.items[s.h5.at(o0)])
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Framer.new
+fn f20(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let r: r#std.r#json.r#Framer = r#std.r#json.r#Framer.r#new()
+        [s.h5.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.Framer.reset
+fn f21(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h5.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Framer.reset", "f", why) }
+        r#std.r#json.r#Framer.r#reset(mut s.h5.items[s.h5.at(o0)])
+        []
+    }
+}
+
+/// std.json.Framer.stream_offset
+fn f22(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h5.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Framer.stream_offset", "f", why) }
+        let r: u64 = r#std.r#json.r#Framer.r#stream_offset(s.h5.items[s.h5.at(o0)])
+        [moonbind_run.u64_value(r)?]
+    }
+}
+
+/// std.json.Framer.with_options
+fn f23(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: r#std.r#json.r#FramerOptions = try { let v = moonbind_run.arg(args, 0); read_std_json_FramerOptions(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Framer.with_options", "options", why) }
+        let r: r#std.r#json.r#Framer = r#std.r#json.r#Framer.r#with_options(a0)
+        [s.h5.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.is_simple_escape
+fn f24(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: u8 = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_u8(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse(args, 0, why) }
+        let r: bool = r#std.r#json.r#is_simple_escape(a0)
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.is_ws
+fn f25(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: u8 = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_u8(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse(args, 0, why) }
+        let r: bool = r#std.r#json.r#is_ws(a0)
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Value.as_bool
+fn f26(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.as_bool", "v", why) }
+        let r: Option<bool> = r#std.r#json.r#Value.r#as_bool(s.h3.items[s.h3.at(o0)])
+        [match r { .Some(v) => bloodmoon.runtime.Value.Bool(v), .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.as_f64
+fn f27(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.as_f64", "v", why) }
+        let r: Option<f64> = r#std.r#json.r#Value.r#as_f64(s.h3.items[s.h3.at(o0)])
+        [match r { .Some(v) => bloodmoon.runtime.Value.Float(v), .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.as_i64
+fn f28(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.as_i64", "v", why) }
+        let r: Option<i64> = r#std.r#json.r#Value.r#as_i64(s.h3.items[s.h3.at(o0)])
+        [match r { .Some(v) => bloodmoon.runtime.Value.Int(v), .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.as_str
+fn f29(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.as_str", "v", why) }
+        let r: Option<str> = r#std.r#json.r#Value.r#as_str(s.h3.items[s.h3.at(o0)])
+        [match r { .Some(v) => moonbind_run.text_value(mut vm, v), .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.as_str_view
+fn f30(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.as_str_view", "v", why) }
+        let r: Option<str> = match r#std.r#json.r#Value.r#as_str_view(s.h3.items[s.h3.at(o0)]) { .Some(v) => Option.Some(v.to_owned()), .None => Option.None }
+        [match r { .Some(v) => moonbind_run.text_value(mut vm, v), .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.as_u64
+fn f31(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.as_u64", "v", why) }
+        let r: Option<u64> = r#std.r#json.r#Value.r#as_u64(s.h3.items[s.h3.at(o0)])
+        [match r { .Some(v) => moonbind_run.u64_value(v)?, .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.at_view
+fn f32(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.at_view", "v", why) }
+        let a1: u64 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Value.at_view", "i", why) }
+        let r: Option<r#std.r#json.r#Value> = match r#std.r#json.r#Value.r#at_view(s.h3.items[s.h3.at(o0)], a1) { .Some(v) => Option.Some(v.to_owned()), .None => Option.None }
+        [match move r { .Some(v) => s.h3.give(mut vm, move v)?, .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.encode
+fn f33(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.encode", "v", why) }
+        let r: str = r#std.r#json.r#Value.r#encode(s.h3.items[s.h3.at(o0)])
+        [moonbind_run.text_value(mut vm, r)]
+    }
+}
+
+/// std.json.Value.from_f64
+fn f34(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: f64 = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_f64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.from_f64", "n", why) }
+        let r: r#std.r#json.r#Value = r#std.r#json.r#Value.r#from_f64(a0)
+        [s.h3.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.Value.from_i64
+fn f35(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: i64 = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_i64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.from_i64", "n", why) }
+        let r: r#std.r#json.r#Value = r#std.r#json.r#Value.r#from_i64(a0)
+        [s.h3.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.Value.from_u64
+fn f36(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: u64 = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.from_u64", "n", why) }
+        let r: r#std.r#json.r#Value = r#std.r#json.r#Value.r#from_u64(a0)
+        [s.h3.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.Value.get_first_view
+fn f37(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.get_first_view", "v", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Value.get_first_view", "key", why) }
+        let r: Option<r#std.r#json.r#Value> = match r#std.r#json.r#Value.r#get_first_view(s.h3.items[s.h3.at(o0)], a1) { .Some(v) => Option.Some(v.to_owned()), .None => Option.None }
+        [match move r { .Some(v) => s.h3.give(mut vm, move v)?, .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.get_view
+fn f38(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.get_view", "v", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Value.get_view", "key", why) }
+        let r: Option<r#std.r#json.r#Value> = match r#std.r#json.r#Value.r#get_view(s.h3.items[s.h3.at(o0)], a1) { .Some(v) => Option.Some(v.to_owned()), .None => Option.None }
+        [match move r { .Some(v) => s.h3.give(mut vm, move v)?, .None => bloodmoon.runtime.Value.Nil }]
+    }
+}
+
+/// std.json.Value.is_array
+fn f39(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.is_array", "v", why) }
+        let r: bool = r#std.r#json.r#Value.r#is_array(s.h3.items[s.h3.at(o0)])
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Value.is_bool
+fn f40(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.is_bool", "v", why) }
+        let r: bool = r#std.r#json.r#Value.r#is_bool(s.h3.items[s.h3.at(o0)])
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Value.is_null
+fn f41(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.is_null", "v", why) }
+        let r: bool = r#std.r#json.r#Value.r#is_null(s.h3.items[s.h3.at(o0)])
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Value.is_number
+fn f42(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.is_number", "v", why) }
+        let r: bool = r#std.r#json.r#Value.r#is_number(s.h3.items[s.h3.at(o0)])
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Value.is_object
+fn f43(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.is_object", "v", why) }
+        let r: bool = r#std.r#json.r#Value.r#is_object(s.h3.items[s.h3.at(o0)])
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Value.is_str
+fn f44(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.is_str", "v", why) }
+        let r: bool = r#std.r#json.r#Value.r#is_str(s.h3.items[s.h3.at(o0)])
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Value.kind
+fn f45(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.kind", "v", why) }
+        let r: r#std.r#json.r#Kind = r#std.r#json.r#Value.r#kind(s.h3.items[s.h3.at(o0)])
+        [write_std_json_Kind(mut vm, r)?]
+    }
+}
+
+/// std.json.Value.len
+fn f46(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h3.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.len", "v", why) }
+        let r: u64 = r#std.r#json.r#Value.r#len(s.h3.items[s.h3.at(o0)])
+        [moonbind_run.u64_value(r)?]
+    }
+}
+
+/// std.json.Value.parse
+fn f47(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: str = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Value.parse", "text", why) }
+        let err: bloodmoon.runtime.Value = .Nil
+        let r: Option<r#std.r#json.r#Value> = try { Option.Some(r#std.r#json.r#Value.r#parse(a0)?) } catch {
+            r#std.r#json.r#Bad { r#at: x0, r#field: x1, r#expected: x2, r#found: x3 } => { let t = moonbind_run.new_table(mut vm, 5, "")?; moonbind_run.set(mut vm, t, "at", moonbind_run.u64_value(x0)?)?; moonbind_run.set(mut vm, t, "field", match x1 { .Some(v) => moonbind_run.text_value(mut vm, v), .None => bloodmoon.runtime.Value.Nil })?; moonbind_run.set(mut vm, t, "expected", moonbind_run.text_value(mut vm, x2))?; moonbind_run.set(mut vm, t, "found", write_std_json_Token(mut vm, x3)?)?; err = .Table(t); Option.None }
+        }
+        match move r { .Some(v) => [s.h3.give(mut vm, move v)?], .None => [.Nil, err] }
+    }
+}
+
+/// std.json.Writer.begin_array
+fn f48(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.begin_array", "w", why) }
+        r#std.r#json.r#Writer.r#begin_array(mut s.h7.items[s.h7.at(o0)])
+        []
+    }
+}
+
+/// std.json.Writer.begin_object
+fn f49(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.begin_object", "w", why) }
+        r#std.r#json.r#Writer.r#begin_object(mut s.h7.items[s.h7.at(o0)])
+        []
+    }
+}
+
+/// std.json.Writer.bool
+fn f50(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.bool", "w", why) }
+        let a1: bool = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_bool(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.bool", "v", why) }
+        r#std.r#json.r#Writer.r#bool(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.clear
+fn f51(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.clear", "w", why) }
+        r#std.r#json.r#Writer.r#clear(mut s.h7.items[s.h7.at(o0)])
+        []
+    }
+}
+
+/// std.json.Writer.depth
+fn f52(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.depth", "w", why) }
+        let r: u64 = r#std.r#json.r#Writer.r#depth(s.h7.items[s.h7.at(o0)])
+        [moonbind_run.u64_value(r)?]
+    }
+}
+
+/// std.json.Writer.end_array
+fn f53(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.end_array", "w", why) }
+        r#std.r#json.r#Writer.r#end_array(mut s.h7.items[s.h7.at(o0)])
+        []
+    }
+}
+
+/// std.json.Writer.end_object
+fn f54(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.end_object", "w", why) }
+        r#std.r#json.r#Writer.r#end_object(mut s.h7.items[s.h7.at(o0)])
+        []
+    }
+}
+
+/// std.json.Writer.f32
+fn f55(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.f32", "w", why) }
+        let a1: f32 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_f32(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.f32", "v", why) }
+        r#std.r#json.r#Writer.r#f32(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.f64
+fn f56(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.f64", "w", why) }
+        let a1: f64 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_f64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.f64", "v", why) }
+        r#std.r#json.r#Writer.r#f64(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.field_bool
+fn f57(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.field_bool", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.field_bool", "name", why) }
+        let a2: bool = try { let v = moonbind_run.arg(args, 2); moonbind_run.to_bool(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/Writer.field_bool", "v", why) }
+        r#std.r#json.r#Writer.r#field_bool(mut s.h7.items[s.h7.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.Writer.field_f32
+fn f58(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.field_f32", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.field_f32", "name", why) }
+        let a2: f32 = try { let v = moonbind_run.arg(args, 2); moonbind_run.to_f32(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/Writer.field_f32", "v", why) }
+        r#std.r#json.r#Writer.r#field_f32(mut s.h7.items[s.h7.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.Writer.field_f64
+fn f59(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.field_f64", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.field_f64", "name", why) }
+        let a2: f64 = try { let v = moonbind_run.arg(args, 2); moonbind_run.to_f64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/Writer.field_f64", "v", why) }
+        r#std.r#json.r#Writer.r#field_f64(mut s.h7.items[s.h7.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.Writer.field_i64
+fn f60(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.field_i64", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.field_i64", "name", why) }
+        let a2: i64 = try { let v = moonbind_run.arg(args, 2); moonbind_run.to_i64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/Writer.field_i64", "v", why) }
+        r#std.r#json.r#Writer.r#field_i64(mut s.h7.items[s.h7.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.Writer.field_null
+fn f61(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.field_null", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.field_null", "name", why) }
+        r#std.r#json.r#Writer.r#field_null(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.field_raw
+fn f62(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.field_raw", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.field_raw", "name", why) }
+        let a2: str = try { let v = moonbind_run.arg(args, 2); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/Writer.field_raw", "json", why) }
+        let err: bloodmoon.runtime.Value = .Nil
+        let r: bool = try { r#std.r#json.r#Writer.r#field_raw(mut s.h7.items[s.h7.at(o0)], a1, a2)?; true } catch {
+            r#std.r#json.r#Bad { r#at: x0, r#field: x1, r#expected: x2, r#found: x3 } => { let t = moonbind_run.new_table(mut vm, 5, "")?; moonbind_run.set(mut vm, t, "at", moonbind_run.u64_value(x0)?)?; moonbind_run.set(mut vm, t, "field", match x1 { .Some(v) => moonbind_run.text_value(mut vm, v), .None => bloodmoon.runtime.Value.Nil })?; moonbind_run.set(mut vm, t, "expected", moonbind_run.text_value(mut vm, x2))?; moonbind_run.set(mut vm, t, "found", write_std_json_Token(mut vm, x3)?)?; err = .Table(t); false }
+        }
+        if r { [.Bool(true)] } else { [.Nil, err] }
+    }
+}
+
+/// std.json.Writer.field_str
+fn f63(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.field_str", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.field_str", "name", why) }
+        let a2: str = try { let v = moonbind_run.arg(args, 2); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/Writer.field_str", "v", why) }
+        r#std.r#json.r#Writer.r#field_str(mut s.h7.items[s.h7.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.Writer.field_u64
+fn f64(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.field_u64", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.field_u64", "name", why) }
+        let a2: u64 = try { let v = moonbind_run.arg(args, 2); moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/Writer.field_u64", "v", why) }
+        r#std.r#json.r#Writer.r#field_u64(mut s.h7.items[s.h7.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.Writer.finish
+fn f65(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.finish", "w", why) }
+        let t0 = s.h7.take(o0)?
+        let r: str = r#std.r#json.r#Writer.r#finish(move t0)
+        [moonbind_run.text_value(mut vm, r)]
+    }
+}
+
+/// std.json.Writer.finish_bytes
+fn f66(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.finish_bytes", "w", why) }
+        let t0 = s.h7.take(o0)?
+        let r: r#std.r#bytes.r#Bytes = r#std.r#json.r#Writer.r#finish_bytes(move t0)
+        [s.h4.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.Writer.from_bytes
+fn f67(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h4.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.from_bytes", "out", why) }
+        let t0 = s.h4.take(o0)?
+        let r: r#std.r#json.r#Writer = r#std.r#json.r#Writer.r#from_bytes(move t0)
+        [s.h7.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.Writer.i64
+fn f68(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.i64", "w", why) }
+        let a1: i64 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_i64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.i64", "v", why) }
+        r#std.r#json.r#Writer.r#i64(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.is_empty
+fn f69(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.is_empty", "w", why) }
+        let r: bool = r#std.r#json.r#Writer.r#is_empty(s.h7.items[s.h7.at(o0)])
+        [bloodmoon.runtime.Value.Bool(r)]
+    }
+}
+
+/// std.json.Writer.key
+fn f70(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.key", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.key", "name", why) }
+        r#std.r#json.r#Writer.r#key(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.len
+fn f71(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.len", "w", why) }
+        let r: u64 = r#std.r#json.r#Writer.r#len(s.h7.items[s.h7.at(o0)])
+        [moonbind_run.u64_value(r)?]
+    }
+}
+
+/// std.json.Writer.new
+fn f72(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let r: r#std.r#json.r#Writer = r#std.r#json.r#Writer.r#new()
+        [s.h7.give(mut vm, move r)?]
+    }
+}
+
+/// std.json.Writer.newline
+fn f73(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.newline", "w", why) }
+        r#std.r#json.r#Writer.r#newline(mut s.h7.items[s.h7.at(o0)])
+        []
+    }
+}
+
+/// std.json.Writer.null
+fn f74(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.null", "w", why) }
+        r#std.r#json.r#Writer.r#null(mut s.h7.items[s.h7.at(o0)])
+        []
+    }
+}
+
+/// std.json.Writer.raw
+fn f75(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.raw", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.raw", "json", why) }
+        let err: bloodmoon.runtime.Value = .Nil
+        let r: bool = try { r#std.r#json.r#Writer.r#raw(mut s.h7.items[s.h7.at(o0)], a1)?; true } catch {
+            r#std.r#json.r#Bad { r#at: x0, r#field: x1, r#expected: x2, r#found: x3 } => { let t = moonbind_run.new_table(mut vm, 5, "")?; moonbind_run.set(mut vm, t, "at", moonbind_run.u64_value(x0)?)?; moonbind_run.set(mut vm, t, "field", match x1 { .Some(v) => moonbind_run.text_value(mut vm, v), .None => bloodmoon.runtime.Value.Nil })?; moonbind_run.set(mut vm, t, "expected", moonbind_run.text_value(mut vm, x2))?; moonbind_run.set(mut vm, t, "found", write_std_json_Token(mut vm, x3)?)?; err = .Table(t); false }
+        }
+        if r { [.Bool(true)] } else { [.Nil, err] }
+    }
+}
+
+/// std.json.Writer.reserve
+fn f76(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.reserve", "w", why) }
+        let a1: u64 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.reserve", "spare", why) }
+        r#std.r#json.r#Writer.r#reserve(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.str
+fn f77(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.str", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.str", "v", why) }
+        r#std.r#json.r#Writer.r#str(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.str_with
+fn f78(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.str_with", "w", why) }
+        let a1: str = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_text(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.str_with", "v", why) }
+        let a2: r#std.r#json.r#PutStrOptions = try { let v = moonbind_run.arg(args, 2); read_std_json_PutStrOptions(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 2, "blood/std/json/Writer.str_with", "options", why) }
+        r#std.r#json.r#Writer.r#str_with(mut s.h7.items[s.h7.at(o0)], a1, a2)
+        []
+    }
+}
+
+/// std.json.Writer.u64
+fn f79(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let o0 = s.h7.owner(mut vm, moonbind_run.arg(args, 0)) catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.u64", "w", why) }
+        let a1: u64 = try { let v = moonbind_run.arg(args, 1); moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 1, "blood/std/json/Writer.u64", "v", why) }
+        r#std.r#json.r#Writer.r#u64(mut s.h7.items[s.h7.at(o0)], a1)
+        []
+    }
+}
+
+/// std.json.Writer.with_capacity
+fn f80(mut s: State, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a0: u64 = try { let v = moonbind_run.arg(args, 0); moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse_named(args, 0, "blood/std/json/Writer.with_capacity", "cap", why) }
+        let r: r#std.r#json.r#Writer = r#std.r#json.r#Writer.r#with_capacity(a0)
+        [s.h7.give(mut vm, move r)?]
+    }
+}
+
+fn read_std_json_PrettyOptions(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> r#std.r#json.r#PrettyOptions fails { moonbind_run.Wrong } {
+    let t = moonbind_run.to_table(mut vm, v, "std.json.PrettyOptions")?
+    let x0: u64 = try { let v = moonbind_run.field(mut vm, t, "indent")?; moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field("indent", why) }
+    let x1: u64 = try { let v = moonbind_run.field(mut vm, t, "max_output")?; moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field("max_output", why) }
+    let x2: bool = try { let v = moonbind_run.field(mut vm, t, "escape_non_ascii")?; moonbind_run.to_bool(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field("escape_non_ascii", why) }
+    r#std.r#json.r#PrettyOptions { r#indent: x0, r#max_output: x1, r#escape_non_ascii: x2 }
+}
+
+fn read_std_json_PutStrOptions(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> r#std.r#json.r#PutStrOptions fails { moonbind_run.Wrong } {
+    let t = moonbind_run.to_table(mut vm, v, "std.json.PutStrOptions")?
+    let x0: bool = try { let v = moonbind_run.field(mut vm, t, "escape_del")?; moonbind_run.to_bool(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field("escape_del", why) }
+    let x1: bool = try { let v = moonbind_run.field(mut vm, t, "escape_non_ascii")?; moonbind_run.to_bool(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field("escape_non_ascii", why) }
+    r#std.r#json.r#PutStrOptions { r#escape_del: x0, r#escape_non_ascii: x1 }
+}
+
+fn read_std_json_FramerOptions(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> r#std.r#json.r#FramerOptions fails { moonbind_run.Wrong } {
+    let t = moonbind_run.to_table(mut vm, v, "std.json.FramerOptions")?
+    let x0: u64 = try { let v = moonbind_run.field(mut vm, t, "max_depth")?; moonbind_run.to_u64(mut vm, v)? } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field("max_depth", why) }
+    let x1: Option<u64> = try { let v = moonbind_run.field(mut vm, t, "max_value_bytes")?; match v { .Nil => Option.None, v => Option.Some(moonbind_run.to_u64(mut vm, v)?) } } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field("max_value_bytes", why) }
+    r#std.r#json.r#FramerOptions { r#max_depth: x0, r#max_value_bytes: x1 }
+}
+
+fn write_std_json_Token(mut vm: bloodmoon.vm.Vm, x: r#std.r#json.r#Token) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {
+    moonbind_run.text_value(mut vm, match x {
+        r#std.r#json.r#Token.r#Open => "Open"
+        r#std.r#json.r#Token.r#Close => "Close"
+        r#std.r#json.r#Token.r#OpenList => "OpenList"
+        r#std.r#json.r#Token.r#CloseList => "CloseList"
+        r#std.r#json.r#Token.r#Comma => "Comma"
+        r#std.r#json.r#Token.r#Colon => "Colon"
+        r#std.r#json.r#Token.r#Str => "Str"
+        r#std.r#json.r#Token.r#Number => "Number"
+        r#std.r#json.r#Token.r#True => "True"
+        r#std.r#json.r#Token.r#False => "False"
+        r#std.r#json.r#Token.r#Null => "Null"
+        r#std.r#json.r#Token.r#End => "End"
+        r#std.r#json.r#Token.r#Missing => "Missing"
+        r#std.r#json.r#Token.r#Other => "Other"
+    })
+}
+
+fn write_std_json_Kind(mut vm: bloodmoon.vm.Vm, x: r#std.r#json.r#Kind) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {
+    moonbind_run.text_value(mut vm, match x {
+        r#std.r#json.r#Kind.r#Null => "Null"
+        r#std.r#json.r#Kind.r#Bool => "Bool"
+        r#std.r#json.r#Kind.r#Number => "Number"
+        r#std.r#json.r#Kind.r#Str => "Str"
+        r#std.r#json.r#Kind.r#Array => "Array"
+        r#std.r#json.r#Kind.r#Object => "Object"
+    })
+}
+
+/// Calls the Lua function `f`, and answers all host calls until it returns.
+pub fn call_lua(mut s: State, mut q: moonbind_run.Calls, mut l: moonbind_run.Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { moonbind_run.LuaError } {
+    let job = l.vm.start_job(f, args) catch { e => fail l.failed(e) }
+    let idle = false
+    while true {
+        match move l.vm.job_result(job) {
+            .Some(.Done { vals }) => return vals
+            .Some(.Failed { err }) => fail l.failed(err)
+            .None => if idle { moonbind_run.nothing_to_answer(mut l, job)? }
+        }
+        match try serve(mut s, mut q, mut l.vm) {
+            .Ok(served) => idle = !served
+            .Err(e) => { let _ = l.vm.cancel_job(job); fail l.failed(e) }
+        }
+    }
+    []
+}

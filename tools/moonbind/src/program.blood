@@ -65,7 +65,7 @@ pub fn build_program(b: Blood, s: Scripts, packages: Vec<Package>, types: Types,
 
 fn main_file(packages: Vec<Package>) -> str {
     let needs: Vec<str> = ["std.sys.Fs", "std.sys.Stdio"]
-    for f in callable(packages) { if f.sig is .Some(s) { for n in s.needs { if !needs.contains(n) { needs.push(n.clone()) } } } }
+    for n in all_needs(packages) { if !needs.contains(n) { needs.push(n.clone()) } }
     "/// Made by moonbind.
 namespace $APP
 

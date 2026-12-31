@@ -1,0 +1,86 @@
+/// The functions of orders.lua. Made by moonbind: after a change in the script, run `moonbind package` again.
+namespace orders
+
+/// An order with one kind of goods, as the shop's website sends it.
+@derive(Show, Eq)
+pub struct Order {
+    pub item: str
+    pub count: i64
+    pub code: Option<str> = .None
+}
+
+impl moonbind_run.ToLua for Order {
+    fn to_lua(x: Order, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {
+        let t = moonbind_run.new_table(mut vm, 3, "")?
+        moonbind_run.put(mut vm, t, "item", x.item)?
+        moonbind_run.put(mut vm, t, "count", x.count)?
+        moonbind_run.put(mut vm, t, "code", x.code)?
+        .Table(t)
+    }
+}
+
+impl moonbind_run.FromLua for Order {
+    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> Order fails { moonbind_run.Wrong } {
+        let t = moonbind_run.table_of(mut vm, v, "Order", depth)?
+        Order {
+            item: moonbind_run.get(mut vm, t, "item", depth)?
+            count: moonbind_run.get(mut vm, t, "count", depth)?
+            code: moonbind_run.get(mut vm, t, "code", depth)?
+        }
+    }
+}
+
+/// Lua for the functions below, with the Blood packages that the script uses.
+pub struct Lua {
+    lua: moonbind_run.Lua
+    calls: moonbind_run.Calls
+    state: orders.blood_packages.State
+}
+
+/// Lua without files, network and environment.
+pub fn new_lua() -> Lua fails { moonbind_run.LuaError } {
+    let lua = moonbind_run.new_lua()?
+    try {
+        let calls = moonbind_run.new_calls(mut lua.vm)?
+        let state = orders.blood_packages.bind(mut lua.vm, calls)?
+        Lua { lua: move lua, calls: move calls, state: move state }
+    } catch {
+        bloodmoon.vm.VmError { msg, .. } => fail moonbind_run.LuaError { message: msg }
+        bloodmoon.compiler.CompileError { msg, .. } => fail moonbind_run.LuaError { message: msg }
+    }
+}
+
+/// What `print` has written since the last time.
+pub fn Lua.output(mut l: Lua) -> str { l.lua.output() }
+
+fn Lua.call(mut l: Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { moonbind_run.LuaError } { blood_packages.call_lua(mut l.state, mut l.calls, mut l.lua, f, args)? }
+
+fn Lua.function(mut l: Lua, name: str, scripts: fn() -> Vec<(str, str)>, f: str) -> bloodmoon.runtime.Value fails { moonbind_run.LuaError } {
+    l.calls.collect(mut l.lua.vm, mut l.state)
+    if l.lua.known(name, f)? is .Some(v) { return v }
+    if l.lua.start(name, scripts())? is .Some(main) { let vals = l.call(main, [])?; l.lua.started(name, vals)? }
+    l.lua.at(name, f)?
+}
+
+fn Lua.give<T: moonbind_run.ToLua>(mut l: Lua, x: T, param: str, f: str) -> bloodmoon.runtime.Value fails { moonbind_run.LuaError } { l.lua.give(x, param, f)? }
+
+fn Lua.take<T: moonbind_run.FromLua>(mut l: Lua, vals: Vec<bloodmoon.runtime.Value>, i: u64, f: str) -> T fails { moonbind_run.LuaError } { l.lua.take(vals, i, f)? }
+
+pub fn read(mut lua: Lua, text: str) -> Order fails { moonbind_run.LuaError } {
+    let f = lua.function("orders", scripts, "read")?
+    let r = lua.call(f, [lua.give(text, "text", "orders.read")?])?
+    lua.take(r, 0, "orders.read")?
+}
+
+/// What the order costs.
+pub fn total(mut lua: Lua, o: Order) -> f64 fails { moonbind_run.LuaError } {
+    let f = lua.function("orders", scripts, "total")?
+    let r = lua.call(f, [lua.give(o, "o", "orders.total")?])?
+    lua.take(r, 0, "orders.total")?
+}
+
+fn scripts() -> Vec<(str, str)> {
+    [
+        ("orders.lua", "-- Prices and discounts of a shop. The Blood program in src/main.blood calls this script, and the script uses Blood's `std.json`.\nlocal json = require(\"blood/std/json\")\nlocal orders = {}\n\nlocal prices = { apple = 0.5, bread = 3.2, cheese = 7.9 }\n\n--- An order with one kind of goods, as the shop's website sends it.\n---@class Order\n---@field item string\n---@field count integer\n---@field code? string\n\n---@param text string\n---@return Order\nfunction orders.read(text)\n    local v = json.Value.parse(text)\n    if not v then error(\"this is no JSON: \" .. text, 0) end\n    local item, count, code = v:get(\"item\"), v:get(\"count\"), v:get(\"code\")\n    if not (item and count) then error(\"an order needs `item` and `count`\", 0) end\n    return { item = item:as_str(), count = count:as_i64(), code = code and code:as_str() }\nend\n\n--- What the order costs.\n---@param o Order\n---@return number\nfunction orders.total(o)\n    local price = prices[o.item] or error(\"no price for \" .. o.item, 0)\n    local sum = price * o.count\n    if o.count >= 10 then sum = sum * 0.9 end\n    if o.code == \"SPRING\" then sum = sum - 1 end\n    return math.max(sum, 0)\nend\n\nreturn orders\n")
+    ]
+}

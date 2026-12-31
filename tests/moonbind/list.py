@@ -117,6 +117,10 @@ def allowed():
                 # What --allow doesn't name can't change.
                 if kind != kinds["fs,net"][n][0]:
                     assert kind == "Skipped" and "--allow" in why, (allow, n, why)
+        # The program can't name a type of a package that only http has.
+        for fs in kinds.values():
+            (kind, why), = [v for n, v in fs.items() if n.split("(")[0] == "Response.html"]
+            assert kind == "Skipped" and why == "`body` is of the package 'html'. Require it in the script, too", why
         got = {a: sum(k != "Skipped" for k, _ in fs.values()) for a, fs in kinds.items()}
         print("functions of http with --allow:", got)
         assert got[""] <= got["fs"] < got["fs,net"] and got[""] < got["net"], got

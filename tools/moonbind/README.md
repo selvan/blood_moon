@@ -119,7 +119,9 @@ moonbind build game.lua --allow fs,net
 - With one of them, a function can also wait, look at the time and use random numbers, as most network code does. All else, such as
   starting programs or reading the environment, can't be allowed.
 - Packages that run C code can't be used, as no signature says what that does.
-- The operations of a service itself, such as `std.sys.Fs.read_text`, aren't functions of a package. Write one that calls it.
+- The operations of a service itself, such as `std.sys.Fs.read_text`, aren't functions of a package. Write one that calls it. The same goes for
+  the client of Blood's `http`, which needs a service of its own.
+- A function with a type of another package, such as `html.Html` in `http`, is there only if the script requires that package, too.
 
 ## What it can't do
 
@@ -167,8 +169,49 @@ let text: str = rules.greet(mut lua, "Ann")?                              // no 
 - Blood takes only packages inside your project, so `bloodmoon` and `moonbind_run` are copied beside the new package, unless Blood Moon is
   in your project already.
 - Scripts beside it that it gets with `require("utils")` are put inside, too.
-- Scripts share one Lua as long as you pass the same `lua`. Each `new_lua()` has variables of its own. It has no files and no network.
+- Scripts share one Lua as long as you pass the same `lua`. Each `new_lua()` has variables of its own. It has no files and no network, except [through Blood packages](#blood-packages-in-these-scripts).
 - `lua.output()` returns what `print` has written.
+
+### Blood packages in these scripts
+
+A script that Blood calls can use Blood packages with `require("blood/...")`, as one for `moonbind build` can:
+
+```lua
+-- shop.lua
+local json = require("blood/std/json")
+local shop = {}
+
+---@param text string
+---@return string?
+function shop.item(text) return json.Value.parse(text):get("item"):as_str() end
+
+return shop
+```
+
+```bash
+moonbind package shop.lua -o lua/shop
+```
+
+```blood
+let lua = shop.new_lua()?                                // of the package, not of moonbind_run
+let item = shop.item(mut lua, "{\"item\": \"bread\"}")?
+```
+
+A whole example is in [`examples/moonbind/orders`](../../examples/moonbind/orders): `blood run orders_app.main`. All that is said above about
+functions, values, handles, errors and closures holds here, too. What is different:
+
+- **The package has a `Lua` of its own**, made with its `new_lua()`. It keeps the Blood values that Lua has handles to. So two such packages
+  can't share one. Handles stay in Lua: Blood can't get one.
+- `--path FOLDER` names the folder with your packages. Those outside your project are copied beside the new package.
+- **`--allow fs,net`** lets Lua have functions with files and the network. Then every function of the package says `needs { std.sys.Fs }` or
+  the like, also one that uses no files, as moonbind can't know what a Lua function calls. Blood refuses a caller that doesn't say it, too.
+- `caps` in the `Dep` line that moonbind prints are what the Blood packages say they can do. Blood wants them there even if Lua gets no such
+  function.
+- With one of Blood's own packages, such as `blood/semver`, run `blood pkg lock` afterwards.
+- While Blood reads a file or waits for a server, your program waits, too.
+- The script can't have the name of a Blood package that it uses. Functions named `Lua`, `new_lua` and `blood_packages` are skipped.
+
+A call takes about 450 ns. One in which Lua makes three calls with handles takes about 1.7 µs.
 
 ### Which functions
 
@@ -206,11 +249,12 @@ call works as usual.
 
 ### What it can't do
 
-- Files and the network, also in Blood packages that the script uses with `require("blood/...")`
+- Files and the network with Lua's own functions, such as `io.open`. Blood packages can do that, with `--allow`
+- One Lua for two packages whose scripts use Blood packages
 - Maps, methods, `...`, Blood closures for Lua functions, and Lua tables or functions that Blood keeps
 - Two packages in one Lua whose scripts have the same name and different text. That is an error when the second one is called
 
-A call takes about 90 ns, about 360 ns with text, and about 2.4 µs with a small struct there and back.
+A call takes about 95 ns, about 365 ns with text, and about 2.4 µs with a small struct there and back.
 
 ## Tests
 

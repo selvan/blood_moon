@@ -29,6 +29,8 @@ pub struct Types {
     /// after a call. The failure comes without it.
     pub inlined: Set<str> = Set.new()
     asked: Set<str> = Set.new()
+    /// The packages whose types a program can name: its dependencies.
+    pub packages: Set<str> = Set.new()
 }
 
 pub enum Value {
@@ -229,6 +231,8 @@ pub fn Types.convert(t: Types, scope: str, ty: Type) -> Value fails { Unfit } {
         return .Maybe(of)
     }
     let .Some(info) = t.find(scope, name) else { fail Unfit { why: "is of a type that blood doesn't show" } }
+    let from = info.name.split(".")[0]
+    if from != "std" && !t.packages.contains(from) { fail Unfit { why: "is of the package '$from'. Require it in the script, too" } }
     if info.generic { fail Unfit { why: "is of a generic type" } }
     if info.kind == .Refined { fail Unfit { why: "is of a type with a condition" } }
     if info.kind == .Other { fail Unfit { why: "is neither a struct nor an enum" } }

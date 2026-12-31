@@ -1,1 +1,1 @@
-Workspace { members: [".", "examples/host_calls", "examples/moonbind/physics", "examples/moonbind/app", "examples/moonbind/rules", "examples/moonbind/rules/lua", "tools/moonbind", "tools/moonbind/run"] }
+Workspace { members: [".", "examples/host_calls", "examples/moonbind/physics", "examples/moonbind/app", "examples/moonbind/rules", "examples/moonbind/rules/lua", "examples/moonbind/orders", "examples/moonbind/orders/lua", "tools/moonbind", "tools/moonbind/run"] }
