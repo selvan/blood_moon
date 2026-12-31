@@ -23,7 +23,7 @@
 
 - **Full Lua 5.5 ISA & Compiler**: all 85 opcodes, `ivABC` table hints, `global` / `global *` / `global<const>` declarations (`OP_ERRNNIL`), named varargs `...args` (`OP_GETVARG`), `<close>` variables, `goto` / `::label::`, stackful coroutines, weak tables, `__gc` finalizers, `debug.sethook`, and binary chunks (`string.dump` / `load`, including upstream `luac 5.5` LEB128 format).
 - **Two-Tier Zero-GC Memory Model (`mem.*`)**: deterministic O(1) scoped arenas + compiler loop-local auto-`<close>`, backed by an incremental generational suspect tracer only for escaping cyclic graphs.
-- **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs).
+- **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs on other threads).
 - **Pre-Execution Static Auditing (`caps`)**: statically inspect every reachable prototype and nested closure in compiled bytecode to see which globals, libraries, and methods a script touches *before* running a single instruction.
 - **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
 - **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~571 KB, zero JS host imports).
@@ -118,7 +118,7 @@ local result = task.scope(function(s)
         return "fetched"
     end)
 
-    -- Isolated sandboxed worker VM (zero shared mutable state; values marshaled across)
+    -- Isolated sandboxed worker VM on another thread (nothing shared; values are copied)
     local cpu_job = s:spawn({ kind = "compute" }, function(n)
         local sum = 0
         for i = 1, n do sum = sum + i end
@@ -132,11 +132,22 @@ end)
 | Primitive | Execution Model | Memory & GC Behavior |
 | :--- | :--- | :--- |
 | `s:spawn(fn, ...)` / `s:spawn({ kind = "io" }, fn, ...)` | Cooperative stackful coroutine on the parent VM | Zero VM spawn overhead; shares parent heap and `mem` arenas |
-| `s:spawn({ kind = "compute" }, fn, ...)` | Fresh sandboxed worker `Vm` (`StdlibConfig.sandbox()`) | Complete memory isolation; worker heap is dropped wholesale on completion (zero cross-thread GC coordination) |
+| `s:spawn({ kind = "compute" }, fn, ...)` | Fresh sandboxed worker `Vm` (`StdlibConfig.sandbox()`) on another thread | Complete memory isolation; worker heap is dropped wholesale on completion (zero cross-thread GC coordination) |
 | `h:await()` / `h:cancel()` | Await result or cancel a spawned task | Guaranteed cleanup when `task.scope` exits (LIFO cancellation on error or early return) |
 | `task.race({f1, f2, ...})` | Returns the results of the first function that ends | The others are closed, and their `<close>` variables with them |
 
 Cooperative tasks start when something in their scope awaits, or at the end of the scope. A task that waits for a [host call](#3-calling-c-now-or-later) lets the others go on.
+
+**Compute tasks** start at once and run in parallel. On 4 cores, four tasks of 0.4 s each take about 0.5 s together.
+
+- A task gets copies: of its arguments, and of the local variables and functions that it uses from outside. Tables may be nested or lead back to themselves. Changes don't show outside, so return what you need.
+- Coroutines, files, tables with a metatable and functions that aren't written in Lua can't be copied. The error names the value. Built-in functions such as `math.floor` can, if the task's libraries have them. Other globals of your program don't exist in the task.
+- `h:cancel()`, an error in the scope and `os.exit` also stop an endless task. Only a single long built-in call has to end first.
+- Starting a task and waiting for it takes about 50 µs, and copying large tables takes time too. Use them for work that takes longer than that.
+- A scope can start 4 of them (`--workers`). There are never more threads for them than cores.
+- In a browser, and in your own Blood program [without workers](#4-threads-for-compute-tasks), a task runs at once where it is started.
+
+`tests/workers/run.py --bloodmoon ./bloodmoon` tests this.
 
 ---
 
@@ -216,7 +227,7 @@ for call in vm.run_jobs()? {
 - They raise an error where Lua can't wait: outside a job, and in a `table.sort` comparison, a `string.gsub` function, a `__gc` method or a debug hook.
 - Lua itself stays on one thread. A host call that is answered at once takes about 0.4 µs.
 
-[`examples/host_calls`](examples/host_calls) is a complete program with a C file of its own. It loads two files on threads while a player keeps moving at 120 frames a second:
+[`examples/host_calls`](examples/host_calls) is a complete program with a C file of its own. It loads two files and calculates on threads while a player keeps moving at 120 frames a second:
 
 ```bash
 blood build game.main -o game
@@ -225,13 +236,35 @@ blood build game.main -o game
 
 There is no `lua.h` API: modules written in C for C Lua can't be loaded.
 
+### 4. Threads for compute tasks
+
+`run`, `-e` and `repl` have threads for `s:spawn({ kind = "compute" }, ...)`. In your own program you provide them, as the VM can't start any:
+
+```blood
+let tasks: std.sync.Channel<bloodmoon.vm.WorkerTask> = std.sync.Channel.new(0)
+let results: std.sync.Channel<bloodmoon.vm.WorkerResult> = std.sync.Channel.new(0)
+let done = results.sink()
+vm.connect_workers(tasks.sink(), move results)
+scope {
+    let worker = fork { bloodmoon.vm.run_worker(tasks, done) }   // as many as you like
+    // ... run Lua here ...
+    vm.disconnect_workers()                                      // stops what still runs
+    std.sync.Channel.close(tasks)
+    std.tasks.Task.join_ok(move worker)
+}
+bloodmoon.vm.drop_tasks(move tasks)
+std.sync.Sink.release(move done)
+```
+
+In a job, a task that isn't ready doesn't hold up your program: `run_jobs` returns, and a later call goes on with the result. If all jobs only wait for compute tasks, `vm.wait_for_worker()` waits until one ends. Outside a job, `await` waits itself. [`examples/host_calls`](examples/host_calls) shows this too.
+
 ---
 
 ## Lua 5.5 Conformance Test Suite
 
 Blood Moon ships with two layers of automated verification:
 
-1. **Blood Unit & End-to-End Suite (`blood test` — 132 tests)**:
+1. **Blood Unit & End-to-End Suite (`blood test` — 134 tests)**:
    Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, static capability auditing, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
 2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 175 checks)**:
    Exercises end-to-end Lua 5.5 semantics across the entire language and standard library:
@@ -461,6 +494,7 @@ bloodmoon/
 │   ├── disk/                  # Tests of `--read` and `--write`
 │   ├── lift/                  # Tests of `check`, with C Lua 5.5
 │   ├── lint/                  # Tests of `lint`, with C Lua 5.5
+│   ├── workers/               # Tests of compute tasks: what is copied, how they run, wait and stop
 │   ├── builtin_calls.lua      # Built-in functions with all sorts of arguments, called in every way
 │   ├── operators.lua          # Every operator with all sorts of operands, as variables and constants
 │   ├── tables.lua             # Table reads and writes, metatables, methods and results, checked against a slow way

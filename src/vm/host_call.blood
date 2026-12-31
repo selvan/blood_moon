@@ -133,6 +133,7 @@ pub fn Vm.run_jobs(mut vm: Vm) -> Vec<HostCall> fails { VmError } {
     let no_yield = vm.no_yield
     vm.calls.blocked = false
     vm.no_yield = 0
+    let _ = take_results(mut vm, false)?
     for i in 0..vm.calls.waits.len() { if vm.calls.waits[i].soon { end_task_wait(mut vm, i) } }
     let i: u64 = 0
     while i < vm.calls.jobs.len() && vm.exit is .None {
@@ -353,6 +354,11 @@ priv fn wake_tasks(mut vm: Vm, job: u64) {
     }
 }
 
+/// The same for those of all jobs.
+priv fn wake_all_tasks(mut vm: Vm) {
+    for i in 0..vm.calls.waits.len() { if vm.calls.waits[i].native == 0 { end_task_wait(mut vm, i) } }
+}
+
 priv fn end_task_wait(mut vm: Vm, i: u64) {
     if vm.calls.waits[i].answer is .None { vm.calls.waits[i].answer = .Some(Input { vals: [] }) }
 }
@@ -394,5 +400,6 @@ priv fn mark_host_calls(mut vm: Vm, minor_only: bool) {
         for v in vm.calls.waits[i].args { vals.push(v) }
         if vm.calls.waits[i].answer is .Some(given) { for v in given.vals { vals.push(v) } }
     }
+    for r in vm.workers.running { vals.push(.Table(r.handle)) }
     for v in vals { mark_value(mut vm, v, minor_only) }
 }

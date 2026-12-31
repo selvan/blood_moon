@@ -15,8 +15,6 @@ pub struct TaskMetatables {
     pub max_workers: u32 = 4
     pub worker_preset: u8 = 0
     pub parent_cfg: StdlibConfig = StdlibConfig.sandbox()
-    /// The number of the last compute task.
-    last_worker: u64 = 0
 }
 
 pub fn register_task_lib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
@@ -69,6 +67,8 @@ priv fn cancel_all_in_scope(mut vm: Vm, scope_h: bloodmoon.mem.Handle) fails { V
             if th_val is .Thread(th_h) {
                 let _ = cancel_thread(mut vm, th_h)
                 vm.table_raw_set_str(hh, "_done", .Bool(true))?
+            } else if stop_compute_task(mut vm, hh) {
+                vm.table_raw_set_str(hh, "_done", .Bool(true))?
             }
         }
         i -= 1
@@ -83,6 +83,8 @@ priv struct Round {
     moved: bool = false
     /// A task waits for an answer of the program.
     waiting: bool = false
+    /// A worker still runs a task.
+    computing: bool = false
 }
 
 /// `os.exit` in a task ends all that is around it.
@@ -92,9 +94,14 @@ priv fn check_exit(mut vm: Vm) fails { VmError } {
     fail unlocated("os.exit")
 }
 
-/// Steps one cooperative round across all unfinished `io` tasks in `scope_h`.
+/// Steps one cooperative round across all unfinished `io` tasks in `scope_h`, and takes what workers
+/// have finished.
 priv fn pump_io_round(mut vm: Vm, scope_h: bloodmoon.mem.Handle) -> Round fails { VmError } {
     let round = Round {}
+    if take_results(mut vm, false)? {
+        round.ran = true
+        round.moved = true
+    }
     let tasks_val = vm.table_raw_get(scope_h, .Str(vm.intern_str("_tasks")))?
     let .Table(tasks_h) = tasks_val else { return round }
     let n = vm.table_raw_len(tasks_h)?
@@ -141,6 +148,8 @@ priv fn pump_io_round(mut vm: Vm, scope_h: bloodmoon.mem.Handle) -> Round fails 
                         _ => {}
                     }
                     if is_waiting(vm, th_h) { round.waiting = true }
+                } else {
+                    round.computing = true
                 }
             }
         }
@@ -211,6 +220,13 @@ priv fn cancel_all_pending(mut vm: Vm) {
     while (try vm.pcalls.pop()).ok() is .Some(p) { if p.kind != .Pcall { cancel_pending(mut vm, p) } }
 }
 
+/// Whether a `task` function has to leave the native stack until something happens. If only workers
+/// have to finish, it stays unless a job can do that.
+priv fn must_wait(vm: Vm, round: Round) -> bool {
+    if round.moved { return false }
+    round.waiting || (round.computing && vm.calls.running != 0 && !vm.calls.blocked && vm.no_yield == 0)
+}
+
 /// Ends or closes all tasks of a scope whose function returned `vals`.
 priv fn end_scope(mut vm: Vm, s_h: bloodmoon.mem.Handle, vals: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     let held = vm.held.len()
@@ -218,11 +234,11 @@ priv fn end_scope(mut vm: Vm, s_h: bloodmoon.mem.Handle, vals: Vec<bloodmoon.run
     for v in vals { vm.held.push(v) }
     while true {
         let round = pump_io_round(mut vm, s_h)?
-        if round.waiting && !round.moved {
+        if must_wait(vm, round) {
             store_results(mut vm, s_h, vals)?
             wait_for_any(mut vm, round.ran, pending_task(vm, .ScopeEnd, s_h))?
         }
-        if !round.ran { break }
+        if !round.ran && !(round.computing && take_results(mut vm, true)?) { break }
     }
     cancel_all_in_scope(mut vm, s_h)?
     vm.held.truncate(held)
@@ -236,8 +252,8 @@ priv fn await_task(mut vm: Vm, hh: bloodmoon.mem.Handle) -> Vec<bloodmoon.runtim
         while vm.table_raw_get(hh, .Str(vm.intern_str("_done")))?.is_falsy() {
             let round = pump_io_round(mut vm, scope_h)?
             if !vm.table_raw_get(hh, .Str(vm.intern_str("_done")))?.is_falsy() { break }
-            if round.waiting && !round.moved { wait_for_any(mut vm, round.ran, pending_task(vm, .Await, hh))? }
-            if !round.ran { break }
+            if must_wait(vm, round) { wait_for_any(mut vm, round.ran, pending_task(vm, .Await, hh))? }
+            if !round.ran && !(round.computing && take_results(mut vm, true)?) { break }
         }
     }
     let ok_v = vm.table_raw_get(hh, .Str(vm.intern_str("_ok")))?
@@ -324,12 +340,17 @@ priv fn spawn_io_task(
     vm.table_raw_set_str(h, "_args", .Table(arg_tbl))?
     vm.table_set_metatable(h, .Some(vm.task_meta.handle_mt))?
 
+    add_to_scope(mut vm, scope_h, h)?
+    [.Table(h)]
+}
+
+/// Lets the scope take care of the task with the handle `h`.
+priv fn add_to_scope(mut vm: Vm, scope_h: bloodmoon.mem.Handle, h: bloodmoon.mem.Handle) fails { VmError } {
     let tasks_v = vm.table_raw_get(scope_h, .Str(vm.intern_str("_tasks")))?
     if tasks_v is .Table(tasks_h) {
         let next_i = vm.table_raw_len(tasks_h)? + 1
         vm.table_raw_set(tasks_h, .Int(next_i), .Table(h))?
     }
-    [.Table(h)]
 }
 
 priv fn spawn_compute_task(
@@ -343,7 +364,7 @@ priv fn spawn_compute_task(
         fail vm_err(.RuntimeError, "compute spawn is disabled in this VM configuration", 0, 0)
     }
 
-    // Enforce per-scope worker thread limit (`max_workers`)
+    // Enforce the limit of compute tasks per scope (`max_workers`)
     let cur_w = vm.table_raw_get(scope_h, .Str(vm.intern_str("_worker_count")))?.to_int() ?? 0
     if cur_w >= vm.task_meta.max_workers.to_i64() {
         fail vm_err(.RuntimeError, "worker limit exceeded (max_workers=${vm.task_meta.max_workers})", 0, 0)
@@ -351,19 +372,31 @@ priv fn spawn_compute_task(
     vm.table_raw_set_str(scope_h, "_worker_count", .Int(cur_w + 1))?
 
     let (call, known) = pack_call(vm, cl_h, args, arg_start)?
-    vm.task_meta.last_worker += 1
-    let id = vm.task_meta.last_worker
-    let task = WorkerTask {
-        id, call: move call, cfg: worker_config(vm), max_native_depth: vm.max_native_depth
-        // Tasks get different random numbers, but the same ones in each run of a seeded program.
-        seed: vm.rng_state[0] ^ id
-    }
-
+    vm.workers.last_id += 1
+    let id = vm.workers.last_id
     let h = vm.alloc_table_raw(0, 6, .YoungSuspect)
     vm.table_raw_set_str(h, "_mode", .Str(vm.intern_str("compute")))?
     vm.table_raw_set_str(h, "_scope", .Table(scope_h))?
+    vm.table_raw_set_str(h, "_done", .Bool(false))?
+    vm.table_raw_set_str(h, "_ok", .Bool(true))?
     vm.table_set_metatable(h, .Some(vm.task_meta.handle_mt))?
-    finish_compute_task(mut vm, h, run_task(task, known))?
+    add_to_scope(mut vm, scope_h, h)?
+
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    if has_workers(vm) {
+        vm.workers.running.push(RunningTask { id, handle: h, stop: keep_flag(std.sync.Shared.share(stop)) })
+    }
+    let task = WorkerTask {
+        id, call: move call, cfg: worker_config(vm), max_native_depth: vm.max_native_depth
+        // Tasks get different random numbers, but the same ones in each run of a seeded program.
+        seed: vm.rng_state[0] ^ id, known: move known, stop: move stop
+    }
+    if !has_workers(vm) {
+        finish_compute_task(mut vm, h, run_task(move task))?
+    } else if !send_task(vm, move task) {
+        let _ = stop_compute_task(mut vm, h)
+        fail vm_err(.RuntimeError, "the workers are gone", 0, 0)
+    }
     [.Table(h)]
 }
 
@@ -485,6 +518,7 @@ pub fn call_task_native(
                 vm.table_raw_set_str(hh, "_done", .Bool(true))?
                 return [.Bool(ok)]
             }
+            if stop_compute_task(mut vm, hh) { vm.table_raw_set_str(hh, "_done", .Bool(true))? }
             [.Bool(true)]
         }
         NAT_TASK_CANCEL_ALL => {

@@ -18,4 +18,18 @@ local function loader()
     print("an unknown file:", pcall(engine.load, ""))
 end
 
-return player, loader
+-- Runs on another thread, so the player keeps moving here too.
+local function find_path(size)
+    local best = 0
+    for i = 1, size do best = (best * 31 + i) % 1000003 end
+    return { steps = size, last = best }
+end
+
+local function thinker()
+    local path = task.scope(function(s)
+        return s:spawn({ kind = "compute" }, find_path, 10000000):await()
+    end)
+    print("a path of " .. path.steps .. " steps")
+end
+
+return player, loader, thinker

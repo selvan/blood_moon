@@ -115,6 +115,10 @@ pub struct Vm {
     pub finalizable: Vec<bloodmoon.mem.Handle> = []
     /// Places in `wrapped_threads` whose coroutine is gone.
     pub free_wraps: Vec<u32> = []
+    pub workers: WorkerState = WorkerState {}
+    /// In a worker, the flag that ends its task, and how long until the next look at it.
+    stop: u64 = 0
+    ticks: u64 = 0
 }
 
 pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
@@ -2835,8 +2839,9 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
         let pc = vm.frames[fidx].pc
         let code_len = vm.protos[pid_u].code.len()
         let has_mm = vm.proto_mm[pid_u]
-        let has_hook = !(vm.hook.func is .Nil) && !vm.in_hook
-        if has_hook { enter_hooked(mut vm, fidx)? }
+        // A hook is set, or this is a worker whose task the program can stop.
+        let watched = vm.stop != 0 || (!(vm.hook.func is .Nil) && !vm.in_hook)
+        if watched && !(vm.hook.func is .Nil) && !vm.in_hook { enter_hooked(mut vm, fidx)? }
 
         while true {
             if pc >= code_len {
@@ -2852,9 +2857,12 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
             let inst = vm.protos[pid_u].code[pc]
             pc += 1
 
-            if has_hook {
-                vm.frames[fidx].pc = pc
-                trace_instruction(mut vm, pid, pc - 1)?
+            if watched {
+                if vm.stop != 0 { tick(mut vm)? }
+                if !(vm.hook.func is .Nil) {
+                    vm.frames[fidx].pc = pc
+                    trace_instruction(mut vm, pid, pc - 1)?
+                }
             }
 
             let op_raw: u32 = inst & 0x7F
@@ -3371,7 +3379,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let va = vm.stack[base + a]
                     let vb = vm.stack[base + b]
                     let eq = if va is .Int(x) && vb is .Int(y) { x == y } else if va is .Float(x) && vb is .Float(y) { x == y } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, eq != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, eq != k, watched)
                 }
                 58 => { // Lt
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3380,7 +3388,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let va = vm.stack[base + a]
                     let vb = vm.stack[base + b]
                     let lt = if va is .Int(x) && vb is .Int(y) { x < y } else if va is .Float(x) && vb is .Float(y) { x < y } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, lt != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, lt != k, watched)
                 }
                 59 => { // Le
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3389,7 +3397,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let va = vm.stack[base + a]
                     let vb = vm.stack[base + b]
                     let le = if va is .Int(x) && vb is .Int(y) { x <= y } else if va is .Float(x) && vb is .Float(y) { x <= y } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, le != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, le != k, watched)
                 }
                 60 => { // EqK
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3398,7 +3406,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let va = vm.stack[base + a]
                     let vb = vm.proto_consts[pid_u][b]
                     let eq = if va is .Int(x) && vb is .Int(y) { x == y } else if va is .Float(x) && vb is .Float(y) { x == y } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, eq != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, eq != k, watched)
                 }
                 61 => { // EqI
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3406,7 +3414,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
                     let eq = if va is .Int(x) { x == sb } else if va is .Float(x) { x == sb.to_f64() } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, eq != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, eq != k, watched)
                 }
                 62 => { // LtI
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3414,7 +3422,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
                     let res = if va is .Int(x) { x < sb } else if va is .Float(x) { x < sb.to_f64() } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, res != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, res != k, watched)
                 }
                 63 => { // LeI
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3422,7 +3430,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
                     let res = if va is .Int(x) { x <= sb } else if va is .Float(x) { x <= sb.to_f64() } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, res != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, res != k, watched)
                 }
                 64 => { // GtI
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3430,7 +3438,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
                     let res = if va is .Int(x) { sb < x } else if va is .Float(x) { sb.to_f64() < x } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, res != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, res != k, watched)
                 }
                 65 => { // GeI
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3438,13 +3446,13 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     let k = ((inst >> 15) & 1) != 0
                     let va = vm.stack[base + a]
                     let res = if va is .Int(x) { sb <= x } else if va is .Float(x) { sb.to_f64() <= x } else { slow_compare(mut vm, fidx, pc, inst)? }
-                    pc = after_test(vm, pid_u, pc, code_len, res != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, res != k, watched)
                 }
                 66 => { // Test
                     let a = ((inst >> 7) & 0xFF).to_u64()
                     let k = ((inst >> 15) & 1) != 0
                     let truthy = !vm.stack[base + a].is_falsy()
-                    pc = after_test(vm, pid_u, pc, code_len, truthy != k, has_hook)
+                    pc = after_test(vm, pid_u, pc, code_len, truthy != k, watched)
                 }
                 67 => { // TestSet
                     let a = ((inst >> 7) & 0xFF).to_u64()
@@ -3636,7 +3644,7 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                             continue
                         }
                     }
-                    if iter_fn is .NativeFn(id) && id == NAT_IPAIRS_ITER && ctrl is .Int(i) && !has_hook && quick_ipairs(vm, state, i)? is .Some(val) {
+                    if iter_fn is .NativeFn(id) && id == NAT_IPAIRS_ITER && ctrl is .Int(i) && !watched && quick_ipairs(vm, state, i)? is .Some(val) {
                         vm.stack[base + a + 3] = if val is .Nil { .Nil } else { .Int(i + 1) }
                         if c > 1 { set_slot(mut vm, base + a + 4, val) }
                         for k in 2..c { set_slot(mut vm, base + a + 3 + k, .Nil) }

@@ -73,8 +73,14 @@ fn run_game(src: str) needs { std.sys.Stdio, std.tasks.Tasks, Engine } fails { b
 fn run_frames(mut vm: bloodmoon.vm.Vm) needs { std.sys.Stdio, std.tasks.Tasks, Engine } fails { bloodmoon.vm.VmError } {
     let wanted: std.sync.Channel<Wanted> = std.sync.Channel.new(0)
     let loaded: std.sync.Channel<Loaded> = std.sync.Channel.new(0)
+    // A thread for the compute tasks of the script.
+    let tasks: std.sync.Channel<bloodmoon.vm.WorkerTask> = std.sync.Channel.new(0)
+    let results: std.sync.Channel<bloodmoon.vm.WorkerResult> = std.sync.Channel.new(0)
+    let done = results.sink()
+    vm.connect_workers(tasks.sink(), move results)
     let ended: Result<(), bloodmoon.vm.VmError> = .Ok(())
     scope {
+        let worker = fork { bloodmoon.vm.run_worker(tasks, done) }
         // Two files can load at the same time.
         let one = fork { load_files(wanted, loaded) }
         let two = fork { load_files(wanted, loaded) }
@@ -87,10 +93,15 @@ fn run_frames(mut vm: bloodmoon.vm.Vm) needs { std.sys.Stdio, std.tasks.Tasks, E
             for line in lines { let _ = try std.sys.Stdio.write_out("  $line\n") }
             let _ = try std.tasks.sleep(std.time.nanos(FRAME_NS))
         }
+        vm.disconnect_workers()
+        std.sync.Channel.close(tasks)
+        std.tasks.Task.join_ok(move worker)
         std.sync.Channel.close(wanted)
         std.tasks.Task.join_ok(move one)
         std.tasks.Task.join_ok(move two)
     }
+    bloodmoon.vm.drop_tasks(move tasks)
+    std.sync.Sink.release(move done)
     std.sync.Channel.release(move wanted)
     std.sync.Channel.release(move loaded)
     ended?

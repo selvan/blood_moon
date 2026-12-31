@@ -80,6 +80,26 @@ priv fn run_job(mut vm: bloodmoon.vm.Vm, job: Job, cfg: bloodmoon.vm.StdlibConfi
     }
 }
 
+/// How many threads run compute tasks.
+priv fn worker_count(cfg: bloodmoon.vm.StdlibConfig) -> u64 needs { std.tasks.Tasks } {
+    if !cfg.task || !cfg.task_compute { return 0 }
+    let cores = std.tasks.Tasks.width()
+    if cfg.max_workers.to_u64() < cores { cfg.max_workers.to_u64() } else { cores }
+}
+
+/// Runs compute tasks on `n` threads until `tasks` is closed.
+priv fn run_crew(
+    n: u64,
+    tasks: std.sync.Channel<bloodmoon.vm.WorkerTask>,
+    results: std.sync.Sink<bloodmoon.vm.WorkerResult>
+) needs { std.tasks.Tasks } {
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..n { crew.push_linear(fork { bloodmoon.vm.run_worker(tasks, results) }) }
+        for worker in move crew { worker.join_ok() }
+    }
+}
+
 /// Runs `job` in a new VM and serves its console meanwhile. Returns the exit code.
 priv fn run_with_console(job: Job, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock
@@ -98,15 +118,25 @@ priv fn run_with_console(job: Job, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs {
         asks.sink(), move replies,
         if std.sys.Stdio.is_tty(1) { .Lines } else { .Full }
     )
+    let tasks: std.sync.Channel<bloodmoon.vm.WorkerTask> = std.sync.Channel.new(0)
+    let results: std.sync.Channel<bloodmoon.vm.WorkerResult> = std.sync.Channel.new(0)
+    let done = results.sink()
+    vm.connect_workers(tasks.sink(), move results)
     let failed: Option<std.sys.IoError> = .None
     let code: Result<u8, std.sys.IoError> = .Ok(1)
     scope {
+        let crew = fork { run_crew(worker_count(cfg), tasks, done) }
         let server = fork { serve_console(asks, answers) }
         code = try run_job(mut vm, job, cfg)
+        vm.disconnect_workers()
+        std.sync.Channel.close(tasks)
         vm.disconnect_console()
         std.sync.Channel.close(asks)
+        std.tasks.Task.join_ok(move crew)
         failed = std.tasks.Task.join_ok(move server)
     }
+    bloodmoon.vm.drop_tasks(move tasks)
+    std.sync.Sink.release(move done)
     std.sync.Channel.release(move asks)
     std.sync.Sink.release(move answers)
     if failed is .Some(e) { fail e }

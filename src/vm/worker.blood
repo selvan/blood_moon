@@ -2,6 +2,9 @@ namespace bloodmoon.vm
 
 // Compute tasks: `s:spawn({ kind = "compute" }, f, ...)`. Each runs in a VM of its own, so it shares
 // nothing with the program. The function, its arguments and its results travel as plain data.
+//
+// The VM has no access to threads. The program around it runs `run_worker` on some and connects them
+// with `Vm.connect_workers`. Without that, a task runs at once, where it is started.
 
 /// A Lua value without its VM. The numbers are places in `Packed`.
 @derive(Copy)
@@ -293,7 +296,7 @@ priv fn library_functions(vm: Vm) -> Set<u32> {
 // --- Tasks ---
 
 /// A compute task on its way to a worker.
-pub struct WorkerTask {
+pub linear struct WorkerTask {
     id: u64
     /// The function, then its arguments.
     call: Packed
@@ -301,6 +304,9 @@ pub struct WorkerTask {
     max_native_depth: u64
     /// Where `math.random` starts.
     seed: u64
+    /// The program's numbers of the task's functions.
+    known: Vec<u32>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 pub struct WorkerResult {
@@ -330,19 +336,30 @@ priv fn pack_results(vm: Vm, vals: Vec<bloodmoon.runtime.Value>, known: Vec<u32>
     std.mem.take(mut p.out)
 }
 
-/// Runs a task in a new VM. `known` has the numbers that the program knows the task's functions by.
-priv fn run_task(task: WorkerTask, known: Vec<u32>) -> WorkerResult {
-    let vm = Vm.new(task.cfg) catch { e => return failed_task(task.id, e.msg) }
-    vm.max_native_depth = task.max_native_depth
-    let _ = seed_random(mut vm, task.seed, 0)
-    let out = WorkerResult { id: task.id, ok: true, vals: Packed {} }
+/// Runs a task in a new VM.
+priv fn run_task(move task: WorkerTask) -> WorkerResult {
+    let WorkerTask { id, call, cfg, max_native_depth, seed, known, stop } = move task
+    let flag = keep_flag(move stop)
+    let out = run_stoppable(id, call, cfg, max_native_depth, seed, known, flag)
+    drop_flag(flag)
+    out
+}
+
+priv fn run_stoppable(
+    id: u64, call: Packed, cfg: StdlibConfig, max_native_depth: u64, seed: u64, known: Vec<u32>, flag: u64
+) -> WorkerResult {
+    let vm = Vm.new(cfg) catch { e => return failed_task(id, e.msg) }
+    vm.stop = flag
+    vm.max_native_depth = max_native_depth
+    let _ = seed_random(mut vm, seed, 0)
+    let out = WorkerResult { id, ok: true, vals: Packed {} }
     let res: Result<Packed, VmError> = try {
-        vm.protos = task.call.protos.clone()
+        vm.protos = call.protos.clone()
         vm.sync_proto_consts()
-        let call = unpack(mut vm, task.call, 0)?
+        let vals = unpack(mut vm, call, 0)?
         let args: Vec<bloodmoon.runtime.Value> = []
-        for i in 1..call.len() { args.push(call[i]) }
-        pack_results(vm, vm.call_value(call[0], args)?, known)?
+        for i in 1..vals.len() { args.push(vals[i]) }
+        pack_results(vm, vm.call_value(vals[0], args)?, known)?
     }
     match move res {
         .Ok(vals) => out.vals = move vals
@@ -362,3 +379,199 @@ priv fn run_task(task: WorkerTask, known: Vec<u32>) -> WorkerResult {
 priv fn text_only(s: str) -> Packed { Packed { roots: [.Text(0)], texts: [s.clone()] } }
 
 priv fn failed_task(id: u64, msg: str) -> WorkerResult { WorkerResult { id, ok: false, vals: text_only(msg) } }
+
+// --- Stopping ---
+
+/// A flag that other threads can raise, as a number that a VM can keep. 0 if there is no room.
+priv fn keep_flag(move stop: std.sync.Shared<std.sync.Atomic<bool>>) -> u64 {
+    match std.hot.try_box_new<std.sync.Shared<std.sync.Atomic<bool>>>(move stop) {
+        .Ok(at) => at
+        .Err(back) => {
+            std.sync.Shared.release_atomic(move back)
+            0
+        }
+    }
+}
+
+priv fn drop_flag(at: u64) {
+    if at == 0 { return }
+    if std.hot.try_box_take<std.sync.Shared<std.sync.Atomic<bool>>>(at) is .Some(f) { std.sync.Shared.release_atomic(move f) }
+}
+
+/// Whether the flag is up. With `raise`, it is afterwards.
+priv fn check_flag(at: u64, raise: bool) -> bool {
+    let .Some(f) = std.hot.try_box_take<std.sync.Shared<std.sync.Atomic<bool>>>(at) else { return false }
+    let up = std.sync.Shared.with(f) { a =>
+        if raise { a.store(true, .Relaxed) }
+        a.load(.Relaxed)
+    }
+    if std.hot.try_box_put(at, move f) is .Some(back) { std.sync.Shared.release_atomic(move back) }
+    up
+}
+
+/// So many instructions pass between two looks at the flag.
+const TICKS: u64 = 10000
+
+/// Counts an instruction of a worker. Ends the task if the program gave it up.
+@inline(always)
+priv fn tick(mut vm: Vm) fails { VmError } {
+    if vm.ticks > 0 { vm.ticks -= 1 } else { look_at_flag(mut vm)? }
+}
+
+@cold
+priv fn look_at_flag(mut vm: Vm) fails { VmError } {
+    vm.ticks = TICKS
+    if !check_flag(vm.stop, false) { return }
+    // Like `os.exit`, this passes every `pcall`.
+    vm.exit = .Some(Exit { code: 1, close: false })
+    vm.yield_signal = .Some([])
+    fail unlocated("stopped")
+}
+
+// --- Workers ---
+
+linear struct Workers {
+    tasks: std.sync.Sink<WorkerTask>
+    results: std.sync.Channel<WorkerResult>
+}
+
+/// A task that a worker has or will get.
+@derive(Copy)
+priv struct RunningTask {
+    id: u64
+    handle: bloodmoon.mem.Handle
+    stop: u64
+}
+
+pub struct WorkerState {
+    link: u64 = 0
+    running: Vec<RunningTask> = []
+    last_id: u64 = 0
+}
+
+priv fn free_workers(move w: Workers) {
+    let Workers { tasks, results } = move w
+    std.sync.Sink.release(move tasks)
+    std.sync.Channel.release(move results)
+}
+
+/// Lets `vm` give its compute tasks to threads that run `run_worker` with the same channels, until
+/// `disconnect_workers`.
+pub fn Vm.connect_workers(
+    mut vm: Vm,
+    move tasks: std.sync.Sink<WorkerTask>,
+    move results: std.sync.Channel<WorkerResult>
+) {
+    match std.hot.try_box_new<Workers>(Workers { tasks: move tasks, results: move results }) {
+        .Ok(at) => vm.workers.link = at
+        .Err(back) => free_workers(move back)
+    }
+}
+
+/// Stops the tasks that still run. Then the program can close the channel of tasks and wait for its
+/// threads.
+pub fn Vm.disconnect_workers(mut vm: Vm) {
+    while (try vm.workers.running.pop()).ok() is .Some(r) { give_up(r) }
+    if std.hot.try_box_take<Workers>(vm.workers.link) is .Some(w) { free_workers(move w) }
+    vm.workers.link = 0
+}
+
+/// Runs compute tasks until `tasks` is closed. The program calls this on as many threads as it likes.
+pub fn run_worker(tasks: std.sync.Channel<WorkerTask>, results: std.sync.Sink<WorkerResult>) {
+    while (try tasks.recv()).ok() is .Some(task) {
+        let r = run_task(move task)
+        if results.send(move r) is .Err(_) { return }
+    }
+}
+
+/// Ends the threads' work: closes `tasks` and drops what no worker has taken.
+pub fn drop_tasks(move tasks: std.sync.Channel<WorkerTask>) {
+    std.sync.Channel.close_drain(move tasks) { move task => drop_task(move task) }
+}
+
+priv fn drop_task(move task: WorkerTask) {
+    let WorkerTask { stop, .. } = move task
+    std.sync.Shared.release_atomic(move stop)
+}
+
+/// Without threads, as in a browser, this also keeps the channels out of the build.
+priv fn has_workers(vm: Vm) -> bool { if std.os.target() is .Wasm { false } else { vm.workers.link != 0 } }
+
+priv fn give_up(r: RunningTask) {
+    let _ = check_flag(r.stop, true)
+    drop_flag(r.stop)
+}
+
+/// Gives a task to the workers. False if they are gone.
+priv fn send_task(vm: Vm, move task: WorkerTask) -> bool {
+    let .Some(w) = std.hot.try_box_take<Workers>(vm.workers.link) else {
+        drop_task(move task)
+        return false
+    }
+    let sent = match w.tasks.send(move task) {
+        .Ok(_) => true
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_task(move item)
+            false
+        }
+    }
+    if std.hot.try_box_put(vm.workers.link, move w) is .Some(back) { free_workers(move back) }
+    sent
+}
+
+/// Keeps the outcomes of tasks that ended. If none did, waits for one if `waits`. Returns whether any
+/// came.
+priv fn take_results(mut vm: Vm, waits: bool) -> bool fails { VmError } {
+    if !has_workers(vm) || vm.workers.running.len() == 0 { return false }
+    if waits { vm.flush_output() }
+    let any = receive_results(mut vm, waits)?
+    // Those that came can all be of tasks that the program gave up.
+    while waits && !any { any = receive_results(mut vm, true)? }
+    if any { wake_all_tasks(mut vm) }
+    any
+}
+
+priv fn receive_results(mut vm: Vm, waits: bool) -> bool fails { VmError } {
+    let got: Vec<WorkerResult> = []
+    let lost = false
+    if std.hot.try_box_take<Workers>(vm.workers.link) is .Some(w) {
+        while w.results.try_recv().ok() is .Some(r) { got.push(move r) }
+        if waits && got.len() == 0 {
+            match try w.results.recv() {
+                .Ok(r) => got.push(move r)
+                .Err(_) => lost = true
+            }
+        }
+        if std.hot.try_box_put(vm.workers.link, move w) is .Some(back) { free_workers(move back) }
+    }
+    if lost { for r in vm.workers.running { got.push(failed_task(r.id, "the worker is gone")) } }
+    let any = false
+    for r in got {
+        let .Some(at) = running_place(vm, r.id) else { continue }
+        let task = vm.workers.running.remove(at) catch { _ => continue }
+        drop_flag(task.stop)
+        finish_compute_task(mut vm, task.handle, r)?
+        any = true
+    }
+    any
+}
+
+priv fn running_place(vm: Vm, id: u64) -> Option<u64> {
+    for i in 0..vm.workers.running.len() { if vm.workers.running[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Stops the task with the handle `h`. False if it has ended.
+priv fn stop_compute_task(mut vm: Vm, h: bloodmoon.mem.Handle) -> bool {
+    for i in 0..vm.workers.running.len() {
+        if vm.workers.running[i].handle != h { continue }
+        let task = vm.workers.running.remove(i) catch { _ => return false }
+        give_up(task)
+        wake_all_tasks(mut vm)
+        return true
+    }
+    false
+}
+
+/// Waits until a compute task ends, for a program whose jobs all wait. False if none runs.
+pub fn Vm.wait_for_worker(mut vm: Vm) -> bool fails { VmError } { take_results(mut vm, true)? }
