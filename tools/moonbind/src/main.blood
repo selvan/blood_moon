@@ -1,0 +1,93 @@
+/// Blood packages for Lua scripts in Blood Moon: a script asks for one with `require("blood/physics")`.
+namespace moonbind
+
+const USAGE: str = "usage: moonbind build FILE.lua --list [--path FOLDER]... [--blood FILE]"
+
+struct Options { script: str = "", paths: Vec<str> = [], blood: str = "blood", list: bool = false }
+
+fn options(args: Vec<str>) -> Option<Options> {
+    if args.len() == 0 || args[0] != "build" { return .None }
+    let o = Options {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--list" { o.list = true; continue }
+        if a == "--path" || a == "--blood" {
+            if i >= args.len() { return .None }
+            if a == "--path" { o.paths.push(args[i].clone()) } else { o.blood = args[i].clone() }
+            i += 1
+            continue
+        }
+        if o.script != "" || a.starts_with("-") { return .None }
+        o.script = a.clone()
+    }
+    if o.script == "" { .None } else { .Some(o) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(o) = options(std.os.args()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        if !o.list { std.sys.Stdio.eprintln("moonbind can only list yet: add --list"); return 2 }
+        try { build(o)?; 0 } catch {
+            Problem { text } => { std.sys.Stdio.eprintln(text); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        }
+    }
+}
+
+fn build(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let s = read_scripts(o.script)?
+    for n in s.notes { std.sys.Stdio.eprintln(n) }
+    let folder = folder_of(o.script)
+    let folders: Vec<str> = [folder.clone()]
+    for p in o.paths {
+        if !std.sys.Fs.exists(p)? { fail Problem { text: "no folder $p" } }
+        folders.push(p.clone())
+    }
+    // Each script has its own, so that several can be built at once.
+    let work = std.path.join(folder, ".moonbind/${(try std.path.file_name(o.script)).ok() ?? "script"}")
+    std.sys.Fs.make_dir_all(work)?
+    // Commands run in the work folder, so a relative path to `blood` has to become a whole one.
+    let program = if o.blood.contains("/") { std.sys.Fs.resolve(o.blood)? } else { o.blood.clone() }
+    let blood = Blood { program, folder: work }
+
+    let found: Vec<Found> = []
+    let places: Vec<str> = []
+    let wrong: Vec<str> = []
+    for i in s.imports {
+        if seen(found, i) { continue }
+        match try with_line(i, blood, folders) {
+            .Ok(f) => { found.push(f); places.push("${i.file}:${i.line}") }
+            .Err(e) => wrong.push(e.text)
+        }
+    }
+    if wrong.len() > 0 { fail Problem { text: std.text.join(wrong, "\n") } }
+    if found.len() == 0 { std.sys.Stdio.eprintln("${o.script} uses no Blood package"); return }
+    make_workspace(blood, folders, found)?
+    let packages = read_packages(blood, found)?
+    for i in 0..found.len() {
+        let .Some(p) = packages[i] else { fail Problem { text: "${places[i]}: the package '${found[i].package}' has no public '${found[i].scope}'" } }
+        if i > 0 { std.sys.Stdio.write_out("\n")? }
+        std.sys.Stdio.write_out(list(p))?
+    }
+}
+
+fn seen(found: Vec<Found>, i: Import) -> bool {
+    let scope = std.text.join(i.parts, ".")
+    for f in found { if f.scope == scope { return true } }
+    false
+}
+
+fn with_line(i: Import, b: Blood, folders: Vec<str>) -> Found needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    try { find(b, folders, i)? } catch {
+        Problem { text } => fail Problem { text: "${i.file}:${i.line}: $text" }
+        std.sys.IoError { path, kind } => fail Problem { text: "${i.file}:${i.line}: $path: $kind" }
+    }
+}
+
+test "command line" {
+    let .Some(o) = options(["build", "a.lua", "--path", "x", "--list", "--path", "y"]) else { assert false; return }
+    assert o.script == "a.lua" && o.list && o.paths == ["x", "y"]
+    for bad in ["", "build", "build a.lua b.lua", "build a.lua --path", "build a.lua --nope"] { assert options(bad.split(" ")) is .None }
+}

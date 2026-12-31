@@ -1,0 +1,84 @@
+/// The words and signs of Blood text: enough for signatures, types and `package.blood`.
+namespace moonbind
+
+/// Names keep their dots, `->` is one token, and a text in quotes starts with `"` and doesn't end with one.
+/// Comments are left out.
+pub fn tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let from = i
+        i += 1
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
+        if c == '/' && i < text.len() && text.byte(i) == '/' {
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' {
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            i = std.num.min(i, text.len())
+            out.push(text[from..i].clone())
+            i += 1
+            continue
+        }
+        if in_name(c) { while i < text.len() && in_name(text.byte(i)) { i += 1 } }
+        else if c == '-' && i < text.len() && text.byte(i) == '>' { i += 1 }
+        else { while i < text.len() && !text.is_char_boundary(i) { i += 1 } }
+        out.push(text[from..i].clone())
+    }
+    out
+}
+
+fn in_name(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '#'
+}
+
+/// The place after the bracket that closes the one at `open`.
+pub fn closed(ts: Vec<str>, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..ts.len() {
+        if opens(ts[i]) { depth += 1 }
+        else if closes(ts[i]) { depth -= std.num.min(depth, 1); if depth == 0 { return i + 1 } }
+    }
+    ts.len()
+}
+
+/// The parts between commas, from `from` to `to`. A last one that is empty is left out.
+pub fn parts(ts: Vec<str>, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    let depth: u64 = 0
+    let bars = false
+    for i in from..to {
+        if opens(ts[i]) { depth += 1 }
+        else if closes(ts[i]) { depth -= std.num.min(depth, 1) }
+        else if depth == 0 && ts[i] == "|" { bars = !bars }
+        else if depth == 0 && !bars && ts[i] == "," { out.push((start, i)); start = i + 1 }
+    }
+    if start < to { out.push((start, to)) }
+    out
+}
+
+/// The first place outside of brackets where one of `words` stands, or `to`.
+pub fn first_of(ts: Vec<str>, from: u64, to: u64, words: Vec<str>) -> u64 {
+    let depth: u64 = 0
+    for i in from..to {
+        if depth == 0 && words.contains(ts[i]) { return i }
+        if opens(ts[i]) { depth += 1 } else if closes(ts[i]) { depth -= std.num.min(depth, 1) }
+    }
+    to
+}
+
+fn opens(t: str) -> bool { t == "(" || t == "[" || t == "{" || t == "<" }
+fn closes(t: str) -> bool { t == ")" || t == "]" || t == "}" || t == ">" }
+
+test "tokens and parts" {
+    let ts = tokens("f( mut a: Map<K, V>, f: |K, V| -> bool, ) \"a, b\" // no")
+    assert ts[ts.len() - 1] == "\"a, b"
+    assert ts.contains("->")
+    assert closed(ts, 1) == ts.len() - 1
+    assert parts(ts, 2, closed(ts, 1) - 1).len() == 2
+    assert tokens("\"open").len() == 1
+    assert tokens("ä b").len() == 2
+}

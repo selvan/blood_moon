@@ -1,0 +1,92 @@
+/// The packages that Lua scripts ask for.
+namespace moonbind
+
+/// `require("blood/physics/World")` at `file:line`. `parts` is `["physics", "World"]`.
+pub struct Import { pub parts: Vec<str>, pub file: str, pub line: u32 }
+
+pub struct Scripts {
+    pub files: Vec<str> = []
+    pub imports: Vec<Import> = []
+    pub notes: Vec<str> = []
+}
+
+/// Reads the script at `path`, and all scripts beside it that it gets with `require`.
+pub fn read_scripts(path: str) -> Scripts needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let s = Scripts { files: [path.clone()] }
+    let folder = folder_of(path)
+    let next: u64 = 0
+    while next < s.files.len() {
+        let file = s.files[next].clone()
+        next += 1
+        let text = bloodmoon.runtime.text_of_bytes(std.sys.Fs.read(file)?.view_of())
+        for name in read_script(file, text, mut s)? {
+            for end in [".lua", "/init.lua"] {
+                let other = std.path.join(folder, "${name.replace(".", "/")}$end")
+                if !std.sys.Fs.exists(other)? { continue }
+                if !s.files.contains(other) { s.files.push(other) }
+                break
+            }
+        }
+    }
+    s
+}
+
+/// Adds the imports of a script, and returns the other names that it gives to `require`.
+fn read_script(file: str, text: str, mut s: Scripts) -> Vec<str> fails { Problem } {
+    let ts = try { bloodmoon.compiler.tokenize(text)? } catch {
+        bloodmoon.compiler.CompileError { msg, line } => fail Problem { text: "$file:$line: $msg" }
+    }
+    let others: Vec<str> = []
+    for i in 0..ts.len() {
+        if !(ts[i].kind is .Ident(name) && name == "require") { continue }
+        if i > 0 && ts[i - 1].kind is .Dot | .Colon | .Function { continue }
+        // `require "a"`, `require("a")` and `pcall(require, "a")`
+        let at = i + 1
+        if ts[at].kind is .LParen | .Comma { at += 1 }
+        if at >= ts.len() { continue }
+        let .Str(name) = ts[at].kind else { continue }
+        let line = ts[at].line
+        let ours = name == "blood" || name.starts_with("blood/") || name.starts_with("blood.")
+        if ts[at + 1].kind is .Concat {
+            if ours { s.notes.push("$file:$line: this name is put together when the script runs, so moonbind can't see it") }
+            continue
+        }
+        if !ours { others.push(name.clone()); continue }
+        let parts = name.split("/")
+        let _ = try parts.remove(0)
+        if parts.len() == 0 || !all_names(parts) { fail Problem { text: "$file:$line: '$name' is no package name. An example: 'blood/physics'" } }
+        s.imports.push(Import { parts, file: file.clone(), line })
+    }
+    others
+}
+
+fn all_names(parts: Vec<str>) -> bool {
+    for p in parts {
+        if p.is_empty() || p.byte(0) >= '0' && p.byte(0) <= '9' { return false }
+        for i in 0..p.len() { let c = p.byte(i); if !(in_name(c) || c == '-') || c == '.' || c == '#' { return false } }
+    }
+    true
+}
+
+pub fn folder_of(path: str) -> str {
+    let p = (try std.path.parent(path)).ok() ?? "."
+    if p == "" { "." } else { p }
+}
+
+test "requires" {
+    let s = Scripts {}
+    let text = "local a = require('blood/a')\nrequire [[blood/b/T]]\n-- require('blood/no')\nx.require('blood/no')\nprint(\"require('blood/no')\")\nlocal ok = pcall(require, 'blood/c-d')\nrequire('my.other')\nrequire('blood/' .. n)\nlocal f = require"
+    assert read_script("s.lua", text, mut s)? == ["my.other"]
+    assert s.imports.len() == 3
+    assert s.imports[0].parts == ["a"] && s.imports[0].line == 1
+    assert s.imports[1].parts == ["b", "T"] && s.imports[1].line == 2
+    assert s.imports[2].parts == ["c-d"] && s.imports[2].line == 6
+    assert s.notes.len() == 1
+}
+
+test "wrong names" {
+    for name in ["blood", "blood/", "blood//a", "blood/../a", "blood/a.b", "blood.a", "blood/1"] {
+        let s = Scripts {}
+        assert (try read_script("s.lua", "require('$name')", mut s)) is .Err(_)
+    }
+}

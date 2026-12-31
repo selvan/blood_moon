@@ -1,0 +1,4 @@
+Package {
+    name: "shapes" // not name: "other"
+    deps: [Dep { name: "shared", source: .Path { path: "../shared" } }]
+}

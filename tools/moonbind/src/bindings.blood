@@ -1,0 +1,115 @@
+/// Which functions of a package Lua can call, and how.
+namespace moonbind
+
+pub enum How {
+    /// All values can be converted. Works everywhere in Lua.
+    Direct
+    /// A handle is involved: Lua waits while the program does it.
+    HostCall
+    Skipped { why: str }
+}
+
+/// `label`: the signature without the name of the package.
+pub struct Binding { pub path: str, pub label: str, pub how: How }
+
+pub struct Package { pub found: Found, pub bindings: Vec<Binding>, pub types: Vec<(str, Value)> }
+
+/// The packages in the order of `found`. `.None` for one without anything public.
+pub fn read_packages(b: Blood, found: Vec<Found>) -> Vec<Option<Package>> needs { std.sys.Process } fails { Problem } {
+    let scopes: Vec<str> = []
+    for f in found { scopes.push(f.scope.clone()) }
+    let all = b.items(scopes)?
+    let sigs: Vec<Signature> = []
+    for items in all {
+        if items is .Some(list) { for i in list { if i.kind == "fn" { if parse_signature(i.sig) is .Some(s) { sigs.push(s) } } } }
+    }
+    let types = Types {}
+    types.load(b, sigs)?
+    let out: Vec<Option<Package>> = []
+    for i in 0..found.len() { out.push(match all[i] { .Some(items) => .Some(bind_package(found[i], items, types)), .None => .None }) }
+    out
+}
+
+fn bind_package(found: Found, items: Vec<PublicItem>, types: Types) -> Package {
+    let p = Package { found: found.clone(), bindings: [], types: [] }
+    let used: Map<str, Value> = Map.new()
+    for i in items {
+        if i.kind != "fn" && i.kind != "const" { continue }
+        let how = if i.kind == "const" { How.Skipped("a constant") } else {
+            match parse_signature(i.sig) {
+                .Some(s) => match try how_to_call(types, s, mut used) { .Ok(h) => h, .Err(Unfit { why }) => How.Skipped(why) }
+                .None => How.Skipped("moonbind can't read its signature")
+            }
+        }
+        p.bindings.push(Binding { path: i.path.clone(), label: label(i.sig, found.scope), how })
+    }
+    for (name, v) in used.entries() { p.types.push((name.clone(), v.clone())) }
+    p.types.sort_by { (a: (str, Value), b: (str, Value)) -> std.Ordering => a.0.cmp(b.0) }
+    p
+}
+
+/// Adds the structs and enums of the function to `used`.
+fn how_to_call(t: Types, s: Signature, mut used: Map<str, Value>) -> How fails { Unfit } {
+    if s.generic { fail Unfit { why: "generic. Write a function with fixed types" } }
+    for n in s.needs { fail Unfit { why: service(n) } }
+    let values: Vec<Value> = []
+    for p in s.params {
+        let v = try { t.convert(s.path, p.ty)? } catch { Unfit { why } => fail Unfit { why: "`${p.name}` $why" } }
+        if p.mode == .Mut && !(v is .Handle(_) | .Table(_)) { fail Unfit { why: "changes `${p.name}`, but Lua passes only a copy" } }
+        if v is .Maybe(of) && has_handle(of) { fail Unfit { why: "`${p.name}` is an Option of a handle" } }
+        values.push(v)
+    }
+    if !(s.result is .Unit) {
+        values.push(try { t.convert(s.path, s.result)? } catch { Unfit { why } => fail Unfit { why: "the result $why" } })
+    }
+    let handles = false
+    for v in values {
+        handles = handles || has_handle(v)
+        if type_in(v) is .Some(name) { used.insert(name, inner(v)) }
+    }
+    if handles { .HostCall } else { .Direct }
+}
+
+fn inner(v: Value) -> Value { match v { .Maybe(of) => inner(of), _ => v.clone() } }
+
+fn service(name: str) -> str {
+    match name {
+        "std.sys.Fs" => "needs files ($name)"
+        "std.sys.Net" => "needs the network ($name)"
+        _ => "needs $name"
+    }
+}
+
+/// `pub fn physics.World.add( mut w: World, )` is `World.add(mut w: World)`.
+fn label(sig: str, scope: str) -> str {
+    let s = sig.clone()
+    for start in ["pub fn ", "pub const "] { if s.starts_with(start) { s = s[start.len()..s.len()].clone() } }
+    // For a single type, its name stays.
+    let cut = if scope.contains(".") && !s.starts_with("$scope.") { 0 } else { scope.len() + 1 }
+    let out = s[cut..s.len()].clone()
+    out.replace("( ", "(").replace(", )", ")")
+}
+
+/// The text for `--list`.
+pub fn list(p: Package) -> str {
+    let direct = ""
+    let host = ""
+    let skipped = ""
+    let counts: Vec<u64> = [0, 0, 0]
+    for b in p.bindings {
+        match b.how {
+            .Direct => { counts[0] += 1; direct.push("  direct     ${b.label}\n") }
+            .HostCall => { counts[1] += 1; host.push("  host call  ${b.label}\n") }
+            .Skipped(why) => { counts[2] += 1; skipped.push("  skipped    ${b.label}\n               $why\n") }
+        }
+    }
+    let types = ""
+    for (name, v) in p.types {
+        types.push("  $name: ${match v { .Name(_) => "text", .Table(_) => "table", _ => "handle" }}\n")
+    }
+    let from = match p.found.place { .Std => "part of Blood", .Folder(path) => path.clone(), .Own => "one of Blood's own packages" }
+    let out = "blood/${p.found.scope.replace(".", "/")}: $from\n$direct$host$skipped"
+    if types != "" { out.push("Types\n$types") }
+    out.push("${counts[0]} direct, ${counts[1]} host calls, ${counts[2]} skipped\n")
+    out
+}

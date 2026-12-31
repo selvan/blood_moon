@@ -1,0 +1,4 @@
+namespace moonbind
+
+/// What stops moonbind, as text for the user.
+pub struct Problem { pub text: str }

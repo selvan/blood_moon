@@ -1,0 +1,120 @@
+/// Signatures as `blood map --sig` writes them.
+namespace moonbind
+
+pub enum Type {
+    Unit
+    Named { name: str, args: Vec<Type> }
+    /// `[T]`, which borrows.
+    Slice { item: Type }
+    /// `[T; N]`
+    Array { item: Type }
+    View { item: Type }
+    Tuple { items: Vec<Type> }
+    Closure
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Read, Mut, Move }
+
+pub struct Param { pub name: str, pub mode: Mode, pub ty: Type }
+
+pub struct Signature {
+    /// The full name: `physics.World.add`.
+    pub path: str
+    pub generic: bool = false
+    pub params: Vec<Param> = []
+    pub result: Type = Type.Unit
+    pub needs: Vec<str> = []
+    pub fails: Vec<Type> = []
+}
+
+const AFTER_RESULT: [str; 5] = ["from", "needs", "fails", "requires", "ensures"]
+
+fn after_result() -> Vec<str> { AFTER_RESULT.to_vec() }
+
+/// `pub fn a.b(x: T) -> U needs { S } fails { E } requires ..`, or `.None` if it is no function.
+pub fn parse_signature(text: str) -> Option<Signature> {
+    let ts = tokens(text)
+    let at = first_of(ts, 0, ts.len(), ["fn"]) + 1
+    if at + 1 >= ts.len() { return .None }
+    let s = Signature { path: ts[at].clone() }
+    if ts[at + 1] == "<" { s.generic = true; return .Some(s) }
+    if ts[at + 1] != "(" { return .None }
+    let end = closed(ts, at + 1)
+    for (from, to) in parts(ts, at + 2, end - 1) {
+        let i = from
+        let mode = if ts[i] == "mut" { Mode.Mut } else if ts[i] == "move" { Mode.Move } else { Mode.Read }
+        if mode != .Read { i += 1 }
+        if i + 2 >= to || ts[i + 1] != ":" { return .None }
+        s.params.push(Param { name: ts[i].clone(), mode, ty: parse_type(ts, i + 2, to) })
+    }
+    let i = end
+    if i < ts.len() && ts[i] == "->" {
+        i = first_of(ts, end + 1, ts.len(), after_result())
+        s.result = parse_type(ts, end + 1, i)
+    }
+    while i < ts.len() {
+        let next = first_of(ts, i + 1, ts.len(), after_result())
+        if i + 1 < next && ts[i] == "needs" || ts[i] == "fails" {
+            let braces = i + 1 < next && ts[i + 1] == "{"
+            let list = if braces { parts(ts, i + 2, closed(ts, i + 1) - 1) } else { parts(ts, i + 1, next) }
+            for (from, to) in list {
+                if ts[i] == "needs" { s.needs.push(std.text.join(ts.slice(from, to), "")) } else { s.fails.push(parse_type(ts, from, to)) }
+            }
+        }
+        i = next
+    }
+    .Some(s)
+}
+
+pub fn parse_type(ts: Vec<str>, from: u64, to: u64) -> Type {
+    if from >= to { return .Unit }
+    let t = ts[from]
+    if t == "|" || t == "fn" || first_of(ts, from, to, ["->"]) < to { return .Closure }
+    if t == "view" { return .View(parse_type(ts, from + 1, to)) }
+    if t == "[" {
+        let semi = first_of(ts, from + 1, to - 1, [";"])
+        let item = parse_type(ts, from + 1, semi)
+        return if semi < to - 1 { .Array(item) } else { .Slice(item) }
+    }
+    if t == "(" { return if from + 2 >= to { .Unit } else { .Tuple(types(ts, from + 1, to - 1)) } }
+    let args: Vec<Type> = if from + 1 < to && ts[from + 1] == "<" { types(ts, from + 2, closed(ts, from + 1) - 1) } else { [] }
+    .Named { name: t.clone(), args }
+}
+
+fn types(ts: Vec<str>, from: u64, to: u64) -> Vec<Type> {
+    let out: Vec<Type> = []
+    for (a, b) in parts(ts, from, to) { out.push(parse_type(ts, a, b)) }
+    out
+}
+
+/// The types in what `blood show` gives as the type of an enum's variant: `{ cmd: CmdId, name: str }`.
+pub fn payload_types(text: str) -> Vec<Type> {
+    let ts = tokens(text)
+    let out: Vec<Type> = []
+    if ts.len() == 0 { return out }
+    if ts[0] != "{" { return [parse_type(ts, 0, ts.len())] }
+    for (from, to) in parts(ts, 1, closed(ts, 0) - 1) { out.push(parse_type(ts, first_of(ts, from, to, [":"]) + 1, to)) }
+    out
+}
+
+test "signatures" {
+    let .Some(s) = parse_signature("pub fn a.T.f( mut t: T, xs: [u8; 4], g: |u64, view T| -> () fails E, move o: std.Option<(str, u8)>, ) -> view str from { t } needs { std.sys.Fs, B } fails { Bad, std.Malformed } requires xs.len > 0") else { assert false; return }
+    assert s.path == "a.T.f" && !s.generic && s.params.len() == 4
+    assert s.params[0].mode == .Mut && s.params[3].mode == .Move
+    assert s.params[1].ty is .Array(_)
+    assert s.params[2].ty is .Closure
+    assert s.params[3].ty is .Named { name, args } && name == "std.Option" && args.len() == 1 && args[0] is .Tuple(_)
+    assert s.result is .View(_)
+    assert s.needs == ["std.sys.Fs", "B"]
+    assert s.fails.len() == 2
+}
+
+test "short signatures" {
+    let .Some(s) = parse_signature("pub fn a.f()") else { assert false; return }
+    assert s.params.len() == 0 && s.result is .Unit
+    let .Some(g) = parse_signature("pub fn a.f<T: B + C>(x: T) -> T fails E") else { assert false; return }
+    assert g.generic
+    assert parse_signature("pub struct a.B") is .None
+    assert payload_types("{ a: str, b: Vec<u8> }").len() == 2
+}

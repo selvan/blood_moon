@@ -1,0 +1,59 @@
+/// A function for each rule of moonbind. `run.py` has the right answer for each.
+namespace shapes
+
+@derive(Copy, Eq, Show) pub enum Color { Red, Green }
+pub enum Shape { Dot, Circle { r: f64 } }
+@derive(Copy) pub struct Size { pub w: u32, pub h: Option<u32> }
+@derive(Copy) pub struct Secret { priv n: u64 }
+@derive(Copy) pub struct Box2 { pub at: shared.Point, pub color: Color }
+/// Not `@derive(Copy)`, whatever this comment says.
+pub struct Plain { pub n: u64 }
+pub struct Reader { priv bytes: [u8], pub at: u64 }
+pub struct Outer { priv inner: Vec<Reader> }
+pub linear struct Door { pub n: u64 }
+pub struct Pair<T> { pub a: T, pub b: T }
+pub type Percent = u64 where self <= 100
+pub const LIMIT: u64 = 5
+
+// Direct
+pub fn numbers(a: i8, b: u64, c: f32) -> f64 { a.to_f64() + b.to_f64() + c.to_f64() }
+pub fn nothing() {}
+pub fn maybe(s: Option<str>, b: bool) -> Option<str> { if b { s.clone() } else { .None } }
+pub fn color(c: Color) -> Color { c }
+pub fn size(s: Size) -> Size { s }
+pub fn grow(mut s: Size) { s.w += 1 }
+pub fn nested(b: Box2) -> shared.Point { b.at }
+pub fn first(s: str) -> view str { s[0..1] }
+pub fn half(n: u64) -> u64 fails { Color, Shape } requires n < 100 { if n % 2 == 1 { fail Color.Red }; n / 2 }
+pub fn Size.area(s: Size) -> u32 { s.w * (s.h ?? 1) }
+
+// Host calls
+pub fn shape(r: f64) -> Shape { .Circle(r) }
+pub fn find_shape(r: f64) -> Option<Shape> { .Some(.Circle(r)) }
+pub fn use_up(move p: Plain) -> u64 { p.n }
+pub fn secret() -> Secret { Secret { n: 1 } }
+pub fn pen(p: shared.Pen) -> f64 { p.width }
+pub fn view_of(p: Plain) -> view Plain { p }
+
+// Skipped
+pub fn list(xs: Vec<u64>) -> u64 { xs.len() }
+pub fn bytes(xs: [u8]) -> u64 { xs.len() }
+pub fn fixed() -> [u8; 2] { [1, 2] }
+pub fn map() -> Map<str, u64> { Map.new() }
+pub fn set(s: Set<u64>) -> u64 { s.len() }
+pub fn tuple() -> (u64, u64) { (1, 2) }
+pub fn closure(f: |u64, u64| -> u64) -> u64 { f(1, 2) }
+pub fn stored(f: fn(u64) -> u64) -> u64 { f(1) }
+pub fn generic<T>(x: T) -> u64 { let _ = x; 1 }
+pub fn pair(p: Pair<u64>) -> u64 { p.a }
+pub fn percent(p: Percent) -> u64 { p }
+pub fn twice(x: Option<Option<u64>>) -> bool { x is .None }
+pub fn count_up(mut n: u64) { n += 1 }
+pub fn reader(r: Reader) -> u64 { r.at }
+pub fn outer(o: Outer) -> u64 { o.inner.len() }
+pub fn open_door() -> Door { Door { n: 1 } }
+pub fn some_plain(p: Option<Plain>) -> bool { p is .None }
+pub fn load(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+fn no_pub() {}
+priv fn hidden() {}

@@ -1,0 +1,5 @@
+Package {
+    name: "moonbind"
+    entry: "moonbind.main"
+    deps: [Dep { name: "bloodmoon", source: .Path { path: "../.." }, allow_ffi: true }]
+}

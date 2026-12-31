@@ -1,0 +1,219 @@
+/// What becomes of Blood's types in Lua.
+namespace moonbind
+
+@derive(Copy, Eq)
+pub enum Kind { Struct, Enum, Refined, Other }
+
+/// A field, or a variant of an enum with the types of its data.
+pub struct Part { pub name: str, pub hidden: bool, pub types: Vec<Type> }
+
+pub struct TypeInfo {
+    pub name: str
+    pub kind: Kind
+    pub generic: bool
+    /// Has to be closed by the program.
+    pub linear: bool
+    pub copy: bool
+    pub parts: Vec<Part>
+}
+
+/// All types that the bound functions use, and the types inside of them, by full name.
+pub struct Types { pub known: Map<str, TypeInfo> = Map.new(), asked: Set<str> = Set.new() }
+
+pub enum Value {
+    Number { ty: str }
+    Text
+    Bool
+    /// `nil` or a value.
+    Maybe { of: Value }
+    /// An enum without data: the name of the variant, as text.
+    Name { ty: str }
+    /// A table with the fields of a struct.
+    Table { ty: str }
+    Handle { ty: str }
+}
+
+/// Why a type can't be used, to stand after its name: `is a list`.
+pub struct Unfit { pub why: str }
+
+fn is_number(n: str) -> bool {
+    match n { "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => true, _ => false }
+}
+
+/// Why a type of Blood's own that holds others isn't supported, or `.None` for any other type.
+fn container(n: str) -> Option<str> {
+    match n {
+        "Vec" | "buf" | "VecDeque" => .Some("is a list")
+        "Map" | "OrderedMap" | "BTreeMap" | "SecureMap" => .Some("is a map")
+        "Set" | "BTreeSet" => .Some("is a set")
+        "Result" => .Some("is a Result")
+        "Box" => .Some("is a Box")
+        _ => .None
+    }
+}
+
+/// Prelude names can be written with `std.` or without.
+fn short(name: str) -> str { if name.starts_with("std.") { name[4..name.len()].clone() } else { name.clone() } }
+
+fn built_in(name: str) -> bool { let n = short(name); is_number(n) || n == "str" || n == "bool" || n == "Option" || container(n) is .Some(_) }
+
+/// The names that `name` can stand for in the item `scope`, the likeliest first.
+fn candidates(scope: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name.contains(".") { out.push(name.clone()) }
+    let parts = scope.split(".")
+    for n in 0..parts.len() { out.push("${std.text.join(parts.slice(0, parts.len() - n), ".")}.$name") }
+    if !name.contains(".") { out.push(name.clone()) }
+    out.push("std.$name")
+    out
+}
+
+fn Types.find(t: Types, scope: str, name: str) -> Option<view TypeInfo> {
+    for c in candidates(scope, name) { if t.known.get_view(c) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+/// Adds the names in `ty` that aren't built in.
+fn names_in(ty: Type, scope: str, mut out: Vec<(str, str)>) {
+    match ty {
+        .Named { name, args } => {
+            if !built_in(name) { out.push((scope.clone(), name.clone())) }
+            for a in args { names_in(a, scope, mut out) }
+        }
+        .Slice(item) | .Array(item) | .View(item) => names_in(item, scope, mut out)
+        .Tuple(items) => for i in items { names_in(i, scope, mut out) }
+        .Unit | .Closure => {}
+    }
+}
+
+/// Asks `blood` about the types in these signatures, and those inside of them.
+pub fn Types.load(mut t: Types, b: Blood, sigs: Vec<Signature>) needs { std.sys.Process } fails { Problem } {
+    let wanted: Vec<(str, str)> = []
+    for s in sigs {
+        for p in s.params { names_in(p.ty, s.path, mut wanted) }
+        names_in(s.result, s.path, mut wanted)
+        for f in s.fails { names_in(f, s.path, mut wanted) }
+    }
+    while wanted.len() > 0 {
+        let ask: Vec<str> = []
+        for (scope, name) in wanted {
+            for c in candidates(scope, name) { if t.asked.insert(c.clone()) { ask.push(c.clone()) } }
+        }
+        wanted = []
+        if ask.len() == 0 { return }
+        let (items, with_source) = b.show(ask)?
+        let sources: Map<str, str> = Map.new()
+        for i in with_source { sources.insert(i.name.clone(), i.text.clone()) }
+        for i in items {
+            let info = type_info(i, sources.get_cloned(i.name) ?? "") ?? continue
+            for p in info.parts { for ty in p.types { names_in(ty, info.name, mut wanted) } }
+            t.known.insert(info.name.clone(), move info)
+        }
+    }
+}
+
+fn type_info(i: Item, source: str) -> Option<TypeInfo> {
+    let ts = tokens(i.sig)
+    let at = first_of(ts, 0, ts.len(), ["struct", "enum", "type", "trait", "service", "layer", "bundle"])
+    if at + 1 >= ts.len() { return .None }
+    let kind = if ts[at] == "struct" { Kind.Struct } else if ts[at] == "enum" { Kind.Enum } else if ts[at] == "type" { Kind.Refined } else { Kind.Other }
+    let info = TypeInfo {
+        name: i.name.clone(), kind, copy: derives_copy(tokens(source)), parts: []
+        generic: at + 2 < ts.len() && ts[at + 2] == "<"
+        linear: ts.slice(0, at).contains("linear")
+    }
+    for m in i.member_docs {
+        let types: Vec<Type> = if kind == .Enum { payload_types(m.ty) } else { let f = tokens(m.ty); [parse_type(f, 0, f.len())] }
+        info.parts.push(Part { name: m.name.clone(), hidden: i.text.contains("\n  priv ${m.name}:"), types })
+    }
+    .Some(info)
+}
+
+/// Only the source says that a type is `Copy`.
+fn derives_copy(ts: Vec<str>) -> bool {
+    let end = std.num.min(first_of(ts, 0, ts.len(), ["struct"]), first_of(ts, 0, ts.len(), ["enum"]))
+    for i in 0..end {
+        if ts[i] != "derive" || i + 1 >= end { continue }
+        let list = ts.slice(i + 1, closed(ts, i + 1))
+        if list.contains("Copy") || list.contains("std.Copy") { return true }
+    }
+    false
+}
+
+fn no_data(i: TypeInfo) -> bool { for p in i.parts { if p.types.len() > 0 { return false } }; true }
+
+/// Whether a value of this type can point into memory of another, which may be gone before it.
+fn Types.borrows(t: Types, scope: str, ty: Type, mut seen: Set<str>) -> bool {
+    match ty {
+        .Slice(_) | .View(_) => true
+        .Array(item) => t.borrows(scope, item, mut seen)
+        .Tuple(items) => { for i in items { if t.borrows(scope, i, mut seen) { return true } }; false }
+        .Unit | .Closure => false
+        .Named { name, args } => {
+            for a in args { if t.borrows(scope, a, mut seen) { return true } }
+            if built_in(name) { return false }
+            let .Some(info) = t.find(scope, name) else { return false }
+            if !seen.insert(info.name.clone()) { return false }
+            for p in info.parts { for part in p.types { if t.borrows(info.name, part, mut seen) { return true } } }
+            false
+        }
+    }
+}
+
+/// What `ty`, which stands in the item `scope`, is in Lua.
+pub fn Types.convert(t: Types, scope: str, ty: Type) -> Value fails { Unfit } {
+    let (name, args) = match ty {
+        .Named { name, args } => (name.clone(), args.clone())
+        // Lua gets a copy.
+        .View(item) => return t.convert(scope, item)?
+        .Slice(_) | .Array(_) => fail Unfit { why: "is a list" }
+        .Tuple(_) => fail Unfit { why: "is a tuple" }
+        .Closure => fail Unfit { why: "is a closure" }
+        .Unit => fail Unfit { why: "is ()" }
+    }
+    let plain = short(name)
+    if is_number(plain) { return .Number(plain) }
+    if plain == "str" { return .Text }
+    if plain == "bool" { return .Bool }
+    if container(plain) is .Some(why) { fail Unfit { why } }
+    if plain == "Option" && args.len() == 1 {
+        let of = t.convert(scope, args[0])?
+        if of is .Maybe(_) { fail Unfit { why: "is an Option in an Option" } }
+        return .Maybe(of)
+    }
+    let .Some(info) = t.find(scope, name) else { fail Unfit { why: "is of a type that blood doesn't show" } }
+    if info.generic { fail Unfit { why: "is of a generic type" } }
+    if info.kind == .Refined { fail Unfit { why: "is of a type with a condition" } }
+    if info.kind == .Other { fail Unfit { why: "is neither a struct nor an enum" } }
+    if info.linear { fail Unfit { why: "has to be closed by the program" } }
+    if info.kind == .Enum && no_data(info) { return .Name(info.name.clone()) }
+    if t.borrows(scope, ty, mut Set.new()) { fail Unfit { why: "points into memory of something else" } }
+    if info.kind == .Struct && info.copy && t.all_plain(info) { return .Table(info.name.clone()) }
+    .Handle(info.name.clone())
+}
+
+/// Whether all fields are public and can be converted without a handle.
+fn Types.all_plain(t: Types, i: TypeInfo) -> bool {
+    for p in i.parts {
+        if p.hidden { return false }
+        match try t.convert(i.name, p.types[0]) { .Ok(v) => if has_handle(v) { return false }, .Err(_) => return false }
+    }
+    true
+}
+
+pub fn has_handle(v: Value) -> bool { match v { .Handle(_) => true, .Maybe(of) => has_handle(of), _ => false } }
+
+/// The name of the struct or enum in `v`.
+pub fn type_in(v: Value) -> Option<str> {
+    match v { .Name(ty) | .Table(ty) | .Handle(ty) => .Some(ty.clone()), .Maybe(of) => type_in(of), _ => .None }
+}
+
+test "names" {
+    assert candidates("a.T.f", "X") == ["a.T.f.X", "a.T.X", "a.X", "X", "std.X"]
+    assert candidates("a.f", "b.X")[0] == "b.X"
+}
+
+test "copy" {
+    assert derives_copy(tokens("/// @derive(Copy)\n@derive(Eq,\n std.Copy)\npub struct A { }"))
+    assert !derives_copy(tokens("/// @derive(Copy)\n@derive(Eq)\npub struct A { x: Copy }"))
+}

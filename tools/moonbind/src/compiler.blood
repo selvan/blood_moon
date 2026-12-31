@@ -1,0 +1,101 @@
+/// What the `blood` command says.
+namespace moonbind
+
+pub struct Blood { pub program: str, pub folder: str }
+
+@derive(std.Json)
+struct SigLine { name: str, kind: str, sig: str }
+@derive(std.Json)
+struct MapAnswer { sigs: Vec<SigLine> = [], message: str = "" }
+
+@derive(std.Json)
+pub struct Member { name: str, ty: str = "" }
+@derive(std.Json)
+pub struct Item { name: str, sig: str = "", text: str = "", member_docs: Vec<Member> = [] }
+@derive(std.Json)
+struct ShowAnswer { items: Vec<Item> = [], message: str = "" }
+
+@derive(std.Json)
+struct Listed { name: str, caps: Vec<str> = [] }
+@derive(std.Json)
+struct SearchAnswer { packages: Vec<Listed> = [] }
+
+/// One public item of a package.
+pub struct PublicItem { pub path: str, pub kind: str, pub sig: str }
+
+/// Runs `blood` in the work folder, with several commands at once.
+fn Blood.run_all(b: Blood, commands: Vec<Vec<str>>) -> Vec<std.sys.Output> needs { std.sys.Process } fails { Problem } {
+    let cs: Vec<std.sys.Command> = []
+    for args in commands {
+        let c = std.sys.command(b.program)
+        for a in args { std.sys.arg(mut c, a) }
+        std.sys.in_dir(mut c, b.folder)
+        cs.push(c)
+    }
+    try { std.sys.run_batch(cs, 4)? } catch {
+        std.sys.IoError { .. } => fail Problem { text: "can't run '${b.program}'. Install Blood, or say where it is with --blood FILE" }
+    }
+}
+
+fn Blood.run(b: Blood, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let outs = b.run_all([args.clone()])?
+    outs[0].clone()
+}
+
+fn answer<T: std.Json>(out: std.sys.Output) -> T fails { Problem } {
+    try { std.json.decode<T>(out.stdout)? } catch {
+        std.json.Bad { .. } => fail Problem { text: "moonbind can't read what blood says:\n${out.stdout[0..out.stdout.floor_char_boundary(400)]}\n${out.stderr}" }
+    }
+}
+
+/// For each of `scopes`, the public items whose names start with it, or `.None` if there is no such name.
+pub fn Blood.items(b: Blood, scopes: Vec<str>) -> Vec<Option<Vec<PublicItem>>> needs { std.sys.Process } fails { Problem } {
+    let commands: Vec<Vec<str>> = []
+    for s in scopes { commands.push(["map", "--sig", "--json", s.clone()]) }
+    let outs = b.run_all(commands)?
+    let all: Vec<Option<Vec<PublicItem>>> = []
+    for i in 0..scopes.len() {
+        let a: MapAnswer = answer<MapAnswer>(outs[i])?
+        if a.message != "" && !a.message.starts_with("no directory, package or namespace") { fail Problem { text: "blood: ${a.message}" } }
+        let out: Vec<PublicItem> = []
+        for s in a.sigs {
+            if s.sig.starts_with("pub ") && (s.name == scopes[i] || s.name.starts_with("${scopes[i]}.")) { out.push(PublicItem { path: s.name.clone(), kind: s.kind.clone(), sig: s.sig.clone() }) }
+        }
+        all.push(if out.len() == 0 { .None } else { .Some(out) })
+    }
+    all
+}
+
+/// Those of `names` that exist: with their members, and with their source as text.
+pub fn Blood.show(b: Blood, names: Vec<str>) -> (Vec<Item>, Vec<Item>) needs { std.sys.Process } fails { Problem } {
+    // For a single one, blood answers in another form. These two always exist.
+    let args: Vec<str> = ["show", "--json", "std.Option", "std.Result"]
+    for n in names { args.push(n.clone()) }
+    let docs = args.clone()
+    docs.push("--docs")
+    let outs = b.run_all([docs, args])?
+    let a: ShowAnswer = answer<ShowAnswer>(outs[0])?
+    if a.message != "" { fail Problem { text: "blood: ${a.message}" } }
+    (a.items, answer<ShowAnswer>(outs[1])?.items)
+}
+
+/// What a package of Blood's own may do outside of itself, or `.None` if there is none with this name.
+pub fn Blood.own_package(b: Blood, name: str) -> Option<Vec<str>> needs { std.sys.Process } fails { Problem } {
+    let c = b.run(["--json", "pkg", "search", name.clone()])?
+    let a: SearchAnswer = answer<SearchAnswer>(c)?
+    for p in a.packages { if p.name == name { return .Some(p.caps.clone()) } }
+    .None
+}
+
+pub fn Blood.lock(b: Blood) needs { std.sys.Process } fails { Problem } {
+    let out = b.run(["pkg", "lock"])?
+    if out.status is .Code(0) { return }
+    fail Problem { text: "blood can't get the packages:\n${out.stderr.trim()}${out.stdout.trim()}" }
+}
+
+/// The errors in the packages, or `.None`.
+pub fn Blood.check(b: Blood) -> Option<str> needs { std.sys.Process } fails { Problem } {
+    let out = b.run(["check"])?
+    if out.status is .Code(0) { return .None }
+    .Some("${out.stderr.trim()}\n${out.stdout.trim()}".trim().clone())
+}
