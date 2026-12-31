@@ -1,0 +1,71 @@
+// Each `refused:` names what Pulse must say about that line. Blood itself accepts this file.
+namespace refused
+
+struct Point { x: f64, y: f64 }
+
+const LIMIT: i64 = 10
+
+fn shift(a: i64) -> i64 {
+    let b = a + 1
+    b << 2 // refused: a shift
+}
+
+fn invert(a: i64) -> i64 { ~a } // refused: `~`
+
+fn constant(a: i64) -> bool {
+    a < LIMIT // refused: a constant or a function used as a value
+}
+
+fn field(a: f64) -> f64 {
+    let p = Point { x: a, y: 1.0 } // refused: a struct or enum value
+    p.x
+}
+
+fn choose(a: i64) -> i64 {
+    match a { // refused: `match` and `is`
+        1 => 2
+        _ => 3
+    }
+}
+
+fn list(a: i64) -> i64 {
+    let xs: Vec<i64> = [a] // refused: a list
+    xs[0]
+}
+
+fn half(a: f32) -> f32 { a / 2.0 } // refused: a parameter of this type
+
+fn narrow() -> f64 {
+    let a: f32 = 0.5 // refused: a value of this type
+    a.to_f64()
+}
+
+fn library(a: f64) -> f64 {
+    1.0 + std.f64.lerp(a, 1.0, 0.5) // refused: a call of `std.f64.lerp`
+}
+
+fn wrap(a: i64) -> i64 {
+    a.wrapping_add(1) // refused: this call
+}
+
+@overflow(wrap) // refused: `@overflow(wrap)`
+fn wraps(a: i64) -> i64 { a + 1 }
+
+fn change(mut a: i64) { a += 1 } // refused: a `mut` parameter
+
+fn pick<T>(move a: T) -> T { a } // refused: a function with type parameters
+
+fn checked(a: i64) -> i64 requires a > 0 { a } // refused: `requires` and `ensures`
+
+fn pair(a: i64) -> (i64, i64) { (a, a) } // refused: a result of this type
+
+fn caught(a: i64) -> i64 {
+    try { failing(a)? } catch { Bad => 1 } // refused: `fail`, `try` and `catch`
+}
+
+struct Bad {}
+
+fn failing(a: i64) -> i64 fails { Bad } {
+    if a > 1 { fail Bad {} } // refused: `fail`, `try` and `catch`
+    a
+}

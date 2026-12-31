@@ -1,0 +1,46 @@
+// u64, whose upper half Lua holds as negative numbers.
+namespace cases.unsigned
+
+fn show(a: u64, b: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$a $b: ${a / b} ${a % b} ${a < b} ${a <= b} ${a > b} ${a >= b} ${a == b} ${a.to_f64()} ${a.to_i64()}\n")?
+}
+
+fn halves(n: u64) -> u64 {
+    let k = n
+    let steps = 0u64
+    while k > 0 { k = k / 2; steps += 1 }
+    steps
+}
+
+fn first_from(n: u64) -> u64 {
+    // Ends at once, though the range is larger than Lua's loops can count.
+    for i in 3..n { if i % 5 == 0 { return i } }
+    0
+}
+
+fn between(a: u64, b: u64) -> u64 {
+    let sum = 0u64
+    for i in a..b { if i % 2 == 0 { continue }; sum += i % 100 }
+    sum
+}
+
+fn up_to(n: u64) -> u64 { let sum = 0u64; for i in 1..=n { sum += i }; sum }
+
+fn wide(a: u32, b: u32) -> u64 { a.to_u64() * b.to_u64() }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    show(7, 2)?
+    show(18446744073709551615, 2)?
+    show(18446744073709551615, 10)?
+    show(18446744073709551615, 18446744073709551614)?
+    show(9223372036854775808, 9223372036854775807)?
+    show(9223372036854775807, 9223372036854775808)?
+    show(12297829382473034411, 3)?
+    show(18446744073709549569, 1)?
+    show(9223372036854776833, 1)?
+    std.sys.Stdio.write_out("${halves(18446744073709551615)} ${first_from(18446744073709551615)} ${first_from(3)}\n")?
+    std.sys.Stdio.write_out("${between(3, 10)} ${between(9223372036854775800, 9223372036854775820)} ${between(5, 5)} ${between(6, 5)}\n")?
+    std.sys.Stdio.write_out("${up_to(0)} ${up_to(10)} ${wide(4294967295, 4294967295)}\n")?
+    let n = 1u64
+    for _ in 0..63 { n = n * 2; show(n + 5, 7)? }
+}

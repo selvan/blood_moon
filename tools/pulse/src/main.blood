@@ -1,0 +1,278 @@
+/// `pulse game.blood -o game.lua`: loads the package around a Blood file with Blood's own compiler,
+/// and writes the file's functions, and what they call in the package, as one Lua file.
+namespace pulse;
+
+const USAGE: str = "usage: pulse FILE.blood -o FILE.lua [--db FOLDER]"
+
+struct Options { file: str, out: str, db: str }
+
+fn options(args: Vec<str>) -> Option<Options> {
+    let o = Options { file: "", out: "", db: "" }
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "-o" || a == "--db" {
+            if i + 1 >= args.len() { return .None }
+            if a == "-o" { o.out = args[i + 1].clone() } else { o.db = args[i + 1].clone() }
+            continue(i + 2)
+        }
+        if o.file != "" || a.starts_with("-") { return .None }
+        o.file = a.clone()
+        continue(i + 1)
+    }
+    if o.file == "" || o.out == "" { .None } else { .Some(o) }
+}
+
+fn file_name(path: str) -> str { (try std.path.file_name(path)).ok() ?? path.clone() }
+
+fn folder(path: str) -> str { let p = (try std.path.parent(path)).ok() ?? "."; if p == "" { "." } else { p } }
+
+/// The nearest folder with a `package.blood`, at or above the file, and the file's path from there.
+fn package_root(file: str) -> Option<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = folder(file)
+    let inside = file_name(file)
+    for _ in 0..32 {
+        if std.sys.Fs.exists(std.path.join(dir, "package.blood"))? { return .Some((dir, inside)) }
+        if !file.starts_with("/") || dir == "/" { return .None }
+        inside = "${file_name(dir)}/$inside"
+        dir = folder(dir)
+    }
+    .None
+}
+
+/// The Lua name of each function: its own name, or its full one if that is taken. The functions of
+/// the translated file choose first.
+fn lua_names(names: Vec<blood_core.DefName>, first: Vec<bool>) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in names { out.push("") }
+    let used: Set<str> = Set.new()
+    for round in 0u64..2 {
+        for i in 0..names.len() {
+            if first[i] != (round == 0) { continue }
+            let name = names[i].label.replace(".", "_")
+            if used.contains(name) { name = blood.declared_join(names[i].ns, names[i].label).replace(".", "_") }
+            while reserved(name) || used.contains(name) { name.push("_") }
+            let _ = used.insert(name.clone())
+            out[i] = name
+        }
+    }
+    out
+}
+
+fn place(at: Option<u64>, ctx: blood.diag.StoreSpanContext) -> str {
+    let site = match at { .Some(id) => blood.Site.Expr { id: id.to_u32() }, .None => blood.Site.Whole }
+    if blood.diag.resolve_store_site(ctx, site) is .Some(r) { return blood.diag.format_resolved_location(r) }
+    match ctx.anchor { .Some(a) => "${ctx.path}:${a.start_line}:${a.start_col}", .None => ctx.path.clone() }
+}
+
+/// Functions in an order where each stands after what it calls. One that is called too early, by a
+/// function that it calls itself, is `early`.
+struct Order { sorted: Vec<u64> = [], early: Set<u64> = Set.new(), state: Map<u64, bool> = Map.new() }
+
+fn visit(fs: Vec<Function>, at: Map<blood_core.DefId, u64>, mut o: Order, i: u64) {
+    o.state.insert(i, false)
+    for c in fs[i].calls {
+        let j = at.get_cloned(c) ?? continue
+        match o.state.get_cloned(j) {
+            .None => visit(fs, at, mut o, j)
+            .Some(done) => if !done && j != i { let _ = o.early.insert(j) }
+        }
+    }
+    o.state.insert(i, true)
+    o.sorted.push(i)
+}
+
+fn lua_file(file: str, fs: Vec<Function>, exports: Vec<str>, main: Option<str>) -> str {
+    let out = "-- Made by Pulse from $file. Change that file, not this one.\n"
+    let wanted: Set<str> = Set.new()
+    let work: Vec<str> = []
+    for f in fs { for h in f.helpers { work.push(h.clone()) } }
+    while work.len() > 0 {
+        let h = work.pop() ?? break
+        if !wanted.insert(h.clone()) { continue }
+        if helper(h) is .Some((uses, _)) { for u in uses { work.push(u.clone()) } }
+    }
+    let first = true
+    for h in helper_order() {
+        if !wanted.contains(h) { continue }
+        let (_, text) = helper(h) ?? continue
+        if first || text.contains("\n") { out.push("\n") }
+        first = false
+        out.push(text)
+        out.push("\n")
+    }
+    let at: Map<blood_core.DefId, u64> = Map.new()
+    for i in 0..fs.len() { at.insert(fs[i].id, i) }
+    let order = Order {}
+    for i in 0..fs.len() { if order.state.get_cloned(i) is .None { visit(fs, at, mut order, i) } }
+    let early = ""
+    for i in order.sorted { if order.early.contains(i) { if early != "" { early.push(", ") }; early.push(fs[i].name) } }
+    if early != "" { out.push("\nlocal $early\n") }
+    for i in order.sorted {
+        let f = fs[i]
+        out.push(if order.early.contains(i) { "\nfunction " } else { "\nlocal function " })
+        out.push(f.name)
+        out.push("(")
+        for p in 0..f.params.len() { if p > 0 { out.push(", ") }; out.push(f.params[p]) }
+        out.push(")\n")
+        for l in f.lines { out.push(l); out.push("\n") }
+        out.push("end\n")
+    }
+    if main is .Some(m) { out.push("\n$m()\n") }
+    else if exports.len() > 0 {
+        out.push("\nreturn {\n")
+        for e in exports { out.push("  $e = $e,\n") }
+        out.push("}\n")
+    }
+    out
+}
+
+fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt, blood.emit.EmitFault, blood.drive.CliError, blood.query.QueryFault, std.sys.IoError } {
+    if !std.sys.Fs.exists(o.file)? { std.sys.Stdio.eprintln("pulse: no file ${o.file}"); return 1 }
+    let (root, inside) = package_root(o.file)? ?? {
+        std.sys.Stdio.eprintln("pulse: no package.blood beside ${o.file}")
+        return 1
+    }
+    let db = if o.db == "" { std.path.join(root, ".blood/pulse") } else { o.db.clone() }
+
+    // Load and check. Pulse uses the released compiler's copy of `std`, so that it need not build one.
+    let fmt = blood.diag.RenderFormat.Compact
+    let inv = blood.drive.parse_args(["--db", db, "check"], "", fmt)?
+    let identity = blood.emit.BinaryIdentity.from_bytes(std.sys.Fs.read(compiler)?, "")?
+    let disk = blood.drive_core.system_disk()
+    let store = std.path.join(folder(compiler), "std-store")
+    let lib = blood.drive.query_std_k2(mut disk, store, identity.image)? ?? {
+        std.sys.Stdio.eprintln("pulse: no usable std-store beside $compiler")
+        return 1
+    }
+    let prof = blood.drive_core.RunProfile.off()
+    let read = match blood.drive.qv2_b2b_prepare(inv, root, mut lib, identity, inv.cmd.clone(), [], .None, [], mut prof)? {
+        .Ok(r) => r
+        .Err(why) => { std.sys.Stdio.eprintln(why.text); return why.code }
+    }
+    defer read.cs.close()
+    if !read.cs.is_clean() { std.sys.Stdio.eprintln(blood.drive.qv2_b2b_verdict(mut read, fmt, "pulse").text); return 1 }
+
+    // The package's functions, and which of them stand in the file.
+    let full: Map<blood_core.DefId, str> = Map.new()
+    for e in read.entries { full.insert(e.id, blood.declared_join(e.name.ns, e.name.label)) }
+    let names: Vec<blood_core.DefName> = []
+    let ids: Vec<blood_core.DefId> = []
+    let public: Set<blood_core.DefId> = Set.new()
+    for e in read.entries {
+        let input = read.cs.member_at(e.id)? ?? continue
+        if input.trust is .Std || !(input.batch is .Ordinary) { continue }
+        if input.visibility is .Public { let _ = public.insert(e.id) }
+        let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? continue
+        if !(draft.def.kind is .Fn) { continue }
+        names.push(e.name.clone())
+        ids.push(e.id)
+    }
+    let starts: Vec<(u32, u64)> = []
+    let first: Vec<bool> = []
+    for i in 0..ids.len() {
+        first.push(false)
+        let ctx = read.sites.context(names[i]) ?? continue
+        if ctx.path != inside { continue }
+        first[i] = true
+        starts.push((match ctx.anchor { .Some(a) => a.file_byte_lo, .None => 0 }, i))
+    }
+    let lua = lua_names(names, first)
+    let targets: Map<str, Target> = Map.new()
+    let taken: Set<str> = Set.new()
+    let index: Map<blood_core.DefId, u64> = Map.new()
+    for i in 0..ids.len() {
+        targets.insert(blood.declared_join(names[i].ns, names[i].label), Target { id: ids[i], name: lua[i].clone() })
+        let _ = taken.insert(lua[i].clone())
+        index.insert(ids[i], i)
+    }
+    let work: Vec<u64> = []
+    let exports: Vec<str> = []
+    let main: Option<str> = .None
+    starts.sort_by { (a: (u32, u64), b: (u32, u64)) -> Ordering => a.0.cmp(b.0) }
+    for s in starts {
+        work.push(s.1)
+        if names[s.1].label == "main" {
+            if main is .Some(_) { std.sys.Stdio.eprintln("pulse: ${o.file} has more than one `main`"); return 1 }
+            main = .Some(lua[s.1].clone())
+        }
+        else if public.contains(ids[s.1]) { exports.push(lua[s.1].clone()) }
+    }
+    if work.len() == 0 { std.sys.Stdio.eprintln("pulse: no functions in ${o.file}"); return 1 }
+
+    let fs: Vec<Function> = []
+    let seen: Set<u64> = Set.new()
+    let gaps: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= work.len() { break }
+        let i = work[at]
+        if !seen.insert(i) { continue(at + 1) }
+        let ctx = read.sites.context(names[i]) ?? continue(at + 1)
+        let made: Result<Function, Gap> = match load(mut read, ids[i], full, targets, ctx)? {
+            .Some(x) => try translate(x, ids[i], lua[i], taken)
+            .None => Result.Err(Gap { at: .None, what: "this function" })
+        }
+        match made {
+            .Ok(f) => {
+                for c in f.calls { if index.get_cloned(c) is .Some(j) { work.push(j) } }
+                fs.push(f)
+            }
+            .Err(g) => {
+                gaps += 1
+                std.sys.Stdio.eprintln("${place(g.at, ctx)}: Pulse can't translate ${g.what} yet")
+            }
+        }
+        continue(at + 1)
+    }
+    if gaps > 0 { return 1 }
+    if fs.len() > 180 { std.sys.Stdio.eprintln("pulse: ${fs.len()} functions are too many for one Lua file"); return 1 }
+    std.sys.Fs.write(o.out, std.bytes.of_str(lua_file(file_name(o.file), fs, exports, main)))?
+    0
+}
+
+fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_core.DefId, str>, targets: Map<str, Target>, ctx: blood.diag.StoreSpanContext) -> Option<Input> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    let input = read.cs.member_at(id)? ?? return .None
+    let refer = input.targets.clone()
+    let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? return .None
+    let raw = read.cs.output_nocache(blood.query.member_product(id, .Check), .TypedCore)? ?? return .None
+    let core = (try blood.query.decode_answer<blood.query.CheckCore>(raw)).ok() ?? return .None
+    let .Checked { cfg, slot_lineages, .. } = core.types else { return .None }
+    let def = draft.def
+    let func = match def.kind { .Fn { func } => func.clone(), _ => return .None }
+    let slots: Vec<str> = []
+    for s in slot_lineages { slots.push(match s { .Some(l) => full.get_cloned(blood.query.as_id(l)) ?? "", .None => "" }) }
+    let refs: Vec<str> = []
+    for r in def.refs {
+        refs.push(match r {
+            .External { slot } if slot.to_u64() < refer.len() => match refer[slot.to_u64()] { .Follow { lineage } => full.get_cloned(blood.query.as_id(lineage)) ?? "", _ => "" }
+            .SelfRef => full.get_cloned(id) ?? ""
+            _ => ""
+        })
+    }
+    let op_rows = cfg.ops.clone()
+    let ops = op_rows.take_rows()
+    let span_rows = cfg.spans.clone()
+    let spans = span_rows.take_rows()
+    let ops_at: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..spans.len() {
+        let e = (spans[i] ?? continue).to_u64()
+        let list = ops_at.get_cloned(e) ?? []
+        list.push(i)
+        ops_at.insert(e, list)
+    }
+    let locals = blood.scoped_pres_locals(def, 512, 1 << 24) ?? return .None
+    .Some(Input { def: def.clone(), func, cfg: cfg.clone(), ops, ops_at, slots, refs, targets: targets.clone(), locals, local_names: ctx.smap.locals.clone() })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let o = options(std.os.args()) ?? { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let compiler = std.sys.Env.var("PULSE_BLOOD") ?? { std.sys.Stdio.eprintln("pulse: set PULSE_BLOOD to the Blood compiler"); return 2 }
+        try { run(o, compiler)? } catch {
+            blood.drive_core.IoFailed { path, .. } => { std.sys.Stdio.eprintln("pulse: can't read or write $path"); 1 }
+            blood.drive_core.BackingRefused { dir, fault } => { std.sys.Stdio.eprintln("pulse: std-store refused: $dir: ${fault.what}"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("pulse: can't read or write $path"); 1 }
+            _ => { std.sys.Stdio.eprintln("pulse: the compiler failed"); 1 }
+        }
+    }
+}

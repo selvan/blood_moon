@@ -1,0 +1,7 @@
+Package {
+    name: "pulse"
+    entry: "pulse.main"
+    deps: [Dep { name: "blood", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }, Dep { name: "blood_core", caps: [] }]
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+    ffi: Ffi {}
+}

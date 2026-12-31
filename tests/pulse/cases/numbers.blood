@@ -1,0 +1,84 @@
+// Integers and decimals: rounding, signs, limits, and how they are printed.
+namespace cases.numbers
+
+fn show_division(a: i64, b: i64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$a / $b = ${a / b}, $a % $b = ${a % b}\n")?
+}
+
+fn show_decimals(a: f64, b: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$a $b: ${a + b} ${a - b} ${a * b} ${a / b} ${a % b} ${-a}\n")?
+    std.sys.Stdio.write_out("${a < b} ${a <= b} ${a > b} ${a >= b} ${a == b} ${a != b}\n")?
+}
+
+fn show_whole(x: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$x -> ${x.to_i64()}\n")?
+}
+
+// The next of a row of numbers that look random: xorshift needs shifts, so this multiplies.
+fn next(seed: i64) -> i64 { (seed * 48271) % 2147483647 }
+
+fn scaled(x: f64, power: i64) -> f64 {
+    let out = x
+    for _ in 0..power { out *= 2.0 }
+    for _ in 0..-power { out /= 2.0 }
+    out
+}
+
+fn small(a: i32, b: i32, c: u8, d: u8) -> i32 { a / b + a % b + (c / d).to_i32() + (c % d).to_i32() }
+
+fn narrow(n: i64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$n: ${n.to_u8()} ${n.to_i8()} ${n.to_u16()} ${n.to_i16()} ${n.to_u32()} ${n.to_i32()} ${n.to_u64()}\n")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    show_division(7, 2)?
+    show_division(-7, 2)?
+    show_division(7, -2)?
+    show_division(-7, -2)?
+    show_division(-8, 2)?
+    show_division(0, -5)?
+    show_division(9223372036854775807, -1)?
+    show_division(-9223372036854775808, 3)?
+    show_division(-9223372036854775808, 9223372036854775807)?
+    show_decimals(1.5, 0.25)?
+    show_decimals(-7.5, 2.0)?
+    show_decimals(1.0, 0.0)?
+    show_decimals(0.0, -0.0)?
+    show_decimals(0.0 / 0.0, 1.0)?
+    show_decimals(1e300, 1e-300)?
+    show_decimals(0.1, 0.2)?
+    for x in 0i64..12 { show_whole((x - 6).to_f64() * 0.5)? }
+    show_whole(1e30)?
+    show_whole(-1e30)?
+    show_whole(9223372036854774784.0)?
+    show_whole(0.0 / 0.0)?
+    std.sys.Stdio.write_out("${small(-17, 5, 200, 7)} ${small(17, -5, 9, 10)}\n")?
+    narrow(0)?
+    narrow(-1)?
+    narrow(200)?
+    narrow(40000)?
+    narrow(-3000000000)?
+    narrow(9223372036854775807)?
+    std.sys.Stdio.write_out("${9007199254740993i64.to_f64()} ${9223372036854775807i64.to_f64()} ${12i64 & 10} ${12i64 | 3} ${12i64 ^ 10}\n")?
+    std.sys.Stdio.write_out("${100.0f64} ${123456789012345680.0f64} ${1e15f64} ${1e16f64} ${1e17f64} ${0.001f64} ${0.0001f64} ${0.00001f64} ${1.5e-7f64}\n")?
+    std.sys.Stdio.write_out("${5e-324f64} ${2.2250738585072014e-308f64} ${1.7976931348623157e308f64} ${std.f64.sqrt(2.0)} ${2i64 - -3} ${-(-3i64)}\n")?
+
+    // Many decimals of all sizes. A power of two is where the shortest text is hardest to find.
+    let seed = 12345
+    for i in 0i64..3000 {
+        seed = next(seed)
+        let power = seed % 2000 - 1000
+        seed = next(seed)
+        let whole = scaled(1.0, power)
+        let mixed = scaled(seed.to_f64() / 2147483647.0, power)
+        let short = (seed % 100000).to_f64() / 1000.0
+        std.sys.Stdio.write_out("$i $whole $mixed $short ${scaled(1.0, -1000 - i % 75)} ${scaled(short, -1050)}\n")?
+    }
+    for _ in 0..500 {
+        seed = next(seed)
+        let a = seed - 1073741824
+        seed = next(seed)
+        let b = seed % 2001 - 1000
+        if b != 0 { show_division(a * 1048576 + b, b)? }
+    }
+}

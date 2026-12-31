@@ -1,0 +1,187 @@
+/// Lua text: precedence, names, literals, and the small helper functions a translated file may need.
+namespace pulse;
+
+/// A Lua expression and how tightly it binds.
+struct Lua { text: str, level: u64 }
+
+const OR: u64 = 1
+const AND: u64 = 2
+const COMPARE: u64 = 3
+const BIT_OR: u64 = 4
+const BIT_XOR: u64 = 5
+const BIT_AND: u64 = 6
+const CONCAT: u64 = 9
+const ADD: u64 = 10
+const MUL: u64 = 11
+const UNARY: u64 = 12
+const ATOM: u64 = 20
+
+fn atom(text: str) -> Lua { Lua { text: text.clone(), level: ATOM } }
+
+/// The expression, in brackets if it binds more loosely than `least`.
+fn wrapped(e: Lua, least: u64) -> str { if e.level < least { "(${e.text})" } else { e.text.clone() } }
+
+/// Operators group to the left, so an equal level on the right needs brackets.
+fn infix(a: Lua, op: str, b: Lua, level: u64) -> Lua {
+    Lua { text: "${wrapped(a, level)} $op ${wrapped(b, level + 1)}", level }
+}
+
+fn call(name: str, args: Vec<Lua>) -> Lua {
+    let text = "$name("
+    for i in 0..args.len() {
+        if i > 0 { text.push(", ") }
+        text.push(args[i].text)
+    }
+    text.push(")")
+    atom(text)
+}
+
+fn lua_text(s: str) -> str {
+    let out = "\""
+    let bytes: [u8] = s
+    let from: u64 = 0
+    for i in 0..s.len {
+        let b = bytes[i]
+        if b >= 32u8 && b != 34u8 && b != 92u8 && b != 127u8 { continue }
+        out.push(s[from..i])
+        from = i + 1
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 9u8 { out.push("\\t") }
+        else {
+            // Three digits, so that a digit that follows can't join them.
+            out.push(if b < 10u8 { "\\00" } else if b < 100u8 { "\\0" } else { "\\" })
+            out.push("$b")
+        }
+    }
+    out.push(s[from..s.len])
+    out.push("\"")
+    out
+}
+
+/// `bits` is the value as the compiler holds it: a signed one is extended to 64 bits.
+fn lua_int(bits: u64, signed: bool) -> Lua {
+    let v = bits.to_i64()
+    if v == std.i64.MIN {
+        if signed { atom("math.mininteger") } else { atom("0x8000000000000000") }
+    } else if v >= 0 { atom("$v") }
+    else if signed { Lua { text: "$v", level: UNARY } }
+    else { let hex = "0x"; hex.push_hex_u64(bits, 16); atom(hex) }
+}
+
+fn lua_float(bits: u64) -> Lua {
+    let x = std.f64.from_bits(bits)
+    Lua { text: "$x", level: if bits >> 63 == 1 { UNARY } else { ATOM } }
+}
+
+/// Names a translated local or function must not take: keywords, the globals used here, helpers.
+fn reserved(name: str) -> bool {
+    match name {
+        "and" | "break" | "do" | "else" | "elseif" | "end" | "false" | "for" | "function" | "global" | "goto" | "if" | "in" | "local" | "nil" | "not" | "or" | "repeat" | "return" | "then" | "true" | "until" | "while" => true
+        "math" | "string" | "io" | "assert" | "tostring" | "tonumber" | "_" | "_G" | "_ENV" => true
+        _ => helper(name) is .Some
+    }
+}
+
+/// A Lua helper by name: the helpers it uses itself, and its text.
+fn helper(name: str) -> Option<(Vec<str>, str)> {
+    let text = match name {
+        "sqrt" => "local sqrt = math.sqrt"
+        "fmod" => "local fmod = math.fmod"
+        "ult" => "local ult = math.ult"
+        "div" => r#"-- Blood's `/` on integers rounds towards zero, Lua's `//` rounds down.
+local function div(a, b)
+  local q = a // b
+  if q < 0 and q * b ~= a then return q + 1 end
+  return q
+end"#
+        "before" => r#"-- The last value of a loop up to, but not including, n.
+local function before(n)
+  if n == math.mininteger then return -math.huge end
+  return n - 1
+end"#
+        "before_u64" => r#"-- The same for a u64. One of 2^63 or more is negative in Lua.
+local function before_u64(n)
+  if n < 0 then return math.huge end
+  return n - 1
+end"#
+        "upto_u64" => r#"-- The last value of a loop up to and including the u64 n.
+local function upto_u64(n)
+  if n < 0 then return math.huge end
+  return n
+end"#
+        "div_u64" => r#"local function div_u64(a, b)
+  if b < 0 then return ult(a, b) and 0 or 1 end
+  if a >= 0 then return a // b end
+  local q = ((a >> 1) // b) << 1
+  if ult(a - q * b, b) then return q end
+  return q + 1
+end"#
+        "rem_u64" => r#"local function rem_u64(a, b)
+  return a - div_u64(a, b) * b
+end"#
+        "u64_text" => r#"local function u64_text(x)
+  if x >= 0 then return tostring(x) end
+  local q = (x >> 1) // 5
+  return q .. (x - q * 10)
+end"#
+        "u64_float" => r#"local function u64_float(x)
+  if x >= 0 then return x + 0.0 end
+  return ((x >> 1) | (x & 1)) * 2.0
+end"#
+        "to_i64" => r#"-- Rounds towards zero. Too large or small gives the nearest i64, NaN gives 0.
+local function to_i64(x)
+  if x ~= x then return 0 end
+  if x >= 0x1p63 then return math.maxinteger end
+  if x <= -0x1p63 then return math.mininteger end
+  return x < 0 and math.ceil(x) or math.floor(x)
+end"#
+        "f64_text" => r#"-- The shortest text that reads back as x, laid out as Blood does.
+local function f64_text(x)
+  if x ~= x then return "NaN" end
+  if x == math.huge then return "inf" end
+  if x == -math.huge then return "-inf" end
+  if x == 0 then return 1 / x < 0 and "-0.0" or "0.0" end
+  local sign = ""
+  if x < 0 then sign, x = "-", -x end
+  local digits, e
+  for n = x < 0x1p-1022 and 0 or 14, 16 do
+    local s = string.format("%." .. n .. "e", x)
+    local whole, exp = s:match("^([%d.]+)e(.+)$")
+    digits, e = whole:gsub("%.", ""), tonumber(exp)
+    if tonumber(s) == x then break end
+    -- At a power of two, the next text up can be right where the nearest is not.
+    local up = tostring(tonumber(digits) + 1)
+    if #up == #digits and tonumber(up .. "e" .. (e - n)) == x then
+      digits = up
+      break
+    end
+  end
+  digits = digits:gsub("0+$", "")
+  local n, point = #digits, e + 1
+  if point > 0 and point <= 16 then
+    if n <= point then return sign .. digits .. ("0"):rep(point - n) .. ".0" end
+    return sign .. digits:sub(1, point) .. "." .. digits:sub(point + 1)
+  end
+  if point <= 0 and point > -4 then return sign .. "0." .. ("0"):rep(-point) .. digits end
+  local rest = n > 1 and "." .. digits:sub(2) or ""
+  return sign .. digits:sub(1, 1) .. rest .. "e" .. string.format("%d", e)
+end"#
+        "write_out" => r#"local function write_out(text)
+  assert(io.write(text))
+end"#
+        _ => return .None
+    }
+    let uses: Vec<str> = match name {
+        "div_u64" => ["ult"]
+        "rem_u64" => ["div_u64"]
+        _ => []
+    }
+    .Some((uses, text.clone()))
+}
+
+/// The order helpers are written in: each stands after what it uses.
+fn helper_order() -> Vec<str> {
+    ["sqrt", "fmod", "ult", "div", "before", "before_u64", "upto_u64", "div_u64", "rem_u64", "u64_text", "u64_float", "to_i64", "f64_text", "write_out"]
+}

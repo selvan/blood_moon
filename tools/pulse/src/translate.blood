@@ -1,0 +1,830 @@
+/// One checked Blood function to Lua. The compiler has already resolved names and types: this walks
+/// its tree for the shape, and asks its flow graph (`blood.cfg.Cfg`) what an operator works on and
+/// what a call reaches. Anything not listed here is a `Gap`, never a guess.
+namespace pulse;
+
+/// Something Pulse can't translate, at expression `at` (`None`: the whole function).
+struct Gap { at: Option<u64>, what: str }
+
+/// A function of the package that a translated one may call.
+struct Target { id: blood_core.DefId, name: str }
+
+/// What the compiler knows about one function.
+struct Input {
+    def: blood.Def
+    func: blood.DefFn
+    cfg: blood.cfg.Cfg
+    ops: Vec<blood.cfg.Op>
+    /// The rows of `ops` made for each expression.
+    ops_at: Map<u64, Vec<u64>>
+    /// The full names behind `cfg`'s slots and behind the tree's references.
+    slots: Vec<str>
+    refs: Vec<str>
+    targets: Map<str, Target>
+    locals: blood.PresLocalTable
+    local_names: Vec<str>
+}
+
+@derive(Copy, Eq)
+enum Ty { Unit, Bool, Int { signed: bool, bits: u8 }, Float, Text }
+
+/// Where an expression's value goes.
+enum Dest { Drop, Return, Set(str) }
+
+struct Loop { dest: Dest, inits: Vec<str>, label: str, jumps: bool = false, breaks: bool = false }
+
+struct Output {
+    lines: Vec<str> = []
+    indent: u64 = 1
+    /// The Lua name of each Blood local, by its slot.
+    names: Map<u64, str> = Map.new()
+    /// The Lua names that mean something at this point, innermost last.
+    active: Vec<str> = []
+    taken: Set<str> = Set.new()
+    loops: Vec<Loop> = []
+    labels: u64 = 0
+    helpers: Set<str> = Set.new()
+    calls: Vec<blood_core.DefId> = []
+}
+
+struct Function { id: blood_core.DefId, name: str, params: Vec<str>, lines: Vec<str>, helpers: Vec<str>, calls: Vec<blood_core.DefId> }
+
+fn gap<T>(e: std.meta.Expr, what: str) -> T fails { Gap } { fail Gap { at: .Some(e.id), what: what.clone() } }
+
+fn line(mut o: Output, text: str) {
+    let out = ""
+    for _ in 0..o.indent { out.push("  ") }
+    out.push(text)
+    o.lines.push(out)
+}
+
+fn use_helper(mut o: Output, name: str) -> str { let _ = o.helpers.insert(name.clone()); name.clone() }
+
+/// A Lua name for a new local. A name that already means something here gets a number, so that a
+/// value on its way to an outer local can't land in an inner one.
+fn fresh(mut o: Output, wanted: str) -> str {
+    let name = wanted.clone()
+    let n: u64 = 1
+    while o.active.contains(name) || o.taken.contains(name) || reserved(name) {
+        n += 1
+        name = "${wanted}_$n"
+    }
+    o.active.push(name.clone())
+    name
+}
+
+fn leave_scope(mut o: Output, mark: u64) { while o.active.len() > mark { let _ = o.active.pop() ?? break } }
+
+fn slot_name(x: Input, slot: Option<u32>) -> str {
+    let i = (slot ?? return "x").to_u64()
+    if i >= x.local_names.len() { return "x" }
+    let name = x.local_names[i].clone()
+    if name == "" || name.starts_with("_") { "x" } else { name }
+}
+
+fn declare(x: Input, mut o: Output, slot: Option<u32>) -> str {
+    let name = fresh(mut o, slot_name(x, slot))
+    if slot is .Some(i) { o.names.insert(i.to_u64(), name.clone()) }
+    name
+}
+
+fn local_name(x: Input, o: Output, e: std.meta.Expr) -> str fails { Gap } {
+    let slot = x.locals.expr_at(e.id) ?? return gap(e, "this name")?
+    o.names.get_cloned(slot.to_u64()) ?? return gap(e, "this name")?
+}
+
+// Types.
+
+fn node_ty(x: Input, id: blood.TyId) -> Option<Ty> {
+    match x.cfg.types.nodes[blood.Ordinal.index(id)] {
+        .Unit => .Some(Ty.Unit)
+        .Bool => .Some(Ty.Bool)
+        .Int { signed, bits } => .Some(Ty.Int { signed, bits })
+        .Float { bits } if bits == 64 => .Some(Ty.Float)
+        .Str => .Some(Ty.Text)
+        _ => .None
+    }
+}
+
+fn written_ty(x: Input, t: std.meta.Ty) -> Option<Ty> {
+    match x.def.types[t.id] {
+        .Unit => .Some(Ty.Unit)
+        .Bool => .Some(Ty.Bool)
+        .Str => .Some(Ty.Text)
+        .Scalar { kind } => match kind {
+            .U8 => .Some(Ty.Int { signed: false, bits: 8 })
+            .U16 => .Some(Ty.Int { signed: false, bits: 16 })
+            .U32 => .Some(Ty.Int { signed: false, bits: 32 })
+            .U64 => .Some(Ty.Int { signed: false, bits: 64 })
+            .I8 => .Some(Ty.Int { signed: true, bits: 8 })
+            .I16 => .Some(Ty.Int { signed: true, bits: 16 })
+            .I32 => .Some(Ty.Int { signed: true, bits: 32 })
+            .I64 => .Some(Ty.Int { signed: true, bits: 64 })
+            .F64 => .Some(Ty.Float)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+fn arg_ty(x: Input, a: blood.cfg.Arg) -> Option<Ty> {
+    match a {
+        .Temp { temp } => node_ty(x, blood.at(x.cfg.temps, temp))
+        .Site { site } => node_ty(x, blood.at(x.cfg.places, blood.at(x.cfg.uses, site).place).ty)
+    }
+}
+
+fn rows(x: Input, e: std.meta.Expr) -> Vec<u64> { x.ops_at.get_cloned(e.id) ?? [] }
+
+/// The type of a leaf or a call, from the operation the compiler made for it.
+fn value_ty(x: Input, e: std.meta.Expr) -> Option<Ty> {
+    for i in rows(x, e) {
+        match x.ops[i] {
+            .Read { dst, .. } | .Pure { dst, .. } | .Call { dst, .. } | .Intrinsic { dst, .. } => return node_ty(x, blood.at(x.cfg.temps, dst))
+            _ => ()
+        }
+    }
+    .None
+}
+
+fn is_unit(x: Input, e: std.meta.Expr) -> bool {
+    match x.def.exprs[e.id] { .Unit => true, .Lit { lit } => lit is .Unit, _ => false }
+}
+
+fn operand_ty(x: Input, e: std.meta.Expr) -> Ty fails { Gap } {
+    for i in rows(x, e) {
+        if x.ops[i] is .Pure { scalar, args, .. } && (scalar is .Binary || scalar is .Unary) && args.len() > 0 {
+            return arg_ty(x, args[0]) ?? return gap(e, "an operator on this type")?
+        }
+    }
+    gap(e, "an operator on this type")?
+}
+
+// Text such as "a $b": the compiler makes it a `let` of a text that is then pushed to.
+
+enum Piece { Fixed(str), Shown(std.meta.Expr) }
+
+fn is_local(x: Input, e: std.meta.Expr, name: str) -> bool { x.def.exprs[e.id] is .Local { name: raw } && raw == name }
+
+fn ref_name(x: Input, target: std.meta.Def) -> str { if target.id < x.refs.len() { x.refs[target.id].clone() } else { "" } }
+
+fn text_pieces(x: Input, e: std.meta.Expr) -> Option<Vec<Piece>> {
+    let std.meta.ExprNode.Let { value, name, body, .. } = x.def.exprs[e.id] else { return .None }
+    let std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: first } } = x.def.exprs[value.id] else { return .None }
+    let std.meta.ExprNode.Block { stmts, has_tail, tail } = x.def.exprs[body.id] else { return .None }
+    if !has_tail || stmts.len() == 0 || !is_local(x, tail, name) { return .None }
+    let out: Vec<Piece> = []
+    if first != "" { out.push(Piece.Fixed(first.clone())) }
+    for s in stmts {
+        let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = x.def.exprs[s.id] else { return .None }
+        if args.len() != 2 { return .None }
+        if has_member && member == "show" && ref_name(x, callee) == "std.Show" && is_local(x, args[1].value, name) {
+            out.push(Piece.Shown(args[0].value))
+        } else if is_text_push(x, s) && is_local(x, args[0].value, name) && x.def.exprs[args[1].value.id] is .Lit { lit: std.meta.Literal.Str { value: more } } {
+            out.push(Piece.Fixed(more.clone()))
+        } else { return .None }
+    }
+    .Some(out)
+}
+
+fn is_text_push(x: Input, e: std.meta.Expr) -> bool {
+    for i in rows(x, e) { if x.ops[i] is .Intrinsic { row, .. } && row is .StrPush { return true } }
+    false
+}
+
+/// The type a `Show` call prints.
+fn shown_ty(x: Input, body: std.meta.Expr, shown: std.meta.Expr) -> Option<Ty> {
+    let std.meta.ExprNode.Block { stmts, .. } = x.def.exprs[body.id] else { return .None }
+    for s in stmts {
+        if x.def.exprs[s.id] is .Call { args, .. } && args.len() > 0 && args[0].value.id == shown.id {
+            for i in rows(x, s) { if x.ops[i] is .Call { args: given, .. } && given.len() > 0 { return arg_ty(x, given[0]) } }
+        }
+    }
+    .None
+}
+
+// Calls.
+
+enum Reached { User(Target), Sqrt, Cast { from: Ty, to: Ty }, WriteOut(std.meta.Expr) }
+
+fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
+    let std.meta.ExprNode.Call { callee, type_args, has_member, args, .. } = x.def.exprs[e.id] else { return gap(e, "this call")? }
+    let written = ref_name(x, callee)
+    if type_args.len() > 0 { return gap(e, "a call with type arguments")? }
+    for a in args { if a.convention is .Inout { return gap(a.value, "a `mut` argument")? } }
+    let name = written
+    for i in rows(x, e) {
+        match x.ops[i] {
+            .Intrinsic { dst, row, args: given, .. } => {
+                if row is .F64Sqrt { return Reached.Sqrt }
+                if row is .Cast && given.len() == 1 {
+                    let from = arg_ty(x, given[0]) ?? return gap(e, "a conversion of this type")?
+                    let to = node_ty(x, blood.at(x.cfg.temps, dst)) ?? return gap(e, "a conversion to this type")?
+                    return Reached.Cast { from, to }
+                }
+            }
+            .Call { callee: found, args: given, .. } => match found {
+                .Slot { slot } => {
+                    name = x.slots[slot.to_u64()].clone()
+                    if given.len() != args.len() { return gap(e, "a call that leaves out arguments")? }
+                }
+                .SelfRef => {
+                    if given.len() != args.len() { return gap(e, "a call that leaves out arguments")? }
+                }
+                // Operation 1 of `std.sys.Stdio` is `write_out` (checked by tests/pulse).
+                .Op { slot, op } if op == 1 && x.slots[slot.to_u64()] == "std.sys.Stdio" && args.len() == 2 => return Reached.WriteOut(args[1].value)
+                .Op { slot, .. } => name = x.slots[slot.to_u64()].clone()
+                _ => return gap(e, "this call")?
+            }
+            _ => ()
+        }
+    }
+    if !has_member && x.targets.get_cloned(name) is .Some(t) { return Reached.User(t) }
+    gap(e, if name == "" { "this call" } else { "a call of `$name`" })?
+}
+
+fn convert(e: std.meta.Expr, mut o: Output, move v: Lua, from: Ty, to: Ty) -> Lua fails { Gap } {
+    match (from, to) {
+        (Ty.Int { signed, bits }, Ty.Float) => {
+            if !signed && bits == 64 { return call(use_helper(mut o, "u64_float"), [v]) }
+            infix(v, "+", atom("0.0"), ADD)
+        }
+        (Ty.Int { signed: s1, bits: b1 }, Ty.Int { signed: s2, bits: b2 }) => {
+            // A 64-bit value has the same bits either way. Others fit, or keep only their low bits.
+            if b2 == 64 || (s1 == s2 && b1 <= b2) || (!s1 && s2 && b1 < b2) { return v }
+            let size = 1i64 << b2.to_i64()
+            if !s2 { return infix(v, "&", atom("${size - 1}"), BIT_AND) }
+            let half = size / 2
+            Lua { text: "(${wrapped(v, ADD)} + $half & ${size - 1}) - $half", level: ADD }
+        }
+        (Ty.Float, Ty.Int { signed, bits }) if signed && bits == 64 => call(use_helper(mut o, "to_i64"), [v])
+        _ => gap(e, "this conversion")?
+    }
+}
+
+// Expressions that need no statements of their own.
+
+fn inline(x: Input, e: std.meta.Expr) -> bool {
+    match x.def.exprs[e.id] {
+        .Lit | .Unit | .Local | .Param => true
+        .Unary { operand, .. } => inline(x, operand)
+        .Binary { lhs, rhs, .. } => inline(x, lhs) && inline(x, rhs)
+        .Call { args, .. } => { for a in args { if !inline(x, a.value) { return false } }; true }
+        .Propagate { value } | .Move { value } => inline(x, value)
+        // `c and a or b` is right only when `a` can't be false or nil: a number.
+        .If { cond, then_branch, else_branch } => leaf(x, then_branch) && leaf(x, else_branch) && inline(x, cond) && is_number(x, then_branch)
+        .Let => {
+            let pieces = text_pieces(x, e) ?? return false
+            for p in pieces { if p is .Shown(v) && !inline(x, v) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+fn leaf(x: Input, e: std.meta.Expr) -> bool { !(x.def.exprs[e.id] is .If) && inline(x, e) }
+
+fn is_number(x: Input, e: std.meta.Expr) -> bool {
+    if x.def.exprs[e.id] is .Binary { op, .. } { return !(op is .And | .Or | .Eq | .Ne | .Lt | .Le | .Gt | .Ge) }
+    match value_ty(x, e) { .Some(t) => t is .Int || t is .Float, .None => false }
+}
+
+/// Whether leaving the expression out would leave out something that shows.
+fn matters(x: Input, e: std.meta.Expr) -> bool {
+    match x.def.exprs[e.id] {
+        .Lit | .Unit | .Local | .Param => false
+        .Unary { operand, .. } => matters(x, operand)
+        .Binary { op, lhs, rhs } => op is .Div || op is .Rem || matters(x, lhs) || matters(x, rhs)
+        _ => true
+    }
+}
+
+fn is_constant(x: Input, e: std.meta.Expr) -> bool { x.def.exprs[e.id] is .Lit }
+
+/// The values of `es`, in order. If a later one needs statements, those run after the earlier
+/// values, so the earlier ones are kept in locals first.
+fn values(x: Input, mut o: Output, es: Vec<std.meta.Expr>) -> Vec<Lua> fails { Gap } {
+    let last = 0
+    for i in 0..es.len() { if !inline(x, es[i]) { last = i } }
+    let out: Vec<Lua> = []
+    for i in 0..es.len() {
+        let v = value(x, mut o, es[i])?
+        if i < last && !is_constant(x, es[i]) {
+            let t = fresh(mut o, "t")
+            line(mut o, "local $t = ${v.text}")
+            out.push(atom(t))
+        } else { out.push(v) }
+    }
+    out
+}
+
+fn value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
+    if !inline(x, e) {
+        match x.def.exprs[e.id] {
+            .If | .Block | .Let | .Destructure | .TailLoop => {
+                if x.def.exprs[e.id] is .Let && text_pieces(x, e) is .Some { return text_value(x, mut o, e)? }
+                let t = fresh(mut o, "t")
+                line(mut o, "local $t")
+                if statement(x, mut o, e, Dest.Set(t.clone()), false)? { return gap(e, "a value that is never there")? }
+                return atom(t)
+            }
+            _ => ()
+        }
+    }
+    match x.def.exprs[e.id] {
+        .Unit => atom("nil")
+        .Lit { lit } => literal(x, e, lit)?
+        .Local | .Param => {
+            if value_ty(x, e) is .None { return gap(e, "a value of this type")? }
+            atom(local_name(x, o, e)?)
+        }
+        .Unary { op, operand } => {
+            let v = value(x, mut o, operand)?
+            match op {
+                .Not => Lua { text: "not ${wrapped(v, UNARY)}", level: UNARY }
+                .Neg => match operand_ty(x, e)? {
+                    Ty.Float | Ty.Int => Lua { text: "-${wrapped(v, UNARY + 1)}", level: UNARY }
+                    _ => gap(e, "`-` on this type")?
+                }
+                .BitNot => gap(e, "`~`")?
+            }
+        }
+        .Binary { op, lhs, rhs } => binary(x, mut o, e, op, lhs, rhs)?
+        .If { cond, then_branch, else_branch } => {
+            let c = value(x, mut o, cond)?
+            let a = value(x, mut o, then_branch)?
+            let b = value(x, mut o, else_branch)?
+            Lua { text: "${wrapped(c, AND)} and ${wrapped(a, COMPARE)} or ${wrapped(b, AND)}", level: OR }
+        }
+        .Let => text_value(x, mut o, e)?
+        .Propagate { value: inner } => match x.def.exprs[inner.id] {
+            // Only `write_out` fails in what Pulse translates, and that ends the program.
+            .Call => value(x, mut o, inner)?
+            _ => gap(e, "`?` here")?
+        }
+        .Move { value: inner } => value(x, mut o, inner)?
+        .Call { args, .. } => {
+            match reached(x, e)? {
+                .User(t) => {
+                    let given: Vec<std.meta.Expr> = []
+                    for a in args { given.push(a.value) }
+                    let vs = values(x, mut o, given)?
+                    o.calls.push(t.id)
+                    call(t.name, vs)
+                }
+                .Sqrt => { let v = value(x, mut o, args[0].value)?; call(use_helper(mut o, "sqrt"), [v]) }
+                .Cast { from, to } => { let v = value(x, mut o, args[0].value)?; convert(e, mut o, move v, from, to)? }
+                .WriteOut(text) => {
+                    if !(x.def.exprs[text.id] is .Lit { lit: std.meta.Literal.Str }) && text_pieces(x, text) is .None && !(value_ty(x, text) is .Some(t) && t is .Text) {
+                        return gap(text, "writing anything but text")?
+                    }
+                    let v = value(x, mut o, text)?
+                    call(use_helper(mut o, "write_out"), [v])
+                }
+            }
+        }
+        node => gap(e, node_text(node))?
+    }
+}
+
+fn literal(x: Input, e: std.meta.Expr, lit: std.meta.Literal) -> Lua fails { Gap } {
+    if lit is .Unit { return atom("nil") }
+    if lit is .Str { value } { return atom(lua_text(value)) }
+    if lit is .Bool { value } { return atom("$value") }
+    for i in rows(x, e) {
+        if x.ops[i] is .Pure { dst, scalar: blood.cfg.Scalar.Lit { bits }, .. } {
+            match node_ty(x, blood.at(x.cfg.temps, dst)) {
+                .Some(t) => match t {
+                    Ty.Int { signed, .. } => return lua_int(bits, signed)
+                    Ty.Float => return lua_float(bits)
+                    _ => ()
+                }
+                .None => ()
+            }
+        }
+    }
+    gap(e, "a value of this type")?
+}
+
+fn text_value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
+    let pieces = text_pieces(x, e) ?? return gap(e, "this text")?
+    let std.meta.ExprNode.Let { body, .. } = x.def.exprs[e.id] else { return gap(e, "this text")? }
+    let shown: Vec<std.meta.Expr> = []
+    for p in pieces { if p is .Shown(v) { shown.push(v) } }
+    let vs = values(x, mut o, shown)?
+    let parts: Vec<Lua> = []
+    let at = 0
+    for p in pieces {
+        match p {
+            .Fixed(s) => parts.push(atom(lua_text(s)))
+            .Shown(v) => {
+                let l = Lua { text: vs[at].text.clone(), level: vs[at].level }
+                at += 1
+                let t = shown_ty(x, body, v) ?? return gap(v, "showing a value of this type")?
+                parts.push(match t {
+                    Ty.Text => l
+                    Ty.Int { signed, bits } => if !signed && bits == 64 { call(use_helper(mut o, "u64_text"), [l]) } else if pieces.len() == 1 { call("tostring", [l]) } else { l }
+                    Ty.Float => call(use_helper(mut o, "f64_text"), [l])
+                    Ty.Bool => call("tostring", [l])
+                    Ty.Unit => return gap(v, "showing a value of this type")?
+                })
+            }
+        }
+    }
+    let out = wrapped(parts[0], if parts.len() == 1 { 0 } else { CONCAT + 1 })
+    for i in 1..parts.len() { out.push(" .. "); out.push(wrapped(parts[i], CONCAT + 1)) }
+    Lua { text: out, level: if parts.len() == 1 { parts[0].level } else { CONCAT } }
+}
+
+fn binary(x: Input, mut o: Output, e: std.meta.Expr, op: std.meta.BinOp, lhs: std.meta.Expr, rhs: std.meta.Expr) -> Lua fails { Gap } {
+    if op is .And || op is .Or {
+        let is_and = op is .And
+        if inline(x, rhs) {
+            let a = value(x, mut o, lhs)?
+            let b = value(x, mut o, rhs)?
+            return if is_and { infix(a, "and", b, AND) } else { infix(a, "or", b, OR) }
+        }
+        let t = fresh(mut o, "t")
+        let a = value(x, mut o, lhs)?
+        line(mut o, "local $t = ${a.text}")
+        line(mut o, if is_and { "if $t then" } else { "if not $t then" })
+        let _ = inner(x, mut o, rhs, Dest.Set(t.clone()), false)?
+        line(mut o, "end")
+        return atom(t)
+    }
+    let vs = values(x, mut o, [lhs, rhs])?
+    let a = Lua { text: vs[0].text.clone(), level: vs[0].level }
+    let b = Lua { text: vs[1].text.clone(), level: vs[1].level }
+    let t = operand_ty(x, e)?
+    match op {
+        .Eq => return infix(a, "==", b, COMPARE)
+        .Ne => return infix(a, "~=", b, COMPARE)
+        _ => ()
+    }
+    let (float, signed, bits): (bool, bool, u8) = match t {
+        Ty.Float => (true, true, 64)
+        Ty.Int { signed, bits } => (false, signed, bits)
+        _ => return gap(e, "this operator on this type")?
+    }
+    let big = !signed && bits == 64
+    match op {
+        .Add => infix(a, "+", b, ADD)
+        .Sub => infix(a, "-", b, ADD)
+        .Mul => infix(a, "*", b, MUL)
+        .Div => if float { infix(a, "/", b, MUL) } else if big { call(use_helper(mut o, "div_u64"), [a, b]) } else if signed { call(use_helper(mut o, "div"), [a, b]) } else { infix(a, "//", b, MUL) }
+        .Rem => if big { call(use_helper(mut o, "rem_u64"), [a, b]) } else if signed { call(use_helper(mut o, "fmod"), [a, b]) } else { infix(a, "%", b, MUL) }
+        .Lt => if big { call(use_helper(mut o, "ult"), [a, b]) } else { infix(a, "<", b, COMPARE) }
+        .Gt => if big { call(use_helper(mut o, "ult"), [b, a]) } else { infix(a, ">", b, COMPARE) }
+        .Le => if big { Lua { text: "not ${call(use_helper(mut o, "ult"), [b, a]).text}", level: UNARY } } else { infix(a, "<=", b, COMPARE) }
+        .Ge => if big { Lua { text: "not ${call(use_helper(mut o, "ult"), [a, b]).text}", level: UNARY } } else { infix(a, ">=", b, COMPARE) }
+        .BitAnd => infix(a, "&", b, BIT_AND)
+        .BitOr => infix(a, "|", b, BIT_OR)
+        .BitXor => infix(a, "~", b, BIT_XOR)
+        .Shl | .Shr => gap(e, "a shift")?
+        _ => gap(e, "this operator")?
+    }
+}
+
+// Statements. Each function here returns whether control never gets past what it wrote.
+
+fn finish(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails { Gap } {
+    if is_unit(x, e) { return dest is .Return }
+    match dest {
+        .Drop => {
+            let v = value(x, mut o, e)?
+            if is_call(x, e) { line(mut o, v.text) } else if matters(x, e) { line(mut o, "local _ = ${v.text}") }
+            false
+        }
+        .Return => { let v = value(x, mut o, e)?; line(mut o, "return ${v.text}"); true }
+        .Set(name) => {
+            let v = value(x, mut o, e)?
+            if value_ty(x, e) is .Some(t) && t is .Unit { if is_call(x, e) { line(mut o, v.text) } } else { line(mut o, "$name = ${v.text}") }
+            false
+        }
+    }
+}
+
+fn is_call(x: Input, e: std.meta.Expr) -> bool {
+    match x.def.exprs[e.id] {
+        .Propagate { value } => is_call(x, value)
+        .Call => match (try reached(x, e)) { .Ok(r) => r is .User || r is .WriteOut, .Err(_) => false }
+        _ => false
+    }
+}
+
+fn copy_dest(d: Dest) -> Dest { match d { .Drop => Dest.Drop, .Return => Dest.Return, .Set(n) => Dest.Set(n.clone()) } }
+
+/// An indented block with its own scope.
+fn inner(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) -> bool fails { Gap } {
+    let mark = o.active.len()
+    o.indent += 1
+    let gone = statement(x, mut o, e, dest, tail)?
+    o.indent -= 1
+    leave_scope(mut o, mark)
+    gone
+}
+
+/// A statement whose locals must not outlive it.
+fn nested(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) -> bool fails { Gap } {
+    let scoped = match x.def.exprs[e.id] {
+        .Let => text_pieces(x, e) is .None
+        .Block | .Destructure => true
+        .TailLoop { inits, .. } => inits.len() > 0
+        _ => false
+    }
+    if !scoped { return statement(x, mut o, e, dest, tail)? }
+    line(mut o, "do")
+    let gone = inner(x, mut o, e, dest, tail)?
+    line(mut o, "end")
+    gone
+}
+
+/// Writes `e` as statements. `tail` says that nothing in the innermost loop's body follows it, so
+/// that a `continue` there needs no jump.
+fn statement(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) -> bool fails { Gap } {
+    match x.def.exprs[e.id] {
+        .Let { value: v, body, .. } if text_pieces(x, e) is .None => {
+            let slot = x.locals.expr_at(e.id)
+            if bind(x, mut o, v, slot)? { return true }
+            statement(x, mut o, body, dest, tail)?
+        }
+        .Destructure { value: v, else_body, pattern, body, .. } => {
+            if !(else_body is .None) || !(x.def.pats[pattern.id] is .Wildcard) { return gap(e, "taking a value apart")? }
+            if nested(x, mut o, v, Dest.Drop, false)? { return true }
+            statement(x, mut o, body, dest, tail)?
+        }
+        .Block { stmts, has_tail, tail: end } => {
+            let ends = has_tail && !is_unit(x, end)
+            for i in 0..stmts.len() {
+                if nested(x, mut o, stmts[i], Dest.Drop, tail && !ends && i + 1 == stmts.len())? { return true }
+            }
+            if ends { statement(x, mut o, end, dest, tail)? } else { false }
+        }
+        .If { cond, then_branch, else_branch } => {
+            if !(dest is .Return) && inline(x, e) { return finish(x, mut o, e, dest)? }
+            let c = value(x, mut o, cond)?
+            line(mut o, "if ${c.text} then")
+            branches(x, mut o, then_branch, else_branch, dest, tail)?
+        }
+        .Assign { place, value: v } => {
+            let name = match x.def.exprs[place.id] {
+                .Local | .Param => local_name(x, o, place)?
+                node => gap(place, node_text(node))?
+            }
+            if inline(x, v) {
+                let l = value(x, mut o, v)?
+                line(mut o, "$name = ${l.text}")
+                false
+            } else { nested(x, mut o, v, Dest.Set(name), false)? }
+        }
+        .TailLoop { inits, body } => tail_loop(x, mut o, e, inits, body, dest)?
+        .For { each } => for_loop(x, mut o, e, each)?
+        .Recur { args } => {
+            let n = o.loops.len() - 1
+            let left = ""
+            let right = ""
+            let vs = values(x, mut o, args)?
+            for i in 0..vs.len() {
+                let name = o.loops[n].inits[i].clone()
+                if vs[i].text == name { continue }
+                if left != "" { left.push(", "); right.push(", ") }
+                left.push(name)
+                right.push(vs[i].text)
+            }
+            if left != "" { line(mut o, "$left = $right") }
+            if !tail {
+                o.loops[n].jumps = true
+                line(mut o, "goto ${o.loops[n].label.clone()}")
+            }
+            true
+        }
+        .Break { value: v } => {
+            let n = o.loops.len() - 1
+            let to = copy_dest(o.loops[n].dest)
+            if statement(x, mut o, v, to, false)? && !is_unit(x, v) { return true }
+            o.loops[n].breaks = true
+            line(mut o, "break")
+            true
+        }
+        .Return { value: v } => {
+            if written_ty(x, x.func.ret) is .Some(t) && t is .Unit {
+                if statement(x, mut o, v, Dest.Drop, false)? { return true }
+                line(mut o, "return")
+                return true
+            }
+            statement(x, mut o, v, Dest.Return, false)?
+        }
+        _ => finish(x, mut o, e, dest)?
+    }
+}
+
+/// `let` of a value. True if the value never comes.
+fn bind(x: Input, mut o: Output, v: std.meta.Expr, slot: Option<u32>) -> bool fails { Gap } {
+    if inline(x, v) || text_pieces(x, v) is .Some {
+        let l = value(x, mut o, v)?
+        let name = declare(x, mut o, slot)
+        line(mut o, "local $name = ${l.text}")
+        return false
+    }
+    match x.def.exprs[v.id] {
+        .If | .Block | .Let | .Destructure | .TailLoop => {
+            // The new name is not yet known to `v`, which may use an older one spelled the same.
+            let name = fresh(mut o, slot_name(x, slot))
+            line(mut o, "local $name")
+            let gone = nested(x, mut o, v, Dest.Set(name.clone()), false)?
+            if slot is .Some(i) { o.names.insert(i.to_u64(), name) }
+            gone
+        }
+        _ => {
+            let l = value(x, mut o, v)?
+            let name = declare(x, mut o, slot)
+            line(mut o, "local $name = ${l.text}")
+            false
+        }
+    }
+}
+
+fn branches(x: Input, mut o: Output, yes: std.meta.Expr, no: std.meta.Expr, dest: Dest, tail: bool) -> bool fails { Gap } {
+    let gone = inner(x, mut o, yes, dest, tail)?
+    if is_unit(x, no) { line(mut o, "end"); return false }
+    if x.def.exprs[no.id] is .If { cond, then_branch, else_branch } && inline(x, cond) {
+        let c = value(x, mut o, cond)?
+        line(mut o, "elseif ${c.text} then")
+        return branches(x, mut o, then_branch, else_branch, dest, tail)? && gone
+    }
+    line(mut o, "else")
+    let other = inner(x, mut o, no, dest, tail)?
+    line(mut o, "end")
+    gone && other
+}
+
+/// A loop's body and its `continue` label. True if the body never reaches its end.
+fn loop_body(x: Input, mut o: Output, body: std.meta.Expr) -> bool fails { Gap } {
+    let start = o.lines.len()
+    let gone = inner(x, mut o, body, Dest.Drop, true)?
+    let n = o.loops.len() - 1
+    if o.loops[n].jumps {
+        // `return` must end a Lua block, so a label can't follow it directly.
+        let last = o.lines[o.lines.len() - 1].trim()
+        if last == "return" || last.starts_with("return ") {
+            let body_lines = o.lines.slice(start, o.lines.len())
+            o.lines.truncate(start)
+            let pad = ""
+            for _ in 0..o.indent + 1 { pad.push("  ") }
+            o.lines.push("${pad}do")
+            for l in body_lines { o.lines.push("  $l") }
+            o.lines.push("${pad}end")
+        }
+        o.indent += 1
+        line(mut o, "::${o.loops[n].label.clone()}::")
+        o.indent -= 1
+    }
+    gone
+}
+
+fn new_loop(mut o: Output, dest: Dest, inits: Vec<str>) {
+    o.labels += 1
+    let label = if o.labels == 1 { "continue" } else { "continue_${o.labels}" }
+    o.loops.push(Loop { dest: copy_dest(dest), inits: inits.clone(), label })
+}
+
+fn tail_loop(x: Input, mut o: Output, e: std.meta.Expr, inits: Vec<std.meta.LoopInit>, body: std.meta.Expr, dest: Dest) -> bool fails { Gap } {
+    if inits.len() == 0 && x.def.exprs[body.id] is .If { cond, then_branch, else_branch } && x.def.exprs[else_branch.id] is .Break { value: v } && is_unit(x, v) && inline(x, cond) {
+        let c = value(x, mut o, cond)?
+        line(mut o, "while ${c.text} do")
+        new_loop(mut o, Dest.Drop, [])
+        let _ = loop_body(x, mut o, then_branch)?
+        let _ = o.loops.pop() ?? return gap(e, "this loop")?
+        line(mut o, "end")
+        return false
+    }
+    let given: Vec<std.meta.Expr> = []
+    for i in inits { given.push(i.value) }
+    let vs = values(x, mut o, given)?
+    let names: Vec<str> = []
+    let left = ""
+    let right = ""
+    for i in 0..vs.len() {
+        let name = declare(x, mut o, x.locals.binder_at(e.id, i))
+        if i > 0 { left.push(", "); right.push(", ") }
+        left.push(name)
+        right.push(vs[i].text)
+        names.push(name)
+    }
+    if left != "" { line(mut o, "local $left = $right") }
+    line(mut o, "while true do")
+    new_loop(mut o, dest, names)
+    let gone = loop_body(x, mut o, body)?
+    if !gone && inits.len() > 0 { return gap(e, "a loop with values that can end without `continue` or `break`")? }
+    let done = o.loops.pop() ?? return gap(e, "this loop")?
+    line(mut o, "end")
+    !done.breaks
+}
+
+fn is_assigned(x: Input, slot: u32) -> bool {
+    for n in x.def.exprs {
+        if n is .Assign { place, .. } && x.locals.expr_at(place.id) is .Some(s) && s == slot { return true }
+    }
+    false
+}
+
+fn for_loop(x: Input, mut o: Output, e: std.meta.Expr, each: std.meta.ForExpr) -> bool fails { Gap } {
+    let std.meta.ForSource.Range { start, end } = each.source else { return gap(e, "a loop over anything but a range")? }
+    if !(each.else_body is .None) { return gap(e, "`else` on a loop")? }
+    let (limit, inclusive): (std.meta.Expr, bool) = match x.def.exprs[end.id] {
+        .Call { callee, args, .. } if ref_name(x, callee) == "std.iter.inclusive_bound" && args.len() == 1 => (args[0].value, true)
+        _ => (end, false)
+    }
+    let t = value_ty(x, start) ?? return gap(start, "a loop over this type")?
+    let Ty.Int { signed, bits } = t else { return gap(start, "a loop over this type")? }
+    let slot: Option<u32> = match x.def.pats[each.binder.id] {
+        .Bind => x.locals.pat_at(each.binder.id)
+        .Wildcard => .None
+        _ => return gap(e, "taking a value apart")?
+    }
+    let vs = values(x, mut o, [start, limit])?
+    let mark = o.active.len()
+    let big = !signed && bits == 64
+    let assigned = slot is .Some(s) && is_assigned(x, s)
+    let wanted = if slot is .None { "_" } else { slot_name(x, slot) }
+    if !big || is_constant(x, start) && value(x, mut o, start)?.level == ATOM && !vs[0].text.starts_with("0x") {
+        let last = if is_constant(x, limit) && !inclusive && !vs[1].text.starts_with("0x") && !vs[1].text.starts_with("math") {
+            let n = (try std.num.parse_i64(vs[1].text)).ok() ?? return gap(limit, "this loop")?
+            "${n - 1}"
+        } else if inclusive {
+            if big { call(use_helper(mut o, "upto_u64"), [Lua { text: vs[1].text.clone(), level: vs[1].level }]).text } else { vs[1].text.clone() }
+        } else if bits == 64 {
+            call(use_helper(mut o, if big { "before_u64" } else { "before" }), [Lua { text: vs[1].text.clone(), level: vs[1].level }]).text
+        } else { "${wrapped(vs[1], ADD)} - 1" }
+        let counter = if slot is .None { "_" } else if assigned { fresh(mut o, wanted) } else { declare(x, mut o, slot) }
+        line(mut o, "for $counter = ${vs[0].text}, $last do")
+        if assigned {
+            let own = declare(x, mut o, slot)
+            line(mut o, "  local $own = $counter")
+        }
+    } else {
+        if inclusive { return gap(e, "`..=` over `u64` from a value that isn't a plain number")? }
+        let next = fresh(mut o, "next")
+        let stop = fresh(mut o, "stop")
+        let ult = use_helper(mut o, "ult")
+        line(mut o, "local $next, $stop = ${vs[0].text}, ${vs[1].text}")
+        line(mut o, "while $ult($next, $stop) do")
+        if slot is .Some(_) { line(mut o, "  local ${declare(x, mut o, slot)} = $next") }
+        line(mut o, "  $next = $next + 1")
+    }
+    new_loop(mut o, Dest.Drop, [])
+    let _ = loop_body(x, mut o, each.body)?
+    let _ = o.loops.pop() ?? return gap(e, "this loop")?
+    line(mut o, "end")
+    leave_scope(mut o, mark)
+    false
+}
+
+fn node_text(n: std.meta.ExprNode) -> str {
+    match n {
+        .Def => "a constant or a function used as a value"
+        .Match | .Is => "`match` and `is`"
+        .StructInit | .EnumInit | .StructUpdate => "a struct or enum value"
+        .Field => "a field"
+        .Index | .ByteSlice => "indexing"
+        .Tuple => "a tuple"
+        .List | .ArrayRepeat | .Buffer => "a list"
+        .Fail | .Try | .FailValue => "`fail`, `try` and `catch`"
+        .Provide | .ProvideItems => "`provide`"
+        .Closure | .CallClosure => "a closure"
+        .Assert => "`assert`"
+        .Defer | .Errdefer => "`defer`"
+        .Scope | .All | .Race | .Fork | .WithTimeout => "tasks"
+        .Region => "a region"
+        .Break | .Recur | .Return => "a jump inside an expression"
+        .For | .Assign | .TailLoop => "a loop or assignment inside an expression"
+        _ => "this expression"
+    }.clone()
+}
+
+fn whole<T>(what: str) -> T fails { Gap } { fail Gap { at: .None, what: what.clone() } }
+
+/// `taken` holds the Lua names of the package's functions.
+fn translate(x: Input, id: blood_core.DefId, name: str, taken: Set<str>) -> Function fails { Gap } {
+    let f = x.func
+    if f.type_params.len() > 0 { return whole("a function with type parameters")? }
+    if f.pre.len() > 0 || f.post.len() > 0 { return whole("`requires` and `ensures`")? }
+    if f.overflow is .Wrap { return whole("`@overflow(wrap)`")? }
+    if f.intrinsic is .Some { return whole("an intrinsic")? }
+    if f.todo is .Some { return whole("an unfinished function")? }
+    let o = Output { taken: taken.clone() }
+    let params: Vec<str> = []
+    for i in 0..f.params.len() {
+        let t = match f.params[i].binder { .View { ty } | .Move { ty } => ty, .Mut => return whole("a `mut` parameter")? }
+        match written_ty(x, t) {
+            .Some(known) if !(known is .Unit) => ()
+            _ => return whole("a parameter of this type")?
+        }
+        params.push(declare(x, mut o, .Some(i.to_u32())))
+    }
+    let ret = written_ty(x, f.ret) ?? return whole("a result of this type")?
+    let _ = statement(x, mut o, f.body, if ret is .Unit { Dest.Drop } else { Dest.Return }, false)?
+    let helpers: Vec<str> = []
+    for h in o.helpers.items_view() { helpers.push(h.clone()) }
+    Function { id, name: name.clone(), params, lines: o.lines.clone(), helpers, calls: o.calls.clone() }
+}

@@ -1,0 +1,5 @@
+// The helpers that game.blood uses from another file of its package.
+namespace cases.shapes
+
+pub fn area(w: f64, h: f64) -> f64 { w * h }
+pub fn step(x: f64, speed: f64, seconds: f64) -> f64 { x + speed * seconds }
