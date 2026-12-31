@@ -11,7 +11,7 @@
 ## Use Cases
 
 - **Game Engines & Real-Time Interactive Apps**: wrap per-frame updates in `mem.scope(...)` with `<close>` and compiler loop-local auto-`<close>` so per-tick temporary tables, sprite batches, draw descriptors, and transient texture/GPU handles are released deterministically in O(1) inside tight 60–120 FPS game loops—eliminating GC stutter and VRAM/handle lag.
-- **Safe Plugin & Extension Systems**: audit untrusted plugins before execution with `caps` / `verify_capabilities`, restrict APIs with `StdlibConfig.sandbox()` or `StdlibConfig.embedded()`, and expose typed host functions via `ToLua` / `FromLua`.
+- **Safe Plugin & Extension Systems**: find dangerous code in untrusted plugins before they run with [`check`](#3-bytecode-verification-check), restrict APIs with `StdlibConfig.sandbox()` or `StdlibConfig.embedded()`, and expose typed host functions via `ToLua` / `FromLua`.
 - **Browser-Side Scripting & Edge Workers**: deploy `bloodmoon.wasm` (~956 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
 - **Multi-Tenant Rules, Webhooks & Automation**: run untrusted user compute inside isolated `s:spawn({ kind = "compute" }, ...)` worker VMs (heap dropped wholesale on exit) and orchestrate cooperative I/O with `s:spawn` and `task.race`.
 - **Dynamic / REPL-Driven UI & Live Configuration**: iterate on UI layouts, shaders, or app configs at runtime using ~2 ms startup, interactive `repl`, and dynamic host bindings.
@@ -24,7 +24,9 @@
 - **Full Lua 5.5 ISA & Compiler**: all 85 opcodes, `ivABC` table hints, `global` / `global *` / `global<const>` declarations (`OP_ERRNNIL`), named varargs `...args` (`OP_GETVARG`), `<close>` variables, `goto` / `::label::`, stackful coroutines, weak tables, `__gc` finalizers, `debug.sethook`, and binary chunks (`string.dump` / `load`, including upstream `luac 5.5` LEB128 format).
 - **Two-Tier Zero-GC Memory Model (`mem.*`)**: deterministic O(1) scoped arenas + compiler loop-local auto-`<close>`, backed by an incremental generational suspect tracer only for escaping cyclic graphs.
 - **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs on other threads).
-- **Pre-Execution Static Auditing (`caps`)**: statically inspect every reachable prototype and nested closure in compiled bytecode to see which globals, libraries, and methods a script touches *before* running a single instruction.
+- **Bytecode verification (`check`)**: finds dangerous code in C Lua 5.5 bytecode without running it, also when it is disguised, and bytecode that is broken. See [Checking Lua Code](#checking-lua-code).
+- **Linter with fixes (`lint --fix`)**: finds tables and functions that Lua source creates again and again, and rewrites the lines so that it doesn't. See [below](#4-less-garbage-in-lua-source-lint).
+- **A quick look at a script (`caps`)**: lists the globals and methods that it names, before it runs.
 - **Blood packages with `require`**: `require("blood/physics")` in a script is enough. [`moonbind`](tools/moonbind/README.md) writes the wrappers and builds one program.
 - **Lua functions in Blood**: `rules.hit(mut lua, ann, 30)` calls a function of `rules.lua`. With `---@param` comments, Blood checks the types when it compiles. Such a script can use Blood packages, too, and files or the network only if you allow it. See [Calling Lua Functions from Blood](#calling-lua-functions-from-blood).
 - **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: in your own Blood program, expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
@@ -423,37 +425,57 @@ Run the full conformance suite:
 
 ---
 
-## Auditing Lua Code with Blood Moon
+## Checking Lua Code
 
-Before executing untrusted or plugin Lua scripts, Blood Moon lets you **statically audit compiled bytecode** and **enforce capability sandboxes**:
+None of these run the program:
 
-### 1. CLI Capability Inspection (`caps`)
+| Question | Command | Reads |
+| :--- | :--- | :--- |
+| Which globals and methods does it name? | [`caps`](#1-what-a-script-names-caps) | Lua source |
+| What does it compile to? | [`disasm`](#2-its-instructions-disasm) | Lua source |
+| Does it do something dangerous, or is it broken? | [`check`](#3-bytecode-verification-check) | bytecode of C Lua 5.5 |
+| Where does it create garbage, and how to change that? | [`lint`](#4-less-garbage-in-lua-source-lint) | Lua source |
 
-```bash
-./bloodmoon caps untrusted_plugin.lua
-```
+`check` and `lint` end with status 0 if there is nothing to do, 2 if there is, and 1 for an error, so they fit into a build script. What a program can reach while it runs is up to the [sandbox](#5-sandbox-and-runtime-controls).
 
-`caps` compiles the script into Lua 5.5 bytecode **without executing it**, then walks **every prototype** (top-level chunk + every nested closure and callback) via `inspect_capabilities` (`src/isa/verify.blood`):
-
-- Reports every `_ENV` global symbol read or written (`OP_GETTABUP` / `OP_SETTABUP`) — even when hidden inside deeply nested helper functions or callbacks.
-- Reports every method name invoked (`OP_SELF`).
-- Flags **`uses_dynamic_env`** if the script touches `_G`, `_ENV`, or `load` (which could construct dynamic lookups at runtime).
-
-### 2. Disassembly Inspection (`disasm`)
+### 1. What a script names (`caps`)
 
 ```bash
-./bloodmoon disasm untrusted_plugin.lua
+./bloodmoon caps plugin.lua
 ```
 
-Prints the full Lua 5.5 instruction listing, constants, and upvalue table for every prototype.
+```text
+Capabilities for plugin.lua:
+  globals:     string, _G
+  methods:     byte, gsub
+  dynamic_env: true
+```
 
-### Finding Suspicious Code in C Lua Bytecode (`check`)
+It looks through all functions of the script, also nested ones. `dynamic_env` is true if the script names `_G`, `load` or `loadlib`, as it can then use more than the list shows.
+
+**This is an overview, not protection.** `caps` sees only names that are written out. `local e = _ENV; e["o" .. "s"]` isn't in the list, and doesn't make `dynamic_env` true. For code that you don't trust, use `check` and the sandbox. In Blood, the same is there as `bloodmoon.isa.inspect_capabilities` and `verify_capabilities`, with the same limits.
+
+### 2. Its instructions (`disasm`)
+
+```bash
+./bloodmoon disasm plugin.lua
+```
+
+Prints the Lua 5.5 instructions of every function, with their lines.
+
+### 3. Bytecode verification (`check`)
 
 `check` reads a bytecode file for **C Lua 5.5** and follows its values to find code that a program you don't trust should not have, also when it is disguised:
 
 ```lua
 local function d(s) return (s:gsub(".", function(c) return string.char(c:byte() - 1) end)) end
 _G[d("pt")][d("fyfdvuf")]("rm -rf /")
+```
+
+C Lua's `luac` makes the file. For a plugin that you got as bytecode, leave that out:
+
+```bash
+luac -o plugin.luac plugin.lua
 ```
 
 ```bash
@@ -472,11 +494,22 @@ It reports:
 - Loops that nothing can stop, and very large texts and tables.
 - Broken bytecode, which can crash C Lua or worse.
 
-The program does not run. The exit status is 0 if nothing is found, 2 if something is, and 1 for an error. **Nothing found does not mean that a program is safe:** loops that only end late, and what the globals of the host can do, are not found. Untrusted programs still need a host that gives them only safe functions and stops them after a while.
+| In the program | What `check` says |
+| :--- | :--- |
+| `local e = _ENV; e["o" .. "s"].execute("x")` | `uses os.execute("x"), with a hidden name` |
+| `return _ENV[...]` | `reads a global whose name is only known while it runs` |
+| `string.format = nil` | `changes string.format for everyone` |
+| `while true do end` | `has a loop that nothing can stop` |
+| `("x"):rep(1e10)` | `makes a very large text` |
+| damaged instructions | `broken bytecode, which can crash C Lua or worse: ... the code runs outside of the function` |
 
-`tests/lift/run.py` tests it with C Lua 5.5.
+**Nothing found does not mean that a program is safe:** loops that only end late, and what the globals of the host can do, are not found. Untrusted programs still need a host that gives them only safe functions and stops them after a while.
 
-### Less Garbage in Lua Source (`lint`)
+**Blood Moon doesn't check bytecode by itself.** Its `load` accepts bytecode from C Lua and from its own `string.dump`. If that is broken, a bounds check of Blood ends the whole program: safe for the memory, but `pcall` can't catch it. So `check` a file from outside first, or turn `load` off (`--deny load`; `--sandbox` does that). `check` doesn't read what Blood Moon's own `string.dump` makes.
+
+`tests/lift/run.py` tests it with C Lua 5.5: harmless, disguised and damaged programs.
+
+### 4. Less Garbage in Lua Source (`lint`)
 
 `lint` reads **Lua source** and suggests changes, line by line, for tables and functions that are created again and again in loops and in the functions that run every frame:
 
@@ -494,6 +527,8 @@ game.lua:49: a table is created in the loop at line 48, in draw, which runs ever
   +    local corner_x, corner_y = e.pos.x - 8, e.pos.y - 8
 ```
 
+The usual way is to look at the changes, apply them, and compare with your version control. Without `--frame`, only loops count.
+
 - **What it fixes:** a table that only its own function uses becomes local variables. A table that is always the same, or a function that needs nothing from inside, is created once, in a new line above the loop or function.
 - **Small functions** such as `Vec.add(a, b)` that create a table on every call are copied to where they are called, if that saves tables. They need to have only `local` lines and a `return`, to be in the same file, and to never change. If the file returns `Vec`, other files are trusted not to replace its functions. Methods (`a:add(b)`) and operators are left alone, because it is not certain which function runs.
 - **Changes in place, only with `--in-place`:** `self.pos = { x = a.x + 1, y = a.y }` becomes `a.x, a.y = a.x + 1, a.y`, which creates no table. This is wrong if other code still has the old `self.pos`, or if its table is shared or has other fields. It is only offered if nothing in the file shows that, but other files cannot be checked.
@@ -501,11 +536,11 @@ game.lua:49: a table is created in the loop at line 48, in draw, which runs ever
 - `--fix` changes only the lines shown and leaves all others as they are. One fix can make another possible, so it goes on until nothing is left to fix.
 - It assumes that library functions such as `ipairs` are the original ones, unless the file itself changes them. Files that use `_ENV` are refused.
 - Different after a fix can be: line numbers and variable names in error messages, and what a program sees that looks at itself with `debug`.
-- The exit status is 0 if there is nothing to fix, 2 if there is, and 1 for an error. Changes in place only count with `--in-place`.
+- For the exit status, changes in place only count with `--in-place`.
 
 `tests/lint/run.py` tests it with C Lua 5.5: programs must print the same before and after. For ordinary mistakes, such as unused variables, use [luacheck](https://github.com/lunarmodules/luacheck).
 
-### 3. Pre-Execution Policy Verification & Runtime / Sandbox Controls
+### 5. Sandbox and Runtime Controls
 
 You have fine-grained control over **which libraries**, **whether `s:spawn({ kind = "compute" }, ...)` worker VMs are allowed**, **how many workers a scope may spawn**, and **what libraries those workers receive** — both from the CLI and from Blood host code:
 
