@@ -1,8 +1,8 @@
 /// Calls odd-names.lua. For tests/moonbind/lua.py.
 namespace odd_app
 
-fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
-    let lua = moonbind_run.new_lua()?
+fn run() needs { std.sys.Stdio } fails { bloodmoon.bind.LuaError } {
+    let lua = bloodmoon.bind.new_lua()?
     assert odd_names.plus(mut lua, 1.5)? == 2.5
     assert !odd_names.inside(mut lua, true)?
     assert odd_names.r(mut lua, "a", 5, true)? == "a5"
@@ -43,6 +43,6 @@ fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { run()?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+        try { run()?; std.sys.Stdio.eprintln("ok"); 0 } catch { bloodmoon.bind.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
 }

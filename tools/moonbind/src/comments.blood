@@ -257,16 +257,16 @@ pub fn Classes.write(mut c: Classes, mut says: Vec<str>) -> str {
             let word = blood_word(f.name)
             if f.text != "" { fields.push("    /// ${f.text}\n") }
             fields.push("    pub $word: $ty${if ty.starts_with("Option<") { " = .None" } else { "" }}\n")
-            puts.push("        moonbind_run.put(mut vm, t, ${quoted(f.name)}, x.$word)?\n")
-            gets.push("            $word: moonbind_run.get(mut vm, t, ${quoted(f.name)}, depth)?\n")
+            puts.push("        bloodmoon.bind.put(mut vm, t, ${quoted(f.name)}, x.$word)?\n")
+            gets.push("            $word: bloodmoon.bind.get(mut vm, t, ${quoted(f.name)}, depth)?\n")
         }
         out.push("\n")
         for t in x.text { out.push(if t == "" { "///\n" } else { "/// $t\n" }) }
-        out.push("@derive(Show, Eq)\npub struct $own_type {\n$fields}\n\nimpl moonbind_run.ToLua for $own_type {\n")
+        out.push("@derive(Show, Eq)\npub struct $own_type {\n$fields}\n\nimpl bloodmoon.bind.ToLua for $own_type {\n")
         out.push("    fn to_lua(x: $own_type, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {\n")
-        out.push("        let t = moonbind_run.new_table(mut vm, ${gets.len()}, \"\")?\n$puts        .Table(t)\n    }\n}\n\nimpl moonbind_run.FromLua for $own_type {\n")
-        out.push("    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> $own_type fails { moonbind_run.Wrong } {\n")
-        out.push("        let t = moonbind_run.table_of(mut vm, v, ${quoted(name)}, depth)?\n        $own_type {\n${std.text.join(gets, "")}        }\n    }\n}\n")
+        out.push("        let t = bloodmoon.bind.new_table(mut vm, ${gets.len()}, \"\")?\n$puts        .Table(t)\n    }\n}\n\nimpl bloodmoon.bind.FromLua for $own_type {\n")
+        out.push("    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> $own_type fails { bloodmoon.bind.Wrong } {\n")
+        out.push("        let t = bloodmoon.bind.table_of(mut vm, v, ${quoted(name)}, depth)?\n        $own_type {\n${std.text.join(gets, "")}        }\n    }\n}\n")
     }
     out
 }

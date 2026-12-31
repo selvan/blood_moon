@@ -3,6 +3,6 @@ Package {
     entry: "odd_app.main"
     deps: [
         Dep { name: "odd_names" }
-        Dep { name: "moonbind_run", allow_ffi: true }
+        Dep { name: "bloodmoon", allow_ffi: true }
     ]
 }

@@ -1,6 +1,6 @@
 /// What the wrappers that moonbind writes have in common: values from Lua to Blood and back.
 /// The collector runs only between instructions of Lua, so new tables are safe inside a wrapper.
-namespace moonbind_run
+namespace bloodmoon.bind
 
 /// Why a value from Lua can't be used: `number expected, got nil`.
 pub struct Wrong { pub why: str }

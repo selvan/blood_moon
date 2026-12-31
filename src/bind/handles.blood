@@ -1,6 +1,6 @@
 /// Structs that Lua holds. Each belongs to a Lua table without fields, its handle. The VM can't keep
 /// them itself, so the program does.
-namespace moonbind_run
+namespace bloodmoon.bind
 
 /// All structs of one type. Each is dropped once its table is gone.
 pub struct Store<T> {

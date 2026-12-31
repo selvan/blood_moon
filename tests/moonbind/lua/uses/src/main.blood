@@ -1,12 +1,12 @@
 /// Calls uses.lua. For tests/moonbind/lua.py.
 namespace uses_app
 
-fn error_of<T>(r: Result<T, moonbind_run.LuaError>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
+fn error_of<T>(r: Result<T, bloodmoon.bind.LuaError>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
 
 /// The text of a failed check goes the same way as an error in Lua.
-fn same(got: str, want: str) fails { moonbind_run.LuaError } { if !got.starts_with(want) { fail moonbind_run.LuaError { message: "got: $got\nwanted: $want" } } }
+fn same(got: str, want: str) fails { bloodmoon.bind.LuaError } { if !got.starts_with(want) { fail bloodmoon.bind.LuaError { message: "got: $got\nwanted: $want" } } }
 
-fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
+fn run() needs { std.sys.Stdio } fails { bloodmoon.bind.LuaError } {
     let lua = uses.new_lua()?
     assert uses.start(mut lua)? == 5
     assert uses.person(mut lua, "{\"name\": \"Ann\", \"age\": 41}")? == (.Some("Ann"), .Some(41))
@@ -30,7 +30,7 @@ fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
         same(error_of(try uses.fail(mut lua, i.to_i64() + 1)), wanted[i])?
         assert uses.fail(mut lua, 0)? == "fine" && uses.sibling(mut lua, 1.0)? == .Some(1.0)
     }
-    let w: Result<i64, moonbind_run.LuaError> = try uses.world(mut lua)
+    let w: Result<i64, bloodmoon.bind.LuaError> = try uses.world(mut lua)
     same(error_of(w), "bad result of 'uses.world' (number expected, got ")?
     // Another Lua has values of its own.
     let other = uses.new_lua()?
@@ -56,6 +56,6 @@ fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { run()?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+        try { run()?; std.sys.Stdio.eprintln("ok"); 0 } catch { bloodmoon.bind.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
 }

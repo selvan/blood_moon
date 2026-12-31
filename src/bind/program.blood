@@ -1,5 +1,5 @@
 /// Parts of the program that moonbind builds around a script.
-namespace moonbind_run
+namespace bloodmoon.bind
 
 /// Starts the first of `scripts`, or the file that the first argument names. `scripts` are names and texts.
 pub fn load(mut vm: bloodmoon.vm.Vm, args: Vec<str>, scripts: Vec<(str, str)>, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {

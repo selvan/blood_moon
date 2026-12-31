@@ -379,7 +379,7 @@ std.sys.Stdio.eprintln("${order.count} ${order.item}")
 
 - **Types come from the comments**: `---@param`, `---@return` and `---@class` become Blood types, structs, lists and `Option`, and Blood checks each call when it compiles. Without comments, values are checked when the program runs. What Lua returns is always checked.
 - **Errors** in Lua are failures in Blood, with file and line. The next call works as usual.
-- **Blood packages** work in the script as [above](#1-use-a-blood-package-with-require). Such a package has a Lua of its own, made with its `new_lua()`. For all other scripts, it is `moonbind_run.new_lua()`, and several can share one.
+- **Blood packages** work in the script as [above](#1-use-a-blood-package-with-require). Such a package has a Lua of its own, made with its `new_lua()`. For all other scripts, it is `bloodmoon.bind.new_lua()`, and several can share one.
 - **Files and the network** are there only with `--allow fs,net`, and only through Blood packages. All functions of the package then say so, such as `needs { std.sys.Fs }`, and Blood refuses a caller that doesn't.
 - moonbind prints the lines to add to your `workspace.blood` and `package.blood`.
 - Maps, methods, `...` and Blood closures for Lua functions don't work yet.
@@ -642,6 +642,7 @@ bloodmoon/
 │   ├── runtime/               # Value, Table, Closure, StringPool, UserData
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
 │   ├── vm/                    # Dispatch loop, coroutines, host calls, task, stdlib, convert
+│   ├── bind/                  # Lets Lua and Blood call each other: `new_lua`, `LuaError`, and what moonbind's wrappers use
 │   ├── lift/                  # Analysis of Lua source and C Lua 5.5 bytecode: checks, SSA form, data flow, suspicious code
 │   ├── lint/                  # Suggests and makes changes to Lua source that create less garbage
 │   ├── cli/                   # REPL & script runner

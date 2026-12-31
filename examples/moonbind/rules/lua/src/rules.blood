@@ -11,44 +11,44 @@ pub struct Player {
     pub title: Option<str> = .None
 }
 
-impl moonbind_run.ToLua for Player {
+impl bloodmoon.bind.ToLua for Player {
     fn to_lua(x: Player, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {
-        let t = moonbind_run.new_table(mut vm, 4, "")?
-        moonbind_run.put(mut vm, t, "name", x.name)?
-        moonbind_run.put(mut vm, t, "hp", x.hp)?
-        moonbind_run.put(mut vm, t, "max", x.max)?
-        moonbind_run.put(mut vm, t, "title", x.title)?
+        let t = bloodmoon.bind.new_table(mut vm, 4, "")?
+        bloodmoon.bind.put(mut vm, t, "name", x.name)?
+        bloodmoon.bind.put(mut vm, t, "hp", x.hp)?
+        bloodmoon.bind.put(mut vm, t, "max", x.max)?
+        bloodmoon.bind.put(mut vm, t, "title", x.title)?
         .Table(t)
     }
 }
 
-impl moonbind_run.FromLua for Player {
-    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> Player fails { moonbind_run.Wrong } {
-        let t = moonbind_run.table_of(mut vm, v, "Player", depth)?
+impl bloodmoon.bind.FromLua for Player {
+    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm, depth: u64) -> Player fails { bloodmoon.bind.Wrong } {
+        let t = bloodmoon.bind.table_of(mut vm, v, "Player", depth)?
         Player {
-            name: moonbind_run.get(mut vm, t, "name", depth)?
-            hp: moonbind_run.get(mut vm, t, "hp", depth)?
-            max: moonbind_run.get(mut vm, t, "max", depth)?
-            title: moonbind_run.get(mut vm, t, "title", depth)?
+            name: bloodmoon.bind.get(mut vm, t, "name", depth)?
+            hp: bloodmoon.bind.get(mut vm, t, "hp", depth)?
+            max: bloodmoon.bind.get(mut vm, t, "max", depth)?
+            title: bloodmoon.bind.get(mut vm, t, "title", depth)?
         }
     }
 }
 
-pub fn new_player(mut lua: moonbind_run.Lua, name: str, max: Option<i64> = .None) -> Player fails { moonbind_run.LuaError } {
+pub fn new_player(mut lua: bloodmoon.bind.Lua, name: str, max: Option<i64> = .None) -> Player fails { bloodmoon.bind.LuaError } {
     let f = lua.function("rules", scripts, "new_player")?
     let r = lua.call(f, [lua.give(name, "name", "rules.new_player")?, lua.give(max, "max", "rules.new_player")?])?
     lua.take(r, 0, "rules.new_player")?
 }
 
 /// The player after a hit, or after a rest if `points` is left out.
-pub fn hit(mut lua: moonbind_run.Lua, p: Player, points: Option<i64> = .None) -> Player fails { moonbind_run.LuaError } {
+pub fn hit(mut lua: bloodmoon.bind.Lua, p: Player, points: Option<i64> = .None) -> Player fails { bloodmoon.bind.LuaError } {
     let f = lua.function("rules", scripts, "hit")?
     let r = lua.call(f, [lua.give(p, "p", "rules.hit")?, lua.give(points, "points", "rules.hit")?])?
     lua.take(r, 0, "rules.hit")?
 }
 
 /// One line for each player, the lowest score first.
-pub fn ranking(mut lua: moonbind_run.Lua, names: Vec<str>, scores: Vec<i64>) -> Vec<str> fails { moonbind_run.LuaError } {
+pub fn ranking(mut lua: bloodmoon.bind.Lua, names: Vec<str>, scores: Vec<i64>) -> Vec<str> fails { bloodmoon.bind.LuaError } {
     let f = lua.function("rules", scripts, "ranking")?
     let r = lua.call(f, [lua.give(names, "names", "rules.ranking")?, lua.give(scores, "scores", "rules.ranking")?])?
     lua.take(r, 0, "rules.ranking")?

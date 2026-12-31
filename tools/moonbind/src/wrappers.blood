@@ -77,15 +77,15 @@ fn Code.store(mut c: Code, ty: str) -> u64 {
 /// An expression that makes the Blood value `v` of the Lua value `x`. It can raise `Wrong`.
 fn Code.read(mut c: Code, v: Value, x: str) -> str {
     match v {
-        .Number(ty) => "moonbind_run.to_$ty(mut vm, $x)?"
-        .Text => "moonbind_run.to_text(mut vm, $x)?"
-        .Bool => "moonbind_run.to_bool(mut vm, $x)?"
+        .Number(ty) => "bloodmoon.bind.to_$ty(mut vm, $x)?"
+        .Text => "bloodmoon.bind.to_text(mut vm, $x)?"
+        .Bool => "bloodmoon.bind.to_bool(mut vm, $x)?"
         .Maybe(of) => { let inside = c.read(of, "v"); "match $x { .Nil => Option.None, v => Option.Some($inside) }" }
         .Name(ty) | .Table(ty) | .Handle(ty) => {
             if !c.readers.contains(ty) { c.readers.push(ty.clone()) }
             "read_${joined(ty)}(mut vm, $x)?"
         }
-        .Function { .. } => "moonbind_run.to_function(mut vm, $x)?"
+        .Function { .. } => "bloodmoon.bind.to_function(mut vm, $x)?"
     }
 }
 
@@ -96,10 +96,10 @@ fn Code.write(mut c: Code, v: Value, x: str) -> str {
             "f64" => "$LUA.Float($x)"
             "f32" => "$LUA.Float($x.to_f64())"
             "i64" => "$LUA.Int($x)"
-            "u64" => "moonbind_run.u64_value($x)?"
+            "u64" => "bloodmoon.bind.u64_value($x)?"
             _ => "$LUA.Int($x.to_i64())"
         }
-        .Text => "moonbind_run.text_value(mut vm, $x)"
+        .Text => "bloodmoon.bind.text_value(mut vm, $x)"
         .Bool => "$LUA.Bool($x)"
         .Handle(ty) => "s.h${c.store(ty)}.give(mut vm, move $x)?"
         .Maybe(of) => { let inside = c.write(of, "v"); "match ${if has_handle(of) { "move " } else { "" }}$x { .Some(v) => $inside, .None => $LUA.Nil }" }
@@ -135,9 +135,9 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
     for i in 0..s.params.len() {
         let name = s.params[i].name
         let mode = s.params[i].mode
-        let refuse = if host { "moonbind_run.refuse_named(args, $i, ${quoted(lua_name(s.path))}, ${quoted(name)}, why)" } else { "moonbind_run.refuse(args, $i, why)" }
+        let refuse = if host { "bloodmoon.bind.refuse_named(args, $i, ${quoted(lua_name(s.path))}, ${quoted(name)}, why)" } else { "bloodmoon.bind.refuse(args, $i, why)" }
         if b.params[i] is .Function { params, modes, result, .. } {
-            out.push("        let a$i = try { moonbind_run.to_function(mut vm, moonbind_run.arg(args, $i))? } catch { moonbind_run.Wrong { why } => fail $refuse }\n        let problem: Option<bloodmoon.vm.VmError> = .None\n        let late: u64 = 0\n")
+            out.push("        let a$i = try { bloodmoon.bind.to_function(mut vm, bloodmoon.bind.arg(args, $i))? } catch { bloodmoon.bind.Wrong { why } => fail $refuse }\n        let problem: Option<bloodmoon.vm.VmError> = .None\n        let late: u64 = 0\n")
             let start: Vec<str> = []
             let given: Vec<str> = []
             for k in 0..params.len() {
@@ -146,10 +146,10 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
                 given.push(if modes[k] == .Move { ", move x$k" } else { ", ${owned(ty, "x$k")}" })
             }
             let ask = if host { "ask$n(mut s, mut q, mut vm, mut k$i${std.text.join(given, "")})" } else { "ask$n(mut vm, a$i${std.text.join(given, "")})" }
-            let instead = if stops { "fail moonbind_run.Stop {}" } else if result is .Some(r) { c.instead(r) } else { "" }
+            let instead = if stops { "fail bloodmoon.bind.Stop {}" } else if result is .Some(r) { c.instead(r) } else { "" }
             let value = if result is .None { "{}" } else { "got" }
             let good = if result is .None { ".Ok(_)" } else { ".Ok(got)" }
-            args.push("|${std.text.join(start, ", ")}| { if problem is .Some(_) { moonbind_run.still_called_after_an_error(mut late); $instead } else { match $ask { $good => $value, .Err(e) => { problem = .Some(move e); $instead } } } }")
+            args.push("|${std.text.join(start, ", ")}| { if problem is .Some(_) { bloodmoon.bind.still_called_after_an_error(mut late); $instead } else { match $ask { $good => $value, .Err(e) => { problem = .Some(move e); $instead } } } }")
             if host {
                 // It can fail, so it comes before all that takes something out.
                 distinct.push("        let k$i = q.start(mut vm, a$i)?\n")
@@ -160,7 +160,7 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
         }
         if b.params[i] is .Handle(ty) {
             let h = c.store(ty)
-            out.push("        let o$i = s.h$h.owner(mut vm, moonbind_run.arg(args, $i)) catch { moonbind_run.Wrong { why } => fail $refuse }\n")
+            out.push("        let o$i = s.h$h.owner(mut vm, bloodmoon.bind.arg(args, $i)) catch { bloodmoon.bind.Wrong { why } => fail $refuse }\n")
             // Blood can't change one struct of a store while it uses another. So that one is taken out.
             let shared = false
             let alone = c.types.known.get_view(ty) is .Some(info) && info.alone
@@ -180,14 +180,14 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
             continue
         }
         let read = c.read(b.params[i], "v")
-        out.push("        let a$i: ${blood_type(b.params[i])} = try { let v = moonbind_run.arg(args, $i); $read } catch { moonbind_run.Wrong { why } => fail $refuse }\n")
+        out.push("        let a$i: ${blood_type(b.params[i])} = try { let v = bloodmoon.bind.arg(args, $i); $read } catch { bloodmoon.bind.Wrong { why } => fail $refuse }\n")
         args.push(match mode { .Read => "a$i", .Mut => "mut a$i", .Move => "move a$i" })
     }
     for i in 0..s.params.len() {
         // Lua's table gets the changes.
         if s.params[i].mode == .Mut && b.params[i] is .Table(ty) {
             if !c.writers.contains(ty) { c.writers.push(ty.clone()) }
-            back.push("        if moonbind_run.arg(args, $i) is .Table(t) { fill_${joined(ty)}(mut vm, t, a$i)? }\n")
+            back.push("        if bloodmoon.bind.arg(args, $i) is .Table(t) { fill_${joined(ty)}(mut vm, t, a$i)? }\n")
         }
     }
     let check = ""
@@ -196,7 +196,7 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
         let given: Vec<str> = []
         for i in 0..s.params.len() { if !has_handle(b.params[i]) && !(b.params[i] is .Function { .. }) { names.push("r#${s.params[i].name}: ${blood_type(b.params[i])}"); given.push("a$i") } }
         check = "\nfn condition$n(${std.text.join(names, ", ")}) -> bool { ${s.condition} }\n"
-        out.push("        if !condition$n(${std.text.join(given, ", ")}) { fail moonbind_run.failure(${quoted("${s.path} requires ${s.condition}")}) }\n")
+        out.push("        if !condition$n(${std.text.join(given, ", ")}) { fail bloodmoon.bind.failure(${quoted("${s.path} requires ${s.condition}")}) }\n")
     }
     // It checks the arguments first, and only then takes something out.
     out.push(same)
@@ -205,7 +205,7 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
     // The struct is back in any case.
     back = "$after$put$back"
     // Blood loses track of what is read after an error is raised, so the results come first.
-    let (first, last) = if lua_function is .Some(_) { ("let out: Vec<$LUA> = ", "\n        moonbind_run.raise(move problem)?\n        out") } else { ("", "") }
+    let (first, last) = if lua_function is .Some(_) { ("let out: Vec<$LUA> = ", "\n        bloodmoon.bind.raise(move problem)?\n        out") } else { ("", "") }
     let call = "${raw(s.path)}(${std.text.join(args, ", ")})"
     if fails.len() == 0 && !stops {
         if b.result is .Some(v) {
@@ -218,13 +218,13 @@ fn Code.wrapper(mut c: Code, n: u64, b: Binding, needs: str) -> str {
         let good = if b.result is .Some(_) { "Option.Some(${owned(s.result, "$call$raises")})" } else { "$call$raises; true" }
         let bad = if b.result is .Some(_) { "Option.None" } else { "false" }
         let ty = if b.result is .Some(v) { "Option<${blood_type(v)}>" } else { "bool" }
-        out.push("        let r: $ty = try { $good } catch {\n${if stops { "            moonbind_run.Stop {} => $bad\n" } else { "" }}${c.failures(s, fails, bad)}        }\n$back")
+        out.push("        let r: $ty = try { $good } catch {\n${if stops { "            bloodmoon.bind.Stop {} => $bad\n" } else { "" }}${c.failures(s, fails, bad)}        }\n$back")
         out.push(match b.result {
             .Some(v) => { let made = c.write(v, "v"); "        ${first}match ${if has_handle(v) { "move " } else { "" }}r { .Some(v) => [$made], .None => $none }$last\n" }
             .None => if fails.len() > 0 { "        ${first}if r { [.Bool(true)] } else { [.Nil, err] }$last\n" } else { "        let _ = r\n        ${first}[]$last\n" }
         })
     }
-    let head = "\n/// ${s.path}\nfn f$n(${if !host { "" } else if lua_function is .Some(_) { "mut s: State, mut q: moonbind_run.Calls, " } else { "mut s: State, " }}mut vm: bloodmoon.vm.Vm, args: Vec<$LUA>) -> Result<Vec<$LUA>, bloodmoon.vm.VmError>${if lua_function is .Some(_) && host { needs } else { row(s.needs) }} {\n"
+    let head = "\n/// ${s.path}\nfn f$n(${if !host { "" } else if lua_function is .Some(_) { "mut s: State, mut q: bloodmoon.bind.Calls, " } else { "mut s: State, " }}mut vm: bloodmoon.vm.Vm, args: Vec<$LUA>) -> Result<Vec<$LUA>, bloodmoon.vm.VmError>${if lua_function is .Some(_) && host { needs } else { row(s.needs) }} {\n"
     // `blood` refuses a `try` around what can't fail.
     if s.params.len() == 0 && s.fails.len() == 0 && !out.contains("?") { return "$head    let _ = (vm.exit is .None, args.len())\n    .Ok({\n$out    })\n}\n" }
     // A host call without a handle.
@@ -283,11 +283,11 @@ fn Code.asker(mut c: Code, n: u64, b: Binding, at: u64, params: Vec<Value>, mode
     out.push("        let given: Vec<$LUA> = [${std.text.join(values, ", ")}]\n")
     out.push("        let vals = ${if host { "ask(mut s, mut q, mut vm, mut k, given)?" } else { "vm.call_value(f, given)?" }}\n")
     out.push(match result {
-        .Some(r) => { let read = c.read(r, "v"); "        try { let v = moonbind_run.arg(vals, 0); $read } catch { moonbind_run.Wrong { why } => fail moonbind_run.bad_result(${quoted(lua_name(s.path))}, ${quoted(s.params[at].name)}, why) }\n" }
+        .Some(r) => { let read = c.read(r, "v"); "        try { let v = bloodmoon.bind.arg(vals, 0); $read } catch { bloodmoon.bind.Wrong { why } => fail bloodmoon.bind.bad_result(${quoted(lua_name(s.path))}, ${quoted(s.params[at].name)}, why) }\n" }
         .None => "        let _ = vals.len()\n"
     })
     let ty = match result { .Some(r) => blood_type(r), .None => "()" }
-    let head = if host { "mut s: State, mut q: moonbind_run.Calls, mut vm: bloodmoon.vm.Vm, mut k: moonbind_run.Running" } else { "mut vm: bloodmoon.vm.Vm, f: $LUA" }
+    let head = if host { "mut s: State, mut q: bloodmoon.bind.Calls, mut vm: bloodmoon.vm.Vm, mut k: bloodmoon.bind.Running" } else { "mut vm: bloodmoon.vm.Vm, f: $LUA" }
     "\nfn ask$n($head$takes) -> Result<$ty, bloodmoon.vm.VmError>${if host { needs } else { "" }} {\n    try {\n$out    }\n}\n"
 }
 
@@ -325,7 +325,7 @@ fn Code.failures(mut c: Code, s: Signature, fails: Vec<Type>, bad: str) -> str {
         if i.kind == .Enum {
             let plain = no_data(i)
             for p in i.parts {
-                let made = if plain { "moonbind_run.text_value(mut vm, ${quoted(p.name)})" } else { "" }
+                let made = if plain { "bloodmoon.bind.text_value(mut vm, ${quoted(p.name)})" } else { "" }
                 out.push(c.failure("${i.name}.${p.name}", i.name, p.types, p.name, made, bad))
             }
             continue
@@ -339,10 +339,10 @@ fn Code.failures(mut c: Code, s: Signature, fails: Vec<Type>, bad: str) -> str {
         rest.push(i.name.clone())
     }
     if rest.len() == 1 && c.types.shown.contains(rest[0]) {
-        out.push("            e => { err = moonbind_run.text_value(mut vm, \"$$e\"); $bad }\n")
+        out.push("            e => { err = bloodmoon.bind.text_value(mut vm, \"$$e\"); $bad }\n")
     } else if rest.len() > 0 {
         // The names are all that is left of several, or of one that can't be printed.
-        out.push("            _ => { err = moonbind_run.text_value(mut vm, ${quoted(std.text.join(rest, " or "))}); $bad }\n")
+        out.push("            _ => { err = bloodmoon.bind.text_value(mut vm, ${quoted(std.text.join(rest, " or "))}); $bad }\n")
     }
     out
 }
@@ -363,7 +363,7 @@ fn Code.failure(mut c: Code, path: str, scope: str, fields: Vec<(str, Type)>, ki
             if ty is .Named { name: of, .. } && c.types.find(scope, of) is .Some(info) && c.types.shown.contains(info.name) {
                 let n = names.len()
                 names.push("r#$name: x$n")
-                sets.push(" moonbind_run.set(mut vm, t, ${quoted(name)}, moonbind_run.text_value(mut vm, \"$$x$n\"))?;")
+                sets.push(" bloodmoon.bind.set(mut vm, t, ${quoted(name)}, bloodmoon.bind.text_value(mut vm, \"$$x$n\"))?;")
             }
             continue
         }
@@ -371,38 +371,38 @@ fn Code.failure(mut c: Code, path: str, scope: str, fields: Vec<(str, Type)>, ki
         let n = names.len()
         names.push(if numbered { "x$n" } else { "r#$name: x$n" })
         // As in Lua's lists, the first one has number 1.
-        sets.push(if numbered { " vm.table_raw_set(t, .Int(${n + 1}), ${c.write(v, "x$n")})?;" } else { " moonbind_run.set(mut vm, t, ${quoted(name)}, ${c.write(v, "x$n")})?;" })
+        sets.push(if numbered { " vm.table_raw_set(t, .Int(${n + 1}), ${c.write(v, "x$n")})?;" } else { " bloodmoon.bind.set(mut vm, t, ${quoted(name)}, ${c.write(v, "x$n")})?;" })
     }
     if names.len() < fields.len() { names.push("..") }
     let pattern = if fields.len() == 0 { raw(path) } else if numbered { "${raw(path)}(${std.text.join(names, ", ")})" } else { "${raw(path)} { ${std.text.join(names, ", ")} }" }
     if made != "" { return "            $pattern => { err = $made; $bad }\n" }
-    let head = if kind == "" { "" } else { " moonbind_run.set(mut vm, t, \"kind\", moonbind_run.text_value(mut vm, ${quoted(kind)}))?;" }
-    "            $pattern => { let t = moonbind_run.new_table(mut vm, ${fields.len() + 1}, \"\")?;$head$sets err = .Table(t); $bad }\n"
+    let head = if kind == "" { "" } else { " bloodmoon.bind.set(mut vm, t, \"kind\", bloodmoon.bind.text_value(mut vm, ${quoted(kind)}))?;" }
+    "            $pattern => { let t = bloodmoon.bind.new_table(mut vm, ${fields.len() + 1}, \"\")?;$head$sets err = .Table(t); $bad }\n"
 }
 
 /// What turns a Lua value into the enum or struct `name`.
 fn Code.reader(mut c: Code, name: str) -> str {
     let .Some(i) = c.types.known.get_cloned(name) else { return "" }
-    let out = "\nfn read_${joined(name)}(mut vm: bloodmoon.vm.Vm, v: $LUA) -> ${raw(name)} fails { moonbind_run.Wrong } {\n"
+    let out = "\nfn read_${joined(name)}(mut vm: bloodmoon.vm.Vm, v: $LUA) -> ${raw(name)} fails { bloodmoon.bind.Wrong } {\n"
     if i.kind == .Enum {
         let names: Vec<str> = []
-        out.push("    let s = moonbind_run.to_text(mut vm, v)?\n    match s {\n")
+        out.push("    let s = bloodmoon.bind.to_text(mut vm, v)?\n    match s {\n")
         for p in i.parts {
             out.push("        ${quoted(p.name)} => ${raw("$name.${p.name}")}\n")
             names.push(p.name.clone())
         }
-        out.push("        _ => fail moonbind_run.no_variant(s, ${quoted(name)}, ${quoted(std.text.join(names, ", "))})\n    }\n}\n")
+        out.push("        _ => fail bloodmoon.bind.no_variant(s, ${quoted(name)}, ${quoted(std.text.join(names, ", "))})\n    }\n}\n")
         return out
     }
     let made: Vec<str> = []
-    if i.parts.len() > 0 { out.push("    let t = moonbind_run.to_table(mut vm, v, ${quoted(name)})?\n") }
-    else { out.push("    let _ = moonbind_run.to_table(mut vm, v, ${quoted(name)})?\n") }
+    if i.parts.len() > 0 { out.push("    let t = bloodmoon.bind.to_table(mut vm, v, ${quoted(name)})?\n") }
+    else { out.push("    let _ = bloodmoon.bind.to_table(mut vm, v, ${quoted(name)})?\n") }
     for n in 0..i.parts.len() {
         let p = i.parts[n]
         let .Ok(v) = try c.types.convert(name, p.types[0].1) else { continue }
         let read = c.read(v, "v")
         let field = quoted(p.name)
-        out.push("    let x$n: ${blood_type(v)} = try { let v = moonbind_run.field(mut vm, t, $field)?; $read } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field($field, why) }\n")
+        out.push("    let x$n: ${blood_type(v)} = try { let v = bloodmoon.bind.field(mut vm, t, $field)?; $read } catch { bloodmoon.bind.Wrong { why } => fail bloodmoon.bind.in_field($field, why) }\n")
         made.push("r#${p.name}: x$n")
     }
     out.push("    ${raw(name)} { ${std.text.join(made, ", ")} }\n}\n")
@@ -415,17 +415,17 @@ fn Code.writer(mut c: Code, name: str) -> str {
     let j = joined(name)
     let head = "\nfn write_$j(mut vm: bloodmoon.vm.Vm, x: ${raw(name)}) -> $LUA fails { bloodmoon.vm.VmError } {\n"
     if i.kind == .Enum {
-        head.push("    moonbind_run.text_value(mut vm, match x {\n")
+        head.push("    bloodmoon.bind.text_value(mut vm, match x {\n")
         for p in i.parts { head.push("        ${raw("$name.${p.name}")} => ${quoted(p.name)}\n") }
         head.push("    })\n}\n")
         return head
     }
     let methods = if c.modules.contains(name) { lua_module(name) } else { "" }
-    head.push("    let t = moonbind_run.new_table(mut vm, ${i.parts.len()}, ${quoted(methods)})?\n    fill_$j(mut vm, t, x)?\n    .Table(t)\n}\n")
+    head.push("    let t = bloodmoon.bind.new_table(mut vm, ${i.parts.len()}, ${quoted(methods)})?\n    fill_$j(mut vm, t, x)?\n    .Table(t)\n}\n")
     head.push("\nfn fill_$j(mut vm: bloodmoon.vm.Vm, t: bloodmoon.mem.Handle, x: ${raw(name)}) fails { bloodmoon.vm.VmError } {\n")
     for p in i.parts {
         let .Ok(v) = try c.types.convert(name, p.types[0].1) else { continue }
-        head.push("    moonbind_run.set(mut vm, t, ${quoted(p.name)}, ${c.write(v, "x.r#${p.name}")})?\n")
+        head.push("    bloodmoon.bind.set(mut vm, t, ${quoted(p.name)}, ${c.write(v, "x.r#${p.name}")})?\n")
     }
     if i.parts.len() == 0 { head.push("    let _ = (vm.exit is .None, t, x)\n") }
     head.push("}\n")
@@ -489,8 +489,8 @@ pub fn wrappers(packages: Vec<Package>, types: Types, namespace_: str) -> str {
 /// The struct with the stores, and what answers host calls.
 fn Code.state(c: Code, fs: Vec<Binding>, needs: str) -> str {
     let out = "\npub struct State {\n    numbers: Map<str, u64>\n"
-    for i in 0..c.stores.len() { out.push("    h$i: moonbind_run.Store<${raw(c.stores[i])}>\n") }
-    out.push("}\n\nimpl moonbind_run.Bound for State {\n    fn sweep(mut s: State, vm: bloodmoon.vm.Vm) {\n        let _ = (s.numbers.len(), vm.exit is .None)\n")
+    for i in 0..c.stores.len() { out.push("    h$i: bloodmoon.bind.Store<${raw(c.stores[i])}>\n") }
+    out.push("}\n\nimpl bloodmoon.bind.Bound for State {\n    fn sweep(mut s: State, vm: bloodmoon.vm.Vm) {\n        let _ = (s.numbers.len(), vm.exit is .None)\n")
     for i in 0..c.stores.len() { out.push("        s.h$i.sweep(vm)\n") }
     out.push("    }\n}\n")
     let asks = false
@@ -499,20 +499,20 @@ fn Code.state(c: Code, fs: Vec<Binding>, needs: str) -> str {
         if !(fs[n].how is .HostCall) { continue }
         let f = function_of(fs[n]) is .Some(_)
         asks = asks || f
-        arms.push("        .Some($n) => ${if f { "{ let r = f$n(mut s, mut q, mut vm, args); moonbind_run.marked(mut vm, r) }" } else { "f$n(mut s, mut vm, args)" }}\n")
+        arms.push("        .Some($n) => ${if f { "{ let r = f$n(mut s, mut q, mut vm, args); bloodmoon.bind.marked(mut vm, r) }" } else { "f$n(mut s, mut vm, args)" }}\n")
     }
-    let state = "mut s: State, mut q: moonbind_run.Calls, mut vm: bloodmoon.vm.Vm"
-    out.push("\nfn call($state, name: str, args: Vec<$LUA>) -> Result<Vec<$LUA>, bloodmoon.vm.VmError>$needs {\n    match s.numbers.get_cloned(name) {\n$arms        _ => { let _ = (args.len(), vm.exit is .None, q.level()); .Err(moonbind_run.failure(\"unknown function $$name\")) }\n    }\n}\n")
+    let state = "mut s: State, mut q: bloodmoon.bind.Calls, mut vm: bloodmoon.vm.Vm"
+    out.push("\nfn call($state, name: str, args: Vec<$LUA>) -> Result<Vec<$LUA>, bloodmoon.vm.VmError>$needs {\n    match s.numbers.get_cloned(name) {\n$arms        _ => { let _ = (args.len(), vm.exit is .None, q.level()); .Err(bloodmoon.bind.failure(\"unknown function $$name\")) }\n    }\n}\n")
     out.push("\n/// Answers one host call. Returns whether there was one.\npub fn serve($state) -> bool$needs fails { bloodmoon.vm.VmError } {\n    let .Some(c) = q.step(mut vm, mut s)? else { return false }\n    match call(mut s, mut q, mut vm, c.name, c.args) {\n        .Ok(vals) => { let _ = vm.answer(c.id, vals) }\n        .Err(e) => { let _ = vm.answer_error(c.id, e.msg) }\n    }\n    true\n}\n")
     if asks {
-        out.push("\n/// Calls a Lua function, and answers all host calls until it returns.\nfn ask($state, mut k: moonbind_run.Running, args: Vec<$LUA>) -> Vec<$LUA>$needs fails { bloodmoon.vm.VmError } {\n    if !k.waits() { let _ = result(mut s, mut q, mut vm, mut k)? }\n    k.give(mut vm, args)\n    result(mut s, mut q, mut vm, mut k)?\n}\n")
-        out.push("\nfn result($state, mut k: moonbind_run.Running) -> Vec<$LUA>$needs fails { bloodmoon.vm.VmError } {\n    while true {\n        if k.result(mut q, mut vm)? is .Some(vals) { return vals }\n        if !serve(mut s, mut q, mut vm)? && !k.returned(q) { k.nothing_to_do(mut q, mut vm)? }\n    }\n    []\n}\n")
+        out.push("\n/// Calls a Lua function, and answers all host calls until it returns.\nfn ask($state, mut k: bloodmoon.bind.Running, args: Vec<$LUA>) -> Vec<$LUA>$needs fails { bloodmoon.vm.VmError } {\n    if !k.waits() { let _ = result(mut s, mut q, mut vm, mut k)? }\n    k.give(mut vm, args)\n    result(mut s, mut q, mut vm, mut k)?\n}\n")
+        out.push("\nfn result($state, mut k: bloodmoon.bind.Running) -> Vec<$LUA>$needs fails { bloodmoon.vm.VmError } {\n    while true {\n        if k.result(mut q, mut vm)? is .Some(vals) { return vals }\n        if !serve(mut s, mut q, mut vm)? && !k.returned(q) { k.nothing_to_do(mut q, mut vm)? }\n    }\n    []\n}\n")
     }
     out
 }
 
 fn Code.bind(c: Code, fs: Vec<Binding>) -> str {
-    let out = "\npub fn bind(mut vm: bloodmoon.vm.Vm, q: moonbind_run.Calls) -> Result<State, bloodmoon.vm.VmError> {\n"
+    let out = "\npub fn bind(mut vm: bloodmoon.vm.Vm, q: bloodmoon.bind.Calls) -> Result<State, bloodmoon.vm.VmError> {\n"
     if c.modules.len() == 0 { return "$out    let _ = (vm.exit is .None, q.level())\n    .Ok(State { numbers: Map.new() })\n}\n" }
     out.push("    try {\n        let numbers: Map<str, u64> = Map.new()\n")
     for i in 0..c.modules.len() {
@@ -520,16 +520,16 @@ fn Code.bind(c: Code, fs: Vec<Binding>) -> str {
         let parent = "Option.None"
         for k in 0..i { if c.modules[k] == owner(m) { parent = "Option.Some(m$k)" } }
         let parts = m.split(".")
-        out.push("        let m$i = moonbind_run.module(mut vm, ${quoted(lua_module(m))}, $parent, ${quoted(parts[parts.len() - 1])})?\n")
+        out.push("        let m$i = bloodmoon.bind.module(mut vm, ${quoted(lua_module(m))}, $parent, ${quoted(parts[parts.len() - 1])})?\n")
     }
     for n in 0..fs.len() {
         let parts = fs[n].path.split(".")
         let name = quoted(parts[parts.len() - 1])
         for k in 0..c.modules.len() {
             if c.modules[k] != owner(fs[n].path) { continue }
-            out.push(if function_of(fs[n]) is .Some(_) && fs[n].how is .HostCall { "        moonbind_run.host_call_with_function(mut vm, mut numbers, q, m$k, ${quoted(fs[n].path)}, $name, $n)?\n" }
-                else if fs[n].how is .HostCall { "        moonbind_run.host_call(mut vm, mut numbers, m$k, ${quoted(fs[n].path)}, $name, $n)?\n" }
-                else { "        moonbind_run.function(mut vm, m$k, $name, f$n)?\n" })
+            out.push(if function_of(fs[n]) is .Some(_) && fs[n].how is .HostCall { "        bloodmoon.bind.host_call_with_function(mut vm, mut numbers, q, m$k, ${quoted(fs[n].path)}, $name, $n)?\n" }
+                else if fs[n].how is .HostCall { "        bloodmoon.bind.host_call(mut vm, mut numbers, m$k, ${quoted(fs[n].path)}, $name, $n)?\n" }
+                else { "        bloodmoon.bind.function(mut vm, m$k, $name, f$n)?\n" })
         }
     }
     for k in 0..c.modules.len() { out.push("        let _ = m$k\n") }
@@ -537,7 +537,7 @@ fn Code.bind(c: Code, fs: Vec<Binding>) -> str {
     for i in 0..c.stores.len() {
         let methods = "Option.None"
         for k in 0..c.modules.len() { if c.modules[k] == c.stores[i] { methods = "Option.Some(m$k)" } }
-        out.push("            h$i: moonbind_run.new_store<${raw(c.stores[i])}>(mut vm, ${quoted(c.stores[i])}, $methods)?\n")
+        out.push("            h$i: bloodmoon.bind.new_store<${raw(c.stores[i])}>(mut vm, ${quoted(c.stores[i])}, $methods)?\n")
     }
     out.push("        }\n    }\n}\n")
     out

@@ -5,7 +5,7 @@ namespace moonbind
 pub fn bloodmoon_folder(given: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
     let folder = if given == "" { folder_of(std.sys.Fs.resolve(std.sys.Process.self_path()?)?) } else { std.sys.Fs.resolve(given)? }
     while true {
-        if std.sys.Fs.exists(std.path.join(folder, "tools/moonbind/run/package.blood"))? { return folder }
+        if std.sys.Fs.exists(std.path.join(folder, "src/bind/lua.blood"))? { return folder }
         if given != "" || folder == "/" || folder == "." { break }
         folder = folder_of(folder)
     }
@@ -29,7 +29,7 @@ pub fn check_scripts(s: Scripts) fails { Problem } {
     for i in 0..s.files.len() {
         let file = s.files[i]
         if bloodmoon.runtime.has_stray(s.texts[i]) { fail Problem { text: "$file isn't UTF-8" } }
-        let _ = try { bloodmoon.compiler.compile_chunk(mut vm, moonbind_run.without_start(s.texts[i]), file)? } catch {
+        let _ = try { bloodmoon.compiler.compile_chunk(mut vm, bloodmoon.bind.without_start(s.texts[i]), file)? } catch {
             bloodmoon.compiler.CompileError { msg, line } => fail Problem { text: "$file:$line: $msg" }
         }
     }
@@ -84,12 +84,12 @@ pub fn main() -> u8 {
 
 fn start(args: Vec<str>, all: Vec<(str, str)>, path: str) needs { ${std.text.join(needs, ", ")} } fails { std.sys.IoError, bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())?
-    let q = moonbind_run.new_calls(mut vm)?
+    let q = bloodmoon.bind.new_calls(mut vm)?
     let s = bind(mut vm, q)?
-    let job = moonbind_run.load(mut vm, args, all, path)?
+    let job = bloodmoon.bind.load(mut vm, args, all, path)?
     while vm.open_jobs() > 0 {
         let served = try serve(mut s, mut q, mut vm)
-        moonbind_run.write_output(mut vm)?
+        bloodmoon.bind.write_output(mut vm)?
         let _ = served?
     }
     let result = vm.job_result(job)

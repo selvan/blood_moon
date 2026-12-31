@@ -3,6 +3,6 @@ Package {
     entry: "shapes_app.main"
     deps: [
         Dep { name: "shapes" }
-        Dep { name: "moonbind_run", allow_ffi: true }
+        Dep { name: "bloodmoon", allow_ffi: true }
     ]
 }

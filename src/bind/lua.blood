@@ -1,5 +1,5 @@
 /// Blood code that calls Lua: what the packages that moonbind makes of Lua scripts have in common.
-namespace moonbind_run
+namespace bloodmoon.bind
 
 /// An error in Lua, or a value that doesn't fit. `message` has the position in the script if there is one.
 @derive(Show, Eq)
@@ -220,7 +220,7 @@ pub fn get<T: FromLua>(mut vm: bloodmoon.vm.Vm, t: bloodmoon.mem.Handle, name: s
     try { FromLua.from_lua(v, mut vm, depth + 1)? } catch { Wrong { why } => fail in_field(name, why) }
 }
 
-/// For a result that isn't needed, whatever it is: `let _: moonbind_run.Unused = rules.greet(mut lua, "Ann")?`
+/// For a result that isn't needed, whatever it is: `let _: bloodmoon.bind.Unused = rules.greet(mut lua, "Ann")?`
 pub struct Unused {}
 
 impl FromLua for Unused { fn from_lua(_v: bloodmoon.runtime.Value, mut _vm: bloodmoon.vm.Vm, _depth: u64) -> Unused fails { Wrong } { Unused {} } }

@@ -65,7 +65,7 @@ function M.apart(x) return x end
 function M.match(x) return x end
 function M.std(str) return str end
 function M.str(self) return self end
-function M.R(moonbind_run) return moonbind_run end
+function M.R(bloodmoon) return bloodmoon end
 function M.fn(i64) return i64 end
 function M.UPPER(_) return _ end
 function M.nested() local f = function() return 1 end end
@@ -81,7 +81,7 @@ function M:method() end
 function M.dots(...) end
 function M.main() end
 function M.Option(self) return self end
-function M.moonbind_run() end
+function M.bloodmoon() end
 M.sub = {}
 function M.sub.f() end
 M.max = math.max

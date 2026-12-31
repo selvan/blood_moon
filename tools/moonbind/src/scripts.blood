@@ -41,7 +41,7 @@ pub fn read_scripts(path: str) -> Scripts needs { std.sys.Fs } fails { std.sys.I
 
 /// Adds the imports of a script, and returns the other names that it gives to `require`.
 fn read_script(file: str, text: str, mut s: Scripts) -> Vec<str> fails { Problem } {
-    let ts = try { bloodmoon.compiler.tokenize(moonbind_run.without_start(text))? } catch {
+    let ts = try { bloodmoon.compiler.tokenize(bloodmoon.bind.without_start(text))? } catch {
         bloodmoon.compiler.CompileError { msg, line } => fail Problem { text: "$file:$line: $msg" }
     }
     let others: Vec<str> = []

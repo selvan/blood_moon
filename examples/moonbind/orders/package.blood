@@ -3,6 +3,6 @@ Package {
     entry: "orders_app.main"
     deps: [
         Dep { name: "orders" }
-        Dep { name: "moonbind_run", allow_ffi: true }
+        Dep { name: "bloodmoon", allow_ffi: true }
     ]
 }

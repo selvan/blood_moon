@@ -2,7 +2,7 @@
 /// `moonbind package orders.lua -o lua`, and has to be made again after a change in orders.lua.
 namespace orders_app
 
-fn sell() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
+fn sell() needs { std.sys.Stdio } fails { bloodmoon.bind.LuaError } {
     // Of the package, as it keeps the Blood values that the script uses.
     let lua = orders.new_lua()?
     for text in ["{\"item\": \"bread\", \"count\": 2}", "{\"item\": \"apple\", \"count\": 20, \"code\": \"SPRING\"}", "{\"item\": \"tea\", \"count\": 1}", "{\"item\""] {
@@ -10,12 +10,12 @@ fn sell() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
             let order = orders.read(mut lua, text)?
             let total = orders.total(mut lua, order)?
             std.sys.Stdio.eprintln("${order.count} ${order.item}: $total")
-        } catch { moonbind_run.LuaError { message } => std.sys.Stdio.eprintln(message) }
+        } catch { bloodmoon.bind.LuaError { message } => std.sys.Stdio.eprintln(message) }
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { sell()?; 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+        try { sell()?; 0 } catch { bloodmoon.bind.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
 }

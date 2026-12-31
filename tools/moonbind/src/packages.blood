@@ -142,8 +142,8 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon:
         if f.place is .Folder(path) && !todo.contains(path) { todo.push(path.clone()) }
     }
     if bloodmoon != "" {
-        deps.push("        Dep { name: \"bloodmoon\", allow_ffi: true }\n        Dep { name: \"moonbind_run\" }\n")
-        todo.push(std.path.join(bloodmoon, "tools/moonbind/run"))
+        deps.push("        Dep { name: \"bloodmoon\", allow_ffi: true }\n")
+        todo.push(bloodmoon.clone())
     }
     let members = "\"app\""
     let names: Map<str, str> = Map.new()
@@ -155,7 +155,7 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon:
         let m = read_manifest(file)?
         if names.get_cloned(m.name) is .Some(other) { fail Problem { text: "two packages are named '${m.name}': $other and $path" } }
         names.insert(m.name.clone(), path.clone())
-        if m.name != "bloodmoon" && m.name != "moonbind_run" { here.insert(m.name.clone(), if m.caps.len() == 0 { "" } else { "caps: [.${std.text.join(m.caps, ", .")}]" }) }
+        if m.name != "bloodmoon" { here.insert(m.name.clone(), if m.caps.len() == 0 { "" } else { "caps: [.${std.text.join(m.caps, ", .")}]" }) }
         members.push(", \"packages/${m.name}\"")
         let copy = std.path.join(copies, m.name)
         if path == bloodmoon {

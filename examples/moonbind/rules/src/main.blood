@@ -2,8 +2,8 @@
 /// `moonbind package rules.lua -o lua`, and has to be made again after a change in rules.lua.
 namespace rules_app
 
-fn play() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
-    let lua = moonbind_run.new_lua()?
+fn play() needs { std.sys.Stdio } fails { bloodmoon.bind.LuaError } {
+    let lua = bloodmoon.bind.new_lua()?
     let ann = rules.new_player(mut lua, "Ann")?
     ann = rules.hit(mut lua, ann, .Some(30))?
     std.sys.Stdio.eprintln("${ann.name} has ${ann.hp} of ${ann.max} points")
@@ -16,6 +16,6 @@ fn play() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { play()?; 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+        try { play()?; 0 } catch { bloodmoon.bind.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
 }

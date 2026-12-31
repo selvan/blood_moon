@@ -140,7 +140,7 @@ fn Reader.add(mut r: Reader, name: str, value: u32, line: u64, is_method: bool) 
         if notes.params.len() + notes.results.len() + notes.text.len() == 0 { notes = r.notes_above(first) }
     }
     let .Func { params, is_vararg, body, .. } = r.s.ast.exprs[f.to_u64()].clone() else { return }
-    let why = if is_method { "it is a method" } else if is_vararg { "it takes `...`" } else if name == "main" { "in Blood, `main` is the start of a program" } else if name == "Option" || name == "Vec" || name == "moonbind_run" { "in Blood, `$name` is something else" } else { "" }
+    let why = if is_method { "it is a method" } else if is_vararg { "it takes `...`" } else if name == "main" { "in Blood, `main` is the start of a program" } else if name == "Option" || name == "Vec" || name == "bloodmoon" { "in Blood, `$name` is something else" } else { "" }
     r.found.push(LuaFunction { name: name.clone(), line: at, params, gives: gives(r.s.ast, body), notes, skipped: why })
 }
 
@@ -193,7 +193,7 @@ fn free(base: str, mut used: Set<str>) -> str {
 fn lua_wrapper(f: LuaFunction, script: str, texts: str, file: str, lua_type: str, needs: str, taken: Set<str>, mut classes: Classes, mut says: Vec<str>) -> str {
     let used: Set<str> = Set.new()
     let _ = used.insert(texts.clone())
-    let _ = used.insert("moonbind_run")
+    let _ = used.insert("bloodmoon")
     let names = [free(if p == "_" { "arg" } else { p }, mut used) for p in f.params]
     let types = [f.type_of(p, file, mut classes, mut says) for p in f.params]
     let lua = free("lua", mut used)
@@ -210,7 +210,7 @@ fn lua_wrapper(f: LuaFunction, script: str, texts: str, file: str, lua_type: str
     while needed > 0 && types[needed - 1].starts_with("Option<") { needed -= 1 }
     for i in 0..names.len() {
         let ty = types[i].clone()
-        if ty == "" { ty = free("T${i + 1}", mut type_names); generics.push("$ty: moonbind_run.ToLua") }
+        if ty == "" { ty = free("T${i + 1}", mut type_names); generics.push("$ty: bloodmoon.bind.ToLua") }
         params.push("${blood_word(names[i])}: $ty${if i >= needed { " = .None" } else { "" }}")
         given.push("$lua.give(${blood_word(names[i])}, ${quoted(f.params[i])}, ${quoted("$script.${f.name}")})?")
     }
@@ -223,12 +223,12 @@ fn lua_wrapper(f: LuaFunction, script: str, texts: str, file: str, lua_type: str
         gets.push(ty)
     }
     if gets.len() == 0 && f.gives { gets.push("") }
-    for i in 0..gets.len() { if gets[i] == "" { gets[i] = free(if gets.len() == 1 { "R" } else { "R${i + 1}" }, mut type_names); generics.push("${gets[i]}: moonbind_run.FromLua") } }
+    for i in 0..gets.len() { if gets[i] == "" { gets[i] = free(if gets.len() == 1 { "R" } else { "R${i + 1}" }, mut type_names); generics.push("${gets[i]}: bloodmoon.bind.FromLua") } }
 
     let out = "\n"
     for t in f.notes.text { out.push(if t == "" { "///\n" } else { "/// $t\n" }) }
     let result = if gets.len() == 0 { "" } else if gets.len() == 1 { " -> ${gets[0]}" } else { " -> (${std.text.join(gets, ", ")})" }
-    out.push("pub fn ${blood_word(f.name)}${if generics.len() == 0 { "" } else { "<${std.text.join(generics, ", ")}>" }}(${std.text.join(params, ", ")})$result$needs fails { moonbind_run.LuaError } {\n")
+    out.push("pub fn ${blood_word(f.name)}${if generics.len() == 0 { "" } else { "<${std.text.join(generics, ", ")}>" }}(${std.text.join(params, ", ")})$result$needs fails { bloodmoon.bind.LuaError } {\n")
     out.push("    let $function = $lua.function(${quoted(script)}, $texts, ${quoted(f.name)})?\n")
     let call = "$lua.call($function, [${std.text.join(given, ", ")}])?"
     if gets.len() == 0 { return "$out    let _ = $call\n}\n" }
@@ -262,7 +262,7 @@ fn make_package(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     let script = if names[0].ends_with(".lua") { names[0][0..names[0].len() - 4].clone() } else { names[0].clone() }
     if is_library(script) { fail Problem { text: "Lua has a library named '$script' already. Give the script another name" } }
     let package = package_name(script)?
-    let functions = lua_functions(o.script, moonbind_run.without_start(s.texts[0]))?
+    let functions = lua_functions(o.script, bloodmoon.bind.without_start(s.texts[0]))?
     // All that can be wrong comes before the first file.
     let used: Option<Used> = if imports { .Some(use_packages(o, s, "")?) } else { .None }
     if used is .Some(u) {
@@ -279,16 +279,16 @@ fn make_package(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     let texts = free("scripts", mut taken)
     // The names that a struct can't have.
     let types: Set<str> = Set.new()
-    for name in ["Option", "Vec", "Map", "Set", "str", "bool", "i64", "f64", "u64", "std", "moonbind_run", "bloodmoon", "Lua"] { let _ = types.insert(name.clone()) }
+    for name in ["Option", "Vec", "Map", "Set", "str", "bool", "i64", "f64", "u64", "std", "bloodmoon", "Lua"] { let _ = types.insert(name.clone()) }
     for f in functions { let _ = types.insert(f.name.clone()) }
     let found: Vec<LuaClass> = []
-    for i in 0..s.files.len() { for c in lua_classes(s.files[i], moonbind_run.without_start(s.texts[i]))? { found.push(c.clone()) } }
+    for i in 0..s.files.len() { for c in lua_classes(s.files[i], bloodmoon.bind.without_start(s.texts[i]))? { found.push(c.clone()) } }
     let classes = new_classes(found, mut types, mut says)
     let count: u64 = 0
     for f in functions {
         if f.skipped != "" { says.push("${o.script}:${f.line + 1}: Blood doesn't get '${f.name}': ${f.skipped}"); continue }
         if imports && (f.name == "Lua" || f.name == "new_lua" || f.name == PACKAGES) { says.push("${o.script}:${f.line + 1}: Blood doesn't get '${f.name}': the package has something else with this name"); continue }
-        body.push(lua_wrapper(f, script, texts, o.script, if imports { "Lua" } else { "moonbind_run.Lua" }, rights, types, mut classes, mut says))
+        body.push(lua_wrapper(f, script, texts, o.script, if imports { "Lua" } else { "bloodmoon.bind.Lua" }, rights, types, mut classes, mut says))
         count += 1
     }
     let structs = classes.write(mut says)
@@ -303,20 +303,13 @@ fn make_package(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     // `blood` takes only packages inside the project.
     let project = project_of(out)?
     let needs: Vec<str> = []
-    let run = std.path.join(bloodmoon, "tools/moonbind/run")
-    if inside(bloodmoon, project) { needs.push(run.clone()); needs.push(bloodmoon) } else {
-        run = std.path.join(folder_of(out), "moonbind_run")
+    if inside(bloodmoon, project) { needs.push(bloodmoon) } else {
         let copy = std.path.join(folder_of(out), "bloodmoon")
-        can_replace(run)?
         can_replace(copy)?
-        copy_made(std.path.join(bloodmoon, "tools/moonbind/run"), run, "../../..", "../bloodmoon")?
-        copy_made(bloodmoon, copy, "", "")?
-        needs.push(run.clone())
+        copy_made(bloodmoon, copy)?
         needs.push(copy)
     }
-    let deps: Vec<(str, str)> = [("moonbind_run", "source: .Path { path: ${quoted(std.path.relative(out, run))} }, allow_ffi: true")]
-    // The structs name some of Blood Moon's types, and so do the wrappers.
-    if structs != "" || imports { deps.push(("bloodmoon", "source: .Path { path: ${quoted(std.path.relative(out, needs[1]))} }, allow_ffi: true")) }
+    let deps: Vec<(str, str)> = [("bloodmoon", "source: .Path { path: ${quoted(std.path.relative(out, needs[0]))} }, allow_ffi: true")]
     let code = ""
     let grants = ""
     if used is .Some(u) {
@@ -360,39 +353,39 @@ fn own_lua(package: str, waits: bool, needs: str) -> str {
     "
 /// Lua for the functions below, with the Blood packages that the script uses.
 pub struct Lua {
-    lua: moonbind_run.Lua
-    calls: moonbind_run.Calls
+    lua: bloodmoon.bind.Lua
+    calls: bloodmoon.bind.Calls
     state: $package.$PACKAGES.State
 }
 
 /// ${if needs == "" { "Lua without files, network and environment." } else { "Lua without files, network and environment, except for what the Blood packages do for it." }}
-pub fn new_lua() -> Lua fails { moonbind_run.LuaError } {
-    let lua = moonbind_run.new_lua()?
+pub fn new_lua() -> Lua fails { bloodmoon.bind.LuaError } {
+    let lua = bloodmoon.bind.new_lua()?
     try {
-        let calls = moonbind_run.new_calls(mut lua.vm)?
+        let calls = bloodmoon.bind.new_calls(mut lua.vm)?
         let state = $package.$PACKAGES.bind(mut lua.vm, calls)?
         Lua { lua: move lua, calls: move calls, state: move state }
     } catch {
-        bloodmoon.vm.VmError { msg, .. } => fail moonbind_run.LuaError { message: msg }
-        bloodmoon.compiler.CompileError { msg, .. } => fail moonbind_run.LuaError { message: msg }
+        bloodmoon.vm.VmError { msg, .. } => fail bloodmoon.bind.LuaError { message: msg }
+        bloodmoon.compiler.CompileError { msg, .. } => fail bloodmoon.bind.LuaError { message: msg }
     }
 }
 
 /// What `print` has written since the last time.
 pub fn Lua.output(mut l: Lua) -> str { l.lua.output() }
 
-fn Lua.call(mut l: Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value>$needs fails { moonbind_run.LuaError } { $call }
+fn Lua.call(mut l: Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value>$needs fails { bloodmoon.bind.LuaError } { $call }
 
-fn Lua.function(mut l: Lua, name: str, scripts: fn() -> Vec<(str, str)>, f: str) -> bloodmoon.runtime.Value$needs fails { moonbind_run.LuaError } {
+fn Lua.function(mut l: Lua, name: str, scripts: fn() -> Vec<(str, str)>, f: str) -> bloodmoon.runtime.Value$needs fails { bloodmoon.bind.LuaError } {
     l.calls.collect(mut l.lua.vm, mut l.state)
     if l.lua.known(name, f)? is .Some(v) { return v }
     if l.lua.start(name, scripts())? is .Some(main) { let vals = l.call(main, [])?; l.lua.started(name, vals)? }
     l.lua.at(name, f)?
 }
 
-fn Lua.give<T: moonbind_run.ToLua>(mut l: Lua, x: T, param: str, f: str) -> bloodmoon.runtime.Value fails { moonbind_run.LuaError } { l.lua.give(x, param, f)? }
+fn Lua.give<T: bloodmoon.bind.ToLua>(mut l: Lua, x: T, param: str, f: str) -> bloodmoon.runtime.Value fails { bloodmoon.bind.LuaError } { l.lua.give(x, param, f)? }
 
-fn Lua.take<T: moonbind_run.FromLua>(mut l: Lua, vals: Vec<bloodmoon.runtime.Value>, i: u64, f: str) -> T fails { moonbind_run.LuaError } { l.lua.take(vals, i, f)? }
+fn Lua.take<T: bloodmoon.bind.FromLua>(mut l: Lua, vals: Vec<bloodmoon.runtime.Value>, i: u64, f: str) -> T fails { bloodmoon.bind.LuaError } { l.lua.take(vals, i, f)? }
 "
 }
 
@@ -400,14 +393,14 @@ fn Lua.take<T: moonbind_run.FromLua>(mut l: Lua, vals: Vec<bloodmoon.runtime.Val
 fn job(needs: str) -> str {
     "
 /// Calls the Lua function `f`, and answers all host calls until it returns.
-pub fn call_lua(mut s: State, mut q: moonbind_run.Calls, mut l: moonbind_run.Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value>$needs fails { moonbind_run.LuaError } {
+pub fn call_lua(mut s: State, mut q: bloodmoon.bind.Calls, mut l: bloodmoon.bind.Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value>$needs fails { bloodmoon.bind.LuaError } {
     let job = l.vm.start_job(f, args) catch { e => fail l.failed(e) }
     let idle = false
     while true {
         match move l.vm.job_result(job) {
             .Some(.Done { vals }) => return vals
             .Some(.Failed { err }) => fail l.failed(err)
-            .None => if idle { moonbind_run.nothing_to_answer(mut l, job)? }
+            .None => if idle { bloodmoon.bind.nothing_to_answer(mut l, job)? }
         }
         match try serve(mut s, mut q, mut l.vm) {
             .Ok(served) => idle = !served
@@ -467,13 +460,13 @@ fn explain(package: str, count: u64, folders: Vec<str>, project: str, grants: st
     std.sys.Stdio.write_out("$package: $count function${if count == 1 { "" } else { "s" }}\n")?
     if grants != "" && !workspace.contains(grants.trim()) { std.sys.Stdio.write_out("\nIn the `grants` of ${std.path.join(project, "workspace.blood")}:\n$grants")? }
     if members.len() == 0 { return }
-    std.sys.Stdio.write_out("\nIn the `members` of ${std.path.join(project, "workspace.blood")}:\n    ${std.text.join(members, ", ")}\nIn the `deps` of your package.blood:\n    Dep { name: \"$package\"$caps }\n    Dep { name: \"moonbind_run\", allow_ffi: true }\n")?
+    std.sys.Stdio.write_out("\nIn the `members` of ${std.path.join(project, "workspace.blood")}:\n    ${std.text.join(members, ", ")}\nIn the `deps` of your package.blood:\n    Dep { name: \"$package\"$caps }\n    Dep { name: \"bloodmoon\", allow_ffi: true }\n")?
 }
 
 /// The name of the package for a script.
 fn package_name(script: str) -> str fails { Problem } {
     let out = word_of(script)
-    if out == "std" || out == "bloodmoon" || out == "moonbind_run" || KEYWORDS.to_vec().contains(out) { fail Problem { text: "a Blood package can't be named '$out'. Give the script another name" } }
+    if out == "std" || out == "bloodmoon" || KEYWORDS.to_vec().contains(out) { fail Problem { text: "a Blood package can't be named '$out'. Give the script another name" } }
     out
 }
 
@@ -506,12 +499,12 @@ fn can_replace(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, Proble
     if !empty && !text.starts_with(MADE) { fail Problem { text: "$folder exists, and moonbind didn't make it" } }
 }
 
-/// Copies a package, in which the path `old` becomes `new`.
-fn copy_made(from: str, to: str, old: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Copies a package.
+fn copy_made(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(to)? { std.sys.Fs.remove_tree(to)? }
     copy_package(std.path.join(from, "src"), std.path.join(to, "src"))?
     let text = std.sys.Fs.read_text(std.path.join(from, "package.blood")) ?? ""
-    std.sys.write_text(std.path.join(to, "package.blood"), "$MADE\n${if old == "" { text } else { text.replace(quoted(old), quoted(new)) }}")?
+    std.sys.write_text(std.path.join(to, "package.blood"), "$MADE\n$text")?
 }
 
 test "functions of a script" {

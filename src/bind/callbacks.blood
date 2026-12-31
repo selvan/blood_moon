@@ -3,7 +3,7 @@
 /// A direct call runs inside Lua, so it can call the function as `table.sort` does. A host call runs while
 /// Lua waits. There the function runs in a job of its own, which stays for all calls that one Blood
 /// function makes: after each, it asks for the next arguments with a host call, `moonbind.next`.
-namespace moonbind_run
+namespace bloodmoon.bind
 
 const DRIVER: str = "local next, create, resume, close, error = ...
 local function finish(ok, ...)

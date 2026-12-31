@@ -3,14 +3,14 @@ namespace lua_app
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { all()?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+        try { all()?; std.sys.Stdio.eprintln("ok"); 0 } catch { bloodmoon.bind.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
 }
 
-fn error_of<T>(r: Result<T, moonbind_run.LuaError>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
+fn error_of<T>(r: Result<T, bloodmoon.bind.LuaError>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
 
-fn all() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
-    let lua = moonbind_run.new_lua()?
+fn all() needs { std.sys.Stdio } fails { bloodmoon.bind.LuaError } {
+    let lua = bloodmoon.bind.new_lua()?
     assert rules.damage(mut lua, 10.0, 3)? == 30.0
     assert rules.calls(mut lua)? == 1
     let (s, n) = rules.greeting(mut lua, "Ann", .Some("Dr."))?
@@ -19,7 +19,7 @@ fn all() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
     let g: str = rules.greet(mut lua, "Ann")?
     assert g == "Hello Ann"
     assert rules.greeting(mut lua, "Bob")?.0 == "Hello Bob"
-    let _: moonbind_run.Unused = rules.greet(mut lua, "Ann")?
+    let _: bloodmoon.bind.Unused = rules.greet(mut lua, "Ann")?
     rules.log(mut lua, "one")?
     rules.log(mut lua, 2i64)?
     assert lua.output() == "log\tone\nlog\t2\n" && lua.output() == ""
@@ -36,15 +36,15 @@ fn all() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
     assert whole == 5 && rules.same<i64, i64>(mut lua, 7i64)? == 7
 
     // Wrong ones are failures
-    let e1: Result<i64, moonbind_run.LuaError> = try rules.same(mut lua, "x")
+    let e1: Result<i64, bloodmoon.bind.LuaError> = try rules.same(mut lua, "x")
     is_error(error_of(e1), "bad result of 'rules.same' (number expected, got string)")?
-    let e2: Result<bool, moonbind_run.LuaError> = try rules.same(mut lua, 1i64)
+    let e2: Result<bool, bloodmoon.bind.LuaError> = try rules.same(mut lua, 1i64)
     is_error(error_of(e2), "bad result of 'rules.same' (boolean expected, got number)")?
-    let e3: Result<u8, moonbind_run.LuaError> = try rules.same(mut lua, 256i64)
+    let e3: Result<u8, bloodmoon.bind.LuaError> = try rules.same(mut lua, 256i64)
     is_error(error_of(e3), "bad result of 'rules.same' (256 doesn't fit u8)")?
-    let e4: Result<str, moonbind_run.LuaError> = try rules.same(mut lua, Option<str>.None)
+    let e4: Result<str, bloodmoon.bind.LuaError> = try rules.same(mut lua, Option<str>.None)
     is_error(error_of(e4), "bad result of 'rules.same' (string expected, got nil)")?
-    let e5: Result<u64, moonbind_run.LuaError> = try rules.same(mut lua, std.u64.MAX)
+    let e5: Result<u64, bloodmoon.bind.LuaError> = try rules.same(mut lua, std.u64.MAX)
     is_error(error_of(e5), "bad argument 'x' to 'rules.same' (the result 18446744073709551615 is too large for Lua)")?
     is_error(error_of(try rules.wrong(mut lua, 0)), "bad result of 'rules.wrong' (number expected, got string)")?
 
@@ -55,7 +55,7 @@ fn all() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
         "rules.lua:36: stack overflow", "attempt to yield from outside a coroutine", "rules.lua:38: closed"
     ]
     for k in 0..wanted.len() {
-        let r: Result<str, moonbind_run.LuaError> = try rules.fail(mut lua, k + 1)
+        let r: Result<str, bloodmoon.bind.LuaError> = try rules.fail(mut lua, k + 1)
         is_error(error_of(r), wanted[k])?
         let fine: str = rules.fail(mut lua, 0i64)?
         assert fine == "fine"
@@ -70,23 +70,23 @@ fn all() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
     let both: f64 = rules.same(mut lua, rules.damage(mut lua, 2.0, 4)?)?
     assert both == 8.0
     // Another Lua has variables of its own.
-    let other = moonbind_run.new_lua()?
+    let other = bloodmoon.bind.new_lua()?
     assert rules.calls(mut other)? == 0
     rules.remove(mut other)?
-    let gone: Result<str, moonbind_run.LuaError> = try rules.greet(mut other, "x")
+    let gone: Result<str, bloodmoon.bind.LuaError> = try rules.greet(mut other, "x")
     is_error(error_of(gone), "rules.greet is no function any more, but a nil value")?
     let still: str = rules.greet(mut lua, "x")?
     assert still == "Hello x"
     // Errors by the thousand leave nothing behind.
-    for _ in 0..20000 { let r: Result<str, moonbind_run.LuaError> = try rules.fail(mut lua, 1i64); assert error_of(r) == wanted[0] }
+    for _ in 0..20000 { let r: Result<str, bloodmoon.bind.LuaError> = try rules.fail(mut lua, 1i64); assert error_of(r) == wanted[0] }
 
     measure(mut lua)?
 }
 
 /// The text of a failed check goes the same way as an error in Lua.
-fn is_error(got: str, want: str) fails { moonbind_run.LuaError } { if !got.starts_with(want) { fail moonbind_run.LuaError { message: "got: $got\nwanted: $want" } } }
+fn is_error(got: str, want: str) fails { bloodmoon.bind.LuaError } { if !got.starts_with(want) { fail bloodmoon.bind.LuaError { message: "got: $got\nwanted: $want" } } }
 
-fn measure(mut lua: moonbind_run.Lua) needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
+fn measure(mut lua: bloodmoon.bind.Lua) needs { std.sys.Stdio } fails { bloodmoon.bind.LuaError } {
     let rounds: i64 = 1000000
     let start = std.perf.now_ns()
     let all = 0.0

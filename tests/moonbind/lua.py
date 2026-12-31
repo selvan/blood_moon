@@ -36,7 +36,7 @@ REFUSED = [
     ('let _ = rules.damage(mut lua, "ten", 3)?', "expected `f64`, found `str`"),
     ("let _ = rules.damage(mut lua, 10.0)?", "expected 3 arguments, got 2"),
     ("let s: str = rules.damage(mut lua, 10.0, 3)?", "expected `str`, found `f64`"),
-    ("rules.damage(mut lua, 10.0, 3)", "raises `moonbind_run.LuaError`, which is not handled"),
+    ("rules.damage(mut lua, 10.0, 3)", "raises `bloodmoon.bind.LuaError`, which is not handled"),
     ("let _ = rules.dammage(mut lua, 10.0, 3)?", "did you mean rules.damage?"),
     ("let s: str = rules.greet(mut lua)?", "expected 2 arguments, got 1"),
     ('let v: Vec<fn() -> ()> = rules.greet(mut lua, "Ann")?', "rejected"),
@@ -53,7 +53,7 @@ odd-names.lua:80: Blood doesn't get 'method': it is a method
 odd-names.lua:81: Blood doesn't get 'dots': it takes `...`
 odd-names.lua:82: Blood doesn't get 'main': in Blood, `main` is the start of a program
 odd-names.lua:83: Blood doesn't get 'Option': in Blood, `Option` is something else
-odd-names.lua:84: Blood doesn't get 'moonbind_run': in Blood, `moonbind_run` is something else
+odd-names.lua:84: Blood doesn't get 'bloodmoon': in Blood, `bloodmoon` is something else
 odd-names.lua:86: Blood doesn't get 'sub.f': it is in a table inside the table
 """
 
@@ -132,7 +132,7 @@ def refused(root, line, want):
     path = os.path.join(root, "app/src/main.blood")
     with open(path) as f:
         source = f.read()
-    first = "    let lua = moonbind_run.new_lua()?\n"
+    first = "    let lua = bloodmoon.bind.new_lua()?\n"
     assert first in source
     write(root, "app/src/main.blood", source.replace(first, first + "    " + line + "\n", 1))
     status, text = run(root, BLOOD, "check")
@@ -160,14 +160,14 @@ def uses(root):
     shutil.copytree(os.path.join(LUA, "parts"), os.path.join(root, "parts"))
     text = make(root, "uses.lua", "lua/uses", more=PACKAGES)
     assert "uses.lua:62: Blood doesn't get 'new_lua': the package has something else with this name\n" in text, text
-    assert sorted(os.listdir(os.path.join(root, "lua"))) == ["bloodmoon", "moonbind_run", "physics", "uses"]
+    assert sorted(os.listdir(os.path.join(root, "lua"))) == ["bloodmoon", "physics", "uses"]
     return start(root, "uses_app")
 
 
 INSIDE = """namespace app
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { let lua = whole.new_lua()?; whole.all(mut lua)?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+        try { let lua = whole.new_lua()?; whole.all(mut lua)?; std.sys.Stdio.eprintln("ok"); 0 } catch { bloodmoon.bind.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
 }
 """
@@ -178,7 +178,7 @@ def inside(root, name):
         script = f.read().replace(name + ".lua:", "whole.lua:")
     # On the first line, so that all others keep their numbers.
     write(root, "whole.lua", "local M = {} function M.all() " + script + "\nend\nreturn M\n")
-    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "moonbind_run", allow_ffi: true }] }\n')
+    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "bloodmoon", allow_ffi: true }] }\n')
     write(root, "app/src/main.blood", INSIDE)
     write(root, "workspace.blood", 'Workspace { members: ["app"] }\n')
     make(root, "whole.lua", "lua/whole", more=PACKAGES)
@@ -208,8 +208,8 @@ return M
 """
 
 ACCESS_APP = """namespace app
-fn error_of(r: Result<str, moonbind_run.LuaError>) -> str { match r { .Ok(t) => t.clone(), .Err(e) => e.message.clone() } }
-fn go()%s fails { moonbind_run.LuaError } {
+fn error_of(r: Result<str, bloodmoon.bind.LuaError>) -> str { match r { .Ok(t) => t.clone(), .Err(e) => e.message.clone() } }
+fn go()%s fails { bloodmoon.bind.LuaError } {
     let lua = access.new_lua()?
     assert access.double(mut lua)? == 8 && access.never(mut lua)?
     std.sys.Stdio.eprintln(error_of(try access.read(mut lua, %s)))
@@ -218,7 +218,7 @@ fn go()%s fails { moonbind_run.LuaError } {
     std.sys.Stdio.eprintln(error_of(try access.ask(mut lua, 1, "hello")))
     assert access.double(mut lua)? == 8
 }
-pub fn main() { provide { std.sys.Host } { try { go()? } catch { moonbind_run.LuaError { message } => std.sys.Stdio.eprintln(message) } } }
+pub fn main() { provide { std.sys.Host } { try { go()? } catch { bloodmoon.bind.LuaError { message } => std.sys.Stdio.eprintln(message) } } }
 """
 
 
@@ -240,7 +240,7 @@ def access(root, allow):
     assert [n for n, _ in rows] == ["read", "ask", "double", "never"], rows
     assert all(sorted(filter(None, r.split(", "))) == sorted(needs) for _, r in rows), rows
     assert "pub fn new_lua() -> Lua fails" in code
-    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [%s, Dep { name: "moonbind_run", allow_ffi: true }] }\n' % dep)
+    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [%s, Dep { name: "bloodmoon", allow_ffi: true }] }\n' % dep)
     if "\n    blood pkg lock\n" in text:
         status, said = run(root, BLOOD, "pkg", "lock")
         assert status == 0, said
@@ -271,7 +271,7 @@ def own(root):
 local M = {}
 function M.all() assert(v.parse("1.2.3-a"):is_prerelease() and v.parse("1.2.3"):formatted_len() == 5) end
 return M""")
-    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "moonbind_run", allow_ffi: true }] }\n')
+    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "bloodmoon", allow_ffi: true }] }\n')
     write(root, "app/src/main.blood", INSIDE)
     write(root, "workspace.blood", 'Workspace { members: ["app"] }\n')
     text = make(root, "whole.lua", "lua/whole", more=["--blood", BLOOD, "--allow", "fs"])
@@ -293,12 +293,12 @@ def folders(root):
     write(here, "near/package.blood", 'Package { name: "near", caps: [] }\n')
     write(here, "near/near.blood", "namespace near\npub fn three() -> i64 { 3 }\n")
     write(here, "whole.lua", 'local u = require("blood/util")\nlocal M = {}\nfunction M.all() assert(u.six() == 6) end\nreturn M')
-    write(here, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "moonbind_run", allow_ffi: true }] }\n')
+    write(here, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "bloodmoon", allow_ffi: true }] }\n')
     write(here, "app/src/main.blood", INSIDE)
     write(here, "workspace.blood", 'Workspace { members: ["app"] }\n')
     more = ["--path", os.path.join(root, "far"), "--blood", BLOOD]
     make(here, "whole.lua", "lua/whole", more=more)
-    assert sorted(os.listdir(os.path.join(here, "lua"))) == ["base", "bloodmoon", "moonbind_run", "util", "whole"]
+    assert sorted(os.listdir(os.path.join(here, "lua"))) == ["base", "bloodmoon", "util", "whole"]
     start(here, "app")
     status, text = run(here, MOONBIND, "package", "whole.lua", "-o", "lua/whole", "--bloodmoon", ROOT, *more)
     assert status == 0 and text == "whole: 1 function\n", text
@@ -310,13 +310,13 @@ def folders(root):
 
 def example(root, name, functions, want, *more):
     folder = os.path.join(ROOT, "examples/moonbind", name)
-    for part in ["src", "tools/moonbind/run/src"]:
+    for part in ["src"]:
         shutil.copytree(os.path.join(ROOT, part), os.path.join(root, part))
     # The work folder of moonbind isn't in git.
     shutil.copytree(folder, os.path.join(root, "examples/moonbind", name), ignore=shutil.ignore_patterns(".moonbind"))
-    for part in ["package.blood", "tools/moonbind/run/package.blood"]:
+    for part in ["package.blood"]:
         shutil.copy(os.path.join(ROOT, part), os.path.join(root, part))
-    write(root, "workspace.blood", 'Workspace { members: [".", "tools/moonbind/run", "examples/moonbind/%s", "examples/moonbind/%s/lua"] }\n' % (name, name))
+    write(root, "workspace.blood", 'Workspace { members: [".", "examples/moonbind/%s", "examples/moonbind/%s/lua"] }\n' % (name, name))
     path = os.path.join(root, "examples/moonbind", name)
     status, text = run(path, MOONBIND, "package", name + ".lua", "-o", "lua", "--bloodmoon", root, *more)
     assert status == 0 and text == "%s: %d functions\n" % (name, functions), text
@@ -346,19 +346,19 @@ TOGETHER = """namespace app
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
-            let lua = moonbind_run.new_lua()?
+            let lua = bloodmoon.bind.new_lua()?
             let a: str = one.f(mut lua)?
             let b: str = %s.f(mut lua)?
             std.sys.Stdio.eprintln("$a $b")
             0
-        } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+        } catch { bloodmoon.bind.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
 }
 """
 
 
 def together(root):
-    deps = 'Package { name: "app", entry: "app.main", deps: [Dep { name: "one" }, Dep { name: "%s" }, Dep { name: "moonbind_run", allow_ffi: true }] }\n'
+    deps = 'Package { name: "app", entry: "app.main", deps: [Dep { name: "one" }, Dep { name: "%s" }, Dep { name: "bloodmoon", allow_ffi: true }] }\n'
     get = "local h = require('help')\nreturn { f = function() return h.name() end }"
     write(root, "a/one.lua", get)
     write(root, "a/two.lua", get)
@@ -383,7 +383,6 @@ def within(root):
     """A project that has Blood Moon in it, which then isn't copied."""
     moon = os.path.join(root, "moon")
     shutil.copytree(os.path.join(ROOT, "src"), os.path.join(moon, "src"))
-    shutil.copytree(os.path.join(ROOT, "tools/moonbind/run"), os.path.join(moon, "tools/moonbind/run"))
     shutil.copy(os.path.join(ROOT, "package.blood"), moon)
     project(root, "odd")
     make(root, os.path.join(LUA, "odd-names.lua"), "lua/odd", moon)

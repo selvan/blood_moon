@@ -157,7 +157,7 @@ moonbind package rules.lua -o lua/rules
 ```
 
 ```blood
-let lua = moonbind_run.new_lua()?
+let lua = bloodmoon.bind.new_lua()?
 let ann = rules.hit(mut lua, rules.Player { name: "Ann", hp: 100 }, 30)?   // checked when it compiles
 let text: str = rules.greet(mut lua, "Ann")?                              // no comments: checked when it runs
 ```
@@ -166,8 +166,7 @@ let text: str = rules.greet(mut lua, "Ann")?                              // no 
 `package.blood`. A whole example is in [`examples/moonbind/rules`](../../examples/moonbind/rules): `blood run rules_app.main`.
 
 - After a change in Lua, run it again. It overwrites only what it made itself.
-- Blood takes only packages inside your project, so `bloodmoon` and `moonbind_run` are copied beside the new package, unless Blood Moon is
-  in your project already.
+- Blood takes only packages inside your project, so `bloodmoon` is copied beside the new package, unless it is in your project already.
 - Scripts beside it that it gets with `require("utils")` are put inside, too.
 - Scripts share one Lua as long as you pass the same `lua`. Each `new_lua()` has variables of its own. It has no files and no network, except [through Blood packages](#blood-packages-in-these-scripts).
 - `lua.output()` returns what `print` has written.
@@ -193,7 +192,7 @@ moonbind package shop.lua -o lua/shop
 ```
 
 ```blood
-let lua = shop.new_lua()?                                // of the package, not of moonbind_run
+let lua = shop.new_lua()?                                // of the package, not of bloodmoon.bind
 let item = shop.item(mut lua, "{\"item\": \"bread\"}")?
 ```
 
@@ -217,7 +216,7 @@ A call takes about 450 ns. One in which Lua makes three calls with handles takes
 
 Those in the table that the script returns, if they are put there at the top level: `function rules.f`, `rules.f = f`, `{ f = f }`.
 Skipped, with a message: methods (`rules:f`), functions with `...`, those in a table inside the table, and the names `main`, `Option`,
-`Vec` and `moonbind_run`.
+`Vec` and `bloodmoon`.
 
 ### Types
 
@@ -234,7 +233,7 @@ Skipped, with a message: methods (`rules:f`), functions with `...`, those in a t
 - **Comments aren't trusted.** Each result is checked. One that doesn't fit is a failure, such as
   `bad result of 'rules.hit' (field 'hp': number expected, got nil)`.
 - **Without a comment**, Blood needs to know the types from your side: `5i64`, `["a", "b"].to_vec()`, `let s: str = ...`. For a result that
-  you don't need: `let _: moonbind_run.Unused = ...`.
+  you don't need: `let _: bloodmoon.bind.Unused = ...`.
 - **Lists and structs are copies.** If Lua changes one, Blood sees that only in what the function returns.
 - A struct has no methods in Lua, so `p:heal()` doesn't work on it. In the other direction, fields can come from the class, through tables in
   `__index`. `__index` functions don't run.
@@ -244,7 +243,7 @@ Skipped, with a message: methods (`rules:f`), functions with `...`, those in a t
 
 ### Errors
 
-Everything that goes wrong in Lua is a `moonbind_run.LuaError`. `message` has the position: `rules.lua:23: Ann can't take -1 points`. The next
+Everything that goes wrong in Lua is a `bloodmoon.bind.LuaError`. `message` has the position: `rules.lua:23: Ann can't take -1 points`. The next
 call works as usual.
 
 ### What it can't do

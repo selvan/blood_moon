@@ -1,13 +1,13 @@
 /// Calls shapes.lua. For tests/moonbind/lua.py.
 namespace shapes_app
 
-fn error_of<T>(r: Result<T, moonbind_run.LuaError>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
+fn error_of<T>(r: Result<T, bloodmoon.bind.LuaError>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
 
 /// The text of a failed check goes the same way as an error in Lua.
-fn same(got: str, want: str) fails { moonbind_run.LuaError } { if got != want { fail moonbind_run.LuaError { message: "got: $got\nwanted: $want" } } }
+fn same(got: str, want: str) fails { bloodmoon.bind.LuaError } { if got != want { fail bloodmoon.bind.LuaError { message: "got: $got\nwanted: $want" } } }
 
-fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
-    let lua = moonbind_run.new_lua()?
+fn run() needs { std.sys.Stdio } fails { bloodmoon.bind.LuaError } {
+    let lua = bloodmoon.bind.new_lua()?
     // `hp`, `items` and `match` come from the class in Lua.
     let ann = shapes.player(mut lua, "Ann")?
     assert ann == shapes.Player { name: "Ann", hp: 100, items: [], r#match: false }
@@ -53,7 +53,7 @@ fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
         same(got, if wanted[i] == "no error" { "no error" } else { "bad result of 'shapes.wrong' (${wanted[i]})" })?
     }
     let round = error_of(try shapes.round(mut lua))
-    if !round.contains("more than 100 tables inside each other") { fail moonbind_run.LuaError { message: round } }
+    if !round.contains("more than 100 tables inside each other") { fail bloodmoon.bind.LuaError { message: round } }
     assert shapes.deep(mut lua, 50)?.v == 49
     assert error_of(try shapes.deep(mut lua, 51)).ends_with("more than 100 tables inside each other)")
     for k in 1..4 { assert error_of(try shapes.holes(mut lua, k.to_i64())).contains("list expected, got a table without item") }
@@ -61,13 +61,13 @@ fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
     assert shapes.holes(mut lua, 5)? == [1, 2]
     assert error_of(try shapes.holes(mut lua, 6)).contains("without item 1")
     assert shapes.holes(mut lua, 7)? == [1, 2, 3]
-    let wrong: Result<Vec<i64>, moonbind_run.LuaError> = try shapes.same(mut lua, ["a"].to_vec())
+    let wrong: Result<Vec<i64>, bloodmoon.bind.LuaError> = try shapes.same(mut lua, ["a"].to_vec())
     same(error_of(wrong), "bad result of 'shapes.same' (item 1: number expected, got string)")?
 
     measure(mut lua, ann)?
 }
 
-fn measure(mut lua: moonbind_run.Lua, ann: shapes.Player) needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
+fn measure(mut lua: bloodmoon.bind.Lua, ann: shapes.Player) needs { std.sys.Stdio } fails { bloodmoon.bind.LuaError } {
     let many: Vec<f64> = []
     for i in 0..1000 { many.push(i.to_f64()) }
     let before: u64 = 0
@@ -88,6 +88,6 @@ fn measure(mut lua: moonbind_run.Lua, ann: shapes.Player) needs { std.sys.Stdio 
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { run()?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+        try { run()?; std.sys.Stdio.eprintln("ok"); 0 } catch { bloodmoon.bind.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
 }
