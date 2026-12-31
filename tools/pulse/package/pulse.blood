@@ -1,0 +1,16 @@
+/// Calling Lua from Blood. Pulse turns a call of such a service into a call of Lua's function:
+///
+///     @pulse.lua("engine.graphics")
+///     service Graphics default NoGraphics { fn circle(mode: str, x: f64, y: f64, radius: f64) }
+///
+/// Native Blood uses a layer of the service, as for any other.
+namespace pulse
+
+/// `@pulse.lua("engine.graphics")` on a service: the global Lua table that its functions are in.
+pub trait lua {}
+
+/// `@pulse.require("json")` on a service: the Lua module that its functions are in.
+pub trait require {}
+
+/// `@pulse.name("drawLine")` on a function of a service: its name in Lua, if that is another one.
+pub trait name {}

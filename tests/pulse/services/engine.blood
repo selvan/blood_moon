@@ -1,0 +1,77 @@
+/// The services of the stand-in engine in engine.lua. The layers write the same lines as that one.
+namespace services
+
+pub struct Ship { name: str, x: f64, hits: Vec<i64> }
+pub enum Mode { Fill, Line }
+pub enum Shape { Dot, Circle { r: f64 }, Pair(i64, bool) }
+
+@pulse.lua("engine.graphics")
+pub service Graphics default Graphics.Log {
+    fn circle(mode: str, x: f64, y: f64, radius: f64)
+    fn numbers(a: i64, b: u8, c: u64, d: f64, e: bool)
+    fn data(s: Ship, m: Mode, p: (i64, str), xs: Vec<f64>)
+    fn shape(s: Shape)
+    fn maybe(a: Option<i64>, b: Option<str>)
+    fn size() -> (f64, f64)
+    /// Writes its argument and returns it.
+    fn echo(n: i64) -> i64
+    fn echo_float(n: f64) -> f64
+    fn small(n: i64) -> u8
+    fn signed(n: i64) -> i16
+    fn wide(n: i64) -> u64
+    fn even(n: i64) -> bool
+    fn word(n: i64) -> str
+    fn at(n: i64) -> Option<f64>
+    fn known(n: i64) -> Option<bool>
+    fn many(n: i64) -> (i64, Option<str>, bool, f64)
+    @pulse.name("drawLine") fn draw_line(length: i64)
+    @pulse.name("getSize") fn get_size(n: i64) -> i64
+}
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+pub layer Graphics.Log: Graphics needs { std.sys.Stdio } {
+    fn circle(mode: str, x: f64, y: f64, radius: f64) { say("circle $mode $x $y $radius") }
+    fn numbers(a: i64, b: u8, c: u64, d: f64, e: bool) { say("numbers $a $b $c $d $e") }
+    fn data(s: Ship, m: Mode, p: (i64, str), xs: Vec<f64>) {
+        say("data ${s.name} ${s.x} ${s.hits.len()} ${if m is .Fill { "Fill" } else { "Line" }} ${p.0} ${p.1} ${xs.len()} ${xs[0]}")
+    }
+    fn shape(s: Shape) {
+        match s {
+            .Dot => say("shape Dot")
+            .Circle { r } => say("shape Circle $r")
+            .Pair(a, b) => say("shape Pair $a $b")
+        }
+    }
+    fn maybe(a: Option<i64>, b: Option<str>) {
+        let first = match a { .Some(n) => "$n", .None => "nil" }
+        say("maybe $first ${b ?? "nil"}")
+    }
+    fn size() -> (f64, f64) { say("size"); (800.0, 600.5) }
+    fn echo(n: i64) -> i64 { say("echo $n"); n }
+    fn echo_float(n: f64) -> f64 { say("echo_float $n"); n }
+    fn small(n: i64) -> u8 { say("small $n"); n.to_u8() }
+    fn signed(n: i64) -> i16 { say("signed $n"); n.to_i16() }
+    fn wide(n: i64) -> u64 { say("wide $n"); n.to_u64() }
+    fn even(n: i64) -> bool { say("even $n"); n % 2 == 0 }
+    fn word(n: i64) -> str { say("word $n"); if n == 0 { "" } else { "w\u{e9}$n" } }
+    fn at(n: i64) -> Option<f64> { say("at $n"); if n > 2 { .None } else { .Some(n.to_f64()) } }
+    fn known(n: i64) -> Option<bool> { say("known $n"); if n > 2 { .None } else { .Some(n == 1) } }
+    fn many(n: i64) -> (i64, Option<str>, bool, f64) { say("many $n"); (n, if n > 2 { .None } else { .Some("t$n") }, n == 1, n.to_f64() / 2.0) }
+    fn draw_line(length: i64) { say("drawLine $length") }
+    fn get_size(n: i64) -> i64 { say("getSize $n"); n * 2 }
+}
+
+@pulse.require("engine.words-2")
+pub service Words default Words.Log {
+    fn join(a: str, b: str) -> str
+    fn note(a: str)
+}
+
+pub layer Words.Log: Words needs { std.sys.Stdio } {
+    fn join(a: str, b: str) -> str { say("join $a $b"); "$a+$b" }
+    fn note(a: str) { say("note $a") }
+}
+
+/// A `pub` function of another file, which calls the engine.
+pub fn twice(n: i64) -> i64 needs { Graphics } { Graphics.echo(n) + Graphics.echo(n) }

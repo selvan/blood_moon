@@ -8,6 +8,8 @@
 2. Each line in `refused` marked `refused: X` gives "Pulse can't translate X yet" at that line, and nothing else does.
 3. A program that Blood refuses gives Blood's own error, and a file with two `main`s an error of Pulse's own.
    After any error, no Lua file is written.
+4. The programs in `services` call a stand-in game engine in Lua, natively a layer that writes the same lines.
+   In `services/wrong.blood`, the engine returns wrong types, which gives the message in each comment.
 """
 import argparse
 import concurrent.futures
@@ -22,6 +24,8 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
+# These call the stand-in game engine in services/engine.lua.
+SERVICES = ["calls"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
 ONLY_BLOODMOON = ["std_exact", "std_normal"]
 
@@ -549,6 +553,26 @@ def main():
                 h.write(text)
         return folder
 
+    # A game with the package `pulse` beside it, in one workspace.
+    game = os.path.join(work, "game")
+    for part, source in (("services", os.path.join(HERE, "services")), ("pulse", os.path.join(ROOT, "tools/pulse/package"))):
+        shutil.rmtree(os.path.join(game, part), ignore_errors=True)
+        shutil.copytree(source, os.path.join(game, part))
+    with open(os.path.join(game, "workspace.blood"), "w") as h:
+        h.write('Workspace { members: ["pulse", "services"] }\n')
+    with open(os.path.join(game, "services/package.blood")) as h:
+        text = h.read().replace("../../../tools/pulse/package", "../pulse")
+    with open(os.path.join(game, "services/package.blood"), "w") as h:
+        h.write(text)
+    engine = os.path.join(game, "services/engine.lua")
+
+    def in_engine(path):
+        """Runs the Lua file with the engine. Blood Moon may read only a folder that is named."""
+        folder = os.path.join(work, "lua-" + os.path.basename(path)[:-4])
+        os.makedirs(folder, exist_ok=True)
+        path = shutil.copy(path, folder)
+        return ("Blood Moon", run([moon, "run", "--read", folder, engine, path])), ("C Lua", run([lua, engine, path]))
+
     made = package("random", [("random", Random(a.seed, a.random).program())])
     data = package("random_data", [])
     kinds = RandomData(a.seed, min(a.random, 70))
@@ -562,6 +586,8 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         builds = [pool.submit(native, cases, ["cases." + n for n in CASES]), pool.submit(native, made, ["random"]), pool.submit(native, data, ["random_data"]), pool.submit(native, failing, ["random_fails"]), pool.submit(native, last, ["ends." + n for n in ENDS]), pool.submit(native, stops, ["stops." + n for n in STOPS])]
+        builds += [pool.submit(native, os.path.join(game, "services"), ["services." + n for n in SERVICES])]
+        services = [pool.submit(lambda n: (n, compare(os.path.join(game, "services", n + ".blood"), "db-services-" + n, n)), n) for n in SERVICES + ["wrong"]]
         for b in builds:
             b.result()
         luas = [pool.submit(lambda n, db, path: (n, compare(path, db, n)), n, db, path) for n, db, path in
@@ -571,6 +597,7 @@ def main():
         finals = [f.result() for f in finals]
         programs = [l.result() for l in luas]
         ends = [e.result() for e in ends]
+        services = [s.result() for s in services]
     stopped = 0
     for name, path in ends:
         if not path or not os.path.exists(os.path.join(work, "stops." + name)):
@@ -612,15 +639,39 @@ def main():
             else:
                 print(f"ok {name} in {who}: {want[1].count(chr(10))} equal lines")
 
-    path = os.path.join(HERE, "refused/refused.blood")
-    with open(path) as h:
-        want = [(i + 1, m[1]) for i, l in enumerate(h) for m in [re.search(r"// refused: (.+)$", l)] if m]
-    code, err, out = translate(path, "db-refused")
-    got = [(int(m[1]), m[2]) for m in re.finditer(r"^refused\.blood:(\d+):\d+: Pulse can't translate (.+) yet$", err, re.M)]
-    if code != 1 or sorted(got) != sorted(want) or len(got) != len(err.strip().split("\n")) or os.path.exists(out):
-        fail("refused", f"missing {sorted(set(want) - set(got))}, unexpected {sorted(set(got) - set(want))}\n{err}")
-    else:
-        print(f"ok refused: {len(want)} lines")
+    def comments(path, word):
+        with open(path) as h:
+            return [(i + 1, m[1]) for i, l in enumerate(h) for m in [re.search(rf"// {word}: (.+)$", l)] if m]
+
+    for name, path in services:
+        if not path:
+            continue
+        if name == "wrong":
+            want = sorted(text for _, text in comments(os.path.join(game, "services/wrong.blood"), "gives"))
+            for who, (code, out, err) in in_engine(path):
+                got = [l.split("\t")[1] for l in out.strip().split("\n")]
+                missing = [w for w in want if not any(w in g for g in got)]
+                if code or missing or len(got) != len(want):
+                    fail(f"wrong in {who}", f"missing {missing}, got {got}\n{err}")
+                else:
+                    print(f"ok wrong in {who}: {len(want)} messages")
+            continue
+        want = run([os.path.join(work, "services." + name)])
+        for who, got in in_engine(path):
+            if got != want:
+                lines = [f"native {x!r}, {who} {y!r}" for x, y in zip(want[1].split("\n"), got[1].split("\n")) if x != y]
+                fail(f"services.{name} in {who}", "\n".join(lines[:3]) + got[2])
+            else:
+                print(f"ok services.{name} in {who}: {want[1].count(chr(10))} equal lines")
+
+    for path in (os.path.join(HERE, "refused/refused.blood"), os.path.join(game, "services/refused.blood")):
+        want = comments(path, "refused")
+        code, err, out = translate(path, "db-refused-" + os.path.basename(os.path.dirname(path)))
+        got = [(int(m[1]), m[2]) for m in re.finditer(r"^(?:services/)?refused\.blood:(\d+):\d+: Pulse can't translate (.+) yet$", err, re.M)]
+        if code != 1 or sorted(got) != sorted(want) or len(got) != len(err.strip().split("\n")) or os.path.exists(out):
+            fail("refused", f"missing {sorted(set(want) - set(got))}, unexpected {sorted(set(got) - set(want))}\n{err}")
+        else:
+            print(f"ok refused: {len(want)} lines")
 
     for name, text, line in (
         ("wrong", "namespace wrong\n\nfn f(a: i64) -> bool {\n    a + 1\n}\n", "wrong.blood:4"),

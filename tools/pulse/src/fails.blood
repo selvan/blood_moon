@@ -261,7 +261,7 @@ fn attempt(x: Input, mut o: Output, e: std.meta.Expr, into: Option<Vec<str>>) ->
         .User(t) => {
             count = result_count(x, t.ret)
             let (given, back) = call_args(x, mut o, e, t, args)?
-            o.calls.push(t.id)
+            calls_on(mut o, t)
             if into is .None { for _ in 0..count { names.push(fresh(mut o, "t")) } }
             let mark = o.active.len()
             let all = names.clone()
@@ -374,7 +374,11 @@ fn leave_if_none(x: Input, mut o: Output, name: str) fails { Gap } {
 
 /// `value?` for a value or call that can be missing or fail.
 fn unwrap(x: Input, mut o: Output, e: std.meta.Expr, from: std.meta.Expr) -> Lua fails { Gap } {
-    match how(x, from) ?? return gap(e, "`?` here")? {
+    match how(x, from) ?? {
+        // Often the call itself is what Pulse doesn't know.
+        if x.def.exprs[from.id] is .Call { let _ = reached(x, from)? }
+        return gap(e, "`?` here")?
+    } {
         .Nothing => value(x, mut o, from)?
         .Call => { let t = attempt(x, mut o, from, .None)?; check(x, mut o, t)?; gathered(t.names) }
         .None => {

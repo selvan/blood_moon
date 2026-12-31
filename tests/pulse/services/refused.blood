@@ -1,0 +1,34 @@
+/// What Pulse refuses about services. A comment names the reason, and stands on the line of the call.
+namespace services.refused
+
+service Plain { fn go() }
+@pulse.lua("a..b") service Path { fn go() }
+@pulse.lua("end") service Keyword { fn go() }
+@pulse.require("") service Empty { fn go() }
+@pulse.lua("a") @pulse.require("a") service Both { fn go() }
+@pulse.lua("engine") service Engine {
+    fn list() -> Vec<i64>
+    fn ship() -> services.Ship
+    fn inside() -> (i64, services.Mode)
+    fn change(mut n: i64)
+    fn half(n: f32)
+    fn fine()
+    @pulse.name("a.b") fn dots()
+    fn risky() fails { std.NotFound }
+}
+layer Quiet: Plain { fn go() {} }
+
+pub fn plain() needs { Plain } { Plain.go() } // refused: a service without `@pulse.lua` or `@pulse.require`
+pub fn path() needs { Path } { Path.go() } // refused: the Lua name `a..b`
+pub fn keyword() needs { Keyword } { Keyword.go() } // refused: the Lua name `end`
+pub fn empty() needs { Empty } { Empty.go() } // refused: `@pulse.require` without a name
+pub fn both() needs { Both } { Both.go() } // refused: a service with both `@pulse.lua` and `@pulse.require`
+pub fn list() -> u64 needs { Engine } { Engine.list().len() } // refused: a service function with this result
+pub fn ship() -> f64 needs { Engine } { Engine.ship().x } // refused: a service function with this result
+pub fn inside() -> i64 needs { Engine } { Engine.inside().0 } // refused: a service function with this result
+pub fn change(mut n: i64) needs { Engine } { Engine.change(mut n) } // refused: a service function with this parameter
+pub fn half() needs { Engine } { Engine.half(0.5) } // refused: a service function with this parameter
+pub fn fine() needs { Engine } { Engine.fine() }
+pub fn dots() needs { Engine } { Engine.dots() } // refused: the Lua name `a.b`
+pub fn risky() needs { Engine } fails { std.NotFound } { Engine.risky()? } // refused: a service function that fails with `std.NotFound`
+pub fn provided() { provide { Quiet } { plain() } } // refused: `provide`

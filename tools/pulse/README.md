@@ -121,6 +121,63 @@ come last, also after a failure.
 For anything else, Pulse gives an error with the file and line, and writes no Lua.
 That includes type parameters, other closures, `f32`, the other kinds of map (`OrderedMap`, `SortedMap`), own `Eq` or `Show`, and lists of `Option`.
 
+## Calling the engine
+
+A game engine is a set of Lua functions. In Blood, describe the ones you use as a `service`, with the package `pulse`:
+
+```blood
+@pulse.lua("engine.graphics")
+service Graphics default NoGraphics {
+    fn circle(mode: str, x: f64, y: f64, radius: f64)
+    fn size() -> (f64, f64)
+}
+
+pub fn draw(ships: Vec<Ship>) needs { Graphics } {
+    let (w, h) = Graphics.size()
+    for s in ships { if s.x < w && s.y < h { Graphics.circle("fill", s.x, s.y, 4.0) } }
+}
+```
+
+```lua
+local graphics = engine.graphics
+...
+    graphics.circle("fill", s.x, s.y, 4.0)
+```
+
+Blood then checks each call. For native Blood, a layer stands in for the engine, for example one that does nothing:
+
+```blood
+layer NoGraphics: Graphics {
+    fn circle(mode: str, x: f64, y: f64, radius: f64) {}
+    fn size() -> (f64, f64) { (800.0, 600.0) }
+}
+```
+
+Pulse translates every function in the file that you give it. So functions that only a layer uses belong in another file.
+
+| In Blood | In Lua |
+|---|---|
+| `@pulse.lua("a.b")` before a service | its functions are in the global table `a.b` |
+| `@pulse.require("json")` before a service | they are in what `require("json")` returns |
+| `@pulse.name("drawLine")` before a function | the function's name in Lua, if it is another one |
+
+**Arguments** can be anything that Pulse translates, except `mut` ones. A list or struct is the script's own table, not a
+copy: the engine must not change it, and must copy what it wants to keep.
+
+**Results** can be numbers, `bool`, `str`, an `Option` of these (`nil` is `.None`), or a tuple if Lua returns several.
+They are checked, because Lua can return anything. `3` becomes `3.0` for an `f64`, and `3.0` becomes `3` for an integer.
+Anything else stops the program: `engine.graphics.size gave nil instead of a number`. A `u64` can't be negative.
+
+The package is the folder `tools/pulse/package`. Copy it beside your game, and name both in a `workspace.blood` above them:
+
+```blood
+Workspace { members: ["pulse", "game"] }
+```
+
+```blood
+Package { name: "game", deps: [Dep { name: "pulse", source: .Path { path: "../pulse" } }] }
+```
+
 ## Where Lua differs
 
 Division and remainder round as in Blood, decimals print as in Blood, and `u64` works over its full range.

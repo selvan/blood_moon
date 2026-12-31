@@ -653,6 +653,34 @@ end"#
     list[i], list[j] = list[j], list[i]
   end
 end"#
+        // What a function of the engine's returns must have the type that the service gives it.
+        "wrong_result" => r#"local function wrong_result(name, wanted, v)
+  error(name .. " gave " .. (math.type(v) and tostring(v) or type(v)) .. " instead of " .. wanted, 0)
+end"#
+        "as_f64" => r#"local function as_f64(v, name)
+  local kind = math.type(v)
+  if kind == "float" then return v end
+  return kind and v + 0.0 or wrong_result(name, "a number", v)
+end"#
+        "as_i64" => r#"local function as_i64(v, name)
+  local kind = math.type(v)
+  if kind == "integer" then return v end
+  return kind and math.tointeger(v) or wrong_result(name, "a whole number", v)
+end"#
+        "as_int" => r#"local function as_int(v, least, most, name)
+  local n = as_i64(v, name)
+  if n < least or n > most then wrong_result(name, "a number from " .. least .. " to " .. most, v) end
+  return n
+end"#
+        "as_bool" => r#"local function as_bool(v, name)
+  if v == true or v == false then return v end
+  wrong_result(name, "true or false", v)
+end"#
+        "as_text" => r#"local function as_text(v, name)
+  if type(v) ~= "string" then wrong_result(name, "a text", v) end
+  if not utf8.len(v) then wrong_result(name, "a text in UTF-8", v) end
+  return v
+end"#
         _ => return .None
     }
     let uses: Vec<str> = match name {
@@ -676,6 +704,8 @@ end"#
         "rng_range_f64" => ["rng_unit"]
         "rng_normal" => ["rng_unit", "sqrt", "math_log"]
         "text_replace" => ["text_split"]
+        "as_f64" | "as_i64" | "as_bool" | "as_text" => ["wrong_result"]
+        "as_int" => ["as_i64"]
         _ => []
     }
     .Some((uses, text.clone()))

@@ -44,8 +44,12 @@ struct Row {
 @derive(Copy)
 struct Formal { ty: Ty, binder: blood.Binder, returned: bool = false }
 
-/// A function or a constant of the package.
-struct Target { id: blood_core.DefId, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false }
+/// A function or a constant of the package, or an operation of a `service` that stands for Lua. That
+/// one has a `helper` with its Lua text. `gap`: why Pulse can't call it, or "".
+struct Target { id: blood_core.DefId, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false, service: bool = false, helper: str = "", gap: str = "" }
+
+/// Lua text for a service, and the helpers it uses.
+struct Engine { uses: Vec<str>, text: str }
 
 /// How the program writes. `Fast`: nothing in it looks at a failed write, so that one ends it.
 /// `Checked`: a file without `main`, whose functions return the error. `Unbuffered`: some code
@@ -67,6 +71,8 @@ struct World {
     /// The fields that some code gives a new value: `row.field`.
     replaced: Set<str> = Set.new()
     small: Map<blood_core.DefId, Small> = Map.new()
+    /// Lua text for services, by its name in the file.
+    engines: Map<str, Engine> = Map.new()
     /// What each definition's references reach.
     reach: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>> = Map.new()
 }

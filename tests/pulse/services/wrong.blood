@@ -1,0 +1,35 @@
+/// Results of another type than the service says. The comment is the message that stops the program.
+namespace services.wrong
+
+@pulse.lua("engine.wrong")
+service Wrong {
+    fn text_for_number() -> i64
+    fn nothing() -> f64
+    fn half() -> i64
+    fn large() -> u8
+    fn negative() -> u64
+    fn number_for_bool() -> bool
+    fn number_for_text() -> str
+    fn bytes() -> str
+    fn second() -> (i64, i64)
+    fn in_option() -> Option<i64>
+    fn endless() -> i64
+    fn fails()
+    fn absent()
+}
+@pulse.lua("engine.nowhere") service Nowhere { fn go() }
+
+pub fn text_for_number() -> i64 needs { Wrong } { Wrong.text_for_number() } // gives: engine.wrong.text_for_number gave string instead of a whole number
+pub fn nothing() -> f64 needs { Wrong } { Wrong.nothing() } // gives: engine.wrong.nothing gave nil instead of a number
+pub fn half() -> i64 needs { Wrong } { Wrong.half() } // gives: engine.wrong.half gave 2.5 instead of a whole number
+pub fn large() -> u8 needs { Wrong } { Wrong.large() } // gives: engine.wrong.large gave 256 instead of a number from 0 to 255
+pub fn negative() -> u64 needs { Wrong } { Wrong.negative() } // gives: engine.wrong.negative gave -1 instead of a number from 0 to 9223372036854775807
+pub fn number_for_bool() -> bool needs { Wrong } { Wrong.number_for_bool() } // gives: engine.wrong.number_for_bool gave 1 instead of true or false
+pub fn number_for_text() -> str needs { Wrong } { Wrong.number_for_text() } // gives: engine.wrong.number_for_text gave 7 instead of a text
+pub fn bytes() -> str needs { Wrong } { Wrong.bytes() } // gives: engine.wrong.bytes gave string instead of a text in UTF-8
+pub fn second() -> i64 needs { Wrong } { Wrong.second().0 } // gives: engine.wrong.second gave string instead of a whole number
+pub fn in_option() -> i64 needs { Wrong } { Wrong.in_option() ?? 1 } // gives: engine.wrong.in_option gave table instead of a whole number
+pub fn endless() -> i64 needs { Wrong } { Wrong.endless() } // gives: engine.wrong.endless gave inf instead of a whole number
+pub fn fails() needs { Wrong } { Wrong.fails() } // gives: engine broke
+pub fn absent() needs { Wrong } { Wrong.absent() } // gives: attempt to call a nil value
+pub fn nowhere() needs { Nowhere } { Nowhere.go() } // gives: attempt to index a nil value

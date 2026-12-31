@@ -373,7 +373,14 @@ fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
                 .Op { slot, op } if op == 4 && x.slots[slot.to_u64()] == "std.sys.Stdio" && args.len() == 2 => return Reached.Complain(args[1].value)
                 // The only operation of `std.Ord` that a call reaches is `cmp`.
                 .Op { slot, op } if op == 0 && x.slots[slot.to_u64()] == "std.Ord" && args.len() == 2 => return Reached.Std("std.Ord.cmp")
-                .Op { slot, .. } => name = x.slots[slot.to_u64()].clone()
+                .Op { slot, op } => {
+                    name = x.slots[slot.to_u64()].clone()
+                    if x.world.targets.get_cloned(service_key(name, op.to_u64())) is .Some(t) {
+                        if t.gap != "" { return gap(e, t.gap)? }
+                        if given.len() + 1 != args.len() { return gap(e, "a call that leaves out arguments")? }
+                        return Reached.User(t)
+                    }
+                }
                 _ => return gap(e, "this call")?
             }
             _ => ()
@@ -611,7 +618,7 @@ fn value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
             if std_constant(name) is .Some(text) { return atom(text) }
             let t = x.world.targets.get_cloned(name) ?? return gap(e, "`$name` as a value")?
             if !t.constant { return gap(e, "a function used as a value")? }
-            o.calls.push(t.id)
+            calls_on(mut o, t)
             atom(t.name)
         }
         .Field => field_value(x, mut o, e)?
@@ -834,7 +841,8 @@ fn written_text(x: Input, mut o: Output, text: std.meta.Expr) -> Lua fails { Gap
 }
 
 /// The arguments of a call, and the places that get the changed `mut` ones, as `, a, b.c`.
-fn call_args(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std.meta.CallArg>) -> (Vec<Lua>, str) fails { Gap } {
+fn call_args(x: Input, mut o: Output, e: std.meta.Expr, t: Target, all: Vec<std.meta.CallArg>) -> (Vec<Lua>, str) fails { Gap } {
+    let args = lua_args(t, all)
     let changes = t.params.any(|p| p.binder is .Mut)
     let last = 0
     for i in 0..args.len() { if !inline(x, args[i].value) { last = i } }
@@ -865,7 +873,7 @@ fn call_args(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std
 /// results after its own. `into`: where its own result goes; `None`: a new local, if it needs one.
 fn user_call(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std.meta.CallArg>, into: Option<Vec<str>>) -> Lua fails { Gap } {
     let (given, back) = call_args(x, mut o, e, t, args)?
-    o.calls.push(t.id)
+    calls_on(mut o, t)
     let made = call(t.name, given)
     let items = tuple_items(x, t.ret)
     if back == "" && into is .None { return if items is .Some { Lua { text: "{ ${made.text} }", level: ATOM - 1 } } else { made } }
@@ -1052,7 +1060,7 @@ fn finish(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails {
         if dest is .Return && passes_through(x, o, v)? is .Some(t) && x.def.exprs[v.id] is .Call { args, .. } {
             // The caller gets the same results and the same error.
             let (given, _) = call_args(x, mut o, v, t, args)?
-            o.calls.push(t.id)
+            calls_on(mut o, t)
             line(mut o, "return ${call(t.name, given).text}")
             return true
         }

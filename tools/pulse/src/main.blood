@@ -27,17 +27,14 @@ fn file_name(path: str) -> str { (try std.path.file_name(path)).ok() ?? path.clo
 
 fn folder(path: str) -> str { let p = (try std.path.parent(path)).ok() ?? "."; if p == "" { "." } else { p } }
 
-/// The nearest folder with a `package.blood`, at or above the file, and the file's path from there.
-fn package_root(file: str) -> Option<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = folder(file)
-    let inside = file_name(file)
-    for _ in 0..32 {
-        if std.sys.Fs.exists(std.path.join(dir, "package.blood"))? { return .Some((dir, inside)) }
-        if !file.starts_with("/") || dir == "/" { return .None }
-        inside = "${file_name(dir)}/$inside"
-        dir = folder(dir)
-    }
-    .None
+/// The folder that Blood loads for this file, and the file's path from there: the nearest one with a
+/// `package.blood`, or that of the workspace which this package belongs to.
+fn package_root(file: str) -> Option<(str, str)> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let whole = std.path.normalize(if file.starts_with("/") { file.clone() } else { std.path.join(std.sys.cwd()?, file) })
+    let disk = blood.drive_core.system_disk()
+    let root = blood.drive_core.pkg_root_above(mut disk, folder(whole)) ?? return .None
+    let start = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if whole.starts_with(start) { .Some((root, whole[start.len..whole.len].clone())) } else { .None }
 }
 
 /// The Lua name of each function: its own name, or its full one if that is taken. The functions of
@@ -83,7 +80,10 @@ fn visit(fs: Vec<Function>, at: Map<blood_core.DefId, u64>, mut o: Order, i: u64
 }
 
 /// A helper by name or key: what it uses, and its text.
-fn any_helper(w: World, name: str) -> Option<(Vec<str>, str)> { if hash_at(name) is .Some { type_helper(w, name) } else { helper(name) } }
+fn any_helper(w: World, name: str) -> Option<(Vec<str>, str)> {
+    if w.engines.get_cloned(name) is .Some(e) { return .Some((e.uses, e.text)) }
+    if hash_at(name) is .Some { type_helper(w, name) } else { helper(name) }
+}
 
 /// The helpers in an order where each stands after what it uses.
 fn helper_after(w: World, name: str, mut done: Set<str>, mut sorted: Vec<str>) {
@@ -182,7 +182,7 @@ fn choose_writes(mut w: World, inputs: Map<u64, Input>, sorted: Vec<u64>, all: V
     }
 }
 
-fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt, blood.emit.EmitFault, blood.drive.CliError, blood.query.QueryFault, std.sys.IoError } {
+fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt, blood.emit.EmitFault, blood.drive.CliError, blood.query.QueryFault, std.sys.IoError } {
     if !std.sys.Fs.exists(o.file)? { std.sys.Stdio.eprintln("pulse: no file ${o.file}"); return 1 }
     let (root, inside) = package_root(o.file)? ?? {
         std.sys.Stdio.eprintln("pulse: no package.blood beside ${o.file}")
@@ -216,12 +216,14 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     let constants: Vec<bool> = []
     let world = World {}
     let public: Set<blood_core.DefId> = Set.new()
+    let services: Map<str, blood_core.DefId> = Map.new()
     for e in read.entries {
         let input = read.cs.member_at(e.id)? ?? continue
         if input.trust is .Std || !(input.batch is .Ordinary) { continue }
         if input.visibility is .Public { let _ = public.insert(e.id) }
         let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? continue
         if draft.def.kind is .Impl { derive_site, .. } && derive_site is .None { note_impl(mut world, draft.def, input.targets, full) }
+        if draft.def.kind is .Service { services.insert(blood.declared_join(e.name.ns, e.name.label), e.id) }
         if !(draft.def.kind is .Fn | .Const) { continue }
         constants.push(draft.def.kind is .Const)
         names.push(e.name.clone())
@@ -276,7 +278,10 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
             std.sys.Stdio.eprintln("${place_text(.None, ctx)}: Pulse can't translate this function yet")
             continue(at + 1)
         }
-        for s in x.slots { if at_name.get_cloned(s) is .Some(j) { work.push(j) } }
+        for s in x.slots {
+            if at_name.get_cloned(s) is .Some(j) { work.push(j) }
+            if services.remove(s) is .Some(id) { load_service(mut world, mut read, full, id, mut taken)? }
+        }
         world.targets.insert(blood.declared_join(names[i].ns, names[i].label), describe(x, ids[i], lua[i]))
         inputs.insert(i, move x)
         continue(at + 1)
@@ -331,6 +336,8 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     fs = needed(fs, main, exports)
     let helpers: Vec<str> = []
     let done: Set<str> = Set.new()
+    // The engine's tables stand first.
+    for f in fs { for h in f.helpers { for u in tables_of(world, h) { helper_after(world, u, mut done, mut helpers) } } }
     for h in helper_order() { if fs.any(|f| f.helpers.contains(h)) { helper_after(world, h, mut done, mut helpers) } }
     for f in fs { for h in f.helpers { helper_after(world, h, mut done, mut helpers) } }
     let parts = fs.len() + helpers.len()
@@ -582,7 +589,7 @@ fn note_holder(mut w: World, cfg: blood.cfg.Cfg, tys: Vec<Option<Ty>>, p: blood.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { std.sys.SystemEnv, std.os.Libc, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let o = options(std.os.args()) ?? { std.sys.Stdio.eprintln(USAGE); return 2 }
         let compiler = std.sys.Env.var("PULSE_BLOOD") ?? { std.sys.Stdio.eprintln("pulse: set PULSE_BLOOD to the Blood compiler"); return 2 }
         try { run(o, compiler)? } catch {
