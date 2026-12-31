@@ -1,10 +1,10 @@
-/// `pulse.F32s` and `pulse.F64s`. In Lua they are the arrays of Blood Moon's `simd` library:
+/// `pulse.F32s`, `pulse.F64s` and `pulse.Mat4`. In Lua they are the arrays and matrices of Blood Moon's `simd` library:
 ///   x.add_scaled(vx, dt)     x:add_scaled(vx, dt)
 /// Other Lua has no such library, so the file brings what it uses of it, with plain loops.
 namespace pulse;
 
-/// `f32` or `f64` for a type of the package, else "".
-fn array_kind(full: str) -> str { match full { "pulse.F32s" => "f32", "pulse.F64s" => "f64", _ => "" } }
+/// `f32`, `f64` or `mat4` for a type of the package, else "".
+fn array_kind(full: str) -> str { match full { "pulse.F32s" => "f32", "pulse.F64s" => "f64", "pulse.Mat4" => "mat4", _ => "" } }
 
 /// Whether there is an array in a value of this type. An engine can't get one: it is different in each Lua.
 fn holds_array(w: World, t: Ty) -> bool {
@@ -14,7 +14,7 @@ fn holds_array(w: World, t: Ty) -> bool {
     false
 }
 
-fn is_array_std(name: str) -> bool { name.starts_with("pulse.F32s.") || name.starts_with("pulse.F64s.") }
+fn is_array_std(name: str) -> bool { name.starts_with("pulse.F32s.") || name.starts_with("pulse.F64s.") || name.starts_with("pulse.Mat4.") }
 
 /// A function's name without `_first`.
 fn array_label(name: str) -> str {
@@ -23,26 +23,30 @@ fn array_label(name: str) -> str {
 }
 
 fn array_manner(name: str) -> Option<Manner> {
+    if name.starts_with("pulse.Mat4.") {
+        let what = last_label(name)
+        return if what is "identity" | "from_list" | "to_list" | "get" | "invert" { .Some(.Value) } else if matrix_method(what) != "" { .Some(.Step) } else { .None }
+    }
     match array_label(name) {
         "new" | "from_list" | "to_list" | "len" | "get" | "sum" | "dot" | "lowest" | "highest" => .Some(.Value)
         "add" | "sub" | "mul" | "div" | "min" | "max" | "add_scaled" | "lerp" | "copy_from" => .Some(.Step)
         "add_number" | "sub_number" | "mul_number" | "div_number" | "min_number" | "max_number" | "lerp_number" | "fill" => .Some(.Step)
-        "clamp" | "neg" | "abs" | "sqrt" | "floor" | "set" => .Some(.Step)
+        "clamp" | "neg" | "abs" | "sqrt" | "floor" | "set" | "transform" => .Some(.Step)
         _ => .None
     }
 }
 
-fn changes_array(name: str) -> bool { is_array_std(name) && array_manner(name) is .Some(m) && m == .Step }
+fn changes_array(name: str) -> bool { is_array_std(name) && (name == "pulse.Mat4.invert" || array_manner(name) is .Some(m) && m == .Step) }
 
 fn array_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
-    let kind = if name.starts_with("pulse.F32s.") { "f32" } else { "f64" }
+    let kind = array_kind(name[0..10])
     let what = array_label(name)
     let es: Vec<std.meta.Expr> = []
     let simple = true
     for a in args { es.push(a.value); if !inline(x, a.value) { simple = false } }
     let vs = values_of(x, mut o, es, false, read_late(x, e, es.len()))?
     let _ = o.helpers.insert("simd")
-    if what is "new" | "from_list" { return call("simd.$kind", vs) }
+    if what is "new" | "from_list" | "identity" { return call("simd.$kind", vs) }
     let a = wrapped(vs[0], ATOM)
     if what == "len" { return Lua { text: "#$a", level: UNARY } }
     if what is "get" | "set" {
@@ -54,14 +58,16 @@ fn array_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<st
         return atom("nil")
     }
     let (method, needs): (str, str) = match what {
+        _ if kind == "mat4" => { let m = matrix_method(what); (m.clone(), m) }
         "to_list" => ("to_table", "to_table")
         "copy_from" => ("copy", "copy")
         "add" | "sub" | "mul" | "div" | "min" | "max" | "lerp" => (what.clone(), "$what/array")
-        _ => if what.ends_with("_number") { let m = what[0..what.len - 7].clone(); (m, "$m/number") } else { (what.clone(), what) }
+        _ => if what.ends_with("_number") { let m = what[0..what.len - 7].clone(); (m, "$m/number") } else { (what.clone(), what.clone()) }
     }
     let _ = o.helpers.insert("simd/$kind/$needs")
     let rest: Vec<Lua> = []
     for i in 1..vs.len() { rest.push(Lua { text: vs[i].text.clone(), level: vs[i].level }) }
+    if what == "invert" { return call(use_helper(mut o, "mat4_invert"), [atom(a)]) }
     let made = call("$a:$method", rest)
     if array_manner(name) is .Some(m) && m == .Value { return made }
     statement_line(mut o, made.text)
@@ -163,6 +169,7 @@ fn array_method(kind: str, what: str, used: Set<str>) -> str {
         "sum" => "${head}a, n)\n    n = count(a, n)\n${total_text(false)}  end\n"
         "dot" => "${head}a, b, n)\n    n = count(a, n, b)\n${total_text(true)}  end\n"
         "lowest" | "highest" => "${head}a, n)\n    n = count(a, n)\n${extreme_text(kind, what == "highest")}  end\n"
+        "transform" => transform_text(kind)
         "to_table" => "${head}a)\n    return table.move(a, 1, #a, 1, {})\n  end\n"
         _ => ""
     }
@@ -188,8 +195,9 @@ fn array_library(used: Set<str>, kinds: Set<str>) -> str {
     for kind in ["f32", "f64"] {
         if !kinds.contains(kind) { continue }
         body.push(array_type(kind))
-        for what in ["add", "sub", "mul", "div", "min", "max", "add_scaled", "lerp", "copy", "fill", "clamp", "neg", "abs", "sqrt", "floor", "sum", "dot", "lowest", "highest", "to_table"] { body.push(array_method(kind, what, used)) }
+        for what in ["add", "sub", "mul", "div", "min", "max", "add_scaled", "lerp", "copy", "fill", "clamp", "neg", "abs", "sqrt", "floor", "sum", "dot", "lowest", "highest", "to_table", "transform"] { body.push(array_method(kind, what, used)) }
     }
+    if kinds.contains("mat4") { body.push(matrix_library(used)) }
     if body.contains("count(") {
         out.push("\n  -- How many numbers to work on: n, or all.\n  local function count(a, n, b)\n    if not n then\n      if b and #b ~= #a then error(\"an array has \" .. #b .. \" numbers, not \" .. #a, 3) end\n      return #a\n    end\n    if n < 0 or n > #a or b and n > #b then error(\"an array has fewer numbers than \" .. n, 3) end\n    return n\n  end\n")
     }

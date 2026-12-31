@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
 # These call the stand-in game engine in services/engine.lua.
-SERVICES = ["calls", "values", "clock", "arrays"]
+SERVICES = ["calls", "values", "clock", "arrays", "matrices", "turns"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
 ONLY_BLOODMOON = ["std_exact", "std_normal"]
 
@@ -72,6 +72,13 @@ ARRAY_STOPS = {
     "array_first_sum": "say(a.sum_first(n + 1))?",
     "array_clamp": "a.clamp(n.to_f64(), 1.0); say(1.0)?",
     "array_clamp_nan": "a.clamp(std.f64.NAN, 1.0); say(1.0)?",
+    "array_points": "a.transform(pulse.Mat4.identity()); say(1.0)?",
+    "matrix_size": "let m = pulse.Mat4.from_list([1.0, 2.0]); say(m.get(0))?",
+    "matrix_get": "let m = pulse.Mat4.identity(); say(m.get(n * 6))?",
+    "matrix_axis": "let m = pulse.Mat4.identity(); m.rotate(1.0, 0.0, 0.0, 0.0); say(1.0)?",
+    "matrix_look": "let m = pulse.Mat4.identity(); m.look_at(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0); say(1.0)?",
+    "matrix_perspective": "let m = pulse.Mat4.identity(); m.perspective(1.0, 1.0, 5.0, 2.0); say(1.0)?",
+    "matrix_ortho": "let m = pulse.Mat4.identity(); m.ortho(1.0, 1.0, 5.0, 2.0, 0.0, 1.0); say(1.0)?",
 }
 ARRAY_STOP_HEAD = """namespace array_stops.%s
 fn say(n: f64) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$n\\n")? }
@@ -592,7 +599,7 @@ def with_engine(base):
 
 
 ARRAYS = """
-struct Field { x: pulse.F32s, y: pulse.F64s, parts: Vec<pulse.F32s>, kept: Option<pulse.F64s> }
+struct Field { x: pulse.F32s, y: pulse.F64s, parts: Vec<pulse.F32s>, kept: Option<pulse.F64s>, m: pulse.Mat4 }
 fn whole(x: f64) -> i64 { if x > -1e6 && x < 1e6 { x.to_i64() % 1000 } else { 5 } }
 fn ramp(n: i64) -> pulse.F32s { let a = pulse.F32s.new(5, n.to_f64()); for i in 0u64..5 { a.set(i, (n + i.to_i64()).to_f64() * 0.3) }; a }
 fn double(l: Vec<i64>) -> pulse.F64s { let out: Vec<f64> = []; for i in 0u64..5 { out.push(if i < l.len() { l[i].to_f64() * 0.7 } else { 1.5 }) }; pulse.F64s.from_list(out) }
@@ -653,14 +660,16 @@ def with_arrays(base):
                 lambda: self.change(2), lambda: self.change(2), lambda: self.change(1), lambda: f"fl.move_on({self.int()})", lambda: f"let c = {self.single()}.clone(); {self.change(1)}; m = whole(c.sum()); {self.single()} = c",
                 lambda: f"{self.single()} = {r.choice(['fa.clone()', 'bigger(fa, fb)', 'ramp(m)'])}", lambda: f"fl.parts = [ramp({self.int(1)}), {self.single()}.clone(), fb.clone()]", lambda: f"fl.kept = {r.choice(['.None', '.Some(fd.clone())', '.Some(double(l))'])}",
                 lambda: f"for a in mut fl.parts {{ a.add_number({self.calm('n', 0)}.to_f64()); {r.choice(['', 'm = whole(a.sum())'])} }}", lambda: f"for a in fl.parts {{ m = (m + whole(a.get(2))) % 1000 }}", lambda: f"for i in 0..fa.len() {{ {self.change(1)}; fa.set(i, fb.get(i) * 0.5) }}",
+                lambda: f"{r.choice(['mt', 'fl.m'])}.{r.choice(['translate', 'scale'])}({self.number(1)}, {self.number(0)}, 0.5)", lambda: r.choice(["fl.m.mul(mt)", "mt.mul(fl.m)", "mt.copy_from(fl.m)", "mt.set_product(fl.m, fl.m)", "mt = fl.m.clone()", "mt.reset()", "let _ = mt.invert()", "if !fl.m.invert() { fl.m = mt.clone() }"]),
+                lambda: f"{r.choice([self.single, self.double])()}.transform_first({r.choice(['mt', 'fl.m'])}, 4)", lambda: f"m = whole(mt.get({self.int(1)}.to_u64() % 16))",
                 lambda: f"let c = Vec.filled(2, {self.single()}.clone()); c[1].neg(); fl.parts = c",
             ])()
 
         def function(self, i):
-            start = "\n    let fa = ramp(a); let fb = pulse.F32s.new(5, 0.1); let fd = double(l); let fl = Field { x: ramp(3), y: double([a]), parts: [fa.clone(), ramp(1)], kept: .None }\n"
+            start = "\n    let fa = ramp(a); let fb = pulse.F32s.new(5, 0.1); let fd = double(l); let fl = Field { x: ramp(3), y: double([a]), parts: [fa.clone(), ramp(1)], kept: .None, m: pulse.Mat4.identity() }; let mt = fl.m.clone()\n"
             text = re.sub(r"(let rg = std\.rand\.seeded\([^\n]*\n)", lambda m: m[1] + start[1:], super().function(i), count=1)
             assert "let fa" in text
-            return re.sub(r'"\$n \$m', '"${fa.to_list()} ${fb.to_list()} ${fd.to_list()} ${fl.x.to_list()} ${fl.y.to_list()} ${fl.parts[1].to_list()} $n $m', text)
+            return re.sub(r'"\$n \$m', '"${mt.to_list()} ${fl.m.to_list()} ${fa.to_list()} ${fb.to_list()} ${fd.to_list()} ${fl.x.to_list()} ${fl.y.to_list()} ${fl.parts[1].to_list()} $n $m', text)
 
     return Arrays
 

@@ -99,7 +99,7 @@ A seed gives the same random numbers in Blood and in Lua. `std.sys.Random`, the 
 | `Vec<T>`, `[T; N]` | a table that counts from 1 |
 | `Map<K, V>`, `Set<K>` | `{ keys = ..., values = ..., at = ... }`, `{ keys = ..., at = ... }` |
 | `std.rand.Rng` | `{ state = 42 }` |
-| `pulse.F32s`, `pulse.F64s` | an array of the `simd` library |
+| `pulse.F32s`, `pulse.F64s`, `pulse.Mat4` | an array or a matrix of the `simd` library |
 | `Result<T, E>` | `{ tag = "Ok", value = v }` or `{ tag = "Err", error = e }` |
 
 Blood copies a `Copy` struct, Lua shares its table. Pulse writes a copy, unless nothing can tell the difference.
@@ -247,6 +247,25 @@ All three give exactly the same numbers.
 - Numbers go in and out as `f64`. `F32s` rounds them to about 7 digits, needs half the memory and is faster.
 - A wrong size, count or index stops the program, and so does a `clamp` whose lower limit is not below or equal to the upper one.
 - An array can't go to a function of the engine, because it is something else in each Lua. Give it `a.to_list()`.
+
+`pulse.Mat4` is a 4x4 matrix, for points and cameras:
+
+```blood
+let camera = pulse.Mat4.identity()
+camera.perspective(1.0, 16.0 / 9.0, 0.1, 500.0)
+camera.translate(0.0, 0.0, -20.0)
+points.transform(camera)          // points: x, y, z, 1.0 of each
+```
+
+| | |
+|---|---|
+| Make | `Mat4.identity()`, `Mat4.from_list(list)`, `m.clone()` |
+| Give it a new value | `reset()`, `copy_from(a)`, `set_product(a, b)`, `perspective(angle, aspect, near, far)`, `ortho(left, right, bottom, top, near, far)`, `look_at(eye x, y, z, target x, y, z, up x, y, z)` |
+| Apply something before what it does already | `mul(b)`, `translate(x, y, z)`, `scale(x, y, z)`, `rotate(angle, x, y, z)` |
+| Undo | `invert()`: `false` if that is impossible, and then the matrix stays as it is |
+| Read | `get(i)`, `to_list()`: the numbers stand column after column, `get(12)` to `get(14)` are the movement |
+
+`rotate` and `perspective` use `sin` and `cos`, so their last digits can differ in C Lua (see below).
 
 ## Where Lua differs
 

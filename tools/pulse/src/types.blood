@@ -6,7 +6,7 @@
 ///   Option              the value or nil
 ///   Vec, array, slice   { a, b, c }
 ///   Map, Set            { keys = { "a" }, values = { 1 }, at = { a = 1 } }, without `values` for a Set
-///   pulse.F32s, F64s    an array of the `simd` library
+///   pulse.F32s, Mat4    an array or matrix of the `simd` library
 ///   Result              { tag = "Ok", value = v } or { tag = "Err", error = e }
 namespace pulse;
 
@@ -27,7 +27,7 @@ enum Form {
     Maybe { elem: Ty }
     /// `value`: `Unit` for a set.
     Map { key: Ty, value: Ty }
-    /// An array of the package. `kind`: `f32` or `f64`.
+    /// An array of the package. `kind`: `f32`, `f64` or `mat4`.
     Array { kind: str }
 }
 

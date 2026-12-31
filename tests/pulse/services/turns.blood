@@ -1,0 +1,19 @@
+/// The matrix functions that use `sin` and `cos`, whose last digits differ in C Lua. So this rounds.
+namespace services.turns
+
+fn say(m: pulse.Mat4) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = ""
+    for i in 0u64..16 { let x = m.get(i); text.push(" ${(x * 1e9).round() / 1e9 + 0.0}") }
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = std.rand.seeded(9)
+    let m = pulse.Mat4.identity()
+    for _ in 0..40 {
+        m.perspective(0.1 + r.unit() * 3.0, 0.5 + r.unit(), 0.1 + r.unit(), 2.0 + r.unit() * 50.0)
+        say(m)?
+        m.rotate(r.unit() * 9.0 - 4.0, r.unit(), r.unit() - 1.5, r.unit())
+        say(m)?
+    }
+}

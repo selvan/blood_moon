@@ -1,0 +1,190 @@
+/// The part of the array library for other Lua that is about `pulse.Mat4`. See `arrays.blood`.
+namespace pulse;
+
+/// The name of a matrix function in Lua, or "" if it isn't one plain call.
+fn matrix_method(what: str) -> str {
+    match what {
+        "reset" => "identity"
+        "copy_from" => "copy"
+        "set_product" => "mul"
+        "to_list" => "to_table"
+        "mul" | "translate" | "scale" | "rotate" | "perspective" | "ortho" | "look_at" | "invert" => what.clone()
+        _ => ""
+    }
+}
+
+fn matrix_methods() -> Vec<str> { ["identity", "copy", "mul", "translate", "scale", "rotate", "perspective", "ortho", "look_at", "invert", "to_table"] }
+
+/// The type itself. `step`: a matrix that the functions below use for what they apply, so that no call makes a table.
+fn matrix_type(steps: bool) -> str {
+    let out = r#"
+  local mat4 = { __newindex = outside }
+  mat4.__index = mat4
+
+  local function put(m, ...)
+    m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15], m[16] = ...
+    return m
+  end
+
+  function simd.mat4(from)
+    if not from then return setmetatable(put({}, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0), mat4) end
+    if #from ~= 16 then error("a matrix needs 16 numbers, not " .. #from, 2) end
+    return setmetatable(table.move(from, 1, 16, 1, {}), mat4)
+  end
+"#.clone()
+    if steps {
+        out.push(r#"
+  -- Sets out to a * b.
+  local function product(out, a, b)
+    local a1, a2, a3, a4, a5, a6, a7, a8 = a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]
+    local a9, a10, a11, a12, a13, a14, a15, a16 = a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16]
+    for i = 1, 13, 4 do
+      local x, y, z, w = b[i], b[i + 1], b[i + 2], b[i + 3]
+      out[i] = a1 * x + a5 * y + a9 * z + a13 * w
+      out[i + 1] = a2 * x + a6 * y + a10 * z + a14 * w
+      out[i + 2] = a3 * x + a7 * y + a11 * z + a15 * w
+      out[i + 3] = a4 * x + a8 * y + a12 * z + a16 * w
+    end
+  end
+
+  -- What a function applies, so that no call makes a table.
+  local step = {}
+"#)
+    }
+    out
+}
+
+fn direction_text() -> str {
+    r#"
+  local function direction(x, y, z)
+    local len = math.sqrt(x * x + y * y + z * z)
+    if not (len > 0) then error("a vector has no direction", 3) end
+    return x / len, y / len, z / len
+  end
+"#.clone()
+}
+
+fn matrix_text(what: str) -> str {
+    match what {
+        "identity" => r#"
+  function mat4.identity(m)
+    put(m, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  end
+"#
+        "copy" => r#"
+  function mat4.copy(m, from)
+    table.move(from, 1, 16, 1, m)
+  end
+"#
+        "mul" => r#"
+  function mat4.mul(m, a, b)
+    if b then product(m, a, b) else product(m, m, a) end
+  end
+"#
+        "translate" => r#"
+  function mat4.translate(m, x, y, z)
+    product(m, m, put(step, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0))
+  end
+"#
+        "scale" => r#"
+  function mat4.scale(m, x, y, z)
+    product(m, m, put(step, x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0))
+  end
+"#
+        "rotate" => r#"
+  function mat4.rotate(m, angle, x, y, z)
+    x, y, z = direction(x, y, z)
+    local s, c = math.sin(angle), math.cos(angle)
+    local t = 1.0 - c
+    product(m, m, put(step,
+      x * x * t + c, x * y * t + z * s, x * z * t - y * s, 0.0,
+      x * y * t - z * s, y * y * t + c, y * z * t + x * s, 0.0,
+      x * z * t + y * s, y * z * t - x * s, z * z * t + c, 0.0,
+      0.0, 0.0, 0.0, 1.0))
+  end
+"#
+        "perspective" => r#"
+  function mat4.perspective(m, angle, aspect, near, far)
+    if not (angle > 0 and angle < math.pi and aspect > 0 and near > 0 and far > near) then error("this perspective is impossible", 2) end
+    local f = math.cos(angle / 2.0) / math.sin(angle / 2.0)
+    put(m, f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, (far + near) / (near - far), -1.0, 0.0, 0.0, 2.0 * far * near / (near - far), 0.0)
+  end
+"#
+        "ortho" => r#"
+  function mat4.ortho(m, left, right, bottom, top, near, far)
+    if left == right or bottom == top or near == far then error("two limits are the same", 2) end
+    put(m,
+      2.0 / (right - left), 0.0, 0.0, 0.0,
+      0.0, 2.0 / (top - bottom), 0.0, 0.0,
+      0.0, 0.0, -2.0 / (far - near), 0.0,
+      -(right + left) / (right - left), -(top + bottom) / (top - bottom), -(far + near) / (far - near), 1.0)
+  end
+"#
+        "look_at" => r#"
+  function mat4.look_at(m, ex, ey, ez, tx, ty, tz, ux, uy, uz)
+    local fx, fy, fz = direction(tx - ex, ty - ey, tz - ez)
+    local sx, sy, sz = direction(fy * uz - fz * uy, fz * ux - fx * uz, fx * uy - fy * ux)
+    local vx, vy, vz = sy * fz - sz * fy, sz * fx - sx * fz, sx * fy - sy * fx
+    put(m,
+      sx, vx, -fx, 0.0,
+      sy, vy, -fy, 0.0,
+      sz, vz, -fz, 0.0,
+      -(sx * ex + sy * ey + sz * ez), -(vx * ex + vy * ey + vz * ez), fx * ex + fy * ey + fz * ez, 1.0)
+  end
+"#
+        "invert" => r#"
+  function mat4.invert(m)
+    local m1, m2, m3, m4, m5, m6, m7, m8 = m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]
+    local m9, m10, m11, m12, m13, m14, m15, m16 = m[9], m[10], m[11], m[12], m[13], m[14], m[15], m[16]
+    -- Determinants of the 2x2 parts of the first two and of the last two columns.
+    local a0, a1, a2 = m1 * m6 - m2 * m5, m1 * m7 - m3 * m5, m1 * m8 - m4 * m5
+    local a3, a4, a5 = m2 * m7 - m3 * m6, m2 * m8 - m4 * m6, m3 * m8 - m4 * m7
+    local b0, b1, b2 = m9 * m14 - m10 * m13, m9 * m15 - m11 * m13, m9 * m16 - m12 * m13
+    local b3, b4, b5 = m10 * m15 - m11 * m14, m10 * m16 - m12 * m14, m11 * m16 - m12 * m15
+    local det = a0 * b5 - a1 * b4 + a2 * b3 + a3 * b2 - a4 * b1 + a5 * b0
+    if det == 0 or det ~= det then return nil end
+    return put(m,
+      (m6 * b5 - m7 * b4 + m8 * b3) / det, (m3 * b4 - m2 * b5 - m4 * b3) / det,
+      (m14 * a5 - m15 * a4 + m16 * a3) / det, (m11 * a4 - m10 * a5 - m12 * a3) / det,
+      (m7 * b2 - m5 * b5 - m8 * b1) / det, (m1 * b5 - m3 * b2 + m4 * b1) / det,
+      (m15 * a2 - m13 * a5 - m16 * a1) / det, (m9 * a5 - m11 * a2 + m12 * a1) / det,
+      (m5 * b4 - m6 * b2 + m8 * b0) / det, (m2 * b2 - m1 * b4 - m4 * b0) / det,
+      (m13 * a4 - m14 * a2 + m16 * a0) / det, (m10 * a2 - m9 * a4 - m12 * a0) / det,
+      (m6 * b1 - m5 * b3 - m7 * b0) / det, (m1 * b3 - m2 * b1 + m3 * b0) / det,
+      (m14 * a1 - m13 * a3 - m15 * a0) / det, (m9 * a3 - m10 * a1 + m11 * a0) / det)
+  end
+"#
+        _ => r#"
+  function mat4.to_table(m)
+    return table.move(m, 1, 16, 1, {})
+  end
+"#
+    }.clone()
+}
+
+/// The matrix part of the library, for the functions in `used`.
+fn matrix_library(used: Set<str>) -> str {
+    let named: Vec<str> = []
+    for m in matrix_methods() { if used.contains("simd/mat4/$m") { named.push(m.clone()) } }
+    let out = matrix_type(named.any(|m| m is "mul" | "translate" | "scale" | "rotate"))
+    if named.any(|m| m is "rotate" | "look_at") { out.push(direction_text()) }
+    for m in named { out.push(matrix_text(m)) }
+    out
+}
+
+/// `transform` of an array: each four numbers are a point.
+fn transform_text(kind: str) -> str {
+    let head = "\n  function $kind.transform(a, m, n)\n    n = count(a, n)\n    if n % 4 ~= 0 then error(\"points need 4 numbers each\", 2) end\n"
+    if kind == "f64" {
+        let lines = ""
+        for k in 1u64..5 { lines.push("      a[i${if k == 1 { "" } else { " + ${k - 1}" }}] = m[$k] * x + m[${k + 4}] * y + m[${k + 8}] * z + m[${k + 12}] * w\n") }
+        return "$head    for i = 1, n, 4 do\n      local x, y, z, w = a[i], a[i + 1], a[i + 2], a[i + 3]\n$lines    end\n  end\n"
+    }
+    // Each product and each sum is rounded, as native Blood does it.
+    let inner = ""
+    for (to, value) in [("p", "m1 * px"), ("q", "m2 * py"), ("r", "p + q"), ("q", "m3 * pz"), ("p", "r + q"), ("q", "m4 * pw"), ("r", "p + q")] {
+        let lines = rounded(kind, to, value).replace("local $to", "$to")
+        inner.push(indented(lines))
+    }
+    "\n  local rounded = {}\n$head    for i = 1, 16 do rounded[i] = fit(m[i]) end\n    for i = 1, n, 4 do\n      local px, py, pz, pw = a[i], a[i + 1], a[i + 2], a[i + 3]\n      for k = 1, 4 do\n        local m1, m2, m3, m4 = rounded[k], rounded[k + 4], rounded[k + 8], rounded[k + 12]\n        local p, q, r\n$inner        a[i + k - 1] = r\n      end\n    end\n  end\n"
+}

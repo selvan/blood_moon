@@ -1,0 +1,69 @@
+/// `pulse.Mat4`, with ordinary numbers and with zeros, infinities and NaN.
+namespace services.matrices
+
+fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+fn number(mut r: std.rand.Rng, rare: u64) -> f64 {
+    let hard: Vec<f64> = [0.0, -0.0, 1.0, -1.0, 1e-30, 3e38, 1e300, -1e-320, std.f64.INFINITY, std.f64.NAN, 16777217.0]
+    if r.below(rare) == 0 { hard[r.below(hard.len())] } else { (r.unit() - 0.5) * 20.0 }
+}
+
+fn matrix(mut r: std.rand.Rng, rare: u64) -> pulse.Mat4 {
+    let out: Vec<f64> = []
+    for _ in 0..16 { out.push(number(mut r, rare)) }
+    pulse.Mat4.from_list(out)
+}
+
+struct Camera { view: pulse.Mat4, before: Vec<pulse.Mat4> }
+fn Camera.remember(mut c: Camera) { let m = c.view.clone(); c.before.push(m) }
+fn turned(m: pulse.Mat4) -> pulse.Mat4 { let t = pulse.Mat4.identity(); t.set_product(m, m); t }
+fn undone(mut m: pulse.Mat4) -> bool { m.invert() }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = std.rand.seeded(3)
+    for i in 0u64..60 {
+        let rare = if i < 30 { 1000000u64 } else { 6u64 }
+        let (a, b) = (matrix(mut r, rare), matrix(mut r, rare))
+        let m = a.clone()
+        m.mul(b)
+        say("$i mul ${m.to_list()} ${m.get(i % 16)}")?
+        m.set_product(b, a)
+        say("$i set_product ${m.to_list()}")?
+        m.translate(number(mut r, rare), number(mut r, rare), number(mut r, rare))
+        say("$i translate ${m.to_list()}")?
+        m.scale(number(mut r, rare), number(mut r, rare), number(mut r, rare))
+        say("$i scale ${m.to_list()}")?
+        let c = a.clone()
+        say("$i invert ${undone(mut c)} ${c.to_list()} ${turned(c).to_list()}")?
+        m.ortho(r.unit() - 2.0, r.unit(), r.unit() - 2.0, r.unit(), r.unit(), r.unit() + 1.0)
+        say("$i ortho ${m.to_list()}")?
+        m.look_at(r.unit(), r.unit(), r.unit(), r.unit() + 2.0, r.unit(), r.unit(), 0.0, 1.0, 0.0)
+        say("$i look_at ${m.to_list()}")?
+        let points: Vec<f64> = []
+        for _ in 0..12 { points.push(number(mut r, rare)) }
+        let (p, q) = (pulse.F32s.from_list(points), pulse.F64s.from_list(points))
+        p.transform_first(a, 8)
+        q.transform_first(a, 8)
+        say("$i first ${p.to_list()} ${q.to_list()}")?
+        p.transform(m)
+        q.transform(m)
+        say("$i transform ${p.to_list()} ${q.to_list()}")?
+        m.reset()
+        say("$i ${m.to_list()} ${undone(mut m)}")?
+        m.copy_from(b)
+        say("$i ${m.to_list()}")?
+    }
+    // A matrix without an inverse stays as it is, and the result of `invert` need not be used.
+    let flat = pulse.Mat4.identity()
+    flat.scale(1.0, 0.0, 2.0)
+    say("${flat.invert()} ${flat.to_list()}")?
+    let _ = flat.invert()
+    flat.reset()
+    flat.translate(1.0, 2.0, 3.0)
+    let camera = Camera { view: flat, before: [] }
+    camera.remember()
+    if !camera.view.invert() { say("no inverse")? }
+    camera.remember()
+    camera.before[0].mul(camera.view)
+    say("${camera.before[0].to_list()} ${camera.before[1].to_list()}")?
+}

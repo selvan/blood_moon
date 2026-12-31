@@ -3,6 +3,9 @@ namespace pulse;
 
 fn std_helper(name: str) -> Option<(Vec<str>, str)> {
     let text = match name {
+        "mat4_invert" => r#"local function mat4_invert(m)
+  return m:invert() ~= nil
+end"#
         "math_type" => "local math_type = math.type"
         "math_abs" => "local math_abs = math.abs"
         "math_sin" => "local math_sin = math.sin"

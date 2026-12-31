@@ -24,7 +24,7 @@ fn map_manner(name: str) -> Option<Manner> {
 
 /// Whether the call does something besides giving a value.
 fn acts(name: str) -> bool {
-    name.starts_with("std.rand.Rng.") && name != "std.rand.Rng.shuffle" || is_map_std(name) && last_label(name) is "put" | "remove" | "shift_remove" | "replace" | "take_or" || name == "std.Set.insert"
+    name.starts_with("std.rand.Rng.") && name != "std.rand.Rng.shuffle" || is_map_std(name) && last_label(name) is "put" | "remove" | "shift_remove" | "replace" | "take_or" || name is "std.Set.insert" | "pulse.Mat4.invert"
 }
 
 /// Whether the call only shows a part of a map.
