@@ -577,15 +577,13 @@ bloodmoon/
 │   ├── lift/                  # Tests of `check`, with C Lua 5.5
 │   ├── lint/                  # Tests of `lint`, with C Lua 5.5
 │   ├── moonbind/              # Tests of moonbind
-│   ├── pulse/                 # Tests of Pulse: the same output natively, in Blood Moon and in C Lua 5.5
 │   ├── workers/               # Tests of compute tasks: what is copied, how they run, wait and stop
 │   ├── builtin_calls.lua      # Built-in functions with all sorts of arguments, called in every way
 │   ├── operators.lua          # Every operator with all sorts of operands, as variables and constants
 │   ├── tables.lua             # Table reads and writes, metatables, methods and results, checked against a slow way
 │   └── lua55_conformance.lua  # 175-check Lua 5.5 conformance suite
 ├── tools/
-│   ├── moonbind/              # Lets Lua scripts use any Blood package
-│   └── pulse/                 # Pulse: translates a part of Blood to Lua
+│   └── moonbind/              # Lets Lua scripts use any Blood package
 ├── examples/
 │   ├── host_calls/            # A Blood program whose Lua code calls C, at once and in the background
 │   ├── moonbind/              # A package for moonbind, and a program with wrappers written by hand

@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-# pulse FILE.blood -o FILE.lua: translates Blood to Lua. Run setup.sh once before.
-work=${WORK:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../blood-vm-perf-patches" && pwd)/.work}
-[ -x "$work/pulse/pulse" ] || { echo "pulse: run tools/pulse/setup.sh first" >&2; exit 2; }
-PULSE_BLOOD=${PULSE_BLOOD:-$work/seed/blood} exec "$work/pulse/pulse" "$@"

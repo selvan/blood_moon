@@ -1,4 +1,0 @@
-Package {
-    name: "services"
-    deps: [Dep { name: "pulse", source: .Path { path: "../../../tools/pulse/package" } }]
-}
