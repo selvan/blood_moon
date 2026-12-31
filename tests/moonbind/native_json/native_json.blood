@@ -1,0 +1,70 @@
+/// The same as json.lua, in Blood. With a file as argument, it measures what json_speed.py does in Lua.
+namespace native_json
+
+fn describe(text: str) -> str {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => "${"${v.kind()}".replace("Kind.", "")} ${v.len()} ${v.encode()}"
+        .Err(e) => "bad at ${e.at}: ${e.expected}"
+    }
+}
+
+fn items() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 1i64..=1000 {
+        w.begin_object()
+        w.field_i64("id", i)
+        w.field_str("name", "item \"$i\" ä")
+        w.field_f64("half", i.to_f64() / 2.0)
+        w.key("tags")
+        w.begin_array()
+        for k in 1..=i % 4 { w.str("t$k") }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+fn number(x: f64) -> str { if x == x.floor() { "${x.to_i64()}.0" } else { "$x" } }
+
+fn compare() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.NotFound } {
+    for text in ["null", "[1, 2.50, -3e2]", "{\"a\": {\"b\": [true, false]}, \"c\": \"\\u00e4\\n\"}", "[1,", "{]", "", "\"\\ud800\"", "12345678901234567890", "[[[]]]", "tru"] {
+        std.sys.Stdio.write_out("${describe(text)}\n")?
+    }
+    let text = items()
+    std.sys.Stdio.write_out("${text.len()}\t${text[0..200]}\n")?
+    let all = std.json.Value.parse(text)?
+    let sum = 0.0
+    let tags: u64 = 0
+    for i in 0..all.len() {
+        let item = all.at(i)?
+        sum += item.get("half")?.as_f64() ?? 0.0
+        tags += (item.get_view("tags") ?? fail std.NotFound {}).len()
+    }
+    std.sys.Stdio.write_out("${all.len()}\t${number(sum)}\t$tags\t${all.encode() == text}\n")?
+    let third = all.at(3)?
+    std.sys.Stdio.write_out("nil\tnil\t${third.get("name")?.as_str() ?? "nil"}\t${third.get("id")?.as_i64() ?? 0}\tnil\n")?
+}
+
+/// Parses the file's text `times` times, and says how many ns one takes. With `read`, it also adds up a field.
+fn measure(path: str, times: u64, read: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    let timer = std.time.Timer.start()
+    let n = 0.0
+    for _ in 0..times {
+        let v = std.json.Value.parse(text)?
+        n += v.len().to_f64()
+        if !read { continue }
+        for i in 0..v.len() { if v.at_view(i) is .Some(item) { if item.get_view("half") is .Some(h) { n += h.as_f64() ?? 0.0 } } }
+    }
+    let took = timer.elapsed_ns() / times
+    std.sys.Stdio.write_out("$took $n\n")?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 1 { measure(args[0], std.num.parse_u64(args[1]) catch { _ => 1 }, args.len() > 2)? } else { compare()? }
+    }
+}

@@ -1,0 +1,135 @@
+/// Structs that Lua holds. Each belongs to a Lua table without fields, its handle. The VM can't keep
+/// them itself, so the program does.
+namespace moonbind_run
+
+/// All structs of one type. Each is dropped once its table is gone.
+pub struct Store<T> {
+    pub items: Vec<T> = []
+    /// The handle of each item.
+    owners: Vec<bloodmoon.mem.Handle> = []
+    /// By the table's index: the place in `items`, plus 1.
+    places: Vec<u64> = []
+    name: str
+    /// The metatable of the handles.
+    mt: bloodmoon.mem.Handle
+}
+
+/// `name` is that of the type. Its functions are in the module `methods`, if it has any.
+pub fn new_store<T>(mut vm: bloodmoon.vm.Vm, name: str, methods: Option<bloodmoon.mem.Handle>) -> Store<T> fails { bloodmoon.vm.VmError } {
+    let mt = vm.alloc_table_raw(0, 4, .Pinned)
+    if methods is .Some(m) { vm.table_raw_set_str(mt, "__index", .Table(m))? }
+    set(mut vm, mt, "__name", text_value(mut vm, name))?
+    set(mut vm, mt, "__metatable", .Bool(false))?
+    Store<T> { name: name.clone(), mt }
+}
+
+/// Makes a handle for `item`.
+pub fn Store.give<T>(mut s: Store<T>, mut vm: bloodmoon.vm.Vm, move item: T) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {
+    let h = vm.alloc_table_raw(0, 0, .YoungSuspect)
+    vm.table_set_metatable(h, .Some(s.mt))?
+    s.add(h, move item)
+    .Table(h)
+}
+
+pub fn Store.add<T>(mut s: Store<T>, owner: bloodmoon.mem.Handle, move item: T) {
+    s.items.push(move item)
+    s.owners.push(owner)
+    while s.places.len() <= owner.index.to_u64() { s.places.push(0) }
+    s.places[owner.index.to_u64()] = s.items.len()
+}
+
+/// The handle in `v`. After this, `at` and `take` can be used with it.
+pub fn Store.owner<T>(s: Store<T>, mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> bloodmoon.mem.Handle fails { Wrong } {
+    // `mem.free` may have freed the table since the last sweep.
+    if v is .Table(h) && vm.tables.is_alive(h) {
+        if h.index.to_u64() < s.places.len() {
+            let p = s.places[h.index.to_u64()]
+            if p > 0 && p <= s.owners.len() && s.owners[p - 1] == h { return h }
+        }
+        if (try vm.table_get_metatable(h)) is .Ok(.Some(mt)) && mt == s.mt { fail Wrong { why: "${s.name} was given to a function that keeps it, or is in use" } }
+    }
+    fail wrong_type(mut vm, v, s.name)
+}
+
+/// Where the struct of `h` is in `items`, until one is added or taken.
+pub fn Store.at<T>(s: Store<T>, h: bloodmoon.mem.Handle) -> u64 { s.places[h.index.to_u64()] - 1 }
+
+/// Takes the struct out. Until `add` puts it back, its handle is an error.
+pub fn Store.take<T>(mut s: Store<T>, h: bloodmoon.mem.Handle) -> T fails { bloodmoon.vm.VmError } { s.remove(s.at(h))? }
+
+/// The last one takes the free place.
+fn Store.remove<T>(mut s: Store<T>, at: u64) -> T fails { bloodmoon.vm.VmError } {
+    let owner = s.owners[at]
+    // A new handle may have the table's index by now.
+    if s.places[owner.index.to_u64()] == at + 1 { s.places[owner.index.to_u64()] = 0 }
+    let last = s.items.len() - 1
+    s.owners[at] = s.owners[last]
+    let _ = try s.owners.pop()
+    if at < last { s.places[s.owners[at].index.to_u64()] = at + 1 }
+    s.items.swap_remove(at) catch { _ => fail failure("no struct $at in ${s.name}") }
+}
+
+/// Drops the structs whose table the collector has freed.
+pub fn Store.sweep<T>(mut s: Store<T>, vm: bloodmoon.vm.Vm) {
+    let at = s.items.len()
+    while at > 0 {
+        at -= 1
+        if !vm.tables.is_alive(s.owners[at]) { let _ = try s.remove(at) }
+    }
+}
+
+/// What the program keeps for the VM: the stores, and how to answer host calls. moonbind writes it.
+pub trait Bound {
+    fn call(mut b: Self, mut vm: bloodmoon.vm.Vm, name: str, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError>
+    fn sweep(mut b: Self, vm: bloodmoon.vm.Vm)
+}
+
+// --- Garbage ---
+
+const LEAST_MEMORY: u64 = 64_000_000
+
+pub struct Collector {
+    /// How often the VM's collector had run at the last look.
+    cycles: u64 = 0
+    /// At this number of allocated bytes comes the next full collection.
+    next_full: u64 = LEAST_MEMORY
+}
+
+/// Frees what isn't in use, if there is enough of it. To call when all calls have their answers.
+/// The VM looks for that only where Lua code makes something, and a loop may only make handles.
+pub fn Collector.run<B: Bound>(mut c: Collector, mut vm: bloodmoon.vm.Vm, mut b: B) {
+    if vm.tracer.enabled {
+        if vm.tracer.young_suspects.len() >= vm.tracer.minor_threshold { let _ = vm.tracer_collect_minor() }
+        let due = vm.tracer.promoted >= vm.tracer.major_threshold || vm.tracer.created >= vm.tracer.major_threshold * bloodmoon.vm.CREATED_PER_MAJOR
+        // The VM doesn't know how large the structs are.
+        if due || vm.strings.fresh >= vm.strings.allowance || std.perf.heap_bytes() >= c.next_full {
+            let _ = vm.tracer_collect_major()
+            c.cycles = vm.tracer.minor_cycles + vm.tracer.major_cycles
+            b.sweep(vm)
+            c.next_full = std.perf.heap_bytes() + std.num.max(std.perf.rss_bytes() ?? 0, LEAST_MEMORY)
+        }
+    }
+    let cycles = vm.tracer.minor_cycles + vm.tracer.major_cycles
+    if cycles != c.cycles {
+        c.cycles = cycles
+        b.sweep(vm)
+    }
+}
+
+test "structs come and go" {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())?
+    let s: Store<str> = new_store<str>(mut vm, "a.T", .None)?
+    let hs: Vec<bloodmoon.mem.Handle> = []
+    for i in 0u64..4 { if s.give(mut vm, "t$i")? is .Table(h) { hs.push(h) } }
+    assert s.take(hs[1])? == "t1" && s.items == ["t0", "t3", "t2"]
+    assert (try s.owner(mut vm, .Table(hs[1]))) is .Err(_)
+    assert s.items[s.at(hs[3])] == "t3" && s.items[s.at(hs[0])] == "t0" && s.items[s.at(hs[2])] == "t2"
+    s.add(hs[1], "new")
+    assert s.items[s.at(s.owner(mut vm, .Table(hs[1]))?)] == "new"
+    let other = new_store<str>(mut vm, "a.U", .None)?
+    assert (try other.owner(mut vm, .Table(hs[1]))) is .Err(_)
+    // Nothing in Lua holds them.
+    let _ = vm.tracer_collect_major()
+    s.sweep(vm)
+    assert s.items.len() == 0
+}

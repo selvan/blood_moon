@@ -15,6 +15,13 @@ pub fn refuse(args: Vec<bloodmoon.runtime.Value>, i: u64, why: str) -> bloodmoon
     bloodmoon.vm.bad_arg(i, why)
 }
 
+/// The same for a host call, which doesn't tell the VM what is wrong. As Lua counts differently in `x:f()`
+/// and `X.f(x)`, and a host call can't see which one it was, the argument has its name.
+pub fn refuse_named(args: Vec<bloodmoon.runtime.Value>, i: u64, f: str, param: str, why: str) -> bloodmoon.vm.VmError {
+    let end = if i >= args.len() && why.ends_with("got nil") { "${why[0..why.len() - 3]}no value" } else { why.clone() }
+    failure("bad argument '$param' to '$f' ($end)")
+}
+
 pub fn failure(text: str) -> bloodmoon.vm.VmError { bloodmoon.vm.vm_err(.RuntimeError, text, 0, 0) }
 
 // --- From Lua ---
@@ -127,4 +134,14 @@ pub fn function(mut vm: bloodmoon.vm.Vm, module: bloodmoon.mem.Handle, name: str
     let id = bloodmoon.vm.HOST_FN_BASE + vm.host_fns.len().to_u32()
     vm.host_fns.push(f)
     vm.table_raw_set_str(module, name, .NativeFn(id))?
+}
+
+/// Adds the host call `path` to a module. `numbers` gets the number by which the program finds it.
+pub fn host_call(mut vm: bloodmoon.vm.Vm, mut numbers: Map<str, u64>, module: bloodmoon.mem.Handle, path: str, name: str, n: u64) fails { bloodmoon.vm.VmError } {
+    // It is a global only for a moment. As it has a dot in its name, there is no other one.
+    vm.register_host_call("", path)?
+    let f = vm.get_global(path)?
+    vm.set_global(path, .Nil)?
+    vm.table_raw_set_str(module, name, f)?
+    numbers.insert(path.clone(), n)
 }

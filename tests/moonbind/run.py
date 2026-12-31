@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Tests the wrappers of examples/moonbind/app: tests/moonbind/run.py APP
+"""Tests the wrappers of examples/moonbind/app: tests/moonbind/run.py APP [--made]
+
+With --made, APP is a program that moonbind made from a script that requires physics. It must do the same.
 
 - game.lua uses each function of the package.
 - handles.lua uses handles wrongly, after they were freed, and in many tasks at once.
@@ -20,6 +22,7 @@ nil	0.0
 false	bad argument #1 to 'blood/physics.distance' (number expected, got string)
 false	bad argument #1 to '?' (physics.World expected, got table)
 """
+MADE = GAME.replace("argument #1 to '?'", "argument 'w' to 'blood/physics/World.step'")
 # Handles don't work here. Direct calls do.
 NO_HANDLES = ["mem.scope", "table.sort", "string.gsub", "require, top level", "__gc"]
 
@@ -47,10 +50,11 @@ def limits_right(out):
 
 def main():
     app = os.path.abspath(sys.argv[1])
+    made = "--made" in sys.argv
     game = os.path.join(HERE, "../../examples/moonbind/app/game.lua")
     small = lambda out: out == "100 kept, 0 wrong\n"
     tests = [
-        (game, lambda out: out == GAME, 100),
+        (game, lambda out: out == (MADE if made else GAME), 100),
         ("handles.lua", lambda out: out == "ok\n", 100),
         ("limits.lua", limits_right, 100),
         ("garbage.lua", small, 100),
@@ -63,7 +67,7 @@ def main():
         for (name, right, most), r in zip(tests, runs):
             status, out, err, memory = r.result()
             left = 1 if name == "limits.lua" else 0
-            ok = status == 0 and right(out) and memory <= most and err == "%d structs left\n" % left
+            ok = status == 0 and right(out) and memory <= most and err == ("" if made else "%d structs left\n" % left)
             print("%s %s, %d MB" % ("ok  " if ok else "FAIL", os.path.basename(name), memory))
             if not ok:
                 bad += 1

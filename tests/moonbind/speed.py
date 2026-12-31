@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""What one call costs in examples/moonbind/app: tests/moonbind/speed.py APP [--direct]
+"""What one call costs in examples/moonbind/app: tests/moonbind/speed.py APP [--made]
 
 Each line runs a million times in a loop, seven times over. Shown is the median, less that of an empty loop.
-With --direct, only what a program made by moonbind has, too: build it from a script that requires physics.
+With --made, APP is a program that moonbind made from a script that requires physics.
 """
 import os
 import statistics
@@ -37,9 +37,9 @@ w:add(1.0)
 
 def main():
     app = os.path.abspath(sys.argv[1])
-    direct = "--direct" in sys.argv
-    lines = LINES[:6] if direct else LINES
-    start_text = START + ("" if direct else HANDLES) + "for _ = 1, %d do %s end\n"
+    made = "--made" in sys.argv
+    lines = [l for l in LINES if not (made and "nothing" in l[1])]
+    start_text = START + (HANDLES.replace("nothing, new = physics.nothing, ", "new = ") if made else HANDLES) + "for _ = 1, %d do %s end\n"
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "line.lua")
         times = {}

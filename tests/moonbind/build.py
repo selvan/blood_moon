@@ -2,12 +2,15 @@
 """Tests the programs that moonbind builds: tests/moonbind/build.py MOONBIND BLOOD
 
 - physics: one command makes a program that runs without the scripts. It also runs other scripts.
-- values: every kind of value, right and wrong (values.lua). The same calls in native Blood give the same results.
-- shapes: all functions that --list shows as direct work.
-- std: all direct functions of eight modules of Blood's std compile, and Lua gets each of them.
+- values: every kind of value, right and wrong (values.lua). The same calls in native Blood give the same results,
+  and memory stays level over a million calls that return text or tables.
+- handles: the scripts of run.py do the same as with wrappers written by hand.
+- bags: handles in all ways that a function can take or return them (bags.lua).
+- shapes: all functions that aren't skipped by --list work.
+- std: all functions of eight modules of Blood's std that aren't skipped compile, and Lua gets each of them.
+- json: Blood's std.json gives the same results in Lua (json.lua) and in native Blood.
 - texts: scripts with all kinds of characters, and a large one.
 - mistakes: errors have the file and line.
-- memory: it stays level over a million calls that return text or tables.
 """
 import concurrent.futures
 import os
@@ -53,9 +56,8 @@ print(physics.describe("a ball", 2.5), physics.speed(10, 4))
 local v, err = physics.speed(10, 0)
 print(v, err.time)
 print(pcall(physics.distance, "far", 1))
-if physics.World then
-    print(physics.World.new(1))
-end
+local w = physics.World.new(10.0)
+print(w:add(2), w:count(), w:height(0), w:height(1))
 physics.distance("far", 1)
 """
 
@@ -66,7 +68,7 @@ def physics(tmp):
     write(tmp, "work/sub/helper.lua", 'return { double = function(x) return require("blood/physics").distance(x, 3 * x) end }')
     status, out, err = moonbind("game.lua", cwd=os.path.join(tmp, "work"))
     assert status == 0, err
-    assert err == "game.lua:9: Lua doesn't get physics.World.new: needs a handle, which moonbind can't make yet\n", err
+    assert err == "", err
     assert sorted(os.listdir(os.path.join(tmp, "work"))) == [".moonbind", "game", "game.lua", "physics", "sub"]
     os.mkdir(os.path.join(tmp, "away"))
     app = shutil.move(os.path.join(tmp, "work/game"), os.path.join(tmp, "away/game"))
@@ -74,8 +76,8 @@ def physics(tmp):
     status, out, err = run(app, cwd=os.path.join(tmp, "away"))
     assert out.split("\n") == [
         "3.0\t8.0", "a ball moves at 2.5 m/s\t2.5", "nil\t0.0",
-        "false\tbad argument #1 to 'blood/physics.distance' (number expected, got string)", ""], out
-    assert status == 1 and "game.lua:11: bad argument #1 to 'distance' (number expected, got string)" in err, err
+        "false\tbad argument #1 to 'blood/physics.distance' (number expected, got string)", "0\t1\t2.0\tnil", ""], out
+    assert status == 1 and "game.lua:10: bad argument #1 to 'distance' (number expected, got string)" in err, err
 
     # Another script: a file beside it, one inside the program, and the package.
     other = write(tmp, "other/other.lua", """local near, inside = require("near"), require("sub.helper")
@@ -85,6 +87,30 @@ print(near, inside.double(1), require("blood/physics").distance(1, 2))""")
     assert good(run(app, "other.lua", cwd=os.path.dirname(other))) == "near\t2.0\t1.0\n"
     status, _, err = run(app, "nowhere.lua", cwd=tmp)
     assert status == 1 and "nowhere.lua" in err, err
+
+
+def handles(tmp):
+    app = os.path.join(tmp, "app")
+    script = write(tmp, "s.lua", "local physics = require('blood/physics')")
+    assert moonbind(script, "-o", app, "--path", os.path.dirname(PHYSICS)) == (0, "", "")
+    good(run(sys.executable, os.path.join(HERE, "run.py"), app, "--made"))
+
+
+def bags(tmp):
+    shutil.copytree(os.path.join(HERE, "bags"), os.path.join(tmp, "bags"))
+    script = shutil.copy(os.path.join(HERE, "bags.lua"), tmp)
+    assert moonbind(script, "-o", os.path.join(tmp, "b")) == (0, "", "")
+    assert good(run(os.path.join(tmp, "b"))) == "ok\n"
+
+
+def json(tmp):
+    shutil.copytree(os.path.join(HERE, "native_json"), os.path.join(tmp, "native_json"))
+    script = shutil.copy(os.path.join(HERE, "json.lua"), tmp)
+    write(tmp, "workspace.blood", 'Workspace { members: ["native_json"] }')
+    good(run(BLOOD, "build", "native_json.main", "-o", "native", cwd=tmp))
+    assert moonbind(script, "-o", os.path.join(tmp, "j")) == (0, "", "")
+    got = good(run(os.path.join(tmp, "j")))
+    assert got.count("\n") == 13 and got == good(run(os.path.join(tmp, "native"))), got
 
 
 def values(tmp):
@@ -98,6 +124,7 @@ def values(tmp):
     assert status == 0 and err == "", err
     got = good(run(app))
     assert got.count("\n") == 300 and got == good(run(os.path.join(tmp, "blood/native.out")))
+    memory(app, tmp)
 
 
 SHAPES = """local shapes = require("blood/shapes")
@@ -113,7 +140,8 @@ local p = shapes.nested({ at = { x = 1, y = 2 }, color = "Red" })
 assert(p.x == 1 and getmetatable(p) == nil, "its package isn't required, so it has no methods")
 assert(shapes.first("abc") == "a")
 assert(shapes.half(4) == 2 and select(2, shapes.half(3)) == "Red" and not pcall(shapes.half, 100))
-assert(shapes.shape == nil and shapes.list == nil)
+assert(shapes.shape(1) ~= shapes.find_shape(1) and shapes.secret() and shapes.list == nil)
+assert(not pcall(shapes.pen, {}) and not pcall(shapes.use_up, {}) and not pcall(shapes.view_of, {}))
 print("fine")
 """
 
@@ -124,12 +152,11 @@ def shapes(tmp):
     script = write(tmp, "s.lua", SHAPES)
     status, _, err = moonbind(script, "-o", os.path.join(tmp, "s"))
     assert status == 0, err
-    assert re.findall(r":(\d+): Lua doesn't get shapes\.(\w+): (.*)", err) == [
-        ("14", "shape", "needs a handle, which moonbind can't make yet"), ("14", "list", "`xs` is a list")], err
+    assert re.findall(r":(\d+): Lua doesn't get shapes\.(\w+): (.*)", err) == [("14", "list", "`xs` is a list")], err
     assert good(run(os.path.join(tmp, "s"))) == "fine\n"
-    direct = set(re.findall(r"^  direct +([\w.]+)", good(moonbind(script, "--list")), re.M))
-    unused = {n for n in direct if not re.search(r"[.:]%s\(|\.%s, " % ((n.split(".")[-1],) * 2), SHAPES)}
-    assert len(direct) == 10 and not unused, unused
+    bound = set(re.findall(r"^  (?:direct|host call) +([\w.]+)", good(moonbind(script, "--list")), re.M))
+    unused = {n for n in bound if not re.search(r"[.:]%s\(|\.%s, " % ((n.split(".")[-1],) * 2), SHAPES)}
+    assert len(bound) == 16 and not unused, unused
 
 
 STD = ["json", "num", "text", "path", "time", "hash", "bytes", "url"]
@@ -146,8 +173,8 @@ def std(tmp):
     script = write(tmp, "std.lua", COUNT + "".join(lines) + "local path = require('blood/std/path')\nprint(path.join('a', 'b'), path.parent('a/b'))")
     status, _, err = moonbind(script, "-o", os.path.join(tmp, "std"))
     assert status == 0, err
-    listed = re.findall(r"^(\d+) direct", good(moonbind(script, "--list")), re.M)
-    want = ["%s\t%s" % m for m in zip(STD, listed, strict=True)] + ["a/b\ta", ""]
+    listed = re.findall(r"^(\d+) direct, (\d+) host", good(moonbind(script, "--list")), re.M)
+    want = ["%s\t%s" % m for m in zip(STD, [int(a) + int(b) for a, b in listed], strict=True)] + ["a/b\ta", ""]
     assert good(run(os.path.join(tmp, "std"))).split("\n") == want, want
 
 
@@ -180,6 +207,9 @@ def mistakes(tmp):
     refused("is a folder", write(tmp, "physics.lua", use))
     refused("isn't Blood Moon's folder", plain, "--bloodmoon", tmp)
     refused("wrong.lua:2", write(tmp, "wrong.lua", use + "local = 1"))
+    write(tmp, "many/package.blood", 'Package { name: "many" }')
+    write(tmp, "many/many.blood", "namespace many\npub struct T { priv n: u64 }\n" + "".join("pub fn f%d() -> T { T { n: %d } }\n" % (i, i) for i in range(1001)))
+    refused("1001 functions with handles, and a program can have 1000", write(tmp, "m.lua", 'require("blood/many")'))
     alone = shutil.copy(MOONBIND, os.path.join(tmp, "alone"))
     status, _, err = run(alone, "build", plain, "--blood", BLOOD)
     assert status == 1 and "--bloodmoon" in err, err
@@ -198,11 +228,7 @@ print(keep.at)
 """
 
 
-def memory(tmp):
-    shutil.copytree(os.path.join(HERE, "values"), os.path.join(tmp, "values"))
-    app = os.path.join(tmp, "m")
-    status, _, err = moonbind(write(tmp, "m.lua", MEMORY % 1), "-o", app)
-    assert status == 0, err
+def memory(app, tmp):
     used = {}
     for calls in [10000, 100000, 1000000]:
         p = subprocess.Popen([app, write(tmp, "m%d.lua" % calls, MEMORY % calls)], stdout=subprocess.DEVNULL)
@@ -214,7 +240,7 @@ def memory(tmp):
 
 
 def main():
-    tests = [physics, values, shapes, std, texts, mistakes, memory]
+    tests = [std, handles, bags, json, physics, values, shapes, texts, mistakes]
     wanted = sys.argv[3:]
     failed = 0
 
@@ -225,7 +251,7 @@ def main():
         return time.monotonic() - start
 
     # A build uses several cores itself.
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
         jobs = [(t, pool.submit(one, t)) for t in tests if not wanted or t.__name__ in wanted]
         for test, job in jobs:
             try:

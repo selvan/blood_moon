@@ -2,8 +2,9 @@
 namespace moonbind_run
 
 /// Runs the first of `scripts`, or the file that the first argument names. `scripts` are names and
-/// texts. `bind` adds the modules.
-pub fn run(args: Vec<str>, scripts: Vec<(str, str)>, bind: fn(mut bloodmoon.vm.Vm) -> Result<(), bloodmoon.vm.VmError>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// texts. `bind` adds the modules,
+/// and makes what answers their host calls.
+pub fn run<B: Bound + std.Storable>(args: Vec<str>, scripts: Vec<(str, str)>, bind: fn(mut bloodmoon.vm.Vm) -> Result<B, bloodmoon.vm.VmError>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = if args.len() > 0 { args[0].clone() } else { scripts[0].0.clone() }
     try { start(args, scripts, path, bind)?; 0 } catch {
         bloodmoon.vm.VmError { msg, .. } => { std.sys.Stdio.eprintln(msg); 1 }
@@ -12,9 +13,10 @@ pub fn run(args: Vec<str>, scripts: Vec<(str, str)>, bind: fn(mut bloodmoon.vm.V
     }
 }
 
-fn start(args: Vec<str>, scripts: Vec<(str, str)>, path: str, bind: fn(mut bloodmoon.vm.Vm) -> Result<(), bloodmoon.vm.VmError>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
+fn start<B: Bound + std.Storable>(args: Vec<str>, scripts: Vec<(str, str)>, path: str, bind: fn(mut bloodmoon.vm.Vm) -> Result<B, bloodmoon.vm.VmError>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
     let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())?
-    bind(mut vm)?
+    let bound = bind(mut vm)?
+    let collector = Collector {}
     for (name, text) in scripts { vm.add_module_source(name, text) }
     let text = if args.len() == 0 { scripts[0].1.clone() } else {
         // Files beside it come before those inside, so that a change needs no new build.
@@ -29,7 +31,16 @@ fn start(args: Vec<str>, scripts: Vec<(str, str)>, path: str, bind: fn(mut blood
     while vm.open_jobs() > 0 {
         let calls = try vm.run_jobs()
         write_output(mut vm)?
-        if move calls is .Err(e) { fail e }
+        match move calls {
+            .Ok(cs) => for c in cs {
+                match bound.call(mut vm, c.name, c.args) {
+                    .Ok(vals) => { let _ = vm.answer(c.id, vals) }
+                    .Err(e) => { let _ = vm.answer_error(c.id, e.msg) }
+                }
+            }
+            .Err(e) => fail e
+        }
+        collector.run(mut vm, mut bound)
     }
     let result = vm.job_result(job)
     if move result is .Some(.Failed { err }) { fail err }

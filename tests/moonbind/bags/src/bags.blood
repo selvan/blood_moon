@@ -1,0 +1,61 @@
+/// Structs that Lua gets as handles, in all ways that a function can take or return them.
+namespace bags
+
+pub struct Bag { priv items: Vec<i64> = [], pub name: str }
+/// Data makes it a handle, too.
+pub enum Rule { All, Below { most: i64 }, Named { name: str, bag: Bag } }
+@derive(Copy) pub struct Size { pub items: u64, pub sum: i64 }
+@derive(Copy) pub struct Key { priv n: i64 }
+pub enum Problem { Empty, Large { most: u64, name: str } }
+
+pub fn Bag.new(name: str) -> Bag { Bag { name: name.clone() } }
+pub fn Bag.add(mut b: Bag, n: i64) { b.items.push(n) }
+pub fn Bag.len(b: Bag) -> u64 { b.items.len() }
+pub fn Bag.sum(b: Bag) -> i64 { let n: i64 = 0; for x in b.items { n += x }; n }
+pub fn Bag.title(b: Bag) -> view str { b.name }
+pub fn Bag.title_if(b: Bag, yes: bool) -> Option<view str> { if yes { .Some(b.name) } else { .None } }
+/// Lua gets a copy of what a view shows.
+pub fn Bag.itself(b: Bag) -> view Bag { b }
+pub fn Bag.itself_if(b: Bag, yes: bool) -> Option<view Bag> { if yes { .Some(b) } else { .None } }
+pub fn Bag.size(b: Bag) -> Size { Size { items: b.len(), sum: b.sum() } }
+pub fn Bag.fill_in(b: Bag, mut s: Size) { s.items = b.len(); s.sum = b.sum() }
+
+// Several of one type
+pub fn Bag.same(a: Bag, b: Bag) -> bool { a.sum() == b.sum() }
+pub fn Bag.pour(mut a: Bag, b: Bag) { for x in b.items { a.items.push(x) } }
+pub fn Bag.swap(mut a: Bag, mut b: Bag) { std.mem.swap(mut a.items, mut b.items) }
+pub fn Bag.pour_all(mut a: Bag, b: Bag, c: Bag) -> u64 { a.pour(b); a.pour(c); a.len() }
+pub fn Bag.both(move a: Bag, move b: Bag) -> Bag { a.pour(b); move a }
+pub fn Bag.eat(mut a: Bag, move b: Bag) -> u64 fails { Problem } {
+    if b.len() == 0 { fail Problem.Empty }
+    a.pour(b)
+    a.len()
+}
+
+pub fn Bag.end(move b: Bag) -> u64 { b.len() }
+pub fn Bag.first(b: Bag) -> i64 fails { Problem } { if b.len() == 0 { fail Problem.Empty }; b.items[0] }
+pub fn Bag.half(mut b: Bag, most: u64) -> Bag fails { Problem } {
+    if b.len() > most { fail Problem.Large { most, name: b.name.clone() } }
+    let out = Bag.new("half")
+    for _ in 0..b.len() / 2 { if (try b.items.pop()) is .Ok(x) { out.add(x) } }
+    move out
+}
+pub fn Bag.at_most(b: Bag, n: u64) -> bool requires n < 100 { b.len() <= n }
+
+// Several types
+pub fn Rule.below(most: i64) -> Rule { .Below(most) }
+pub fn Rule.all() -> Rule { .All }
+pub fn Rule.named(move bag: Bag, name: str) -> Rule { .Named { name: name.clone(), bag: move bag } }
+pub fn Rule.holds(r: Rule, n: i64) -> bool { match r { .All => true, .Below { most } => n < most, .Named { bag, .. } => bag.sum() > n } }
+pub fn Rule.count(r: Rule, b: Bag) -> u64 { let n: u64 = 0; for x in b.items { if r.holds(x) { n += 1 } }; n }
+pub fn Rule.keep(r: Rule, mut b: Bag) { let out: Vec<i64> = []; for x in b.items { if r.holds(x) { out.push(x) } }; b.items = move out }
+pub fn key(n: i64) -> Key { Key { n } }
+pub fn Key.value(k: Key) -> i64 { k.n }
+pub fn Bag.add_key(mut b: Bag, k: Key) { b.add(k.n) }
+
+/// A name that the packages in between could shadow, and a struct with a lot in it.
+pub struct State { priv numbers: [u64; 200], pub s: u64 }
+pub fn State.new(vm: u64) -> State { State { numbers: [vm; 200], s: vm } }
+pub fn State.get(args: State, i: u64) -> u64 requires i < 200 { args.numbers[i] }
+
+pub fn Bag.each(b: Bag, f: |i64| -> bool) { for x in b.items { if !f(x) { return } } }

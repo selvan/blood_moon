@@ -35,8 +35,14 @@ pub fn check_scripts(s: Scripts) fails { Problem } {
     }
 }
 
+/// Blood Moon allows no more.
+const MOST_HOST_CALLS: u64 = 1000
+
 /// Writes the program into the work folder, and builds it as `out`.
 pub fn build_program(b: Blood, s: Scripts, packages: Vec<Package>, types: Types, out: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let calls: u64 = 0
+    for f in callable(packages) { if f.how is .HostCall { calls += 1 } }
+    if calls > MOST_HOST_CALLS { fail Problem { text: "the packages have $calls functions with handles, and a program can have $MOST_HOST_CALLS. Require only a part, like blood/physics/World" } }
     let names = script_names(s)
     let list = ""
     let texts = ""
@@ -56,11 +62,11 @@ pub fn missing(s: Scripts, packages: Vec<Package>) -> Vec<str> {
     let there: Set<str> = Set.new()
     let first: Map<str, (str, u64)> = Map.new()
     for p in packages {
-        for b in p.bindings { if b.how is .Direct { for part in name_in(b.path, p.found.scope).split(".") { let _ = there.insert(part.clone()) } } }
+        for b in p.bindings { if !(b.how is .Skipped(_)) { for part in name_in(b.path, p.found.scope).split(".") { let _ = there.insert(part.clone()) } } }
     }
     for p in packages {
         for b in p.bindings {
-            let why = match b.how { .Direct => continue, .HostCall => "needs a handle, which moonbind can't make yet", .Skipped(w) => w.clone() }
+            let why = match b.how { .Skipped(w) => w.clone(), _ => continue }
             let parts = b.path.split(".")
             let name = parts[parts.len() - 1].clone()
             if there.contains(name) || s.mentions.get_view(name) is .None { continue }
