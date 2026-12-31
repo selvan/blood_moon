@@ -80,6 +80,7 @@ fn place(x: Input, mut o: Output, e: std.meta.Expr, hold: bool) -> str fails { G
     match x.def.exprs[e.id] {
         .Field { field, base } => {
             if split_name(x, o, base, field) is .Some(n) { return n }
+            if o.held.len() > 0 && known_place(x, e) is .Some(p) { for h in o.held { if h.0 == p { return h.1.clone() } } }
             let t = value_ty(x, base) ?? return gap(e, "a field of this type")?
             let m = member(x, t, field) ?? return gap(e, "this field")?
             "${place(x, mut o, base, hold)?}${m.suffix}"
@@ -327,6 +328,83 @@ fn keeps_length(x: Input, list: std.meta.Expr, body: std.meta.Expr) -> bool {
         for c in changed { if own.starts_with(loose_place(x, c) ?? return false) { return false } }
     }
     true
+}
+
+// Lists that a loop reaches through fields: `local ships = g.ships` before the loop.
+
+/// The fields that some code gives a new value, as `row.field`. Of all others, a value keeps the
+/// same table as long as it lives.
+fn note_replaced(x: Input, mut out: Set<str>) {
+    for i in 0..x.def.exprs.len() {
+        let to: Vec<std.meta.Expr> = []
+        match x.def.exprs[i] {
+            .Assign { place: p, .. } => to.push(p)
+            .Move { value } => to.push(value)
+            .Call { args, .. } => if giving_back(x, std.meta.Expr { id: i }) is .Some(t) { for k in 0..args.len() { if t.params[k].returned { to.push(args[k].value) } } }
+            _ => ()
+        }
+        for p in to { if x.def.exprs[p.id] is .Field { field, base } && value_ty(x, base) is .Some(t) && t is .Shape(row) { let _ = out.insert("$row.$field") } }
+    }
+}
+
+fn path_replaced(x: Input, e: std.meta.Expr) -> bool {
+    let std.meta.ExprNode.Field { field, base } = x.def.exprs[e.id] else { return false }
+    let Ty.Shape(row) = value_ty(x, base) ?? return true else { return true }
+    x.world.replaced.contains("$row.$field") || path_replaced(x, base)
+}
+
+/// Whether the list stays the same table while the loop runs. Its items may change.
+fn keeps_list(x: Input, list: std.meta.Expr, whole: std.meta.Expr) -> bool {
+    let own = loose_place(x, list) ?? return false
+    for i in within(x, whole) {
+        match x.def.exprs[i] {
+            .Assign { place: to, .. } => if own.starts_with(loose_place(x, to) ?? return false) { return false }
+            .Move { value } => if own.starts_with(loose_place(x, value) ?? "") { return false }
+            .Call { args, .. } => {
+                let t = giving_back(x, std.meta.Expr { id: i })
+                for c in changed_args(x, i) {
+                    let p = loose_place(x, c) ?? return false
+                    if !own.starts_with(p) { continue }
+                    // The function gets the list itself, or something that holds it.
+                    if t is .Some(f) { for k in 0..args.len() { if f.params[k].returned && args[k].value.id == c.id { return false } } }
+                    if p != own && path_replaced(x, list) { return false }
+                }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+/// Gives the lists in the loop `e` locals, for as long as `o.held` has them.
+fn hold_lists(x: Input, mut o: Output, e: std.meta.Expr) fails { Gap } {
+    let all = within(x, e)
+    for i in all {
+        let f = std.meta.Expr { id: i }
+        let std.meta.ExprNode.Field { field, .. } = x.def.exprs[i] else { continue }
+        if !direct(x, f) || is_digits(field) || !(value_ty(x, f) is .Some(t) && elem_ty(x, t) is .Some) { continue }
+        let p = known_place(x, f) ?? continue
+        if o.held.any(|h| h.0 == p) || !from_outside(x, f, all) || !keeps_list(x, f, e) { continue }
+        let text = place(x, mut o, f, false)?
+        if is_name(text) { continue }
+        let name = fresh(mut o, field)
+        line(mut o, "local $name = $text")
+        o.held.push((p, name))
+    }
+}
+
+/// Whether the place starts at a parameter, or at a local from before the loop.
+fn from_outside(x: Input, e: std.meta.Expr, loop_ids: Vec<u64>) -> bool {
+    match x.def.exprs[e.id] {
+        .Field { base, .. } => from_outside(x, base, loop_ids)
+        .Param => true
+        .Local => {
+            let slot = x.locals.expr_at(e.id) ?? return false
+            for i in 0..x.def.exprs.len() { if x.def.exprs[i] is .Let && x.locals.expr_at(i) is .Some(s) && s == slot { return !loop_ids.contains(i) } }
+            false
+        }
+        _ => false
+    }
 }
 
 /// `for item in list`.

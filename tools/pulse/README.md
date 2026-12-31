@@ -76,9 +76,22 @@ show it, each write is done at once, as in native Blood. That is slower: about 2
 
 ## Speed
 
-The Lua is slower than good Lua written by hand, mostly because each small struct that a function returns is a new table.
-In a small game with 60 ships (`tests/pulse/speed`), a frame took 0.87 ms in Blood Moon and 0.39 ms in C Lua. The same game
-written by hand took 0.29 ms and 0.12 ms. It made almost no garbage, Pulse's Lua 170 KB a frame in C Lua.
+In a small game with 60 ships (`tests/pulse/speed`), a frame took 0.33 ms in Blood Moon and 0.15 ms in C Lua. The same game
+written by hand took 0.29 ms and 0.12 ms. It made almost no garbage, Pulse's Lua 7 KB a frame in C Lua.
+
+Two things help most. Pulse writes small functions into the code that calls them, so a struct whose fields are only read
+needs no table. And a list that a loop reaches through a field gets a local:
+
+```lua
+local ships = g.ships
+for i = 0, #ships - 1 do
+  for j = i + 1, #ships - 1 do
+    local a, b = ships[i + 1], ships[j + 1]
+    local a_2, b_2 = a.pos, b.pos
+    local d_x, d_y = a_2.x - b_2.x, a_2.y - b_2.y   -- let d = a.pos.sub(b.pos)
+```
+
+A small function is some `let`s and one result, without `mut` parameters, branches with statements, loops or failures.
 
 Failures add little. A loop of calls with `?` was 4% slower in Blood Moon and 2% slower in C Lua than Lua written by hand
 that also rounds with `math.fmod`. With Lua's own `%`, which rounds negative numbers differently, the handwritten loop was

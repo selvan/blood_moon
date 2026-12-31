@@ -61,6 +61,8 @@ struct World {
     /// `std.Eq game.Point` for each hand-written implementation.
     own_impls: Set<str> = Set.new()
     writes: Writes = .Checked
+    /// The fields that some code gives a new value: `row.field`.
+    replaced: Set<str> = Set.new()
     small: Map<blood_core.DefId, Small> = Map.new()
     /// What each definition's references reach.
     reach: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>> = Map.new()

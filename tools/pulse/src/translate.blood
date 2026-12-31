@@ -68,6 +68,8 @@ struct Output {
     tested: Map<u64, str> = Map.new()
     /// A list and a loop's counter that stays inside it.
     inside: Vec<(str, u32)> = []
+    /// Lists that have a local while a loop runs, and its name.
+    held: Vec<(str, str)> = []
     /// Locals whose table no other name has, and the expression that made it.
     own: Map<u64, u64> = Map.new()
     /// Loop counters between 0 and the length of a list, by slot.
@@ -1196,8 +1198,15 @@ fn statement(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) 
         .Match { scrutinee, arms } => match_statement(x, mut o, e, scrutinee, arms, dest, tail)?
         .Assert { cond, .. } => { let c = value(x, mut o, cond)?; line(mut o, "assert(${c.text})"); false }
         .Assign { place: to, value: v } => assign(x, mut o, to, v)?
-        .TailLoop { inits, body } => tail_loop(x, mut o, e, inits, body, dest)?
-        .For { each } => for_loop(x, mut o, e, each)?
+        .TailLoop | .For => {
+            let mark = o.active.len()
+            let held = o.held.len()
+            hold_lists(x, mut o, e)?
+            let gone = match x.def.exprs[e.id] { .TailLoop { inits, body } => tail_loop(x, mut o, e, inits, body, dest)?, .For { each } => for_loop(x, mut o, e, each)?, _ => false }
+            o.held.truncate(held)
+            leave_scope(mut o, mark)
+            gone
+        }
         .Recur { args } => {
             let n = o.loops.len() - 1
             let left = ""

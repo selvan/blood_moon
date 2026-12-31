@@ -216,6 +216,9 @@ fn near(v: V, w: V) -> i64 { let d = diff(v, w); let k = (d.a + v.a) % 1000; d.a
 fn mixed(v: V, by: i64) -> V { let m = diff(v, V { a: by }); V { b: m.b, ..diff(m, v) } }
 fn moved(t: Two, v: V) -> Two { Two { p: diff(v, t.q), q: t.p, ..t } }
 fn less(n: i64, m: i64) -> i64 { (n - m) % 1000 }
+@derive(Eq, Show) struct Bag { l: Vec<i64>, n: i64 }
+fn feed(mut b: Bag, n: i64) { b.n = (b.n + 1) % 1000; if b.l.len() < 9 { b.l.push(n % 1000) } }
+fn refill(mut w: W, n: i64) { if n % 2 == 0 { w.l = [n % 1000, 1, 2] } }
 fn first(n: i64, m: i64) -> i64 { n }
 fn split(v: V) -> (i64, V) { (v.a % 10, V { a: 1, ..v }) }
 fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 0 } => v.a, .Has { v: V { a, .. }, tag } => (a - tag) % 1000, .Both(v, true) => v.a, .Both(v, _) => -v.a } }
@@ -249,7 +252,7 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
         ])()
 
     def list(self):
-        return self.r.choice(["l", "w.l"])
+        return self.r.choice(["l", "w.l", "b.l"])
 
     def vplace(self):
         return self.r.choice(["v", "u", "w.v", "two.p", "two.q", "vs[0]", f"vs[{self.r.choice(['n', 'm'])}.to_u64() % 3]", "vs[2]"])
@@ -280,7 +283,7 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
             lambda: f"{r.choice(['e', 'w.e'])} = {self.e()}", lambda: f"turn(mut {r.choice(['e', 'w.e'])}, {self.v()})", lambda: f"grow(mut {self.list()}, {self.int(1)})",
             lambda: f"o = {r.choice(['.None', f'.Some({self.int()})'])}", lambda: f"w.o = {r.choice(['.None', f'.Some({self.v()})'])}", lambda: f"two = Two {{ p: {self.v()}, n: {self.int()}, ..two }}",
             lambda: f"let _ = set(mut {self.vplace()}, {self.v()})", lambda: f"let (c, t) = split({self.v()}); n = c; u = t", lambda: f"let old = {self.vplace()}; {self.vplace()}.a = {self.int(1)}; m = (m + old.a) % 1000; v = old",
-            lambda: "w.l = l.clone()", lambda: f"two = moved(two, {self.v()})", lambda: "l = w.clone().l", lambda: f"for x in mut {self.list()} {{ x = (x + {self.int(0)}) % 1000 }}", lambda: f"for t in mut vs {{ t.a = (t.a + 1) % 1000; {r.choice(['', 't.bump(3)', 't = make(t.a)'])} }}",
+            lambda: "w.l = l.clone()", lambda: f"feed(mut b, {self.int()})", lambda: f"refill(mut w, {self.int()})", lambda: f"two = moved(two, {self.v()})", lambda: "l = w.clone().l", lambda: f"for x in mut {self.list()} {{ x = (x + {self.int(0)}) % 1000 }}", lambda: f"for t in mut vs {{ t.a = (t.a + 1) % 1000; {r.choice(['', 't.bump(3)', 't = make(t.a)'])} }}",
         ]
         if d <= 0 or r.random() < 0.6:
             return r.choice(simple)()
@@ -289,6 +292,8 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
             lambda: f"for i in 0..{r.randint(1, 4)} {{ {body()} }}", lambda: f"let c = vs.clone(); for t in c {{ m = (m + t.a) % 1000; {body()} }}",
             lambda: f"match {self.e()} {{ .No => {{ {body()} }}, .One(k) if k > 3 => {{ n = k % 1000; {body()} }}, .Has {{ v: k, tag }} => {{ {body()}; u = k; m = tag }}, _ => {{ {body()} }} }}",
             lambda: "for i in 0..l.len() { l[i] = (l[i] * 2 + 1) % 1000 }",
+            lambda: f"for i in 0..b.l.len() {{ if i < b.l.len() {{ b.l[i] = (b.l[i] * 2 + b.l[b.l.len() - 1]) % 1000 }}; {r.choice(['n = m', f'feed(mut b, {self.int(1)})'])}; {body()} }}",
+            lambda: f"for i in 0..{r.randint(1, 4)} {{ let k = {self.int(1)}; if i < w.l.len() {{ m = (m + w.l[i]) % 1000; w.l[i] = k }}; {r.choice(['n = m', f'refill(mut w, {self.int(1)})'])}; {body()} }}",
         ])()
 
     def program(self, blood, work):
@@ -318,9 +323,9 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
         body = ";\n    ".join(self.statement(2) for _ in range(self.r.randint(4, 9)))
         return f"""fn g{i}(a: i64, v0: V) -> str {{
     let n = a; let m = 3i64; let v = v0; let u = v; let l: Vec<i64> = [a, 2, 3]; let e = E.One(a); let o: Option<i64> = .Some(a)
-    let vs: Vec<V> = [v, make(a), V {{ a: 4 }}]; let two = Two {{ p: v, q: u, n: 0 }}; let w = W {{ v, l: [a], e: E.Has {{ v, tag: a }}, o: .None }}
+    let vs: Vec<V> = [v, make(a), V {{ a: 4 }}]; let two = Two {{ p: v, q: u, n: 0 }}; let w = W {{ v, l: [a], e: E.Has {{ v, tag: a }}, o: .None }}; let b = Bag {{ l: [a, 1], n: 0 }}
     {body}
-    "$n $m $v $u $l $e $o $vs $two $w"
+    "$n $m $v $u $l $e $o $vs $two $w $b"
 }}"""
 
 

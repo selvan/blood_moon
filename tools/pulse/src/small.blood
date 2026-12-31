@@ -9,7 +9,7 @@ namespace pulse;
 struct Small { id: blood_core.DefId, names: Vec<str>, uses: Vec<u64>, parted: Vec<bool>, plain: bool, maker: bool, size: u64 }
 
 /// What `Output` knows by a local's or an expression's number: another function counts anew.
-struct Frame { names: Map<u64, str>, split: Map<u64, Vec<str>>, bound: Vec<Bound>, tested: Map<u64, str>, inside: Vec<(str, u32)>, own: Map<u64, u64>, small: Set<u64>, caught: Map<u64, (str, str)> }
+struct Frame { names: Map<u64, str>, split: Map<u64, Vec<str>>, bound: Vec<Bound>, tested: Map<u64, str>, inside: Vec<(str, u32)>, held: Vec<(str, str)>, own: Map<u64, u64>, small: Set<u64>, caught: Map<u64, (str, str)> }
 
 // Which functions are small.
 
@@ -260,12 +260,13 @@ fn small_call(x: Input, mut o: Output, e: std.meta.Expr, s: Small, parts: Option
         line(mut o, "local ${listed(to)} = ${listed(from)}")
     }
     let y = o.bodies.remove(s.id) ?? return gap(e, "this call")?
-    let f = Frame { names: o.names.clone(), split: o.split.clone(), bound: o.bound.clone(), tested: o.tested.clone(), inside: o.inside.clone(), own: o.own.clone(), small: o.small.clone(), caught: o.caught.clone() }
+    let f = Frame { names: o.names.clone(), split: o.split.clone(), bound: o.bound.clone(), tested: o.tested.clone(), inside: o.inside.clone(), held: o.held.clone(), own: o.own.clone(), small: o.small.clone(), caught: o.caught.clone() }
     o.names = names
     o.split = split
     o.bound = []
     o.tested = Map.new()
     o.inside = []
+    o.held = []
     o.own = Map.new()
     o.small = Set.new()
     o.caught = Map.new()
@@ -279,12 +280,13 @@ fn small_call(x: Input, mut o: Output, e: std.meta.Expr, s: Small, parts: Option
         }
     }
     let out = if parts is .Some(ms) { Lua { text: made_parts(y, mut o, result, ms)?, level: 0 } } else { owned(y, mut o, result)? }
-    let Frame { names: n, split: sp, bound: b, tested: te, inside: ins, own: ow, small: sm, caught: ca } = f
+    let Frame { names: n, split: sp, bound: b, tested: te, inside: ins, held: h, own: ow, small: sm, caught: ca } = f
     o.names = n
     o.split = sp
     o.bound = b
     o.tested = te
     o.inside = ins
+    o.held = h
     o.own = ow
     o.small = sm
     o.caught = ca

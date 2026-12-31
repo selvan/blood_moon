@@ -135,7 +135,44 @@ fn swapped(p: V, q: V) -> str {
     "$a $b $p"
 }
 
+// Lists that a loop reaches through fields. Some are replaced while it runs, and some only change.
+@derive(Eq, Show) struct Bag { items: Vec<i64>, spare: Vec<i64>, n: i64 }
+struct Room { bag: Bag, other: Bag, n: i64 }
+
+fn new_room() -> Room { Room { bag: Bag { items: [3, 1, 2], spare: [9, 8], n: 0 }, other: Bag { items: [5, 6], spare: [], n: 0 }, n: 0 } }
+fn put(mut r: Room, n: i64) { r.bag.spare.push(n); r.n += 1 }
+fn refill(mut b: Bag, n: i64) { b.items = [n, n + 1, n + 2, n + 3] }
+fn refill_list(mut l: Vec<i64>, n: i64) { l = [n, n, n] }
+fn grow(mut l: Vec<i64>, n: i64) { l.push(n) }
+fn empty(mut r: Room) { r.bag.spare.clear() }
+
+fn replaced() -> str {
+    let r = new_room()
+    let sum = 0i64
+    for i in 0..3 { sum = sum * 10 + r.bag.items[i]; if i == 0 { r.bag.items = [7, 8, 9, 4] } }
+    for i in 0..3 { sum = sum * 10 + r.bag.items[i]; if i == 1 { refill(mut r.bag, 4) } }
+    for i in 0..3 { sum = sum * 10 + r.bag.items[i]; if i == 1 { refill_list(mut r.bag.items, 1) } }
+    for i in 0..3 { sum = sum * 10 + r.bag.items[i]; if i == 0 { r.bag = new_room().other; r.bag.items.push(2) } }
+    for i in 0..2 { sum = sum * 10 + r.bag.items[i]; if i == 0 { r = new_room() } }
+    "$sum ${r.bag}"
+}
+fn changed() -> str {
+    let r = new_room()
+    let sum = 0i64
+    for i in 0..r.bag.spare.len() { put(mut r, r.bag.spare[i] + 1); sum += r.bag.spare[i] }
+    for i in 0..r.bag.spare.len() { r.bag.spare[i] += i.to_i64(); for j in 0..r.other.items.len() { sum += r.other.items[j] * r.bag.spare[i]; r.other.items[j] += 1 } }
+    let i = 0u64
+    while i < r.bag.spare.len() { if r.bag.spare[i] > 10 { grow(mut r.bag.spare, r.bag.spare[i] - 10) }; i += 1 }
+    for x in mut r.other.items { x *= 2 }
+    for i in 0..2 { empty(mut r); r.bag.spare.push(i.to_i64()); sum += r.bag.spare[0] }
+    for i in 0..3 { let own = new_room(); for j in 0..own.bag.items.len() { own.bag.items[j] += i.to_i64(); sum += own.bag.items[j] } }
+    let from = r.bag.items.clone()
+    for i in 0..from.len() { defer { sum += r.bag.items[i] }; if i == 1 { continue }; r.bag.items[i] = 0 - r.bag.items[i] }
+    "$sum ${r.bag} ${r.other} ${r.n}"
+}
+
 pub fn main() needs { std.sys.Stdio } {
+    say("${replaced()} ${changed()}")
     let g = Game { boxes: [], seed: 5, name: "game" }
     for n in 0i64..6 {
         let f = n.to_f64()

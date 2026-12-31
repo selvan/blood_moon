@@ -294,7 +294,15 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
         }
     }
 
-    for i in sorted { let x = inputs.get_cloned(i) ?? continue; x.guarded = guard_calls(x); inputs.insert(i, x) }
+    let replaced: Set<str> = Set.new()
+    for i in sorted {
+        let x = inputs.get_cloned(i) ?? continue
+        x.guarded = guard_calls(x)
+        inputs.insert(i, x.clone())
+        x.world = world.clone()
+        note_replaced(x, mut replaced)
+    }
+    world.replaced = replaced
     find_small(mut world, inputs, sorted, ids)
 
     let fs: Vec<Function> = []
