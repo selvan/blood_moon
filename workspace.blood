@@ -1,1 +1,1 @@
-Workspace { members: [".", "examples/host_calls", "tools/pulse/package", "tests/pulse/services", "examples/pulse", "examples/moonbind/physics", "examples/moonbind/app", "tools/moonbind"] }
+Workspace { members: [".", "examples/host_calls", "tools/pulse/package", "tests/pulse/services", "examples/pulse", "examples/moonbind/physics", "examples/moonbind/app", "tools/moonbind", "tools/moonbind/run"] }

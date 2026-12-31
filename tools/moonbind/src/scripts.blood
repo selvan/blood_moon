@@ -4,8 +4,14 @@ namespace moonbind
 /// `require("blood/physics/World")` at `file:line`. `parts` is `["physics", "World"]`.
 pub struct Import { pub parts: Vec<str>, pub file: str, pub line: u32 }
 
+/// A name after `.` or `:`, where a script may use something of a package.
+pub struct Mention { pub name: str, pub file: str, pub line: u32 }
+
 pub struct Scripts {
     pub files: Vec<str> = []
+    pub texts: Vec<str> = []
+    /// The first of each name.
+    pub mentions: Map<str, Mention> = Map.new()
     pub imports: Vec<Import> = []
     pub notes: Vec<str> = []
 }
@@ -19,7 +25,9 @@ pub fn read_scripts(path: str) -> Scripts needs { std.sys.Fs } fails { std.sys.I
         let file = s.files[next].clone()
         next += 1
         let text = bloodmoon.runtime.text_of_bytes(std.sys.Fs.read(file)?.view_of())
-        for name in read_script(file, text, mut s)? {
+        let names = read_script(file, text, mut s)?
+        s.texts.push(text)
+        for name in names {
             for end in [".lua", "/init.lua"] {
                 let other = std.path.join(folder, "${name.replace(".", "/")}$end")
                 if !std.sys.Fs.exists(other)? { continue }
@@ -33,10 +41,16 @@ pub fn read_scripts(path: str) -> Scripts needs { std.sys.Fs } fails { std.sys.I
 
 /// Adds the imports of a script, and returns the other names that it gives to `require`.
 fn read_script(file: str, text: str, mut s: Scripts) -> Vec<str> fails { Problem } {
-    let ts = try { bloodmoon.compiler.tokenize(text)? } catch {
+    let ts = try { bloodmoon.compiler.tokenize(moonbind_run.without_start(text))? } catch {
         bloodmoon.compiler.CompileError { msg, line } => fail Problem { text: "$file:$line: $msg" }
     }
     let others: Vec<str> = []
+    for i in 1..ts.len() {
+        if ts[i].kind is .Ident(name) && (ts[i - 1].kind is .Dot | .Colon) && s.mentions.get_view(name) is .None {
+            if i > 1 && (ts[i - 2].kind is .Ident(lib)) && is_library(lib) { continue }
+            s.mentions.insert(name.clone(), Mention { name: name.clone(), file: file.clone(), line: ts[i].line })
+        }
+    }
     for i in 0..ts.len() {
         if !(ts[i].kind is .Ident(name) && name == "require") { continue }
         if i > 0 && ts[i - 1].kind is .Dot | .Colon | .Function { continue }
@@ -58,6 +72,13 @@ fn read_script(file: str, text: str, mut s: Scripts) -> Vec<str> fails { Problem
         s.imports.push(Import { parts, file: file.clone(), line })
     }
     others
+}
+
+fn is_library(name: str) -> bool {
+    match name {
+        "string" | "table" | "math" | "io" | "os" | "coroutine" | "utf8" | "debug" | "package" | "task" | "mem" | "simd" => true
+        _ => false
+    }
 }
 
 fn all_names(parts: Vec<str>) -> bool {
@@ -82,6 +103,13 @@ test "requires" {
     assert s.imports[1].parts == ["b", "T"] && s.imports[1].line == 2
     assert s.imports[2].parts == ["c-d"] && s.imports[2].line == 6
     assert s.notes.len() == 1
+}
+
+test "mentions" {
+    let s = Scripts {}
+    let _ = read_script("s.lua", "a.b.c()\nw:step(1)\ntable.concat(t)\nx.c = 1 -- a.no\nlocal e", mut s)?
+    assert s.mentions.keys() == ["b", "c", "step"]
+    assert (s.mentions.get("c")?).line == 1
 }
 
 test "wrong names" {

@@ -4,8 +4,9 @@ namespace moonbind
 @derive(Copy, Eq)
 pub enum Kind { Struct, Enum, Refined, Other }
 
-/// A field, or a variant of an enum with the types of its data.
-pub struct Part { pub name: str, pub hidden: bool, pub types: Vec<Type> }
+/// A field, or a variant of an enum. `types` are the names and types of the variant's data. For a field, that is
+/// a single one without a name.
+pub struct Part { pub name: str, pub hidden: bool, pub types: Vec<(str, Type)> }
 
 pub struct TypeInfo {
     pub name: str
@@ -18,7 +19,12 @@ pub struct TypeInfo {
 }
 
 /// All types that the bound functions use, and the types inside of them, by full name.
-pub struct Types { pub known: Map<str, TypeInfo> = Map.new(), asked: Set<str> = Set.new() }
+pub struct Types {
+    pub known: Map<str, TypeInfo> = Map.new()
+    /// Those that `"$x"` can print.
+    pub shown: Set<str> = Set.new()
+    asked: Set<str> = Set.new()
+}
 
 pub enum Value {
     Number { ty: str }
@@ -68,7 +74,15 @@ fn candidates(scope: str, name: str) -> Vec<str> {
     out
 }
 
-fn Types.find(t: Types, scope: str, name: str) -> Option<view TypeInfo> {
+/// The name of the item that says that `name` has `Show`.
+fn show_item(name: str) -> str {
+    let p = name.split(".")
+    let last = p.len() - 1
+    p[last] = "Show_for_${p[last]}"
+    std.text.join(p, ".")
+}
+
+pub fn Types.find(t: Types, scope: str, name: str) -> Option<view TypeInfo> {
     for c in candidates(scope, name) { if t.known.get_view(c) is .Some(i) { return .Some(i) } }
     .None
 }
@@ -97,16 +111,20 @@ pub fn Types.load(mut t: Types, b: Blood, sigs: Vec<Signature>) needs { std.sys.
     while wanted.len() > 0 {
         let ask: Vec<str> = []
         for (scope, name) in wanted {
-            for c in candidates(scope, name) { if t.asked.insert(c.clone()) { ask.push(c.clone()) } }
+            for c in candidates(scope, name) { if t.asked.insert(c.clone()) { ask.push(show_item(c)); ask.push(c.clone()) } }
         }
         wanted = []
         if ask.len() == 0 { return }
         let (items, with_source) = b.show(ask)?
         let sources: Map<str, str> = Map.new()
         for i in with_source { sources.insert(i.name.clone(), i.text.clone()) }
+        for i in with_source {
+            let name = i.name.replace("Show_for_", "")
+            if name != i.name { let _ = t.shown.insert(name.clone()) }
+        }
         for i in items {
             let info = type_info(i, sources.get_cloned(i.name) ?? "") ?? continue
-            for p in info.parts { for ty in p.types { names_in(ty, info.name, mut wanted) } }
+            for p in info.parts { for (_, ty) in p.types { names_in(ty, info.name, mut wanted) } }
             t.known.insert(info.name.clone(), move info)
         }
     }
@@ -123,8 +141,9 @@ fn type_info(i: Item, source: str) -> Option<TypeInfo> {
         linear: ts.slice(0, at).contains("linear")
     }
     for m in i.member_docs {
-        let types: Vec<Type> = if kind == .Enum { payload_types(m.ty) } else { let f = tokens(m.ty); [parse_type(f, 0, f.len())] }
-        info.parts.push(Part { name: m.name.clone(), hidden: i.text.contains("\n  priv ${m.name}:"), types })
+        let types: Vec<(str, Type)> = if kind == .Enum { payload(m.ty) } else { let f = tokens(m.ty); [("", parse_type(f, 0, f.len()))] }
+        let hidden = i.text.contains("\n  priv ${m.name}:") || i.text.contains("\n  priv r#${m.name}:")
+        info.parts.push(Part { name: m.name.clone(), hidden, types })
     }
     .Some(info)
 }
@@ -140,7 +159,7 @@ fn derives_copy(ts: Vec<str>) -> bool {
     false
 }
 
-fn no_data(i: TypeInfo) -> bool { for p in i.parts { if p.types.len() > 0 { return false } }; true }
+pub fn no_data(i: TypeInfo) -> bool { for p in i.parts { if p.types.len() > 0 { return false } }; true }
 
 /// Whether a value of this type can point into memory of another, which may be gone before it.
 fn Types.borrows(t: Types, scope: str, ty: Type, mut seen: Set<str>) -> bool {
@@ -154,7 +173,7 @@ fn Types.borrows(t: Types, scope: str, ty: Type, mut seen: Set<str>) -> bool {
             if built_in(name) { return false }
             let .Some(info) = t.find(scope, name) else { return false }
             if !seen.insert(info.name.clone()) { return false }
-            for p in info.parts { for part in p.types { if t.borrows(info.name, part, mut seen) { return true } } }
+            for p in info.parts { for (_, part) in p.types { if t.borrows(info.name, part, mut seen) { return true } } }
             false
         }
     }
@@ -193,10 +212,10 @@ pub fn Types.convert(t: Types, scope: str, ty: Type) -> Value fails { Unfit } {
 }
 
 /// Whether all fields are public and can be converted without a handle.
-fn Types.all_plain(t: Types, i: TypeInfo) -> bool {
+pub fn Types.all_plain(t: Types, i: TypeInfo) -> bool {
     for p in i.parts {
         if p.hidden { return false }
-        match try t.convert(i.name, p.types[0]) { .Ok(v) => if has_handle(v) { return false }, .Err(_) => return false }
+        match try t.convert(i.name, p.types[0].1) { .Ok(v) => if has_handle(v) { return false }, .Err(_) => return false }
     }
     true
 }

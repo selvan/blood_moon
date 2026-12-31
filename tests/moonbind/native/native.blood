@@ -1,0 +1,23 @@
+/// The same calls as at the end of values.lua, in Blood.
+namespace native
+
+fn bits(x: f64) -> str {
+    let n = x.to_bits()
+    let out = ""
+    for i in 0u64..16 { let d = (n >> (60 - i * 4)) & 15; out.push("0123456789abcdef"[d..d + 1]) }
+    out
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        for i in 0i64..300 {
+            let x = i.to_f64() * 0.37 - 50.5
+            let p = values.Vec2.new(x, i.to_f64() / 7.0)
+            p.scale(x)
+            let side = match values.turn(if i % 2 == 0 { .Left } else { .Right }) { .Left => "Left", .r#Move => "Move", .Right => "Right" }
+            let word = match values.first_word(if i % 3 == 0 { "a b" } else { "a" }) { .Some(w) => w.to_owned(), .None => "nil" }
+            let n = match try { Option.Some(values.std_failure(if i % 5 == 0 { "-" } else { "18$i" })?) } catch { _ => .None } { .Some(n) => "$n", .None => "nil" }
+            std.sys.Stdio.write_out("${bits(values.wave(x, values.f32s((x / 3.0).to_f32())))} ${bits(values.f32s(x.to_f32()).to_f64())} ${values.mix((i * 1234567).to_u32(), i - 150)} ${bits(p.plus(p).length())} ${values.twice("ä$i")} $side $word $n\n")?
+        }
+    }
+}

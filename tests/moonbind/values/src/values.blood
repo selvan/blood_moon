@@ -1,0 +1,93 @@
+/// Functions with every kind of value that moonbind converts. It knows nothing about Lua.
+namespace values
+
+pub fn add_i8(a: i8, b: i8) -> i64 { a.to_i64() + b.to_i64() }
+pub fn i8s(x: i8) -> i8 { x }
+pub fn i16s(x: i16) -> i16 { x }
+pub fn i32s(x: i32) -> i32 { x }
+pub fn i64s(x: i64) -> i64 { x }
+pub fn u8s(x: u8) -> u8 { x }
+pub fn u16s(x: u16) -> u16 { x }
+pub fn u32s(x: u32) -> u32 { x }
+pub fn u64s(x: u64) -> u64 { x }
+pub fn f32s(x: f32) -> f32 { x }
+pub fn f64s(x: f64) -> f64 { x }
+pub fn largest() -> u64 { std.u64.MAX }
+pub fn five() -> u8 { 5 }
+pub fn hello() -> str { "hello" }
+pub fn wave(x: f64, y: f32) -> f64 { (x * 1.1 - y.to_f64()).abs().sqrt() }
+pub fn mix(a: u32, b: i64) -> i64 { (a.to_i64() * 31 + b) % 1000 - 500 }
+
+pub fn not(b: bool) -> bool { !b }
+pub fn twice(s: str) -> str { "$s$s" }
+pub fn bytes(s: str) -> u64 { s.len() }
+pub fn tail(s: str) -> view str { if (try s.find("|")) is .Ok(at) { s[at + 1..s.len()] } else { s } }
+
+pub fn next(n: Option<i64>) -> Option<i64> { match n { .Some(x) => .Some(x + 1), .None => .None } }
+pub fn first_word(s: str) -> Option<view str> { if (try s.find(" ")) is .Ok(at) { .Some(s[0..at]) } else { .None } }
+
+@derive(Copy, Eq, Show) pub enum Side { Left, r#Move, Right }
+pub fn turn(s: Side) -> Side { match s { .Left => .Right, .r#Move => .r#Move, .Right => .Left } }
+pub fn maybe_turn(s: Option<Side>) -> Option<Side> { match s { .Some(x) => .Some(turn(x)), .None => .None } }
+
+@derive(Copy) pub struct Vec2 { pub x: f64, pub y: f64 = 1.0 }
+@derive(Copy) pub struct Unit { pub at: Vec2, pub side: Side, pub r#type: u8, pub big: u64, pub next: Option<Vec2>, pub on: bool }
+@derive(Copy) pub struct Nothing {}
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 { Vec2 { x, y } }
+pub fn Vec2.length(v: Vec2) -> f64 { (v.x * v.x + v.y * v.y).sqrt() }
+pub fn Vec2.plus(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn Vec2.scale(mut v: Vec2, by: f64) { v.x *= by; v.y *= by }
+pub fn Vec2.swap(mut a: Vec2, mut b: Vec2) -> bool { let c = a; a = b; b = c; true }
+pub fn Unit.step(mut u: Unit) -> u64 fails { Side } {
+    u.at.x += 1.0
+    u.next = if u.next is .Some(_) { .None } else { .Some(u.at) }
+    if !u.on { fail u.side }
+    u.big
+}
+pub fn unit(big: u64) -> Unit { Unit { at: Vec2.new(1.0, 2.0), side: .r#Move, r#type: 7, big, next: .None, on: true } }
+pub fn nothing(n: Nothing) -> Nothing { n }
+pub fn same(v: Vec2) -> view Vec2 { v }
+pub fn maybe_vec(x: Option<Vec2>) -> Option<Vec2> { x }
+
+/// Names that are keywords, in Blood or in Lua.
+pub fn r#match(r#from: i64, r#type: i64) -> i64 requires r#type != 0 { r#from / r#type }
+pub fn end(vm: i64, args: i64, err: i64, r: i64, v: i64) -> i64 { vm + args + err + r + v }
+
+// --- Failures ---
+
+pub struct Range { pub least: i64, pub most: i64, pub name: str }
+pub struct Large { pub size: u64 }
+pub enum Why { Empty, Number { at: u64, text: str, side: Side }, List { items: Vec<u8>, count: u64 } }
+@derive(Show) pub struct Printable { priv code: u64 }
+pub struct Silent { priv code: u64 }
+pub struct Gone {}
+
+pub fn fail_as(n: u64) -> u64 fails { Side, Range, Why, Large, Silent, Gone } {
+    match n {
+        1 => fail Side.Left
+        2 => fail Range { least: -1, most: 5, name: "n" }
+        3 => fail Why.Empty
+        4 => fail Why.Number { at: 3, text: "x", side: .Right }
+        5 => fail Why.List { items: [1], count: 1 }
+        6 => fail Silent { code: 1 }
+        7 => fail Gone {}
+        8 => fail Large { size: std.u64.MAX }
+        _ => n
+    }
+}
+pub fn part(s: str) -> view str fails { Large } { if s.len() < 2 { fail Large { size: s.len() } }; s[0..2] }
+pub fn part_or_none(s: str) -> Option<view str> fails { Large } { if s == "" { fail Large { size: 0 } }; first_word(s) }
+pub fn print_failure(n: u64) -> Option<u64> fails { Printable } { if n == 0 { fail Printable { code: 5 } }; if n == 1 { .None } else { .Some(n) } }
+pub fn only(n: u64) fails { Gone } { if n == 0 { fail Gone {} } }
+pub fn std_failure(s: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(s)? }
+
+// --- Conditions ---
+
+pub fn below(n: u64, s: str) -> u64 requires n < 100 && s.len() > 1 { n }
+pub fn small(n: u64) -> u64 requires n <= std.u8.MAX.to_u64() { n }
+
+namespace values.inner
+
+pub fn deep(x: i64) -> i64 { x * 2 }
+pub fn deep_side(s: values.Side) -> bool { s == .Left }
+pub fn std_option(s: str) -> std.Option<view str> { .Some(s) }

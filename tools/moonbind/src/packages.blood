@@ -51,7 +51,7 @@ fn find_folder(folders: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs }
 // --- package.blood ---
 
 /// A dependency without `path` and `elsewhere` is another package of the workspace, by name.
-struct LocalDep { name: str, path: Option<str>, elsewhere: bool }
+struct LocalDep { name: str, path: Option<str>, elsewhere: bool, source: str = "" }
 struct Manifest { name: str, deps: Vec<LocalDep> = [] }
 
 fn read_manifest(file: str) -> Manifest needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
@@ -71,7 +71,12 @@ fn parse_manifest(text: str) -> Option<Manifest> {
         let source = field(ts, i + 2, stop, "source")
         let dep = LocalDep { name: field_text(ts, i + 2, stop, "name") ?? continue, path: .None, elsewhere: false }
         if source is .Some(at) {
-            if ts[at].ends_with(".Path") && at + 1 < stop { dep.path = field_text(ts, at + 2, closed(ts, at + 1) - 1, "path") } else { dep.elsewhere = true }
+            if ts[at].ends_with(".Path") && at + 1 < stop { dep.path = field_text(ts, at + 2, closed(ts, at + 1) - 1, "path") } else {
+                dep.elsewhere = true
+                let end = if at + 1 < stop && ts[at + 1] == "{" { closed(ts, at + 1) } else { at + 1 }
+                // A text has only its first quote here.
+                for k in at..end { dep.source.push(if ts[k].starts_with("\"") { "${ts[k]}\" " } else { "${ts[k]} " }) }
+            }
         }
         m.deps.push(dep)
     }
@@ -96,14 +101,15 @@ fn field_text(ts: Vec<str>, from: u64, to: u64, name: str) -> Option<str> {
 
 // --- The work folder ---
 
-const APP: str = "moonbind_app"
+pub const APP: str = "moonbind_app"
 
 /// Makes the workspace that `blood` works in, with copies of the packages, since `blood` accepts no
 /// packages outside of it, and no links. The copies lie side by side: in a path with a folder named
-/// `tests`, `blood` would take them for test code.
-pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+/// `tests`, `blood` would take them for test code. `bloodmoon` is Blood Moon's folder if a program will be
+/// built, or empty.
+pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
     let copies = std.path.join(b.folder, "packages")
-    if std.sys.Fs.exists(copies)? { std.sys.Fs.remove_tree(copies)? }
+    for old in [copies.clone(), std.path.join(b.folder, "app")] { if std.sys.Fs.exists(old)? { std.sys.Fs.remove_tree(old)? } }
     std.sys.Fs.make_dir_all(std.path.join(b.folder, "app/src"))?
     std.sys.write_text(std.path.join(b.folder, ".gitignore"), "*\n")?
     let todo: Vec<str> = []
@@ -113,6 +119,12 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>) needs { st
         deps.push(if f.place is .Own { "        Dep { name: \"${f.package}\", source: .Blood }\n" } else { "        Dep { name: \"${f.package}\" }\n" })
         if f.place is .Folder(path) { todo.push(path.clone()) }
     }
+    if bloodmoon != "" {
+        deps.push("        Dep { name: \"bloodmoon\", allow_ffi: true }\n        Dep { name: \"moonbind_run\" }\n")
+        todo.push(std.path.join(bloodmoon, "tools/moonbind/run"))
+    }
+    // Functions can have types from what their package needs.
+    let needed: Map<str, str> = Map.new()
     let members = "\"app\""
     let names: Map<str, str> = Map.new()
     let next: u64 = 0
@@ -125,10 +137,13 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>) needs { st
         names.insert(m.name.clone(), path.clone())
         members.push(", \"packages/${m.name}\"")
         let copy = std.path.join(copies, m.name)
-        copy_package(path, copy)?
+        if path == bloodmoon {
+            // Its `main` can only be that of a program of its own.
+            copy_package(std.path.join(path, "src"), std.path.join(copy, "src"))?
+        } else { copy_package(path, copy)? }
         let text = std.sys.Fs.read_text(file) ?? ""
         for d in m.deps {
-            if d.elsewhere { continue }
+            if d.elsewhere { needed.insert(d.name.clone(), d.source.clone()); continue }
             let other = match d.path {
                 .Some(p) => std.sys.Fs.resolve(std.path.join(path, p))?
                 .None => find_folder(folders, d.name)? ?? fail Problem { text: "$path needs the package '${d.name}', which isn't in ${std.text.join(folders, ", ")}" }
@@ -137,6 +152,10 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>) needs { st
             if !todo.contains(other) { todo.push(other) }
         }
         std.sys.write_text(std.path.join(copy, "package.blood"), text)?
+    }
+    for name in names.keys() { needed.insert(name.clone(), "") }
+    for (name, source) in needed.entries() {
+        if !deps.contains("\"$name\"") { deps.push("        Dep { name: \"$name\"${if source == "" { "" } else { ", source: $source" }} }\n") }
     }
     std.sys.write_text(std.path.join(b.folder, "workspace.blood"), "Workspace { members: [$members] }\n")?
     std.sys.write_text(std.path.join(b.folder, "app/package.blood"), "Package {\n    name: \"$APP\"\n    deps: [\n$deps    ]\n}\n")?
@@ -170,6 +189,7 @@ test "a manifest" {
     assert m.deps[1].path is .None && m.deps[1].elsewhere
     assert m.deps[2].path is .None && !m.deps[2].elsewhere
     assert m.deps[3].path is .None && m.deps[3].elsewhere
+    assert m.deps[1].source == ".Blood " && m.deps[3].source == ".Git { url : \"u\" , path : \"p\" } "
     assert parse_manifest("Package { deps: [Dep { name: \"x\" }] }") is .None
     assert parse_manifest("") is .None
 }

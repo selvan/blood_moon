@@ -1,9 +1,9 @@
 /// Blood packages for Lua scripts in Blood Moon: a script asks for one with `require("blood/physics")`.
 namespace moonbind
 
-const USAGE: str = "usage: moonbind build FILE.lua --list [--path FOLDER]... [--blood FILE]"
+const USAGE: str = "usage: moonbind build FILE.lua [-o PROGRAM | --list] [--path FOLDER]... [--blood FILE] [--bloodmoon FOLDER]"
 
-struct Options { script: str = "", paths: Vec<str> = [], blood: str = "blood", list: bool = false }
+struct Options { script: str = "", paths: Vec<str> = [], blood: str = "blood", bloodmoon: str = "", out: str = "", list: bool = false }
 
 fn options(args: Vec<str>) -> Option<Options> {
     if args.len() == 0 || args[0] != "build" { return .None }
@@ -13,22 +13,22 @@ fn options(args: Vec<str>) -> Option<Options> {
         let a = args[i]
         i += 1
         if a == "--list" { o.list = true; continue }
-        if a == "--path" || a == "--blood" {
+        if a == "--path" || a == "--blood" || a == "--bloodmoon" || a == "-o" {
             if i >= args.len() { return .None }
-            if a == "--path" { o.paths.push(args[i].clone()) } else { o.blood = args[i].clone() }
+            let v = args[i].clone()
+            if a == "--path" { o.paths.push(v) } else if a == "--blood" { o.blood = v } else if a == "-o" { o.out = v } else { o.bloodmoon = v }
             i += 1
             continue
         }
         if o.script != "" || a.starts_with("-") { return .None }
         o.script = a.clone()
     }
-    if o.script == "" { .None } else { .Some(o) }
+    if o.script == "" || o.list && o.out != "" { .None } else { .Some(o) }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let .Some(o) = options(std.os.args()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
-        if !o.list { std.sys.Stdio.eprintln("moonbind can only list yet: add --list"); return 2 }
         try { build(o)?; 0 } catch {
             Problem { text } => { std.sys.Stdio.eprintln(text); 1 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
@@ -38,6 +38,7 @@ pub fn main() -> u8 {
 
 fn build(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let s = read_scripts(o.script)?
+    if !o.list { check_scripts(s)? }
     for n in s.notes { std.sys.Stdio.eprintln(n) }
     let folder = folder_of(o.script)
     let folders: Vec<str> = [folder.clone()]
@@ -63,14 +64,34 @@ fn build(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails 
         }
     }
     if wrong.len() > 0 { fail Problem { text: std.text.join(wrong, "\n") } }
-    if found.len() == 0 { std.sys.Stdio.eprintln("${o.script} uses no Blood package"); return }
-    make_workspace(blood, folders, found)?
-    let packages = read_packages(blood, found)?
+    if found.len() == 0 { std.sys.Stdio.eprintln("${o.script} uses no Blood package") }
+    if found.len() == 0 && o.list { return }
+    let out = if o.list { "" } else { program_path(o, s)? }
+    make_workspace(blood, folders, found, if o.list { "" } else { bloodmoon_folder(o.bloodmoon)? })?
+    let (all, types) = read_packages(blood, found)?
+    let packages: Vec<Package> = []
     for i in 0..found.len() {
-        let .Some(p) = packages[i] else { fail Problem { text: "${places[i]}: the package '${found[i].package}' has no public '${found[i].scope}'" } }
-        if i > 0 { std.sys.Stdio.write_out("\n")? }
-        std.sys.Stdio.write_out(list(p))?
+        let .Some(p) = all[i] else { fail Problem { text: "${places[i]}: the package '${found[i].package}' has no public '${found[i].scope}'" } }
+        for b in p.bindings { if b.path == found[i].scope { fail Problem { text: "${places[i]}: '${b.path}' is a function or a constant. Require the package, and use it from there" } } }
+        packages.push(p.clone())
     }
+    if o.list {
+        for i in 0..packages.len() { std.sys.Stdio.write_out("${if i > 0 { "\n" } else { "" }}${list(packages[i])}")? }
+        return
+    }
+    for m in missing(s, packages) { std.sys.Stdio.eprintln(m) }
+    build_program(blood, s, packages, types, out)?
+}
+
+/// The whole path of the program: `game` for `game.lua`, unless `-o` says something else.
+fn program_path(o: Options, s: Scripts) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let name = (try std.path.file_name(o.script)).ok() ?? "script"
+    let out = if o.out != "" { o.out.clone() } else if name.ends_with(".lua") { name[0..name.len() - 4].clone() } else { "$name.out" }
+    if std.sys.Fs.exists(out)? && std.sys.Fs.stat(out)?.kind is .Dir { fail Problem { text: "$out is a folder. Name the program with -o" } }
+    let file = (try std.path.file_name(out)).ok() ?? ""
+    let path = std.path.join(std.sys.Fs.resolve(folder_of(out))?, file)
+    for f in s.files { if std.sys.Fs.exists(path)? && std.sys.Fs.resolve(f)? == std.sys.Fs.resolve(path)? { fail Problem { text: "$out is a script. Name the program with -o" } } }
+    path
 }
 
 fn seen(found: Vec<Found>, i: Import) -> bool {
@@ -89,5 +110,5 @@ fn with_line(i: Import, b: Blood, folders: Vec<str>) -> Found needs { std.sys.Fs
 test "command line" {
     let .Some(o) = options(["build", "a.lua", "--path", "x", "--list", "--path", "y"]) else { assert false; return }
     assert o.script == "a.lua" && o.list && o.paths == ["x", "y"]
-    for bad in ["", "build", "build a.lua b.lua", "build a.lua --path", "build a.lua --nope"] { assert options(bad.split(" ")) is .None }
+    for bad in ["", "build", "build a.lua b.lua", "build a.lua --path", "build a.lua --nope", "build a.lua --list -o b"] { assert options(bad.split(" ")) is .None }
 }

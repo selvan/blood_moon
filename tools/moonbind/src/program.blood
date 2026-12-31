@@ -1,0 +1,78 @@
+/// Makes the program around a script.
+namespace moonbind
+
+/// The folder of Blood Moon: `given`, or the nearest one above moonbind itself.
+pub fn bloodmoon_folder(given: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let folder = if given == "" { folder_of(std.sys.Fs.resolve(std.sys.Process.self_path()?)?) } else { std.sys.Fs.resolve(given)? }
+    while true {
+        if std.sys.Fs.exists(std.path.join(folder, "tools/moonbind/run/package.blood"))? { return folder }
+        if given != "" || folder == "/" || folder == "." { break }
+        folder = folder_of(folder)
+    }
+    fail Problem { text: if given == "" { "moonbind isn't in Blood Moon's folder. Say where that is with --bloodmoon FOLDER" } else { "$given isn't Blood Moon's folder" } }
+}
+
+/// The names under which the program knows its scripts: their paths from the folder of the first one.
+fn script_names(s: Scripts) -> Vec<str> {
+    let folder = folder_of(s.files[0])
+    let out: Vec<str> = []
+    for f in s.files {
+        let start = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
+        out.push(if f.starts_with(start) { f[start.len()..f.len()].clone() } else { f.clone() })
+    }
+    out
+}
+
+/// Finds mistakes in the scripts before the build, not when the program runs.
+pub fn check_scripts(s: Scripts) fails { Problem } {
+    let vm = try { bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())? } catch { e => fail Problem { text: e.msg } }
+    for i in 0..s.files.len() {
+        let file = s.files[i]
+        if bloodmoon.runtime.has_stray(s.texts[i]) { fail Problem { text: "$file isn't UTF-8" } }
+        let _ = try { bloodmoon.compiler.compile_chunk(mut vm, moonbind_run.without_start(s.texts[i]), file)? } catch {
+            bloodmoon.compiler.CompileError { msg, line } => fail Problem { text: "$file:$line: $msg" }
+        }
+    }
+}
+
+/// Writes the program into the work folder, and builds it as `out`.
+pub fn build_program(b: Blood, s: Scripts, packages: Vec<Package>, types: Types, out: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let names = script_names(s)
+    let list = ""
+    let texts = ""
+    for i in 0..s.files.len() {
+        list.push("    out.push((${quoted(names[i])}, script$i()))\n")
+        texts.push("\nfn script$i() -> str { ${quoted(s.texts[i])} }\n")
+    }
+    let src = std.path.join(b.folder, "app/src")
+    std.sys.write_text(std.path.join(src, "scripts.blood"), "/// Made by moonbind.\nnamespace $APP\n\npub fn scripts() -> Vec<(str, str)> {\n    let out: Vec<(str, str)> = []\n$list    out\n}\n$texts")?
+    std.sys.write_text(std.path.join(src, "wrappers.blood"), wrappers(packages, types))?
+    std.sys.write_text(std.path.join(src, "main.blood"), "/// Made by moonbind.\nnamespace $APP\n\npub fn main() -> u8 {\n    provide { std.sys.Host } { moonbind_run.run(std.os.args(), scripts(), bind) }\n}\n")?
+    if b.build("$APP.main", out)? is .Some(errors) { fail Problem { text: "blood can't build the program:\n$errors" } }
+}
+
+/// A line for each name that a script mentions and that Lua can't call, though the package has it.
+pub fn missing(s: Scripts, packages: Vec<Package>) -> Vec<str> {
+    let there: Set<str> = Set.new()
+    let first: Map<str, (str, u64)> = Map.new()
+    for p in packages {
+        for b in p.bindings { if b.how is .Direct { for part in name_in(b.path, p.found.scope).split(".") { let _ = there.insert(part.clone()) } } }
+    }
+    for p in packages {
+        for b in p.bindings {
+            let why = match b.how { .Direct => continue, .HostCall => "needs a handle, which moonbind can't make yet", .Skipped(w) => w.clone() }
+            let parts = b.path.split(".")
+            let name = parts[parts.len() - 1].clone()
+            if there.contains(name) || s.mentions.get_view(name) is .None { continue }
+            let n = match first.get_cloned(name) { .Some((_, n)) => n, .None => 0 }
+            let text = if first.get_cloned(name) is .Some((t, _)) { t } else { "${b.path}: $why" }
+            first.insert(name, (text, n + 1))
+        }
+    }
+    let out: Vec<str> = []
+    for m in s.mentions.values() {
+        let .Some((text, n)) = first.get_cloned(m.name) else { continue }
+        out.push("${m.file}:${m.line}: Lua doesn't get $text${if n > 1 { " (and ${n - 1} more with this name)" } else { "" }}")
+    }
+    out
+}

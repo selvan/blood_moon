@@ -9,25 +9,33 @@ pub enum How {
     Skipped { why: str }
 }
 
-/// `label`: the signature without the name of the package.
-pub struct Binding { pub path: str, pub label: str, pub how: How }
+/// `label`: the signature without the name of the package. `sig`, `params` and `result` say what to convert,
+/// unless it is skipped.
+pub struct Binding {
+    pub path: str
+    pub label: str
+    pub how: How
+    pub sig: Option<Signature> = .None
+    pub params: Vec<Value> = []
+    pub result: Option<Value> = .None
+}
 
 pub struct Package { pub found: Found, pub bindings: Vec<Binding>, pub types: Vec<(str, Value)> }
 
-/// The packages in the order of `found`. `.None` for one without anything public.
-pub fn read_packages(b: Blood, found: Vec<Found>) -> Vec<Option<Package>> needs { std.sys.Process } fails { Problem } {
+/// The packages in the order of `found`, `.None` for one without anything public, and all types in them.
+pub fn read_packages(b: Blood, found: Vec<Found>) -> (Vec<Option<Package>>, Types) needs { std.sys.Process } fails { Problem } {
     let scopes: Vec<str> = []
     for f in found { scopes.push(f.scope.clone()) }
     let all = b.items(scopes)?
     let sigs: Vec<Signature> = []
     for items in all {
-        if items is .Some(list) { for i in list { if i.kind == "fn" { if parse_signature(i.sig) is .Some(s) { sigs.push(s) } } } }
+        if items is .Some(list) { for i in list { if i.kind == "fn" { if parse_signature(i.path, i.sig) is .Some(s) { sigs.push(s) } } } }
     }
     let types = Types {}
     types.load(b, sigs)?
     let out: Vec<Option<Package>> = []
     for i in 0..found.len() { out.push(match all[i] { .Some(items) => .Some(bind_package(found[i], items, types)), .None => .None }) }
-    out
+    (out, types)
 }
 
 fn bind_package(found: Found, items: Vec<PublicItem>, types: Types) -> Package {
@@ -35,39 +43,42 @@ fn bind_package(found: Found, items: Vec<PublicItem>, types: Types) -> Package {
     let used: Map<str, Value> = Map.new()
     for i in items {
         if i.kind != "fn" && i.kind != "const" { continue }
-        let how = if i.kind == "const" { How.Skipped("a constant") } else {
-            match parse_signature(i.sig) {
-                .Some(s) => match try how_to_call(types, s, mut used) { .Ok(h) => h, .Err(Unfit { why }) => How.Skipped(why) }
-                .None => How.Skipped("moonbind can't read its signature")
+        let b = Binding { path: i.path.clone(), label: label(i, found.scope), how: .Skipped("a constant") }
+        if i.kind == "fn" {
+            match parse_signature(i.path, i.sig) {
+                .Some(s) => { try { how_to_call(types, s, mut b)? } catch { Unfit { why } => { b.how = .Skipped(why) } } }
+                .None => { b.how = .Skipped("moonbind can't read its signature") }
             }
         }
-        p.bindings.push(Binding { path: i.path.clone(), label: label(i.sig, found.scope), how })
+        if !(b.how is .Skipped(_)) {
+            for v in b.params { if type_in(v) is .Some(name) { used.insert(name, inner(v)) } }
+            if b.result is .Some(v) { if type_in(v) is .Some(name) { used.insert(name, inner(v)) } }
+        }
+        p.bindings.push(b)
     }
     for (name, v) in used.entries() { p.types.push((name.clone(), v.clone())) }
     p.types.sort_by { (a: (str, Value), b: (str, Value)) -> std.Ordering => a.0.cmp(b.0) }
     p
 }
 
-/// Adds the structs and enums of the function to `used`.
-fn how_to_call(t: Types, s: Signature, mut used: Map<str, Value>) -> How fails { Unfit } {
+fn how_to_call(t: Types, s: Signature, mut b: Binding) fails { Unfit } {
     if s.generic { fail Unfit { why: "generic. Write a function with fixed types" } }
     for n in s.needs { fail Unfit { why: service(n) } }
-    let values: Vec<Value> = []
+    let handles = false
     for p in s.params {
         let v = try { t.convert(s.path, p.ty)? } catch { Unfit { why } => fail Unfit { why: "`${p.name}` $why" } }
         if p.mode == .Mut && !(v is .Handle(_) | .Table(_)) { fail Unfit { why: "changes `${p.name}`, but Lua passes only a copy" } }
         if v is .Maybe(of) && has_handle(of) { fail Unfit { why: "`${p.name}` is an Option of a handle" } }
-        values.push(v)
+        handles = handles || has_handle(v)
+        b.params.push(v)
     }
     if !(s.result is .Unit) {
-        values.push(try { t.convert(s.path, s.result)? } catch { Unfit { why } => fail Unfit { why: "the result $why" } })
-    }
-    let handles = false
-    for v in values {
+        let v = try { t.convert(s.path, s.result)? } catch { Unfit { why } => fail Unfit { why: "the result $why" } }
         handles = handles || has_handle(v)
-        if type_in(v) is .Some(name) { used.insert(name, inner(v)) }
+        b.result = .Some(v)
     }
-    if handles { .HostCall } else { .Direct }
+    b.sig = .Some(s.clone())
+    b.how = if handles { .HostCall } else { .Direct }
 }
 
 fn inner(v: Value) -> Value { match v { .Maybe(of) => inner(of), _ => v.clone() } }
@@ -80,14 +91,15 @@ fn service(name: str) -> str {
     }
 }
 
+/// The name of an item in the module `scope`: `World.add` for `physics.World.add` in `physics`.
+pub fn name_in(path: str, scope: str) -> str { if path.starts_with("$scope.") { path[scope.len() + 1..path.len()].clone() } else { path.clone() } }
+
 /// `pub fn physics.World.add( mut w: World, )` is `World.add(mut w: World)`.
-fn label(sig: str, scope: str) -> str {
-    let s = sig.clone()
-    for start in ["pub fn ", "pub const "] { if s.starts_with(start) { s = s[start.len()..s.len()].clone() } }
-    // For a single type, its name stays.
-    let cut = if scope.contains(".") && !s.starts_with("$scope.") { 0 } else { scope.len() + 1 }
-    let out = s[cut..s.len()].clone()
-    out.replace("( ", "(").replace(", )", ")")
+fn label(i: PublicItem, scope: str) -> str {
+    let rest = i.sig.len()
+    for sign in ["(", "<", ":"] { if (try i.sig.find(sign)) is .Ok(at) { rest = std.num.min(rest, at) } }
+    let text = i.sig[rest..i.sig.len()].clone()
+    "${name_in(i.path, scope)}${text.replace("( ", "(").replace(", )", ")")}"
 }
 
 /// The text for `--list`.

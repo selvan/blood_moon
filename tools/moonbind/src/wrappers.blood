@@ -1,0 +1,350 @@
+/// Writes the wrappers: one Blood function for each function that Lua can call, and what converts
+/// the structs and enums in them.
+namespace moonbind
+
+/// `readers` and `writers` are the structs and enums that need one, in the order in which they came up.
+struct Code {
+    types: Types
+    modules: Vec<str>
+    readers: Vec<str> = []
+    writers: Vec<str> = []
+}
+
+const LUA: str = "bloodmoon.runtime.Value"
+
+/// Every name with `r#`, as some may be keywords.
+fn raw(path: str) -> str {
+    let out: Vec<str> = []
+    for p in path.split(".") { out.push("r#$p") }
+    std.text.join(out, ".")
+}
+
+/// Part of a function's name, different for each path.
+fn joined(path: str) -> str { path.replace("_", "__").replace(".", "_") }
+
+/// `blood/std/json` for `std.json`
+fn lua_module(path: str) -> str { "blood/${path.replace(".", "/")}" }
+
+/// Text as Blood writes it, in quotes.
+pub fn quoted(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            34 => out.push("\\\"")
+            36 => out.push("$$$$")
+            92 => out.push("\\\\")
+            10 => out.push("\\n")
+            _ => if c < 32 || c == 127 { out.push("\\u{"); push_hex(mut out, c); out.push("}") } else { std.text.push_scalar(mut out, c) }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn push_hex(mut out: str, c: u32) { for d in [c / 16, c % 16] { out.push("0123456789abcdef"[d.to_u64()..d.to_u64() + 1]) } }
+
+fn blood_type(v: Value) -> str {
+    match v {
+        .Number(ty) => ty.clone()
+        .Text => "str"
+        .Bool => "bool"
+        .Maybe(of) => "Option<${blood_type(of)}>"
+        .Name(ty) | .Table(ty) | .Handle(ty) => raw(ty)
+    }
+}
+
+/// The call `x` whose result has the type `ty`. A view into an argument is copied, as it can't leave the wrapper.
+fn owned(ty: Type, x: str) -> str {
+    match ty {
+        .View(_) => "$x.to_owned()"
+        .Named { name, args } => if short(name) == "Option" && args.len() == 1 && (args[0] is .View(_)) {
+            "match $x { .Some(v) => Option.Some(v.to_owned()), .None => Option.None }"
+        } else { x.clone() }
+        _ => x.clone()
+    }
+}
+
+/// An expression that makes the Blood value `v` of the Lua value `x`. It can raise `Wrong`.
+fn Code.read(mut c: Code, v: Value, x: str) -> str {
+    match v {
+        .Number(ty) => "moonbind_run.to_$ty(mut vm, $x)?"
+        .Text => "moonbind_run.to_text(mut vm, $x)?"
+        .Bool => "moonbind_run.to_bool(mut vm, $x)?"
+        .Maybe(of) => { let inside = c.read(of, "v"); "match $x { .Nil => Option.None, v => Option.Some($inside) }" }
+        .Name(ty) | .Table(ty) | .Handle(ty) => {
+            if !c.readers.contains(ty) { c.readers.push(ty.clone()) }
+            "read_${joined(ty)}(mut vm, $x)?"
+        }
+    }
+}
+
+/// An expression that makes a Lua value of the Blood value `x`. It can raise `VmError`.
+fn Code.write(mut c: Code, v: Value, x: str) -> str {
+    match v {
+        .Number(ty) => match ty {
+            "f64" => "$LUA.Float($x)"
+            "f32" => "$LUA.Float($x.to_f64())"
+            "i64" => "$LUA.Int($x)"
+            "u64" => "moonbind_run.u64_value($x)?"
+            _ => "$LUA.Int($x.to_i64())"
+        }
+        .Text => "moonbind_run.text_value(mut vm, $x)"
+        .Bool => "$LUA.Bool($x)"
+        .Maybe(of) => { let inside = c.write(of, "v"); "match $x { .Some(v) => $inside, .None => $LUA.Nil }" }
+        .Name(ty) | .Table(ty) | .Handle(ty) => {
+            if !c.writers.contains(ty) { c.writers.push(ty.clone()) }
+            "write_${joined(ty)}(mut vm, $x)?"
+        }
+    }
+}
+
+/// The function `f$n` for a direct call.
+fn Code.wrapper(mut c: Code, n: u64, b: Binding) -> str {
+    let s = b.sig ?? return ""
+    let out = ""
+    let args: Vec<str> = []
+    let back = ""
+    for i in 0..s.params.len() {
+        let read = c.read(b.params[i], "v")
+        out.push("        let a$i: ${blood_type(b.params[i])} = try { let v = moonbind_run.arg(args, $i); $read } catch { moonbind_run.Wrong { why } => fail moonbind_run.refuse(args, $i, why) }\n")
+        args.push(match s.params[i].mode { .Read => "a$i", .Mut => "mut a$i", .Move => "move a$i" })
+        // Lua's table gets the changes.
+        if s.params[i].mode == .Mut && b.params[i] is .Table(ty) {
+            if !c.writers.contains(ty) { c.writers.push(ty.clone()) }
+            back.push("        if moonbind_run.arg(args, $i) is .Table(t) { fill_${joined(ty)}(mut vm, t, a$i)? }\n")
+        }
+    }
+    let check = ""
+    if checkable(s, b.params) {
+        let names: Vec<str> = []
+        let given: Vec<str> = []
+        for i in 0..s.params.len() { names.push("r#${s.params[i].name}: ${blood_type(b.params[i])}"); given.push("a$i") }
+        check = "\nfn condition$n(${std.text.join(names, ", ")}) -> bool { ${s.condition} }\n"
+        out.push("        if !condition$n(${std.text.join(given, ", ")}) { fail moonbind_run.failure(${quoted("${s.path} requires ${s.condition}")}) }\n")
+    }
+    let call = "${raw(s.path)}(${std.text.join(args, ", ")})"
+    if s.fails.len() == 0 {
+        if b.result is .Some(v) {
+            out.push("        let r: ${blood_type(v)} = ${owned(s.result, call)}\n$back        [${c.write(v, "r")}]\n")
+        } else { out.push("        $call\n$back        []\n") }
+    } else {
+        out.push("        let err: $LUA = .Nil\n")
+        let good = if b.result is .Some(_) { "Option.Some(${owned(s.result, "$call?")})" } else { "$call?; true" }
+        let bad = if b.result is .Some(_) { "Option.None" } else { "false" }
+        let ty = if b.result is .Some(v) { "Option<${blood_type(v)}>" } else { "bool" }
+        out.push("        let r: $ty = try { $good } catch {\n${c.failures(s, bad)}        }\n$back")
+        out.push(match b.result {
+            .Some(v) => { let made = c.write(v, "v"); "        match r { .Some(v) => [$made], .None => [.Nil, err] }\n" }
+            .None => "        if r { [.Bool(true)] } else { [.Nil, err] }\n"
+        })
+    }
+    let head = "\n/// ${s.path}\nfn f$n(mut vm: bloodmoon.vm.Vm, args: Vec<$LUA>) -> Result<Vec<$LUA>, bloodmoon.vm.VmError> {\n"
+    // `blood` refuses a `try` around what can't fail.
+    if s.params.len() == 0 && s.fails.len() == 0 && !out.contains("?") { return "$head    let _ = (vm.exit is .None, args.len())\n    .Ok({\n$out    })\n}\n" }
+    "$head    try {\n$out    }\n}\n$check"
+}
+
+/// Whether the wrapper can check the condition itself. It may use only numbers, `bool`, constants of `std`
+/// and the length of texts, and call nothing: all else could be private or end the program.
+fn checkable(s: Signature, params: Vec<Value>) -> bool {
+    if s.condition == "" { return false }
+    let ts = tokens(s.condition)
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if !in_name(t.byte(0)) || t.byte(0) >= '0' && t.byte(0) <= '9' { continue }
+        if t == "true" || t == "false" { continue }
+        let call = i + 1 < ts.len() && ts[i + 1] == "("
+        if t.starts_with("std.") && !call { continue }
+        let known = false
+        for p in 0..params.len() {
+            let name = s.params[p].name
+            let same = plain_name(t) == name
+            let length = plain_name(t) == "$name.len" && (!call || ts[i + 2] == ")")
+            known = known || (match params[p] { .Number(_) | .Bool => same && !call, .Text => length, _ => false })
+        }
+        if !known { return false }
+    }
+    true
+}
+
+/// The arms of a `catch` for all failures of a function. Each keeps the error for Lua in `err`.
+fn Code.failures(mut c: Code, s: Signature, bad: str) -> str {
+    let out = ""
+    let rest: Vec<str> = []
+    for f in s.fails {
+        let .Named { name, .. } = f else { continue }
+        let info: Option<TypeInfo> = match c.types.find(s.path, name) { .Some(i) => .Some(i.to_owned()), .None => .None }
+        let .Some(i) = info else { rest.push(name.clone()); continue }
+        if i.kind == .Enum {
+            let plain = no_data(i)
+            for p in i.parts {
+                let made = if plain { "moonbind_run.text_value(mut vm, ${quoted(p.name)})" } else { "" }
+                out.push(c.failure("${i.name}.${p.name}", i.name, p.types, p.name, made, bad))
+            }
+            continue
+        }
+        if i.kind == .Struct && i.parts.len() > 0 && c.types.all_plain(i) {
+            let fields: Vec<(str, Type)> = []
+            for p in i.parts { fields.push((p.name.clone(), p.types[0].1.clone())) }
+            out.push(c.failure(i.name, i.name, fields, "", "", bad))
+            continue
+        }
+        rest.push(i.name.clone())
+    }
+    if rest.len() == 1 && c.types.shown.contains(rest[0]) {
+        out.push("            e => { err = moonbind_run.text_value(mut vm, \"$$e\"); $bad }\n")
+    } else if rest.len() > 0 {
+        // The names are all that is left of several, or of one that can't be printed.
+        out.push("            _ => { err = moonbind_run.text_value(mut vm, ${quoted(std.text.join(rest, " or "))}); $bad }\n")
+    }
+    out
+}
+
+/// One arm. `made` is the error for Lua, or empty for a table of `fields`, with `kind` if that isn't empty.
+fn Code.failure(mut c: Code, path: str, scope: str, fields: Vec<(str, Type)>, kind: str, made: str, bad: str) -> str {
+    let names: Vec<str> = []
+    let sets = ""
+    for (name, ty) in fields {
+        // What Lua can't have is left out.
+        let .Ok(v) = try c.types.convert(scope, ty) else { continue }
+        if has_handle(v) { continue }
+        let n = names.len()
+        names.push("r#$name: x$n")
+        sets.push(" moonbind_run.set(mut vm, t, ${quoted(name)}, ${c.write(v, "x$n")})?;")
+    }
+    if names.len() < fields.len() { names.push("..") }
+    let pattern = if fields.len() == 0 { raw(path) } else { "${raw(path)} { ${std.text.join(names, ", ")} }" }
+    if made != "" { return "            $pattern => { err = $made; $bad }\n" }
+    let head = if kind == "" { "" } else { " moonbind_run.set(mut vm, t, \"kind\", moonbind_run.text_value(mut vm, ${quoted(kind)}))?;" }
+    "            $pattern => { let t = moonbind_run.new_table(mut vm, ${fields.len() + 1}, \"\")?;$head$sets err = .Table(t); $bad }\n"
+}
+
+/// What turns a Lua value into the enum or struct `name`.
+fn Code.reader(mut c: Code, name: str) -> str {
+    let .Some(i) = c.types.known.get_cloned(name) else { return "" }
+    let out = "\nfn read_${joined(name)}(mut vm: bloodmoon.vm.Vm, v: $LUA) -> ${raw(name)} fails { moonbind_run.Wrong } {\n"
+    if i.kind == .Enum {
+        let names: Vec<str> = []
+        out.push("    let s = moonbind_run.to_text(mut vm, v)?\n    match s {\n")
+        for p in i.parts {
+            out.push("        ${quoted(p.name)} => ${raw("$name.${p.name}")}\n")
+            names.push(p.name.clone())
+        }
+        out.push("        _ => fail moonbind_run.no_variant(s, ${quoted(name)}, ${quoted(std.text.join(names, ", "))})\n    }\n}\n")
+        return out
+    }
+    let made: Vec<str> = []
+    if i.parts.len() > 0 { out.push("    let t = moonbind_run.to_table(mut vm, v, ${quoted(name)})?\n") }
+    else { out.push("    let _ = moonbind_run.to_table(mut vm, v, ${quoted(name)})?\n") }
+    for n in 0..i.parts.len() {
+        let p = i.parts[n]
+        let .Ok(v) = try c.types.convert(name, p.types[0].1) else { continue }
+        let read = c.read(v, "v")
+        let field = quoted(p.name)
+        out.push("    let x$n: ${blood_type(v)} = try { let v = moonbind_run.field(mut vm, t, $field)?; $read } catch { moonbind_run.Wrong { why } => fail moonbind_run.in_field($field, why) }\n")
+        made.push("r#${p.name}: x$n")
+    }
+    out.push("    ${raw(name)} { ${std.text.join(made, ", ")} }\n}\n")
+    out
+}
+
+/// What turns the enum or struct `name` into a Lua value.
+fn Code.writer(mut c: Code, name: str) -> str {
+    let .Some(i) = c.types.known.get_cloned(name) else { return "" }
+    let j = joined(name)
+    let head = "\nfn write_$j(mut vm: bloodmoon.vm.Vm, x: ${raw(name)}) -> $LUA fails { bloodmoon.vm.VmError } {\n"
+    if i.kind == .Enum {
+        head.push("    moonbind_run.text_value(mut vm, match x {\n")
+        for p in i.parts { head.push("        ${raw("$name.${p.name}")} => ${quoted(p.name)}\n") }
+        head.push("    })\n}\n")
+        return head
+    }
+    let methods = if c.modules.contains(name) { lua_module(name) } else { "" }
+    head.push("    let t = moonbind_run.new_table(mut vm, ${i.parts.len()}, ${quoted(methods)})?\n    fill_$j(mut vm, t, x)?\n    .Table(t)\n}\n")
+    head.push("\nfn fill_$j(mut vm: bloodmoon.vm.Vm, t: bloodmoon.mem.Handle, x: ${raw(name)}) fails { bloodmoon.vm.VmError } {\n")
+    for p in i.parts {
+        let .Ok(v) = try c.types.convert(name, p.types[0].1) else { continue }
+        head.push("    moonbind_run.set(mut vm, t, ${quoted(p.name)}, ${c.write(v, "x.r#${p.name}")})?\n")
+    }
+    if i.parts.len() == 0 { head.push("    let _ = (vm.exit is .None, t, x)\n") }
+    head.push("}\n")
+    head
+}
+
+/// The functions of the packages that are direct calls, each once.
+fn direct(packages: Vec<Package>) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    let seen: Set<str> = Set.new()
+    for p in packages {
+        for b in p.bindings { if b.how is .Direct && seen.insert(b.path.clone()) { out.push(b.clone()) } }
+    }
+    out
+}
+
+/// All modules: what the scripts ask for, and the types and namespaces inside that have functions.
+fn modules(packages: Vec<Package>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in packages {
+        let scope = p.found.scope
+        if !out.contains(scope) { out.push(scope.clone()) }
+        for b in p.bindings {
+            if !(b.how is .Direct) { continue }
+            let path = owner(b.path)
+            while path.len() > scope.len() {
+                if !out.contains(path) { out.push(path.clone()) }
+                path = owner(path)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// `a.b` for `a.b.c`
+fn owner(path: str) -> str {
+    let parts = path.split(".")
+    std.text.join(parts.slice(0, parts.len() - 1), ".")
+}
+
+/// The file with all wrappers, and `bind`, which puts them into a new VM.
+pub fn wrappers(packages: Vec<Package>, types: Types) -> str {
+    let c = Code { types: types.clone(), modules: modules(packages) }
+    if packages.len() == 0 { return "/// Made by moonbind.\nnamespace $APP\n\npub fn bind(mut vm: bloodmoon.vm.Vm) -> Result<(), bloodmoon.vm.VmError> { let _ = vm.exit is .None; .Ok(()) }\n" }
+    let out = "/// Made by moonbind.\nnamespace $APP\n\npub fn bind(mut vm: bloodmoon.vm.Vm) -> Result<(), bloodmoon.vm.VmError> {\n    try {\n"
+    for i in 0..c.modules.len() {
+        let m = c.modules[i]
+        let parent = "Option.None"
+        for k in 0..i { if c.modules[k] == owner(m) { parent = "Option.Some(m$k)" } }
+        let parts = m.split(".")
+        out.push("        let m$i = moonbind_run.module(mut vm, ${quoted(lua_module(m))}, $parent, ${quoted(parts[parts.len() - 1])})?\n")
+    }
+    let fs = direct(packages)
+    for n in 0..fs.len() {
+        let parts = fs[n].path.split(".")
+        for k in 0..c.modules.len() {
+            if c.modules[k] == owner(fs[n].path) { out.push("        moonbind_run.function(mut vm, m$k, ${quoted(parts[parts.len() - 1])}, f$n)?\n") }
+        }
+    }
+    for k in 0..c.modules.len() { out.push("        let _ = m$k\n") }
+    out.push("    }\n}\n")
+    for n in 0..fs.len() { out.push(c.wrapper(n, fs[n])) }
+    // These can ask for more of their kind.
+    let r: u64 = 0
+    while r < c.readers.len() { let name = c.readers[r].clone(); out.push(c.reader(name)); r += 1 }
+    let w: u64 = 0
+    while w < c.writers.len() { let name = c.writers[w].clone(); out.push(c.writer(name)); w += 1 }
+    out
+}
+
+test "text in quotes" {
+    assert quoted("a\"b\\ $$x\n\tä") == "\"a\\\"b\\\\ $$$$x\\n\\u{09}ä\""
+}
+
+test "conditions that can be checked" {
+    let ps: Vec<Value> = [.Number("u64"), .Text, .Table("T")]
+    for (text, right) in [("n < 5", true), ("n < 5 && s.len() > 1u64", true), ("s.len >= n", true), ("n < std.u8.MAX", true), ("t.x > 0", false), ("f(n)", false), ("s.byte(0) == 1", false), ("n < std.f(1)", false), ("", false)] {
+        let .Some(s) = parse_signature("a.f", "pub fn a.f(n: u64, s: str, t: T) requires $text") else { assert false; return }
+        s.condition = text.clone()
+        assert checkable(s, ps) == right
+    }
+}

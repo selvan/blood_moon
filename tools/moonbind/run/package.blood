@@ -1,0 +1,4 @@
+Package {
+    name: "moonbind_run"
+    deps: [Dep { name: "bloodmoon", source: .Path { path: "../../.." }, allow_ffi: true }]
+}

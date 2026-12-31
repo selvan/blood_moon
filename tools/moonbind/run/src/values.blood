@@ -1,0 +1,130 @@
+/// What the wrappers that moonbind writes have in common: values from Lua to Blood and back.
+/// The collector runs only between instructions of Lua, so new tables are safe inside a wrapper.
+namespace moonbind_run
+
+/// Why a value from Lua can't be used: `number expected, got nil`.
+pub struct Wrong { pub why: str }
+
+pub fn wrong_type(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value, want: str) -> Wrong { Wrong { why: "$want expected, got ${vm.shown_type(v)}" } }
+
+pub fn arg(args: Vec<bloodmoon.runtime.Value>, i: u64) -> bloodmoon.runtime.Value { if i < args.len() { args[i] } else { .Nil } }
+
+/// The error for argument `i`, from 0. Blood Moon adds the function's name.
+pub fn refuse(args: Vec<bloodmoon.runtime.Value>, i: u64, why: str) -> bloodmoon.vm.VmError {
+    if i >= args.len() && why.ends_with("got nil") { return bloodmoon.vm.bad_arg(i, "${why[0..why.len() - 3]}no value") }
+    bloodmoon.vm.bad_arg(i, why)
+}
+
+pub fn failure(text: str) -> bloodmoon.vm.VmError { bloodmoon.vm.vm_err(.RuntimeError, text, 0, 0) }
+
+// --- From Lua ---
+
+fn number(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { Wrong } {
+    if v is .Int(_) || v is .Float(_) { return v }
+    // Lua also takes the text of a number.
+    if (try vm.to_number(v)) is .Ok(.Some(n)) { return n }
+    fail wrong_type(mut vm, v, "number")
+}
+
+pub fn to_f64(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> f64 fails { Wrong } {
+    if v is .Float(f) { return f }
+    number(mut vm, v)?.to_float() ?? 0.0
+}
+
+pub fn to_f32(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> f32 fails { Wrong } {
+    let f = to_f64(mut vm, v)?
+    if f.abs() <= 1.7976931348623157e308 && f.to_f32().to_f64().abs() > 1.7976931348623157e308 { fail Wrong { why: "number doesn't fit f32" } }
+    f.to_f32()
+}
+
+pub fn to_i64(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> i64 fails { Wrong } {
+    if v is .Int(n) { return n }
+    number(mut vm, v)?.to_int() ?? fail Wrong { why: "number has no integer representation" }
+}
+
+fn ranged(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value, least: i64, most: i64, ty: str) -> i64 fails { Wrong } {
+    let n = to_i64(mut vm, v)?
+    if n < least || n > most { fail Wrong { why: "$n doesn't fit $ty" } }
+    n
+}
+
+pub fn to_i32(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> i32 fails { Wrong } { ranged(mut vm, v, -2147483648, 2147483647, "i32")?.to_i32() }
+pub fn to_i16(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> i16 fails { Wrong } { ranged(mut vm, v, -32768, 32767, "i16")?.to_i16() }
+pub fn to_i8(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> i8 fails { Wrong } { ranged(mut vm, v, -128, 127, "i8")?.to_i8() }
+pub fn to_u64(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> u64 fails { Wrong } { ranged(mut vm, v, 0, std.i64.MAX, "u64")?.to_u64() }
+pub fn to_u32(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> u32 fails { Wrong } { ranged(mut vm, v, 0, 4294967295, "u32")?.to_u32() }
+pub fn to_u16(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> u16 fails { Wrong } { ranged(mut vm, v, 0, 65535, "u16")?.to_u16() }
+pub fn to_u8(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> u8 fails { Wrong } { ranged(mut vm, v, 0, 255, "u8")?.to_u8() }
+
+pub fn to_bool(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> bool fails { Wrong } {
+    if v is .Bool(b) { return b }
+    fail wrong_type(mut vm, v, "boolean")
+}
+
+/// Text, or a number as text, as in Lua's own functions.
+pub fn to_text(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value) -> str fails { Wrong } {
+    let s = match v {
+        .Str(h) => match try vm.get_str(h) { .Ok(s) => s.to_owned(), .Err(e) => fail Wrong { why: e.msg } }
+        .Int(_) | .Float(_) => match try vm.value_to_str(v) { .Ok(s) => s, .Err(e) => fail Wrong { why: e.msg } }
+        _ => fail wrong_type(mut vm, v, "string")
+    }
+    if bloodmoon.runtime.has_stray(s) { fail Wrong { why: "text is not UTF-8" } }
+    s
+}
+
+/// A table for the struct `ty`.
+pub fn to_table(mut vm: bloodmoon.vm.Vm, v: bloodmoon.runtime.Value, ty: str) -> bloodmoon.mem.Handle fails { Wrong } {
+    if v is .Table(h) { return h }
+    fail wrong_type(mut vm, v, "table for $ty")
+}
+
+/// The table's own field, without metamethods.
+pub fn field(mut vm: bloodmoon.vm.Vm, t: bloodmoon.mem.Handle, name: str) -> bloodmoon.runtime.Value fails { Wrong } {
+    let key = vm.intern_str(name)
+    match try vm.table_raw_get(t, .Str(key)) { .Ok(v) => v, .Err(e) => fail Wrong { why: e.msg } }
+}
+
+pub fn in_field(name: str, why: str) -> Wrong { Wrong { why: "field '$name': $why" } }
+
+pub fn no_variant(got: str, ty: str, names: str) -> Wrong { Wrong { why: "'$got' is no $ty ($names)" } }
+
+// --- To Lua ---
+
+pub fn u64_value(n: u64) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } {
+    if n > std.i64.MAX.to_u64() { fail failure("the result $n is too large for Lua") }
+    .Int(n.to_i64())
+}
+
+pub fn text_value(mut vm: bloodmoon.vm.Vm, s: str) -> bloodmoon.runtime.Value { .Str(vm.intern_str(s)) }
+
+/// A new table with the methods of the module `methods`, if that isn't empty and still there.
+pub fn new_table(mut vm: bloodmoon.vm.Vm, fields: u64, methods: str) -> bloodmoon.mem.Handle fails { bloodmoon.vm.VmError } {
+    let t = vm.alloc_table_raw(0, fields, .YoungSuspect)
+    if methods != "" {
+        let key = vm.intern_str(methods)
+        if vm.table_raw_get(vm.pkg.loaded_tbl, .Str(key))? is .Table(m) { vm.table_set_metatable(t, .Some(m))? }
+    }
+    t
+}
+
+pub fn set(mut vm: bloodmoon.vm.Vm, t: bloodmoon.mem.Handle, name: str, v: bloodmoon.runtime.Value) fails { bloodmoon.vm.VmError } { vm.table_raw_set_str(t, name, v)? }
+
+// --- Modules ---
+
+/// Makes `require(name)` return a new table. With `parent`, that module gets it as the field `field`.
+/// It also serves as the metatable of copied structs.
+pub fn module(mut vm: bloodmoon.vm.Vm, name: str, parent: Option<bloodmoon.mem.Handle>, field: str) -> bloodmoon.mem.Handle fails { bloodmoon.vm.VmError } {
+    let t = vm.alloc_table_raw(0, 8, .Pinned)
+    vm.table_raw_set_str(vm.pkg.loaded_tbl, name, .Table(t))?
+    if parent is .Some(p) {
+        vm.table_raw_set_str(p, field, .Table(t))?
+        vm.table_raw_set_str(t, "__index", .Table(t))?
+    }
+    t
+}
+
+pub fn function(mut vm: bloodmoon.vm.Vm, module: bloodmoon.mem.Handle, name: str, f: fn(mut bloodmoon.vm.Vm, Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError>) fails { bloodmoon.vm.VmError } {
+    let id = bloodmoon.vm.HOST_FN_BASE + vm.host_fns.len().to_u32()
+    vm.host_fns.push(f)
+    vm.table_raw_set_str(module, name, .NativeFn(id))?
+}

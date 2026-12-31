@@ -99,3 +99,10 @@ pub fn Blood.check(b: Blood) -> Option<str> needs { std.sys.Process } fails { Pr
     if out.status is .Code(0) { return .None }
     .Some("${out.stderr.trim()}\n${out.stdout.trim()}".trim().clone())
 }
+
+/// Builds the program `entry` as the file `out`, and returns the errors, if there are any.
+pub fn Blood.build(b: Blood, entry: str, out: str) -> Option<str> needs { std.sys.Process } fails { Problem } {
+    let o = b.run(["build", "--opt", "3", "--lto", "thin", entry.clone(), "-o", out.clone()])?
+    if o.status is .Code(0) { return .None }
+    .Some("${o.stderr.trim()}\n${o.stdout.trim()}".trim().clone())
+}
