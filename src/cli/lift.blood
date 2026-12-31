@@ -1,35 +1,21 @@
 namespace bloodmoon.cli
 
-/// Reads and analyses Lua source, or bytecode from C Lua. Says what is wrong and gives none if that is not possible.
-priv fn load_file(path: str) -> Option<bloodmoon.lift.Program> needs { std.sys.Fs, std.sys.Stdio } {
+/// `bloodmoon check`: `allowed` has libraries and functions that count as harmless.
+pub fn check_file(path: str, move allowed: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let data = std.sys.Fs.read(path) catch {
         _ => {
             std.sys.Stdio.eprintln("Failed to read file: $path")
-            return .None
+            return 1
         }
     }
-    if data.len() == 0 || data[0] != 0x1B {
-        return match bloodmoon.lift.load_source(bloodmoon.runtime.text_of_bytes(data.view_of()), path) {
-            .Ok(g) => .Some(g.clone())
-            .Err(e) => {
-                std.sys.Stdio.eprintln(e)
-                .None
-            }
+    match bloodmoon.lift.check_code(move data, path, move allowed) {
+        .Ok(r) => {
+            std.sys.Stdio.write_out(r.to_text())?
+            if r.findings.len() > 0 { 2 } else { 0 }
         }
-    }
-    match bloodmoon.lift.load_program(move data) {
-        .Ok(g) => .Some(g.clone())
         .Err(e) => {
-            std.sys.Stdio.eprintln("$path: $e")
-            .None
+            std.sys.Stdio.eprintln(e)
+            1
         }
     }
-}
-
-/// `bloodmoon check`: `allowed` has libraries and functions that count as harmless.
-pub fn check_file(path: str, move allowed: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let .Some(g) = load_file(path) else { return 1 }
-    let s = if g.faults.len() > 0 { bloodmoon.lift.Suspects {} } else { g.suspects(move allowed) }
-    std.sys.Stdio.write_out(g.suspects_text(s, g.source_name(path)))?
-    if g.faults.len() > 0 || s.findings.len() > 0 { 2 } else { 0 }
 }

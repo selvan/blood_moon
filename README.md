@@ -4,14 +4,14 @@
 
 <h1 align="center">Blood Moon</h1>
 
-**Blood Moon** combines five traits that rarely exist together in a scripting engine: **Lua 5.5 semantics**, **deterministic zero-GC arenas (`mem.scope` / auto-`<close>`)**, **structured concurrency (`task.scope` with `s:spawn` & isolated `{ kind = "compute" }` workers)**, **pre-execution bytecode capability auditing (`caps`) + sandboxing**, and **native + zero-import browser Wasm** from one memory-safe [Blood](https://github.com/anomalyco/blood) codebase. That unlocks several strong real-world use cases:
+**Blood Moon** combines five traits that rarely exist together in a scripting engine: **Lua 5.5 semantics**, **deterministic zero-GC arenas (`mem.scope` / auto-`<close>`)**, **structured concurrency (`task.scope` with `s:spawn` & isolated `{ kind = "compute" }` workers)**, **checks for dangerous code before it runs (`check`) + sandboxing**, and **native + zero-import browser Wasm** from one memory-safe [Blood](https://github.com/anomalyco/blood) codebase. That unlocks several strong real-world use cases:
 
 ---
 
 ## Use Cases
 
 - **Game Engines & Real-Time Interactive Apps**: wrap per-frame updates in `mem.scope(...)` with `<close>` and compiler loop-local auto-`<close>` so per-tick temporary tables, sprite batches, draw descriptors, and transient texture/GPU handles are released deterministically in O(1) inside tight 60–120 FPS game loops—eliminating GC stutter and VRAM/handle lag.
-- **Safe Plugin & Extension Systems**: find dangerous code in untrusted plugins before they run with [`check`](#3-bytecode-verification-check), restrict APIs with `StdlibConfig.sandbox()` or `StdlibConfig.embedded()`, and expose typed host functions via `ToLua` / `FromLua`.
+- **Safe Plugin & Extension Systems**: find dangerous code in untrusted plugins before they run with [`check`](#1-dangerous-code-check), restrict APIs with `StdlibConfig.sandbox()` or `StdlibConfig.embedded()`, and expose typed host functions via `ToLua` / `FromLua`.
 - **Browser-Side Scripting & Edge Workers**: deploy `bloodmoon.wasm` (~956 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
 - **Multi-Tenant Rules, Webhooks & Automation**: run untrusted user compute inside isolated `s:spawn({ kind = "compute" }, ...)` worker VMs (heap dropped wholesale on exit) and orchestrate cooperative I/O with `s:spawn` and `task.race`.
 - **Dynamic / REPL-Driven UI & Live Configuration**: iterate on UI layouts, shaders, or app configs at runtime using ~2 ms startup, interactive `repl`, and dynamic host bindings.
@@ -24,9 +24,8 @@
 - **Full Lua 5.5 ISA & Compiler**: all 85 opcodes, `ivABC` table hints, `global` / `global *` / `global<const>` declarations (`OP_ERRNNIL`), named varargs `...args` (`OP_GETVARG`), `<close>` variables, `goto` / `::label::`, stackful coroutines, weak tables, `__gc` finalizers, `debug.sethook`, and binary chunks (`string.dump` / `load`, including upstream `luac 5.5` LEB128 format).
 - **Two-Tier Zero-GC Memory Model (`mem.*`)**: deterministic O(1) scoped arenas + compiler loop-local auto-`<close>`, backed by an incremental generational suspect tracer only for escaping cyclic graphs.
 - **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs on other threads).
-- **Bytecode verification (`check`)**: finds dangerous code in C Lua 5.5 bytecode without running it, also when it is disguised, and bytecode that is broken. See [Checking Lua Code](#checking-lua-code).
-- **Linter with fixes (`lint --fix`)**: finds tables and functions that Lua source creates again and again, and rewrites the lines so that it doesn't. See [below](#4-less-garbage-in-lua-source-lint).
-- **A quick look at a script (`caps`)**: lists the globals and methods that it names, before it runs.
+- **Finds dangerous code (`check`)**: in Lua source and in C Lua 5.5 bytecode, without running it, also when it is disguised. Finds broken bytecode, too. See [Checking Lua Code](#checking-lua-code).
+- **Linter with fixes (`lint --fix`)**: finds tables and functions that Lua source creates again and again, and rewrites the lines so that it doesn't. See [below](#2-less-garbage-in-lua-source-lint).
 - **Blood packages with `require`**: `require("blood/physics")` in a script is enough. [`moonbind`](tools/moonbind/README.md) writes the wrappers and builds one program.
 - **Lua functions in Blood**: `rules.hit(mut lua, ann, 30)` calls a function of `rules.lua`. With `---@param` comments, Blood checks the types when it compiles. Such a script can use Blood packages, too, and files or the network only if you allow it. See [Calling Lua Functions from Blood](#calling-lua-functions-from-blood).
 - **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: in your own Blood program, expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
@@ -397,8 +396,8 @@ blood run orders_app.main
 
 Blood Moon ships with two layers of automated verification:
 
-1. **Blood Unit & End-to-End Suite (`blood test` — 122 tests)**:
-   Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, static capability auditing, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
+1. **Blood Unit & End-to-End Suite (`blood test` — 125 tests)**:
+   Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, checks for dangerous code, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
 2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 175 checks)**:
    Exercises end-to-end Lua 5.5 semantics across the entire language and standard library:
    - Lua 5.5 `global`, `global *`, `global<const>`, named varargs (`...args`), `table.create`
@@ -431,63 +430,30 @@ None of these run the program:
 
 | Question | Command | Reads |
 | :--- | :--- | :--- |
-| Which globals and methods does it name? | [`caps`](#1-what-a-script-names-caps) | Lua source |
-| What does it compile to? | [`disasm`](#2-its-instructions-disasm) | Lua source |
-| Does it do something dangerous, or is it broken? | [`check`](#3-bytecode-verification-check) | bytecode of C Lua 5.5 |
-| Where does it create garbage, and how to change that? | [`lint`](#4-less-garbage-in-lua-source-lint) | Lua source |
+| Does it do something dangerous, or is it broken? | [`check`](#1-dangerous-code-check) | Lua source, and bytecode of C Lua 5.5 |
+| Where does it create garbage, and how to change that? | [`lint`](#2-less-garbage-in-lua-source-lint) | Lua source |
+| What does it compile to? | `./bloodmoon disasm plugin.lua` | Lua source |
 
-`check` and `lint` end with status 0 if there is nothing to do, 2 if there is, and 1 for an error, so they fit into a build script. What a program can reach while it runs is up to the [sandbox](#5-sandbox-and-runtime-controls).
+`check` and `lint` end with status 0 if there is nothing to do, 2 if there is, and 1 for an error, so they fit into a build script. What a program can reach while it runs is up to the [sandbox](#3-sandbox-and-runtime-controls).
 
-### 1. What a script names (`caps`)
+### 1. Dangerous Code (`check`)
 
-```bash
-./bloodmoon caps plugin.lua
-```
-
-```text
-Capabilities for plugin.lua:
-  globals:     string, _G
-  methods:     byte, gsub
-  dynamic_env: true
-```
-
-It looks through all functions of the script, also nested ones. `dynamic_env` is true if the script can use more than the list shows, because it
-
-- uses the table of globals itself, as in `local e = _ENV; e["o" .. "s"]`, or has a variable of its own called `_ENV`, or
-- names `_G`, `load`, `loadfile`, `dofile`, `require`, `package` or `debug`.
-
-With `dynamic_env: false`, the list has every global that the script reads. **It says nothing about what the script does with them:** for that, there are `check` and the sandbox. In Blood, the same is there as `bloodmoon.isa.inspect_capabilities`, and `verify_capabilities` gives the lines that use something you don't allow.
-
-### 2. Its instructions (`disasm`)
-
-```bash
-./bloodmoon disasm plugin.lua
-```
-
-Prints the Lua 5.5 instructions of every function, with their lines.
-
-### 3. Bytecode verification (`check`)
-
-`check` reads a bytecode file for **C Lua 5.5** and follows its values to find code that a program you don't trust should not have, also when it is disguised:
+`check` follows the values in a program to find code that one you don't trust should not have, also when it is disguised:
 
 ```lua
 local function d(s) return (s:gsub(".", function(c) return string.char(c:byte() - 1) end)) end
 _G[d("pt")][d("fyfdvuf")]("rm -rf /")
 ```
 
-C Lua's `luac` makes the file. For a plugin that you got as bytecode, leave that out:
-
 ```bash
-luac -o plugin.luac plugin.lua
-```
-
-```bash
-./bloodmoon check plugin.luac
+./bloodmoon check plugin.lua
 ```
 
 ```text
   line 2: uses os.execute("rm -rf /"), with a hidden name
 ```
+
+It also reads bytecode, such as a plugin that you only get as `plugin.luac`, and finds the same in it. That has to be from C Lua 5.5 (`luac`, or `string.dump`).
 
 It reports:
 
@@ -495,7 +461,7 @@ It reports:
 - Globals whose name is only known while the program runs, and places where the table of globals can no longer be followed.
 - Changes to Lua's own functions and libraries, and to the metatable of all texts.
 - Loops that nothing can stop, and very large texts and tables.
-- Broken bytecode, which can crash C Lua or worse.
+- In bytecode: broken code, which can crash C Lua or worse.
 
 | In the program | What `check` says |
 | :--- | :--- |
@@ -504,15 +470,36 @@ It reports:
 | `string.format = nil` | `changes string.format for everyone` |
 | `while true do end` | `has a loop that nothing can stop` |
 | `("x"):rep(1e10)` | `makes a very large text` |
-| damaged instructions | `broken bytecode, which can crash C Lua or worse: ... the code runs outside of the function` |
+| damaged bytecode | `broken bytecode, which can crash C Lua or worse: ... the code runs outside of the function` |
+
+Blood Moon's own `mem`, `task` and `simd` are not reported in source, as they reach nothing outside of the VM.
 
 **Nothing found does not mean that a program is safe:** loops that only end late, and what the globals of the host can do, are not found. Untrusted programs still need a host that gives them only safe functions and stops them after a while.
 
 **Blood Moon's `load` checks bytecode for damage by itself**, from C Lua and from its own `string.dump`. If the code uses a register, constant, function or jump target that doesn't exist, `load` returns `nil` and `bad binary format (damaged code)`. Such code used to end the whole program. This doesn't look for dangerous code, and code that passes can still do the wrong thing, or run forever. For bytecode that you don't trust, use `check` first, or turn `load` off (`--deny load`; `--sandbox` does that). `check` doesn't read what Blood Moon's own `string.dump` makes. `tests/damaged_bytecode.lua` tests `load`.
 
-`tests/lift/run.py` tests it with C Lua 5.5: harmless, disguised and damaged programs.
+#### In a Blood program
 
-### 4. Less Garbage in Lua Source (`lint`)
+`bloodmoon.lift.check_code` is the same for your own program. It takes source or bytecode, a name for messages, and what is allowed:
+
+```blood
+let code = std.bytes.of_str("print('hi')\nos.remove('save.dat')")
+match bloodmoon.lift.check_code(move code, "plugin.lua", ["os.time"]) {
+    .Err(e) => std.sys.Stdio.eprintln("can't check it: $e")
+    .Ok(report) => {
+        for x in report.findings { std.sys.Stdio.eprintln("${x.line}: ${x.text}") }
+    }
+}
+// 2: uses os.remove("save.dat")
+```
+
+`report.host` has the globals that neither Lua nor the program makes, `report.broken` says whether the bytecode is broken, and `report.to_text()` is what the command prints.
+
+This replaces the command `caps` and the functions `inspect_capabilities` and `verify_capabilities`, which only looked at names and were easy to fool. `verify_capabilities` could also forbid `print`, `mem`, `setmetatable`, `coroutine`, `task` and compute workers. `check_code` doesn't report these, as they do no harm by themselves. [`StdlibConfig`](#3-sandbox-and-runtime-controls) turns them off while a script runs.
+
+`tests/lift/run.py` tests `check` with C Lua 5.5: harmless, disguised and damaged programs, and that source and bytecode give the same findings.
+
+### 2. Less Garbage in Lua Source (`lint`)
 
 `lint` reads **Lua source** and suggests changes, line by line, for tables and functions that are created again and again in loops and in the functions that run every frame:
 
@@ -543,7 +530,7 @@ The usual way is to look at the changes, apply them, and compare with your versi
 
 `tests/lint/run.py` tests it with C Lua 5.5: programs must print the same before and after. For ordinary mistakes, such as unused variables, use [luacheck](https://github.com/lunarmodules/luacheck).
 
-### 5. Sandbox and Runtime Controls
+### 3. Sandbox and Runtime Controls
 
 You have fine-grained control over **which libraries**, **whether `s:spawn({ kind = "compute" }, ...)` worker VMs are allowed**, **how many workers a scope may spawn**, and **what libraries those workers receive** — both from the CLI and from Blood host code:
 
@@ -646,16 +633,16 @@ Disabled libraries are never registered into `_ENV` at all, so even dynamic `_G[
 ```text
 bloodmoon/
 ├── package.blood              # Package manifest & Wasm FFI exports
-├── main.blood                 # CLI entry point (run, disasm, caps, -e, repl)
+├── main.blood                 # CLI entry point (run, check, lint, disasm, -e, repl)
 ├── assets/
 │   └── bloodmoon.png         # Project emblem
 ├── src/
-│   ├── isa/                   # 85 opcodes, ivABC codec, disasm, binary chunks, verifier
+│   ├── isa/                   # 85 opcodes, ivABC codec, disasm, binary chunks and their check
 │   ├── mem/                   # Generational arena & Tier 1 suspect tracer
 │   ├── runtime/               # Value, Table, Closure, StringPool, UserData
 │   ├── compiler/              # Lexer, AST (auto-<close>), Parser, Codegen
 │   ├── vm/                    # Dispatch loop, coroutines, host calls, task, stdlib, convert
-│   ├── lift/                  # Analysis of C Lua 5.5 bytecode: checks, SSA form, data flow, suspicious code
+│   ├── lift/                  # Analysis of Lua source and C Lua 5.5 bytecode: checks, SSA form, data flow, suspicious code
 │   ├── lint/                  # Suggests and makes changes to Lua source that create less garbage
 │   ├── cli/                   # REPL & script runner
 │   └── wasm.blood             # Freestanding browser Wasm entry points

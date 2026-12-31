@@ -544,40 +544,6 @@ pub fn Program.suspects(mut g: Program, move allowed: Vec<str>) -> Suspects {
     s.out
 }
 
-/// The report as text.
-pub fn Program.suspects_text(g: Program, s: Suspects, source: str) -> str {
-    let out = "$source\n\n"
-    let lines: Vec<(u64, str)> = []
-    for x in g.faults {
-        lines.push((0, "broken bytecode, which can crash C Lua or worse: ${g.fault_text(x)}"))
-    }
-    for x in s.findings {
-        let line = g.line(x.func, x.pc)
-        let at = if line > 0 { "line $line" } else { "${g.func_name(x.func)}, instruction ${x.pc + 1}" }
-        lines.push((if line > 0 { line.to_u64() } else { 0 }, "$at: ${x.text}"))
-    }
-    lines.sort_by_key(|x| x.0)
-    let seen: Set<str> = Set.new()
-    let n: u64 = 0
-    for (_, text) in lines {
-        if !seen.insert(text.clone()) { continue }
-        n += 1
-        out.push("  $text\n")
-    }
-    if n > 0 {
-        out.push("\n$n ${if n == 1 { "finding" } else { "findings" }}.\n")
-    } else {
-        out.push("Nothing found. That does not prove that the program is safe.\n")
-    }
-    if g.faults.len() > 0 { out.push("The rest of the file was not analysed.\n") }
-    if s.host.len() > 0 {
-        let names = s.host.clone()
-        names.sort()
-        out.push("What these globals of the host can do is not checked: ${std.text.join(names, ", ")}.\n")
-    }
-    out
-}
-
 priv fn digit_of(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
 
 priv fn bytes_of_hex(s: str) -> Vec<u8> {

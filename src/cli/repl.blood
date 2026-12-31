@@ -212,35 +212,6 @@ pub fn disasm_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
     0
 }
 
-pub fn caps_script_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if is_old_pulsescript(path) { return 1 }
-    let src = read_source(path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("Failed to read file: $path")
-            return 1
-        }
-    }
-    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full()) catch {
-        bloodmoon.vm.VmError { msg, .. } => {
-            std.sys.Stdio.eprintln("VM init error: $msg")
-            return 1
-        }
-    }
-    let cname = bloodmoon.isa.chunk_id("@$path").clone()
-    let _ = bloodmoon.compiler.compile_chunk(mut vm, src, cname) catch {
-        bloodmoon.compiler.CompileError { msg, line } => {
-            std.sys.Stdio.eprintln("Compile error ($path:$line): $msg")
-            return 1
-        }
-    }
-    let rep = bloodmoon.isa.inspect_capabilities(vm.protos.clone())
-    std.sys.Stdio.write_out("Capabilities for $path:\n")?
-    std.sys.Stdio.write_out("  globals:     ${std.text.join(rep.globals, ", ")}\n")?
-    std.sys.Stdio.write_out("  methods:     ${std.text.join(rep.methods, ", ")}\n")?
-    std.sys.Stdio.write_out("  dynamic_env: ${rep.uses_dynamic_env}\n")?
-    0
-}
-
 pub fn run_repl(sandbox: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ProcessClock } fails { std.sys.IoError } {
     let cfg = if sandbox { bloodmoon.vm.StdlibConfig.sandbox() } else { bloodmoon.vm.StdlibConfig.full() }
     run_repl_cfg(cfg)?

@@ -1,0 +1,113 @@
+namespace bloodmoon.lift
+
+/// Something in a program that one which is not trusted should not have.
+pub struct Found {
+    /// 0 if the bytecode doesn't say. `text` then has the function and the instruction.
+    pub line: u32
+    pub text: str
+}
+
+/// What `check_code` found.
+pub struct Report {
+    /// By line. Empty if there is nothing, which doesn't prove that the program is safe.
+    pub findings: Vec<Found> = []
+    /// Globals that the program uses, and that neither it nor Lua makes. What they can do is not checked.
+    pub host: Vec<str> = []
+    /// The bytecode is broken, and only that was looked at.
+    pub broken: bool = false
+    /// The name that the bytecode has for its source, or the one that was given.
+    pub name: str = ""
+}
+
+/// Looks for suspicious code in Lua source, or in bytecode from C Lua 5.5. Doesn't run it. `name` stands in front
+/// of errors. `allowed` has libraries and functions that count as harmless, such as `os` or `io.write`. The error
+/// says why the code can't be checked.
+pub fn check_code(move code: Vec<u8>, name: str, move allowed: Vec<str>) -> Result<Report, str> {
+    let is_source = code.len() == 0 || code[0] != 0x1B
+    let loaded = if is_source {
+        load_source(bloodmoon.runtime.text_of_bytes(code.view_of()), name)
+    } else {
+        load_program(move code)
+    }
+    match move loaded {
+        .Err(e) => .Err(if is_source { e.clone() } else { "$name: $e" })
+        .Ok(g) => .Ok(report(move g, name, move allowed))
+    }
+}
+
+priv fn report(move g: Program, name: str, move allowed: Vec<str>) -> Report {
+    let out = Report { broken: g.faults.len() > 0, name: g.source_name(name) }
+    let all: Vec<Found> = []
+    for x in g.faults {
+        all.push(Found { line: 0, text: "broken bytecode, which can crash C Lua or worse: ${g.fault_text(x)}" })
+    }
+    if !out.broken {
+        let s = g.suspects(move allowed)
+        for x in s.findings {
+            let line = g.line(x.func, x.pc)
+            all.push(Found { line, text: if line > 0 { x.text.clone() } else { "${g.func_name(x.func)}, instruction ${x.pc + 1}: ${x.text}" } })
+        }
+        out.host = s.host.clone()
+        out.host.sort()
+    }
+    all.sort_by_key(|x| x.line)
+    let seen: Set<str> = Set.new()
+    for x in all {
+        if seen.insert("${x.line} ${x.text}") { out.findings.push(x.clone()) }
+    }
+    out
+}
+
+/// The report in words, as `bloodmoon check` prints it.
+pub fn Report.to_text(r: Report) -> str {
+    let out = "${r.name}\n\n"
+    for x in r.findings { out.push(if x.line > 0 { "  line ${x.line}: ${x.text}\n" } else { "  ${x.text}\n" }) }
+    let n = r.findings.len()
+    if n > 0 {
+        out.push("\n$n ${if n == 1 { "finding" } else { "findings" }}.\n")
+    } else {
+        out.push("Nothing found. That does not prove that the program is safe.\n")
+    }
+    if r.broken { out.push("The rest of the file was not analysed.\n") }
+    if r.host.len() > 0 {
+        out.push("What these globals of the host can do is not checked: ${std.text.join(r.host, ", ")}.\n")
+    }
+    out
+}
+
+/// The findings in `src`, or the error.
+priv fn found(src: str, move allowed: Vec<str>) -> str {
+    match check_code(std.bytes.of_str(src), "t.lua", move allowed) {
+        .Err(e) => e.clone()
+        .Ok(r) => {
+            let texts: Vec<str> = []
+            for x in r.findings { texts.push("${x.line} ${x.text}") }
+            std.text.join(texts, "; ")
+        }
+    }
+}
+
+test "check_code finds every way to os" {
+    assert found("print(math.pi) y = 1", []) == ""
+    assert found("local e = _ENV\ne.os.exit()", []) == "2 uses os.exit()"
+    assert found("local function f(_ENV) return os end\nf(_G).exit()", []) != ""
+    assert found("local function f() return _ENV end\nf().os.exit()", []).ends_with("; 2 uses os.exit()")
+    assert found("_ENV['o' .. 's'].exit()", []) == "1 uses os.exit(), with a hidden name"
+    assert found("local _ENV = { os = os } os.exit()", []) != ""
+    assert found("require('x')", []) == "1 uses require(\"x\")"
+    assert found("loadfile('x')", []) == "1 uses loadfile(\"x\")"
+}
+
+test "check_code allows what it is told, and says what it can't check" {
+    assert found("os.time() io.write('x')", ["os", "io.write"]) == ""
+    assert found("os.time() os.exit()", ["os.time"]) == "1 uses os.exit()"
+    assert found("x = (1", []).starts_with("t.lua:1: ")
+    match check_code([0x1B, 1, 2], "p.luac", []) {
+        .Err(e) => assert e == "p.luac: this is not Lua bytecode"
+        .Ok(_) => assert false
+    }
+    match check_code(std.bytes.of_str("player.move(1)"), "t.lua", []) {
+        .Err(_) => assert false
+        .Ok(r) => assert r.host == ["player"] && r.findings.len() == 0
+    }
+}

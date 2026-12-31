@@ -1962,8 +1962,8 @@ test "e2e structured concurrency: task.scope, s:spawn, and task.race" {
         .Ok(_) => assert false
     }
 
-    // 4. Static verifier: flags s:spawn({ kind = "compute" }, ...) when allow_compute == false,
-    //    allows it when allow_compute == true, and allows default / { kind = "io" } / {} when false
+    // 4. Runtime rejects s:spawn({ kind = "compute" }, ...) (both literal and dynamic opts table)
+    //    when max_workers == 0
     let comp_src = """
         return task.scope(function(s)
             return s:spawn({ kind = "compute" }, function() return 1 end):await()
@@ -1971,29 +1971,6 @@ test "e2e structured concurrency: task.scope, s:spawn, and task.race" {
     """
     let vm_ro = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.sandbox())?
     let comp_pid = compile_chunk(mut vm_ro, comp_src, "task_comp_cap")?
-    let comp_viols = bloodmoon.isa.verify_capabilities(vm_ro.protos, false, false, false, true, true, false, false, false, true)
-    assert comp_viols.len() == 1
-    assert comp_viols[0].symbol == "spawn({kind=\"compute\"})"
-    assert comp_viols[0].reason == "task_compute capability disabled"
-
-    let comp_allowed_viols = bloodmoon.isa.verify_capabilities(vm_ro.protos, false, false, false, true, true, true, false, false, true)
-    assert comp_allowed_viols.len() == 0
-
-    let io_only_src = """
-        return task.scope(function(s)
-            local a = s:spawn(function() return 1 end)
-            local b = s:spawn({ kind = "io" }, function() return 2 end)
-            local c = s:spawn({}, function() return 3 end)
-            return a:await() + b:await() + c:await()
-        end)
-    """
-    let vm_io = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.sandbox())?
-    let _ = compile_chunk(mut vm_io, io_only_src, "task_io_cap")?
-    let io_viols = bloodmoon.isa.verify_capabilities(vm_io.protos, false, false, false, true, true, false, false, false, true)
-    assert io_viols.len() == 0
-
-    // 5. Runtime rejects s:spawn({ kind = "compute" }, ...) (both literal and dynamic opts table)
-    //    when max_workers == 0
     let run_comp_res: Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> = try { vm_ro.run_proto(comp_pid)? }
     match run_comp_res {
         .Err(e) => {
@@ -2019,7 +1996,7 @@ test "e2e structured concurrency: task.scope, s:spawn, and task.race" {
         .Ok(_) => assert false
     }
 
-    // 6. Per-scope max_workers limit enforced
+    // 5. Per-scope max_workers limit enforced
     let lim_cfg = bloodmoon.vm.StdlibConfig.full()
     lim_cfg.max_workers = 1
     let vm_lim = bloodmoon.vm.Vm.new(lim_cfg)?
@@ -2071,7 +2048,7 @@ priv fn fake_clib_add(
     vm.ret(a + b)
 }
 
-test "e2e require, package.preload, package.loadlib, load(), and pre-run verify_capabilities" {
+test "e2e require, package.preload, package.loadlib, and load()" {
     let cfg = bloodmoon.vm.StdlibConfig { loadlib: true }
     let vm = bloodmoon.vm.Vm.new(cfg)?
     vm.add_module_source("utils/math2.lua", "return { sq = function(x) return x * x end }")
@@ -2088,12 +2065,6 @@ test "e2e require, package.preload, package.loadlib, load(), and pre-run verify_
         return g.hi("Lua"), m2.sq(7), f(), c_add(19, 23)
     """
     let pid = compile_chunk(mut vm, src, "pkg_e2e")?
-
-    // Static pre-run capability check against sandbox config catches `load` & `loadlib` BEFORE running!
-    let sb_violations = bloodmoon.isa.verify_capabilities(
-        vm.protos.clone(), false, false, false, true, true, false, false, false, false
-    )
-    assert sb_violations.len() >= 2
 
     let res = vm.run_proto(pid)?
     assert res.len() == 4
@@ -3252,30 +3223,4 @@ test "big table constructors" {
         """
     let res = vm.run_proto(compile_chunk(mut vm, src, "big")?)?
     assert res[0] is .Bool(true)
-}
-
-priv fn dynamic_env_of(src: str) -> bool fails { CompileError, bloodmoon.vm.VmError } {
-    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
-    let _ = compile_chunk(mut vm, src, "t")?
-    let dynamic = bloodmoon.isa.inspect_capabilities(vm.protos.clone()).uses_dynamic_env
-    // Both see the same.
-    let found = bloodmoon.isa.verify_capabilities(vm.protos, true, true, true, true, true, true, false, true, false)
-    assert dynamic == (found.len() > 0)
-    dynamic
-}
-
-test "capabilities show every use of the table of globals" {
-    assert !dynamic_env_of("local x = _ENV.os print(x) y = 1 local function f() return math end")?
-    assert dynamic_env_of("local e = _ENV")?
-    assert dynamic_env_of("local function f(_ENV) return os end f(_G)")?
-    assert dynamic_env_of("local function f() return _ENV end")?
-    assert dynamic_env_of("local x = _ENV['o' .. 's']")?
-    assert dynamic_env_of("_ENV = {}")?
-    assert dynamic_env_of("local _ENV = {} x = 1")?
-    assert dynamic_env_of("return require('x')")?
-    assert dynamic_env_of("return loadfile('x')")?
-
-    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
-    let _ = compile_chunk(mut vm, "local x = _ENV.os", "t")?
-    assert bloodmoon.isa.inspect_capabilities(vm.protos).globals == ["os"]
 }
