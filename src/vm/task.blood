@@ -15,6 +15,8 @@ pub struct TaskMetatables {
     pub max_workers: u32 = 4
     pub worker_preset: u8 = 0
     pub parent_cfg: StdlibConfig = StdlibConfig.sandbox()
+    /// The number of the last compute task.
+    last_worker: u64 = 0
 }
 
 pub fn register_task_lib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
@@ -297,43 +299,6 @@ priv fn cancel_race(mut vm: Vm, list: bloodmoon.mem.Handle) fails { VmError } {
     }
 }
 
-/// Marshals primitive/string values into an isolated worker VM for `s:spawn({ kind = "compute" }, ...)`.
-priv fn marshal_to_worker(
-    parent: Vm,
-    mut worker: Vm,
-    v: bloodmoon.runtime.Value
-) -> bloodmoon.runtime.Value fails { VmError } {
-    match v {
-        .Nil => .Nil
-        .Bool(b) => .Bool(b)
-        .Int(n) => .Int(n)
-        .Float(f) => .Float(f)
-        .Str(sh) => {
-            let s = parent.get_str(sh)?.to_owned()
-            .Str(worker.intern_str(s))
-        }
-        _ => fail vm_err(.TypeError, "compute spawn arguments must be nil, boolean, number, or string (got ${v.type_name()})", 0, 0)
-    }
-}
-
-priv fn marshal_from_worker(
-    mut parent: Vm,
-    worker: Vm,
-    v: bloodmoon.runtime.Value
-) -> bloodmoon.runtime.Value fails { VmError } {
-    match v {
-        .Nil => .Nil
-        .Bool(b) => .Bool(b)
-        .Int(n) => .Int(n)
-        .Float(f) => .Float(f)
-        .Str(sh) => {
-            let s = worker.get_str(sh)?.to_owned()
-            .Str(parent.intern_str(s))
-        }
-        _ => .Nil
-    }
-}
-
 priv fn spawn_io_task(
     mut vm: Vm,
     scope_h: bloodmoon.mem.Handle,
@@ -385,59 +350,53 @@ priv fn spawn_compute_task(
     }
     vm.table_raw_set_str(scope_h, "_worker_count", .Int(cur_w + 1))?
 
-    let cl_view = vm.closures.get_view(cl_h) catch {
-        bloodmoon.mem.StaleHandleError { index, .. } => fail vm_err(.StaleHandle, "stale closure #$index", 0, 0)
+    let (call, known) = pack_call(vm, cl_h, args, arg_start)?
+    vm.task_meta.last_worker += 1
+    let id = vm.task_meta.last_worker
+    let task = WorkerTask {
+        id, call: move call, cfg: worker_config(vm), max_native_depth: vm.max_native_depth
+        // Tasks get different random numbers, but the same ones in each run of a seeded program.
+        seed: vm.rng_state[0] ^ id
     }
-    let target_pid = cl_view.proto_id
-
-    // Select worker VM stdlib policy (always disable nested compute spawns to prevent fork bombs)
-    let w_cfg = if vm.task_meta.worker_preset == 1 {
-        StdlibConfig.embedded()
-    } else if vm.task_meta.worker_preset == 2 {
-        vm.task_meta.parent_cfg
-    } else {
-        StdlibConfig.sandbox()
-    }
-    w_cfg.task_compute = false
-    w_cfg.max_workers = 0
-
-    // Run inside an isolated worker VM (zero shared mutable state!)
-    let worker = Vm.new(w_cfg)?
-    worker.protos = vm.protos.clone()
-    worker.sync_proto_consts()
-    let w_args: Vec<bloodmoon.runtime.Value> = []
-    for i in arg_start..args.len() {
-        w_args.push(marshal_to_worker(vm, mut worker, args[i])?)
-    }
-    let w_env_uv = worker.alloc_upvalue_raw(.Closed(.Table(worker.env)), .Pinned)
-    let w_cl = worker.alloc_closure_raw(target_pid, [w_env_uv], .YoungSuspect)
 
     let h = vm.alloc_table_raw(0, 6, .YoungSuspect)
     vm.table_raw_set_str(h, "_mode", .Str(vm.intern_str("compute")))?
     vm.table_raw_set_str(h, "_scope", .Table(scope_h))?
-    vm.table_raw_set_str(h, "_done", .Bool(true))?
-
-    let w_res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try {
-        worker.call_value(.Closure(w_cl), w_args)?
-    }
-    match w_res {
-        .Ok(vals) => {
-            vm.table_raw_set_str(h, "_ok", .Bool(true))?
-            let res_tbl = vm.alloc_table_raw(vals.len(), 0, .YoungSuspect)
-            for i in 0..vals.len() {
-                let mv = marshal_from_worker(mut vm, worker, vals[i])?
-                vm.table_raw_set(res_tbl, .Int((i + 1).to_i64()), mv)?
-            }
-            vm.table_raw_set_str(h, "_res", .Table(res_tbl))?
-            vm.table_raw_set_str(h, "_nres", .Int(vals.len().to_i64()))?
-        }
-        .Err(err) => {
-            vm.table_raw_set_str(h, "_ok", .Bool(false))?
-            vm.table_raw_set_str(h, "_err", marshal_from_worker(mut vm, worker, worker.error_value(err))?)?
-        }
-    }
     vm.table_set_metatable(h, .Some(vm.task_meta.handle_mt))?
+    finish_compute_task(mut vm, h, run_task(task, known))?
     [.Table(h)]
+}
+
+/// Keeps the outcome of a compute task in its handle `h`.
+priv fn finish_compute_task(mut vm: Vm, h: bloodmoon.mem.Handle, r: WorkerResult) fails { VmError } {
+    if r.output.ends_with("\n") && !has_console(vm) {
+        write_output(mut vm, r.output[0..r.output.len() - 1].clone())
+        vm.output_open = false
+    } else if !r.output.is_empty() {
+        write_output(mut vm, r.output)
+    }
+    vm.table_raw_set_str(h, "_done", .Bool(true))?
+    let vals = unpack(mut vm, r.vals, 0) catch {
+        e => {
+            vm.table_raw_set_str(h, "_ok", .Bool(false))?
+            vm.table_raw_set_str(h, "_err", .Str(vm.intern_str(e.msg)))?
+            return
+        }
+    }
+    vm.table_raw_set_str(h, "_ok", .Bool(r.ok))?
+    if r.ok { store_results(mut vm, h, vals)? } else { vm.table_raw_set_str(h, "_err", vals[0])? }
+}
+
+/// What a worker VM may use. It can't start workers itself.
+priv fn worker_config(vm: Vm) -> StdlibConfig {
+    let cfg = match vm.task_meta.worker_preset {
+        1 => StdlibConfig.embedded()
+        2 => vm.task_meta.parent_cfg
+        _ => StdlibConfig.sandbox()
+    }
+    cfg.task_compute = false
+    cfg.max_workers = 0
+    cfg
 }
 
 pub fn call_task_native(

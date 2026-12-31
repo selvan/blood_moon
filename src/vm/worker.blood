@@ -1,0 +1,364 @@
+namespace bloodmoon.vm
+
+// Compute tasks: `s:spawn({ kind = "compute" }, f, ...)`. Each runs in a VM of its own, so it shares
+// nothing with the program. The function, its arguments and its results travel as plain data.
+
+/// A Lua value without its VM. The numbers are places in `Packed`.
+@derive(Copy)
+priv enum Item {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(u32)
+    Table(u32)
+    Func(u32)
+    /// A place in `natives`.
+    Native(u32)
+    /// The table of globals. Each VM has its own.
+    Globals
+}
+
+priv struct PackedTable {
+    array: Vec<Item> = []
+    /// Keys and values in turn.
+    pairs: Vec<Item> = []
+}
+
+priv struct PackedFunc {
+    proto: u32
+    cells: Vec<u32> = []
+}
+
+/// Copies of values and of all that they lead to.
+@derive(std.Default)
+pub struct Packed {
+    roots: Vec<Item> = []
+    texts: Vec<str> = []
+    tables: Vec<PackedTable> = []
+    funcs: Vec<PackedFunc> = []
+    /// Captured variables. Functions that share one still do so in the copy.
+    cells: Vec<Item> = []
+    /// The numbers of built-in functions, which are the same everywhere, and where they come from.
+    natives: Vec<(u32, str)> = []
+    /// The code of `funcs` for a worker. Empty on the way back: `proto` is then the program's number.
+    protos: Vec<bloodmoon.isa.Proto> = []
+}
+
+/// Where a value comes from, for messages.
+@derive(Copy)
+priv enum Origin {
+    Argument { n: u64 }
+    /// Captured variable `at` of the function with the code `proto`.
+    Captured { proto: u32, at: u64 }
+    Result { n: u64 }
+}
+
+priv struct Packer {
+    out: Packed = Packed {}
+    texts: Map<bloodmoon.mem.Handle, u32> = Map.new()
+    tables: Map<bloodmoon.mem.Handle, u32> = Map.new()
+    funcs: Map<bloodmoon.mem.Handle, u32> = Map.new()
+    cells: Map<bloodmoon.mem.Handle, u32> = Map.new()
+    /// The functions of the program that a worker knows, by the worker's number.
+    protos: Vec<u32> = []
+    proto_at: Map<u32, u32> = Map.new()
+    /// Whether the values go to a worker.
+    to_worker: bool
+    /// Tables and functions whose content isn't copied yet.
+    open: Vec<(bloodmoon.runtime.Value, Origin)> = []
+}
+
+priv fn origin_text(vm: Vm, from: Origin) -> str {
+    match from {
+        .Argument { n } => "argument $n"
+        .Captured { proto, at } => "variable '${upvalue_name(vm.protos[proto.to_u64()], at)}'"
+        .Result { n } => "result $n"
+    }
+}
+
+priv fn refuse(vm: Vm, what: str, from: Origin) -> VmError {
+    vm_err(.TypeError, "$what can't be copied ${if from is .Result { .. } { "from" } else { "to" }} a compute task (${origin_text(vm, from)})", 0, 0)
+}
+
+priv fn pack_value(vm: Vm, mut p: Packer, v: bloodmoon.runtime.Value, from: Origin) -> Item fails { VmError } {
+    match v {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Float(f) => .Float(f)
+        .Str(h) => {
+            if p.texts.lookup(h) is .Some(at) { return .Text(at) }
+            let at = p.out.texts.len().to_u32()
+            p.out.texts.push(vm.get_str(h)?.to_owned())
+            p.texts.insert(h, at)
+            .Text(at)
+        }
+        .Table(h) => {
+            if h == vm.env { return .Globals }
+            if p.tables.lookup(h) is .Some(at) { return .Table(at) }
+            if table_at(vm, h)?.metatable is .Some(_) { fail refuse(vm, "a table with a metatable", from) }
+            let at = p.out.tables.len().to_u32()
+            p.out.tables.push(PackedTable {})
+            p.tables.insert(h, at)
+            p.open.push((v, from))
+            .Table(at)
+        }
+        .Closure(h) => {
+            if p.funcs.lookup(h) is .Some(at) { return .Func(at) }
+            let cl = vm.closures.get_view(h) catch { _ => fail vm_err(.StaleHandle, "stale closure #${h.index}", 0, 0) }
+            let proto = if p.to_worker {
+                pack_proto(vm, mut p, cl.proto_id)
+            } else {
+                // The program doesn't have the code that a worker has loaded.
+                if cl.proto_id.to_u64() >= p.protos.len() { fail refuse(vm, "a function that was loaded there", from) }
+                p.protos[cl.proto_id.to_u64()]
+            }
+            let at = p.out.funcs.len().to_u32()
+            p.out.funcs.push(PackedFunc { proto })
+            p.funcs.insert(h, at)
+            p.open.push((v, from))
+            .Func(at)
+        }
+        .NativeFn(id) => {
+            if id >= HOST_CALL_BASE { fail refuse(vm, "a function that isn't written in Lua", from) }
+            p.out.natives.push((id, origin_text(vm, from)))
+            .Native((p.out.natives.len() - 1).to_u32())
+        }
+        .Thread(_) => fail refuse(vm, "a coroutine", from)
+        .UserData(_) => fail refuse(vm, "a userdata value", from)
+    }
+}
+
+/// The worker's number for the function code `id`, which it gets with all functions inside it.
+priv fn pack_proto(vm: Vm, mut p: Packer, id: u32) -> u32 {
+    if p.proto_at.lookup(id) is .Some(at) { return at }
+    let first = p.protos.len()
+    p.protos.push(id)
+    p.proto_at.insert(id, first.to_u32())
+    let i = first
+    while i < p.protos.len() {
+        let code = vm.protos[p.protos[i].to_u64()].clone()
+        for k in 0..code.protos.len() {
+            let inner = code.protos[k]
+            let at = p.proto_at.lookup(inner) ?? p.protos.len().to_u32()
+            if at.to_u64() == p.protos.len() {
+                p.protos.push(inner)
+                p.proto_at.insert(inner, at)
+            }
+            code.protos[k] = at
+        }
+        p.out.protos.push(move code)
+        i += 1
+    }
+    first.to_u32()
+}
+
+/// Copies what the open tables and functions hold, and what that leads to.
+priv fn pack_open(vm: Vm, mut p: Packer) fails { VmError } {
+    while (try p.open.pop()).ok() is .Some((v, from)) {
+        match v {
+            .Table(h) => {
+                let at = (p.tables.lookup(h) ?? 0).to_u64()
+                let t = table_at(vm, h)?
+                let array: Vec<Item> = Vec.with_capacity<Item>(t.array.len())
+                for i in 0..t.array.len() { array.push(pack_value(vm, mut p, t.array[i], from)?) }
+                let pairs: Vec<Item> = Vec.with_capacity<Item>(t.hash_len * 2)
+                for i in 0..t.nodes.len() {
+                    // The key of a removed entry may be gone.
+                    if t.nodes[i].val is .Nil { continue }
+                    pairs.push(pack_value(vm, mut p, t.nodes[i].key, from)?)
+                    pairs.push(pack_value(vm, mut p, t.nodes[i].val, from)?)
+                }
+                p.out.tables[at] = PackedTable { array: move array, pairs: move pairs }
+            }
+            .Closure(h) => {
+                let at = (p.funcs.lookup(h) ?? 0).to_u64()
+                let cl = vm.closures.get_view(h) catch { _ => continue }
+                let cells: Vec<u32> = []
+                for i in 0..cl.upvals.len() {
+                    let cell = cl.upvals[i]
+                    if p.cells.lookup(cell) is .Some(known) {
+                        cells.push(known)
+                        continue
+                    }
+                    let place = p.out.cells.len()
+                    p.out.cells.push(.Nil)
+                    p.cells.insert(cell, place.to_u32())
+                    cells.push(place.to_u32())
+                    let here: Origin = if from is .Result { .. } { from } else { .Captured { proto: cl.proto_id, at: i } }
+                    let item = pack_value(vm, mut p, read_upvalue(vm, cell), here)?
+                    p.out.cells[place] = item
+                }
+                p.out.funcs[at].cells = move cells
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Makes the values of `p` in `vm`. The code of its functions starts at `first_proto`. Nothing may
+/// collect until they are in use.
+priv fn unpack(mut vm: Vm, p: Packed, first_proto: u32) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    // The values can outlive a `mem.scope` that happens to run now.
+    let scoped = vm.in_arena_scope
+    vm.in_arena_scope = false
+    let out: Result<Vec<bloodmoon.runtime.Value>, VmError> = try unpack_all(mut vm, p, first_proto)
+    vm.in_arena_scope = scoped
+    match move out {
+        .Ok(vals) => move vals
+        .Err(e) => fail e
+    }
+}
+
+/// The new places of what is in a `Packed`.
+priv struct Unpacked {
+    texts: Vec<bloodmoon.mem.Handle> = []
+    tables: Vec<bloodmoon.mem.Handle> = []
+    funcs: Vec<bloodmoon.mem.Handle> = []
+    /// The built-in functions that the program can reach, once that is needed.
+    natives: Option<Set<u32>> = .None
+}
+
+priv fn unpack_all(mut vm: Vm, p: Packed, first_proto: u32) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let u = Unpacked {}
+    for s in p.texts { u.texts.push(vm.intern_str(s)) }
+    for t in p.tables { u.tables.push(vm.alloc_table_raw(t.array.len(), t.pairs.len() / 2, .YoungSuspect)) }
+    let cells: Vec<bloodmoon.mem.Handle> = []
+    for _ in p.cells { cells.push(vm.alloc_upvalue_raw(.Closed(.Nil), .YoungSuspect)) }
+    for f in p.funcs {
+        let own: Vec<bloodmoon.mem.Handle> = []
+        for c in f.cells { own.push(cells[c.to_u64()]) }
+        u.funcs.push(vm.alloc_closure_raw(first_proto + f.proto, move own, .YoungSuspect))
+    }
+    for i in 0..p.cells.len() { write_upvalue(mut vm, cells[i], unpack_item(vm, mut u, p, p.cells[i])?) }
+    for i in 0..p.tables.len() {
+        let t = p.tables[i]
+        let array: Vec<bloodmoon.runtime.Value> = Vec.with_capacity<bloodmoon.runtime.Value>(t.array.len())
+        for item in t.array { array.push(unpack_item(vm, mut u, p, item)?) }
+        let at = u.tables[i].index.to_u64()
+        vm.table_data[at].array = move array
+        let k: u64 = 0
+        while k < t.pairs.len() {
+            let key = unpack_item(vm, mut u, p, t.pairs[k])?
+            let val = unpack_item(vm, mut u, p, t.pairs[k + 1])?
+            let _ = vm.table_data[at].set(key, val)
+            k += 2
+        }
+    }
+    let out: Vec<bloodmoon.runtime.Value> = Vec.with_capacity<bloodmoon.runtime.Value>(p.roots.len())
+    for item in p.roots { out.push(unpack_item(vm, mut u, p, item)?) }
+    move out
+}
+
+priv fn unpack_item(vm: Vm, mut u: Unpacked, p: Packed, item: Item) -> bloodmoon.runtime.Value fails { VmError } {
+    match item {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Float(f) => .Float(f)
+        .Text(at) => .Str(u.texts[at.to_u64()])
+        .Table(at) => .Table(u.tables[at.to_u64()])
+        .Func(at) => .Closure(u.funcs[at.to_u64()])
+        .Globals => .Table(vm.env)
+        .Native(at) => {
+            let (id, place) = p.natives[at.to_u64()]
+            if u.natives is .None { u.natives = .Some(library_functions(vm)) }
+            // A copy must not lead to a library that this VM doesn't have.
+            if u.natives is .Some(known) && !known.contains(id) {
+                fail unlocated("a built-in function can't be copied to a VM that doesn't have it ($place)")
+            }
+            .NativeFn(id)
+        }
+    }
+}
+
+/// The built-in functions among the globals and in the tables there.
+priv fn library_functions(vm: Vm) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let globals = table_at(vm, vm.env) catch { _ => return out }
+    for node in globals.nodes {
+        match node.val {
+            .NativeFn(id) => out.insert(id)
+            .Table(h) => {
+                let lib = table_at(vm, h) catch { _ => continue }
+                for entry in lib.nodes { if entry.val is .NativeFn(id) { out.insert(id) } }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// --- Tasks ---
+
+/// A compute task on its way to a worker.
+pub struct WorkerTask {
+    id: u64
+    /// The function, then its arguments.
+    call: Packed
+    cfg: StdlibConfig
+    max_native_depth: u64
+    /// Where `math.random` starts.
+    seed: u64
+}
+
+pub struct WorkerResult {
+    id: u64
+    ok: bool
+    /// The results, or the error value.
+    vals: Packed
+    /// What the task printed.
+    output: str = ""
+}
+
+/// Also returns the program's numbers of the functions that go along.
+priv fn pack_call(vm: Vm, f: bloodmoon.mem.Handle, args: Vec<bloodmoon.runtime.Value>, arg_start: u64) -> (Packed, Vec<u32>) fails { VmError } {
+    let p = Packer { to_worker: true }
+    p.out.roots.push(pack_value(vm, mut p, .Closure(f), .Argument { n: 0 })?)
+    for i in arg_start..args.len() {
+        p.out.roots.push(pack_value(vm, mut p, args[i], .Argument { n: i - arg_start + 1 })?)
+    }
+    pack_open(vm, mut p)?
+    (std.mem.take(mut p.out), std.mem.take(mut p.protos))
+}
+
+priv fn pack_results(vm: Vm, vals: Vec<bloodmoon.runtime.Value>, known: Vec<u32>) -> Packed fails { VmError } {
+    let p = Packer { to_worker: false, protos: known.clone() }
+    for i in 0..vals.len() { p.out.roots.push(pack_value(vm, mut p, vals[i], .Result { n: i + 1 })?) }
+    pack_open(vm, mut p)?
+    std.mem.take(mut p.out)
+}
+
+/// Runs a task in a new VM. `known` has the numbers that the program knows the task's functions by.
+priv fn run_task(task: WorkerTask, known: Vec<u32>) -> WorkerResult {
+    let vm = Vm.new(task.cfg) catch { e => return failed_task(task.id, e.msg) }
+    vm.max_native_depth = task.max_native_depth
+    let _ = seed_random(mut vm, task.seed, 0)
+    let out = WorkerResult { id: task.id, ok: true, vals: Packed {} }
+    let res: Result<Packed, VmError> = try {
+        vm.protos = task.call.protos.clone()
+        vm.sync_proto_consts()
+        let call = unpack(mut vm, task.call, 0)?
+        let args: Vec<bloodmoon.runtime.Value> = []
+        for i in 1..call.len() { args.push(call[i]) }
+        pack_results(vm, vm.call_value(call[0], args)?, known)?
+    }
+    match move res {
+        .Ok(vals) => out.vals = move vals
+        .Err(e) => {
+            out.ok = false
+            let v = vm.error_value(e)
+            out.vals = pack_results(vm, [v], known) catch { _ => text_only(vm.error_text(e)) }
+        }
+    }
+    for i in 0..vm.output.len() {
+        out.output.push(vm.output[i])
+        if i + 1 < vm.output.len() || !vm.output_open { out.output.push("\n") }
+    }
+    out
+}
+
+priv fn text_only(s: str) -> Packed { Packed { roots: [.Text(0)], texts: [s.clone()] } }
+
+priv fn failed_task(id: u64, msg: str) -> WorkerResult { WorkerResult { id, ok: false, vals: text_only(msg) } }
