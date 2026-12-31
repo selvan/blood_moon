@@ -1,0 +1,124 @@
+/// Calls all functions of rules.lua, right and wrong.
+namespace lua_app
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { all()?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+    }
+}
+
+fn error_of<T>(r: Result<T, moonbind_run.LuaError>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
+
+fn all() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
+    let lua = moonbind_run.new_lua()?
+    assert rules.damage(mut lua, 10.0, 3)? == 30.0
+    assert rules.calls(mut lua)? == 1
+    let (s, n) = rules.greeting(mut lua, "Ann", .Some("Dr."))?
+    assert s == "Hello Dr. Ann" && n == 13
+    assert rules.greeting(mut lua, "Bob", .None)?.1 == 9
+    let g: str = rules.greet(mut lua, "Ann")?
+    assert g == "Hello Ann"
+    assert rules.greeting(mut lua, "Bob")?.0 == "Hello Bob"
+    let _: moonbind_run.Unused = rules.greet(mut lua, "Ann")?
+    rules.log(mut lua, "one")?
+    rules.log(mut lua, 2i64)?
+    assert lua.output() == "log\tone\nlog\t2\n" && lua.output() == ""
+
+    // Any type that fits, without comments
+    let i: i64 = rules.same(mut lua, 5i64)?
+    let f: f64 = rules.same(mut lua, 5i64)?
+    let u: u8 = rules.same(mut lua, 255i64)?
+    let b: bool = rules.same(mut lua, true)?
+    let o: Option<str> = rules.same(mut lua, "x")?
+    let none: Option<i64> = rules.same(mut lua, Option<i64>.None)?
+    assert i == 5 && f == 5.0 && u == 255 && b && o == .Some("x") && none == .None
+    let whole: i64 = rules.same(mut lua, 5.0f64)?
+    assert whole == 5 && rules.same<i64, i64>(mut lua, 7i64)? == 7
+
+    // Wrong ones are failures
+    let e1: Result<i64, moonbind_run.LuaError> = try rules.same(mut lua, "x")
+    is_error(error_of(e1), "bad result of 'rules.same' (number expected, got string)")?
+    let e2: Result<bool, moonbind_run.LuaError> = try rules.same(mut lua, 1i64)
+    is_error(error_of(e2), "bad result of 'rules.same' (boolean expected, got number)")?
+    let e3: Result<u8, moonbind_run.LuaError> = try rules.same(mut lua, 256i64)
+    is_error(error_of(e3), "bad result of 'rules.same' (256 doesn't fit u8)")?
+    let e4: Result<str, moonbind_run.LuaError> = try rules.same(mut lua, Option<str>.None)
+    is_error(error_of(e4), "bad result of 'rules.same' (string expected, got nil)")?
+    let e5: Result<u64, moonbind_run.LuaError> = try rules.same(mut lua, std.u64.MAX)
+    is_error(error_of(e5), "bad argument 'x' to 'rules.same' (the result 18446744073709551615 is too large for Lua)")?
+    is_error(error_of(try rules.wrong(mut lua, 0)), "bad result of 'rules.wrong' (number expected, got string)")?
+
+    let small = std.perf.rss_bytes() ?? 0
+    // Errors in Lua. The next call works as if nothing had been.
+    let wanted = [
+        "rules.lua:31: stop", "plain", "(error object is a table value)", "own text", "rules.lua:35: attempt to index a number value (local 'how')",
+        "rules.lua:36: stack overflow", "attempt to yield from outside a coroutine", "rules.lua:38: closed"
+    ]
+    for k in 0..wanted.len() {
+        let r: Result<str, moonbind_run.LuaError> = try rules.fail(mut lua, k + 1)
+        is_error(error_of(r), wanted[k])?
+        let fine: str = rules.fail(mut lua, 0i64)?
+        assert fine == "fine"
+    }
+    assert rules.calls(mut lua)? == -1
+
+    let large = std.perf.rss_bytes() ?? 0
+    std.sys.Stdio.eprintln("memory: ${small / 1000000} MB, ${large / 1000000} MB after a stack overflow")
+    let sum: i64 = rules.tasks(mut lua, 10i64)?
+    assert sum == 110
+    // One call inside another
+    let both: f64 = rules.same(mut lua, rules.damage(mut lua, 2.0, 4)?)?
+    assert both == 8.0
+    // Another Lua has variables of its own.
+    let other = moonbind_run.new_lua()?
+    assert rules.calls(mut other)? == 0
+    rules.remove(mut other)?
+    let gone: Result<str, moonbind_run.LuaError> = try rules.greet(mut other, "x")
+    is_error(error_of(gone), "rules.greet is no function any more, but a nil value")?
+    let still: str = rules.greet(mut lua, "x")?
+    assert still == "Hello x"
+    // Errors by the thousand leave nothing behind.
+    for _ in 0..20000 { let r: Result<str, moonbind_run.LuaError> = try rules.fail(mut lua, 1i64); assert error_of(r) == wanted[0] }
+
+    measure(mut lua)?
+}
+
+/// The text of a failed check goes the same way as an error in Lua.
+fn is_error(got: str, want: str) fails { moonbind_run.LuaError } { if !got.starts_with(want) { fail moonbind_run.LuaError { message: "got: $got\nwanted: $want" } } }
+
+fn measure(mut lua: moonbind_run.Lua) needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
+    let rounds: i64 = 1000000
+    let start = std.perf.now_ns()
+    let all = 0.0
+    for i in 0..rounds { all += rules.damage(mut lua, 0.5, i)? }
+    let typed = std.perf.now_ns() - start
+    start = std.perf.now_ns()
+    let sum: i64 = 0
+    for i in 0..rounds { let x: i64 = rules.same(mut lua, i)?; sum += x }
+    let any = std.perf.now_ns() - start
+    let hand = by_hand(rounds) ?? 0
+    let before = std.perf.rss_bytes() ?? 0
+    start = std.perf.now_ns()
+    for i in 0..rounds { let s: str = rules.greet(mut lua, "number $i")?; sum += s.len().to_i64() }
+    let text = std.perf.now_ns() - start
+    for _ in 0..1000 { let n: i64 = rules.garbage(mut lua, 1000i64)?; sum += n }
+    let after = std.perf.rss_bytes() ?? 0
+    std.sys.Stdio.eprintln("with comments ${typed / 1000000} ns, without ${any / 1000000} ns, by hand ${hand / 1000000} ns, text ${text / 1000000} ns; memory before ${before / 1000000} MB, after ${after / 1000000} MB ($all $sum)")
+}
+
+/// The same as `rules.damage`, with what Blood Moon itself has.
+fn by_hand(rounds: i64) -> u64 fails { bloodmoon.vm.VmError, bloodmoon.compiler.CompileError } {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())?
+    let main = bloodmoon.compiler.compile_chunk(mut vm, "local calls = 0 function damage(base, level) calls = calls + 1; return base * level end", "=hand")?
+    let _ = vm.run_proto(main)?
+    let start = std.perf.now_ns()
+    let all = 0.0
+    for i in 0..rounds {
+        let f = vm.get_global("damage")?
+        let args: Vec<bloodmoon.runtime.Value> = [.Float(0.5), .Int(i)]
+        let r = vm.call_value(f, args)?
+        let x: f64 = vm.from_lua<f64>(r[0])?
+        all += x
+    }
+    if all == 0.0 { 0 } else { std.perf.now_ns() - start }
+}

@@ -1,0 +1,129 @@
+/// Blood code that calls Lua: what the packages that moonbind makes of Lua scripts have in common.
+namespace moonbind_run
+
+/// An error in Lua, or a value that doesn't fit. `message` has the position in the script if there is one.
+@derive(Show, Eq)
+pub struct LuaError { pub message: str }
+
+/// Lua, with all scripts that were called so far. They share their globals.
+pub struct Lua {
+    vm: bloodmoon.vm.Vm
+    collector: Collector = Collector {}
+}
+
+/// Nothing is bound to tables here.
+struct Unbound {}
+
+impl Bound for Unbound { fn sweep(mut b: Unbound, vm: bloodmoon.vm.Vm) {} }
+
+/// Lua without files, network and environment.
+pub fn new_lua() -> Lua fails { LuaError } {
+    try { Lua { vm: bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.embedded())? } } catch { bloodmoon.vm.VmError { msg, .. } => fail LuaError { message: msg } }
+}
+
+/// What `print` has written since the last time.
+pub fn Lua.output(mut l: Lua) -> str {
+    if l.vm.output.len() == 0 { return "" }
+    let open = l.vm.output_open
+    let out = std.text.join(std.mem.take(mut l.vm.output), "\n")
+    l.vm.output_open = false
+    if !open { out.push("\n") }
+    out
+}
+
+/// The function `f` of the script `name`, which runs first if it hasn't yet. To call before the arguments are made: the
+/// collector runs only while Lua does, so from then on it can't free them.
+pub fn Lua.function(mut l: Lua, name: str, text: str, f: str) -> bloodmoon.runtime.Value fails { LuaError } {
+    l.collector.run(mut l.vm, mut Unbound {})
+    let depth = l.vm.frames.len()
+    let top = l.vm.top
+    match try { load_module(mut l.vm, name, text)? } {
+        .Ok(module) => {
+            let key = l.vm.intern_str(f)
+            let v = (try l.vm.table_raw_get(module, .Str(key))).ok() ?? .Nil
+            if v is .Closure(_) || v is .NativeFn(_) { return v }
+            fail LuaError { message: "$name.$f is no function any more, but a ${l.vm.shown_type(v)} value" }
+        }
+        .Err(e) => fail l.caught(depth, top, e)
+    }
+}
+
+pub fn Lua.call(mut l: Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { LuaError } {
+    let depth = l.vm.frames.len()
+    let top = l.vm.top
+    match try l.vm.call_value(f, args) {
+        .Ok(vals) => move vals
+        .Err(e) => fail l.caught(depth, top, e)
+    }
+}
+
+/// Ends all that the error has left open, as `pcall` does.
+fn Lua.caught(mut l: Lua, depth: u64, top: u64, e: bloodmoon.vm.VmError) -> LuaError {
+    let v = arg(l.vm.catch_error(bloodmoon.vm.PendingPcall { depth, top }, e), 1)
+    let has_text = v is .Str(_) || v is .Int(_) || v is .Float(_) || !(((try l.vm.metafield(v, "__tostring")).ok() ?? .Nil) is .Nil)
+    let text: Option<str> = if has_text { (try l.vm.value_to_str(v)).ok() } else { .None }
+    LuaError { message: text ?? "(error object is a ${v.type_name()} value)" }
+}
+
+/// What the script returns. `require` finds it, too.
+fn load_module(mut vm: bloodmoon.vm.Vm, name: str, text: str) -> bloodmoon.mem.Handle fails { bloodmoon.vm.VmError } {
+    let key = vm.intern_str(name)
+    if vm.table_raw_get(vm.pkg.loaded_tbl, .Str(key))? is .Table(t) { return t }
+    let main = try { bloodmoon.compiler.compile_chunk(mut vm, without_start(text), "$name.lua")? } catch { bloodmoon.compiler.CompileError { msg, line } => fail failure("$name.lua:$line: $msg") }
+    let v = arg(vm.run_main(main, [])?, 0)
+    let .Table(t) = v else { fail failure("$name.lua returns a ${vm.shown_type(v)} value instead of a table") }
+    vm.table_raw_set_str(vm.pkg.loaded_tbl, name, v)?
+    t
+}
+
+// --- Values whose type only Blood knows ---
+
+pub trait ToLua { fn to_lua(x: Self, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value from {} fails { bloodmoon.vm.VmError } }
+pub trait FromLua { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> Self from {} fails { Wrong } }
+
+/// The argument `param` of `f`.
+pub fn Lua.give<T: ToLua>(mut l: Lua, x: T, param: str, f: str) -> bloodmoon.runtime.Value fails { LuaError } {
+    try { ToLua.to_lua(x, mut l.vm)? } catch { bloodmoon.vm.VmError { msg, .. } => fail LuaError { message: "bad argument '$param' to '$f' ($msg)" } }
+}
+
+/// Result `i` of `f`, from 0.
+pub fn Lua.take<T: FromLua>(mut l: Lua, vals: Vec<bloodmoon.runtime.Value>, i: u64, f: str) -> T fails { LuaError } {
+    try { FromLua.from_lua(arg(vals, i), mut l.vm)? } catch { Wrong { why } => fail LuaError { message: "bad result${if i == 0 { "" } else { " #${i + 1}" }} of '$f' ($why)" } }
+}
+
+impl ToLua for i64 { fn to_lua(x: i64, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Int(x) } }
+impl ToLua for i32 { fn to_lua(x: i32, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Int(x.to_i64()) } }
+impl ToLua for i16 { fn to_lua(x: i16, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Int(x.to_i64()) } }
+impl ToLua for i8 { fn to_lua(x: i8, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Int(x.to_i64()) } }
+impl ToLua for u64 { fn to_lua(x: u64, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { u64_value(x)? } }
+impl ToLua for u32 { fn to_lua(x: u32, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Int(x.to_i64()) } }
+impl ToLua for u16 { fn to_lua(x: u16, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Int(x.to_i64()) } }
+impl ToLua for u8 { fn to_lua(x: u8, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Int(x.to_i64()) } }
+impl ToLua for f64 { fn to_lua(x: f64, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Float(x) } }
+impl ToLua for f32 { fn to_lua(x: f32, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Float(x.to_f64()) } }
+impl ToLua for bool { fn to_lua(x: bool, mut _vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { .Bool(x) } }
+impl ToLua for str { fn to_lua(x: str, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { text_value(mut vm, x) } }
+impl<T: ToLua> ToLua for Option<T> {
+    fn to_lua(x: Option<T>, mut vm: bloodmoon.vm.Vm) -> bloodmoon.runtime.Value fails { bloodmoon.vm.VmError } { match x { .Some(v) => ToLua.to_lua(v, mut vm)?, .None => .Nil } }
+}
+
+impl FromLua for i64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> i64 fails { Wrong } { to_i64(mut vm, v)? } }
+impl FromLua for i32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> i32 fails { Wrong } { to_i32(mut vm, v)? } }
+impl FromLua for i16 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> i16 fails { Wrong } { to_i16(mut vm, v)? } }
+impl FromLua for i8 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> i8 fails { Wrong } { to_i8(mut vm, v)? } }
+impl FromLua for u64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> u64 fails { Wrong } { to_u64(mut vm, v)? } }
+impl FromLua for u32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> u32 fails { Wrong } { to_u32(mut vm, v)? } }
+impl FromLua for u16 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> u16 fails { Wrong } { to_u16(mut vm, v)? } }
+impl FromLua for u8 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> u8 fails { Wrong } { to_u8(mut vm, v)? } }
+impl FromLua for f64 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> f64 fails { Wrong } { to_f64(mut vm, v)? } }
+impl FromLua for f32 { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> f32 fails { Wrong } { to_f32(mut vm, v)? } }
+impl FromLua for bool { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> bool fails { Wrong } { to_bool(mut vm, v)? } }
+impl FromLua for str { fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> str fails { Wrong } { to_text(mut vm, v)? } }
+impl<T: FromLua> FromLua for Option<T> {
+    fn from_lua(v: bloodmoon.runtime.Value, mut vm: bloodmoon.vm.Vm) -> Option<T> fails { Wrong } { if v is .Nil { return .None }; .Some(FromLua.from_lua(v, mut vm)?) }
+}
+
+/// For a result that isn't needed, whatever it is: `let _: moonbind_run.Unused = rules.greet(mut lua, "Ann")?`
+pub struct Unused {}
+
+impl FromLua for Unused { fn from_lua(_v: bloodmoon.runtime.Value, mut _vm: bloodmoon.vm.Vm) -> Unused fails { Wrong } { Unused {} } }

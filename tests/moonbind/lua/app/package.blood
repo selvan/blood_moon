@@ -1,0 +1,9 @@
+Package {
+    name: "lua_app"
+    entry: "lua_app.main"
+    deps: [
+        Dep { name: "bloodmoon", source: .Path { path: "../../../.." }, allow_ffi: true }
+        Dep { name: "rules", source: .Path { path: "../rules" } }
+        Dep { name: "moonbind_run", source: .Path { path: "../../../../tools/moonbind/run" }, allow_ffi: true }
+    ]
+}

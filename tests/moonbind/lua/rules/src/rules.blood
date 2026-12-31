@@ -1,0 +1,58 @@
+/// The functions of rules.lua. Written by hand, as moonbind will write it.
+namespace rules
+
+pub fn damage(mut l: moonbind_run.Lua, base: f64, level: i64) -> f64 fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "damage")?
+    let r = l.call(f, [l.give(base, "base", "rules.damage")?, l.give(level, "level", "rules.damage")?])?
+    l.take(r, 0, "rules.damage")?
+}
+pub fn calls(mut l: moonbind_run.Lua) -> i64 fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "calls")?
+    let r = l.call(f, [])?
+    l.take(r, 0, "rules.calls")?
+}
+pub fn greeting(mut l: moonbind_run.Lua, name: str, title: Option<str> = .None) -> (str, i64) fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "greeting")?
+    let r = l.call(f, [l.give(name, "name", "rules.greeting")?, l.give(title, "title", "rules.greeting")?])?
+    (l.take(r, 0, "rules.greeting")?, l.take(r, 1, "rules.greeting")?)
+}
+pub fn wrong(mut l: moonbind_run.Lua, n: i64) -> i64 fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "wrong")?
+    let r = l.call(f, [l.give(n, "n", "rules.wrong")?])?
+    l.take(r, 0, "rules.wrong")?
+}
+pub fn greet<A: moonbind_run.ToLua, R: moonbind_run.FromLua>(mut l: moonbind_run.Lua, name: A) -> R fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "greet")?
+    let r = l.call(f, [l.give(name, "name", "rules.greet")?])?
+    l.take(r, 0, "rules.greet")?
+}
+pub fn same<A: moonbind_run.ToLua, R: moonbind_run.FromLua>(mut l: moonbind_run.Lua, x: A) -> R fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "same")?
+    let r = l.call(f, [l.give(x, "x", "rules.same")?])?
+    l.take(r, 0, "rules.same")?
+}
+pub fn fail<A: moonbind_run.ToLua, R: moonbind_run.FromLua>(mut l: moonbind_run.Lua, how: A) -> R fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "fail")?
+    let r = l.call(f, [l.give(how, "how", "rules.fail")?])?
+    l.take(r, 0, "rules.fail")?
+}
+pub fn tasks<A: moonbind_run.ToLua, R: moonbind_run.FromLua>(mut l: moonbind_run.Lua, n: A) -> R fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "tasks")?
+    let r = l.call(f, [l.give(n, "n", "rules.tasks")?])?
+    l.take(r, 0, "rules.tasks")?
+}
+pub fn garbage<A: moonbind_run.ToLua, R: moonbind_run.FromLua>(mut l: moonbind_run.Lua, n: A) -> R fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "garbage")?
+    let r = l.call(f, [l.give(n, "n", "rules.garbage")?])?
+    l.take(r, 0, "rules.garbage")?
+}
+pub fn log<A: moonbind_run.ToLua>(mut l: moonbind_run.Lua, text: A) fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "log")?
+    let _ = l.call(f, [l.give(text, "text", "rules.log")?])?
+}
+pub fn remove(mut l: moonbind_run.Lua) fails { moonbind_run.LuaError } {
+    let f = l.function("rules", SCRIPT, "remove")?
+    let _ = l.call(f, [])?
+}
+
+const SCRIPT: str = "-- A Lua script that Blood calls. For tests/moonbind/lua.py.\nlocal rules = {}\nlocal calls = 0\n\n---@param base number\n---@param level integer\n---@return number\nfunction rules.damage(base, level) calls = calls + 1; return base * level end\n\n---@return integer\nfunction rules.calls() return calls end\n\n---@param name string\n---@param title? string\n---@return string\n---@return integer\nfunction rules.greeting(name, title)\n    local s = \"Hello \" .. (title and title .. \" \" or \"\") .. name\n    return s, #s\nend\n\n---@param n integer\n---@return integer\nfunction rules.wrong(n) return n == 0 and \"text\" or n end\n\n-- Without comments\nfunction rules.greet(name) return \"Hello \" .. name end\nfunction rules.same(x) return x end\nfunction rules.log(text) print(\"log\", text) end\nfunction rules.fail(how)\n    if how == 1 then error(\"stop\") end\n    if how == 2 then error(\"plain\", 0) end\n    if how == 3 then error({ code = 1 }) end\n    if how == 4 then error(setmetatable({}, { __tostring = function() return \"own text\" end })) end\n    if how == 5 then return how.x.y end\n    if how == 6 then return rules.fail(6) + 1 end\n    if how == 7 then coroutine.yield(1) end\n    if how == 8 then local t <close> = setmetatable({}, { __close = function() calls = -1 end }); error(\"closed\") end\n    return \"fine\"\nend\nfunction rules.tasks(n)\n    local sum = 0\n    task.scope(function(s) for i = 1, n do s:spawn(function() task.yield(); sum = sum + i end) end end)\n    local co = coroutine.wrap(function() for i = 1, n do coroutine.yield(i) end end)\n    for _ = 1, n do sum = sum + co() end\n    return sum\nend\nfunction rules.garbage(n) local t = {}; for i = 1, n do t[i] = { i } end; return #t end\nfunction rules.remove() rules.greet = nil end\n\nreturn rules\n"
