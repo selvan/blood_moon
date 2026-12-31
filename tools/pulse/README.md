@@ -37,6 +37,32 @@ Otherwise it returns a table of the file's `pub` functions.
 | integers | `wrapping_add wrapping_sub wrapping_mul` |
 | numbers and text | `std.num.min`, `std.num.max`, `std.num.clamp`, `a.cmp(b)` |
 | text | `len is_empty contains starts_with ends_with find find_from trim split lines replace repeat`, `s[a..b]`, `<`, `std.text.join`, `std.num.parse_i64`, `std.num.parse_f64` |
+| lists | `contains index_of get get_cloned insert remove swap_remove swap reverse truncate slice sort`, `Vec.filled`, `for x in xs[a..b]` |
+| lists, with a closure | `map filter retain fold any all find_index sort_by` |
+
+`sort` works for integers, `f64` and `str`; `contains` and `index_of` for everything with a derived `Eq`.
+
+A closure is written into the code that calls, as a loop. No function is made while the program runs:
+
+```blood
+g.shots.retain { s => s.life > 0 }
+```
+
+```lua
+local shots = g.shots
+local kept = 0
+for i = 1, #shots do
+  local s = shots[i]
+  if s.life > 0 then
+    kept = kept + 1
+    shots[kept] = s
+  end
+end
+list_truncate(shots, kept)
+```
+
+Only `sort_by` needs a Lua function. If it uses nothing from around it, it stands once at the top of the file.
+A closure that can fail, one that is stored, and one for a function of your own are refused.
 
 | Blood | Lua |
 |---|---|
@@ -67,7 +93,7 @@ name follows: `return nil, err, "game.Bad"`. A function without a result returns
 come last, also after a failure.
 
 For anything else, Pulse gives an error with the file and line, and writes no Lua.
-That includes type parameters, closures, `Map`, `Set`, `f32`, own `Eq` or `Show`, and lists of `Option`.
+That includes type parameters, other closures, `Map`, `Set`, `f32`, own `Eq` or `Show`, and lists of `Option`.
 
 ## Where Lua differs
 
@@ -109,6 +135,10 @@ A small function is some `let`s and one result, without `mut` parameters, branch
 Failures add little. A loop of calls with `?` was 4% slower in Blood Moon and 2% slower in C Lua than Lua written by hand
 that also rounds with `math.fmod`. With Lua's own `%`, which rounds negative numbers differently, the handwritten loop was
 38% faster in Blood Moon and 14% faster in C Lua.
+
+Blood's sort keeps equal items in order, and `table.sort` does not, so `sort_by`, and `sort` for `f64`, use a merge sort
+written in Lua. For 1,000 structs in random order it took 1.4 ms in Blood Moon and 0.55 ms in C Lua, `table.sort` with the
+same comparison 1.0 ms and 0.46 ms. For a list that is already in order it took a sixth of `table.sort`'s time.
 
 ## Tests
 

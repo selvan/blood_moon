@@ -1,0 +1,178 @@
+/// Closures written into a call of `std`. All but the one of `sort_by` become loops in the code
+/// that calls, so that no function is made while the program runs:
+///   xs.filter { x => x > 2 }      for i = 1, #xs do local x = xs[i]; if x > 2 then ... end end
+namespace pulse;
+
+/// The closure of a call, if its code can stand in the caller's.
+fn closure_of(x: Input, a: std.meta.Expr) -> std.meta.Closure fails { Gap } {
+    let std.meta.ExprNode.Closure { closure } = x.def.exprs[a.id] else { return gap(a, "a function used as a value")? }
+    if closure.fails.len() > 0 { return gap(a, "a closure that can fail")? }
+    let all = within(x, closure.body)
+    let loops: Set<u64> = Set.new()
+    for i in all { if x.def.exprs[i] is .For | .TailLoop { for k in within(x, std.meta.Expr { id: i }) { let _ = loops.insert(k) } } }
+    for i in all {
+        let e = std.meta.Expr { id: i }
+        match x.def.exprs[i] {
+            .Return => return gap(e, "`return` in a closure")?
+            .Break | .Recur if !loops.contains(i) => return gap(e, "a jump out of a closure")?
+            .Fail | .Propagate => { let out: Vec<str> = []; raised(x, closure.body, mut out); if out.len() > 0 { return gap(e, "a closure that can fail")? } }
+            _ => ()
+        }
+    }
+    closure.clone()
+}
+
+fn closure_slot(x: Input, a: std.meta.Expr, i: u64) -> Option<u32> { x.locals.binder_at(a.id, i) }
+
+/// A closure's code as statements at this point, and its result.
+fn closure_value(x: Input, mut o: Output, body: std.meta.Expr, own: bool) -> Lua fails { Gap } {
+    let named = o.bound.len()
+    let result = loop (e: std.meta.Expr = body) {
+        match x.def.exprs[e.id] {
+            .Let { value: v, body: rest, .. } if text_pieces(x, e) is .None => { if bind(x, mut o, v, x.locals.expr_at(e.id), rest)? { return gap(e, "a value that is never there")? }; continue(rest) }
+            .Block { stmts, has_tail, tail } if has_tail => {
+                for s in stmts { if nested(x, mut o, s, Dest.Drop, false)? { return gap(s, "a value that is never there")? } }
+                continue(tail)
+            }
+            _ => break e
+        }
+    }
+    let v = if own { owned(x, mut o, result)? } else { value(x, mut o, result)? }
+    o.bound.truncate(named)
+    v
+}
+
+/// The list in a local, so that a loop can use it.
+fn list_name(x: Input, mut o: Output, e: std.meta.Expr) -> str fails { Gap } {
+    let text = if direct(x, e) { place(x, mut o, e, false)? } else { value(x, mut o, e)?.text }
+    if is_name(text) { return text }
+    let name = fresh(mut o, if x.def.exprs[e.id] is .Field { field, .. } && !is_digits(field) { field.clone() } else { "list" })
+    line(mut o, "local $name = $text")
+    name
+}
+
+/// `into`: a new local for the result, not yet written.
+fn closure_loop(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>, into: Option<str>) -> Lua fails { Gap } {
+    if elem_ty(x, value_ty(x, args[0].value) ?? return gap(e, "a list of this type")?) is .None { return gap(e, "a list of this type")? }
+    let f = args[args.len() - 1].value
+    let c = closure_of(x, f)?
+    let what = last_label(name)
+    if what is "map" | "filter" && value_ty(x, e) is .None { return gap(e, "a result of this type")? }
+    let hint = match what { "map" | "filter" => "list", "fold" => "sum", "find_index" => "at", _ => "found" }
+    let out = if what == "retain" { "" } else { into.clone() ?? fresh(mut o, hint) }
+    let mark = o.active.len()
+    let list = list_name(x, mut o, args[0].value)?
+    let first = if what == "fold" { owned(x, mut o, args[1].value)?.text } else { "" }
+    match what {
+        "map" | "filter" => line(mut o, "local $out = {}")
+        "fold" => line(mut o, "local $out = $first")
+        "any" => line(mut o, "local $out = false")
+        "all" => line(mut o, "local $out = true")
+        "find_index" => line(mut o, "local $out")
+        _ => ()
+    }
+    let kept = if what == "retain" { fresh(mut o, "kept") } else { "" }
+    if what == "retain" { line(mut o, "local $kept = 0") }
+    let i = fresh(mut o, "i")
+    line(mut o, "for $i = 1, #$list do")
+    o.indent += 1
+    let inside = o.active.len()
+    let slot = closure_slot(x, f, if what == "fold" { 1 } else { 0 })
+    if what == "fold" && closure_slot(x, f, 0) is .Some(s) { o.names.insert(s.to_u64(), out.clone()) }
+    let item = declare(x, mut o, slot)
+    line(mut o, "local $item = $list[$i]")
+    if !(slot is .Some(s) && is_assigned(x, s)) { let _ = o.steady.insert(item.clone()) }
+    let t = elem_ty(x, value_ty(x, args[0].value) ?? return gap(e, "a list of this type")?) ?? return gap(e, "a list of this type")?
+    let v = closure_value(x, mut o, c.body, what is "map" | "fold")?
+    match what {
+        "map" => line(mut o, "$out[$i] = ${v.text}")
+        "fold" => line(mut o, "$out = ${v.text}")
+        "filter" => line(mut o, "if ${v.text} then $out[#$out + 1] = ${copy_of(x, mut o, t, atom(item)).text} end")
+        "retain" => {
+            line(mut o, "if ${v.text} then")
+            line(mut o, "  $kept = $kept + 1")
+            line(mut o, "  $list[$kept] = $item")
+            line(mut o, "end")
+        }
+        _ => {
+            let found = match what { "any" => "true".clone(), "all" => "false".clone(), _ => "$i - 1" }
+            line(mut o, if what == "all" { "if not ${wrapped(v, UNARY)} then" } else { "if ${v.text} then" })
+            line(mut o, "  $out = $found")
+            line(mut o, "  break")
+            line(mut o, "end")
+        }
+    }
+    leave_scope(mut o, inside)
+    o.indent -= 1
+    line(mut o, "end")
+    if what == "retain" { line(mut o, call(use_helper(mut o, "list_truncate"), [atom(list), atom(kept)]).text) }
+    leave_scope(mut o, mark)
+    if what == "retain" { return atom("nil") }
+    let _ = o.steady.insert(out.clone())
+    atom(out)
+}
+
+/// Whether the closure uses a local of the function around it.
+fn uses_outside(x: Input, f: std.meta.Expr, c: std.meta.Closure) -> bool {
+    let own: Set<u32> = Set.new()
+    for i in 0..c.params.len() { if closure_slot(x, f, i) is .Some(s) { let _ = own.insert(s) } }
+    let all = within(x, c.body)
+    let named: Vec<u32> = []
+    for i in all {
+        match x.def.exprs[i] {
+            .Local | .Param => named.push(x.locals.expr_at(i) ?? return true)
+            .Let => if x.locals.expr_at(i) is .Some(s) { let _ = own.insert(s) }
+            // Their names come from patterns.
+            .For | .Match | .Destructure | .Is | .Try | .TailLoop | .Closure => return true
+            _ => ()
+        }
+    }
+    named.any(|s| !own.contains(s))
+}
+
+/// `list.sort_by { a, b => ... }`. The Lua function says whether `a` has to come after `b`.
+fn sort_call(x: Input, mut o: Output, e: std.meta.Expr, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    let f = args[1].value
+    let c = closure_of(x, f)?
+    let list = place(x, mut o, args[0].value, false)?
+    let what = use_helper(mut o, "list_sort")
+    let apart = !uses_outside(x, f, c)
+    let mark = o.active.len()
+    let start = o.lines.len()
+    let depth = o.indent
+    if apart { o.indent = 0 }
+    o.indent += 1
+    let a = declare(x, mut o, closure_slot(x, f, 0))
+    let b = declare(x, mut o, closure_slot(x, f, 1))
+    let _ = o.steady.insert(a.clone())
+    let _ = o.steady.insert(b.clone())
+    let end = loop (at: std.meta.Expr = c.body) { if x.def.exprs[at.id] is .Block { stmts, has_tail, tail } && has_tail && stmts.len() == 0 { continue(tail) } else { break at } }
+    let v = if x.def.exprs[end.id] is .Call { args: both, .. } && reached(x, end)? is .Std(n) && n is "std.Ord.cmp" | "std.text.cmp" && inline(x, both[0].value) && inline(x, both[1].value) {
+        let vs = values(x, mut o, [both[0].value, both[1].value], false)?
+        match value_ty(x, both[0].value) ?? return gap(end, "comparing values of this type")? {
+            Ty.Float => call(use_helper(mut o, "after_f64"), vs)
+            Ty.Int { signed, bits } if !signed && bits == 64 => above(x, mut o, both[0].value, both[1].value, vs)
+            Ty.Int | Ty.Text => infix(vs[0], ">", vs[1], COMPARE)
+            _ => return gap(end, "comparing values of this type")?
+        }
+    } else { infix(closure_value(x, mut o, end, false)?, "==", atom("\"Greater\""), COMPARE) }
+    line(mut o, "return ${v.text}")
+    o.indent = depth
+    leave_scope(mut o, mark)
+    let body = o.lines.slice(start, o.lines.len())
+    o.lines.truncate(start)
+    if apart {
+        let name = fresh(mut o, "${o.own_name}_order")
+        let _ = o.taken.insert(name.clone())
+        o.before.push("local function $name($a, $b)")
+        for l in body { o.before.push(l.clone()) }
+        o.before.push("end")
+        o.before.push("")
+        line(mut o, "$what($list, $name)")
+    } else {
+        line(mut o, "$what($list, function($a, $b)")
+        for l in body { o.lines.push(l.clone()) }
+        line(mut o, "end)")
+    }
+    atom("nil")
+}

@@ -1,4 +1,4 @@
-/// The Lua of the helpers for Blood's `std`: numbers and text. `helper` in `lua.blood` asks here.
+/// The Lua of the helpers for Blood's `std`: numbers, text and lists. `helper` in `lua.blood` asks here.
 namespace pulse;
 
 fn std_helper(name: str) -> Option<(Vec<str>, str)> {
@@ -278,6 +278,109 @@ end"#
   end
   if at <= #s then return nil, { at = at - 1 } end
   return sign * tonumber(string.sub(s, from))
+end"#
+        "list_find" => r#"-- Counts from 0.
+local function list_find(list, v, same)
+  for i = 1, #list do
+    if same then
+      if same(list[i], v) then return i - 1 end
+    elseif list[i] == v then return i - 1 end
+  end
+  return nil
+end"#
+        "list_copied" => r#"local function list_copied(list, i, copy)
+  local v = list[i + 1]
+  return v and copy(v)
+end"#
+        "list_slice" => r#"local function list_slice(list, from, to, copy)
+  if from < 0 or to < from or to > #list then error("part of a list out of range", 2) end
+  local out = {}
+  for i = from + 1, to do out[i - from] = copy and copy(list[i]) or list[i] end
+  return out
+end"#
+        "list_part" => r#"-- Where a loop over list[from..to] starts and ends.
+local function list_part(list, from, to)
+  if from < 0 or to < from or to > #list then error("part of a list out of range", 2) end
+  return from + 1, to
+end"#
+        "list_insert" => r#"-- Returns nothing if there is no such place.
+local function list_insert(list, i, v)
+  if i < 0 or i > #list then return nil end
+  table.insert(list, i + 1, v)
+  return true
+end"#
+        "list_remove" => r#"local function list_remove(list, i)
+  if i < 0 or i >= #list then return nil end
+  return table.remove(list, i + 1)
+end"#
+        "list_swap_remove" => r#"-- The last item takes the free place.
+local function list_swap_remove(list, i)
+  local n = #list
+  if i < 0 or i >= n then return nil end
+  local v = list[i + 1]
+  list[i + 1] = list[n]
+  list[n] = nil
+  return v
+end"#
+        "list_swap" => r#"local function list_swap(list, i, j)
+  local n = #list
+  if i < 0 or i >= n or j < 0 or j >= n then error("index out of range", 2) end
+  list[i + 1], list[j + 1] = list[j + 1], list[i + 1]
+end"#
+        "list_reverse" => r#"local function list_reverse(list)
+  local i, j = 1, #list
+  while i < j do
+    list[i], list[j] = list[j], list[i]
+    i, j = i + 1, j - 1
+  end
+end"#
+        "list_truncate" => r#"local function list_truncate(list, n)
+  if n < 0 then return end
+  for i = #list, n + 1, -1 do list[i] = nil end
+end"#
+        "filled" => r#"local function filled(n, v, copy)
+  local out = {}
+  for i = 1, n do out[i] = copy and copy(v) or v end
+  return out
+end"#
+        "list_sort" => r#"-- Keeps equal items in order, unlike `table.sort`. after(a, b): whether a has to come after b.
+local function list_sort(list, after)
+  local n = #list
+  for from = 1, n, 8 do
+    for i = from + 1, from + 7 < n and from + 7 or n do
+      local v, j = list[i], i - 1
+      while j >= from and after(list[j], v) do
+        list[j + 1] = list[j]
+        j = j - 1
+      end
+      list[j + 1] = v
+    end
+  end
+  local left, size = {}, 8
+  while size < n do
+    for from = 1, n - size, 2 * size do
+      local mid = from + size
+      if after(list[mid - 1], list[mid]) then
+        -- The left half moves away, then both go back in order.
+        table.move(list, from, mid - 1, 1, left)
+        local i, j, to = 1, mid, from
+        local last = from + 2 * size - 1
+        if last > n then last = n end
+        while i <= size and j <= last do
+          if after(left[i], list[j]) then
+            list[to] = list[j]
+            j = j + 1
+          else
+            list[to] = left[i]
+            i = i + 1
+          end
+          to = to + 1
+        end
+        if i <= size then table.move(left, i, size, to, list) end
+      end
+    end
+    size = size * 2
+  end
 end"#
         _ => return .None
     }

@@ -83,3 +83,32 @@ fn failing(a: i64) -> i64 fails { Bad } {
     if a > 1 { fail Bad { code: a } }
     a
 }
+
+fn fails_inside(xs: Vec<i64>) -> Vec<i64> fails { Bad } {
+    xs.map { x => failing(x)? } // refused: a closure that can fail
+}
+
+fn stored(xs: Vec<i64>) -> bool {
+    let big: fn(i64) -> bool = { x => x > 3 } // refused: a closure
+    big(xs[0])
+}
+
+fn apply(a: i64, f: fn(i64) -> i64) -> i64 { f(a) } // refused: a parameter of this type
+
+fn applied(a: i64) -> i64 {
+    apply(a) { x => x + 1 } // refused: a closure
+}
+
+fn named(xs: Vec<i64>) -> Vec<i64> {
+    xs.map(half_whole) // refused: a function used as a value
+}
+
+fn half_whole(a: i64) -> i64 { a / 2 }
+
+fn sorted(xs: Vec<Point>) -> bool {
+    xs.contains(Point { x: 1.0, y: 2.0 })
+}
+
+fn bools(xs: Vec<Odd>) -> bool {
+    xs.contains(Odd { n: 1 }) // refused: an `Eq` of your own
+}

@@ -290,6 +290,12 @@ fn attempt(x: Input, mut o: Output, e: std.meta.Expr, into: Option<Vec<str>>) ->
         .Std(name) => {
             let made = std_call(x, mut o, e, name, args)?
             let m = manner(name) ?? return gap(e, "this failure")?
+            if m == .Try {
+                let mark = o.active.len()
+                let done = fresh(mut o, "done")
+                line(mut o, "local $done = ${made.text}")
+                return Tried { names: [], failed: "not $done", err: "{}", kind: lua_text(EMPTY_ERROR), mark }
+            }
             if names.len() == 0 || names[0] == "_" { names = [fresh(mut o, "t")] }
             let mark = o.active.len()
             if m == .Missing {

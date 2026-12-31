@@ -1,11 +1,12 @@
-/// Calls of Blood's `std`: which ones Pulse knows, and their Lua.
+/// Calls of Blood's `std`: which ones Pulse knows, and their Lua. Closures are in `closures.blood`.
 namespace pulse;
 
-/// How a call is written. `Value`: one expression. `Missing`: an expression that gives nil if the call fails with
-/// `std.NotFound`; `Parse`: gives the value,
+/// How a call is written. `Value`: one expression. `Step`: a statement without a value.
+/// `Loop`: a loop for a closure. `Missing`: an expression that gives nil if the call fails with
+/// `std.NotFound`; `Try`: the same without a value, true if it went well. `Parse`: gives the value,
 /// or nil, the error and its type.
 @derive(Copy, Eq)
-enum Manner { Value, Missing, Parse }
+enum Manner { Value, Step, Loop, Missing, Try, Parse }
 
 fn manner(name: str) -> Option<Manner> {
     match name {
@@ -19,6 +20,11 @@ fn manner(name: str) -> Option<Manner> {
         "std.text.trim" | "std.text.split" | "std.text.lines" | "std.text.replace" | "std.text.repeat" | "std.text.join" => .Some(.Value)
         "std.text.find" | "std.text.find_from" => .Some(.Missing)
         "std.num.parse_i64" | "std.num.parse_f64" => .Some(.Parse)
+        "std.Vec.contains" | "std.Vec.slice" | "std.Vec.filled" | "std.Vec.get_cloned" => .Some(.Value)
+        "std.Vec.index_of" | "std.Vec.remove" | "std.Vec.swap_remove" | "std.Vec.get" => .Some(.Missing)
+        "std.Vec.insert" => .Some(.Try)
+        "std.Vec.swap" | "std.Vec.reverse" | "std.Vec.truncate" | "std.Vec.sort" | "std.Vec.sort_by" => .Some(.Step)
+        "std.Vec.map" | "std.Vec.filter" | "std.Vec.retain" | "std.Vec.fold" | "std.Vec.find_index" | "std.Vec.any" | "std.Vec.all" => .Some(.Loop)
         _ => .None
     }
 }
@@ -26,7 +32,7 @@ fn manner(name: str) -> Option<Manner> {
 /// The errors of such a call.
 fn std_errors(name: str) -> Vec<str> {
     match manner(name) ?? return [] {
-        .Missing => [EMPTY_ERROR.clone()]
+        .Missing | .Try => [EMPTY_ERROR.clone()]
         .Parse => if name == "std.num.parse_f64" { ["std.Malformed"] } else { ["std.Malformed", "std.Overflow"] }
         _ => []
     }
@@ -43,12 +49,18 @@ fn std_row(row: blood.intrinsics.IntrinsicId) -> Option<str> {
         .WrappingSub => .Some("std.wrapping_sub")
         .WrappingMul => .Some("std.wrapping_mul")
         .StrLen => .Some("std.text.len")
+        .BufSwap => .Some("std.Vec.swap")
+        .BufFilled => .Some("std.Vec.filled")
+        .BufTruncate => .Some("std.Vec.truncate")
         _ => .None
     }
 }
 
-/// The name, if it is in the tables here.
-fn std_name(name: str) -> Option<str> { if manner(name) is .Some { .Some(name.clone()) } else { .None } }
+/// The name in the tables here. A slice does what a list does.
+fn std_name(name: str) -> Option<str> {
+    let n = if name.starts_with("std.slice.") { name.replace("std.slice.", "std.Vec.") } else { name.clone() }
+    if manner(n) is .Some { .Some(n) } else { .None }
+}
 
 fn std_constant(name: str) -> Option<str> {
     match name {
@@ -74,8 +86,13 @@ fn std_constant(name: str) -> Option<str> {
     }
 }
 
+/// Whether the call changes the list that it is about.
+fn changes_list(name: str) -> bool {
+    match last_label(name) { "insert" | "remove" | "swap_remove" | "swap" | "reverse" | "truncate" | "sort" | "sort_by" | "retain" => name.starts_with("std.Vec."), _ => false }
+}
+
 /// Whether a small function can have the call: it is one expression, and works on numbers or text.
-fn is_plain_std(name: str) -> bool { manner(name) is .Some(m) && m == .Value }
+fn is_plain_std(name: str) -> bool { manner(name) is .Some(m) && m == .Value && !name.starts_with("std.Vec.") }
 
 /// Whether a text can stand twice in an expression.
 fn is_short(v: Lua) -> bool { is_name(v.text) || v.text.starts_with("-") && is_digits(v.text[1..v.text.len]) }
@@ -86,7 +103,27 @@ fn above(x: Input, mut o: Output, a: std.meta.Expr, b: std.meta.Expr, vs: Vec<Lu
     call(use_helper(mut o, "ult"), [Lua { text: vs[1].text.clone(), level: 0 }, Lua { text: vs[0].text.clone(), level: 0 }])
 }
 
+/// The helper that compares `t`, or a gap if the program does it itself.
+fn eq_helper(x: Input, mut o: Output, e: std.meta.Expr, t: Ty) -> Option<str> fails { Gap } {
+    if !is_derived(x.world, "std.Eq", t) { return gap(e, "an `Eq` of your own")? }
+    let uses: Vec<str> = []
+    let l = equal(x.world, t, atom("a"), atom("b"), mut uses)
+    for u in uses { let _ = o.helpers.insert(u.clone()) }
+    if uses.len() == 0 { .None } else { .Some(l.text[0..l.text.len - 6].clone()) }
+}
+
+/// The name of the helper that copies `t`. `None`: one table can be shared.
+fn copy_helper(x: Input, mut o: Output, t: Ty) -> Option<str> {
+    if !unshared(x.world, t) { return .None }
+    let l = copy_of(x, mut o, t, atom("v"))
+    .Some(l.text[0..l.text.len - 3].clone())
+}
+
 fn std_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    if manner(name) is .Some(m) && m == .Loop { return closure_loop(x, mut o, e, name, args, .None)? }
+    if name == "std.Vec.sort_by" { return sort_call(x, mut o, e, args)? }
+    if name == "std.Vec.filled" { return filled_list(x, mut o, e, args)? }
+    if name.starts_with("std.Vec.") { return list_std(x, mut o, e, name, args)? }
     let es: Vec<std.meta.Expr> = []
     for a in args { es.push(a.value) }
     let vs = values_of(x, mut o, es, false, read_late(x, e, es.len()))?
@@ -144,6 +181,62 @@ fn std_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.
 fn wrapping(x: Input, mut o: Output, e: std.meta.Expr, t: Ty, move v: Lua) -> Lua fails { Gap } {
     let Ty.Int { signed, bits } = t else { return gap(e, "a call with a value of this type")? }
     if bits == 64 { v } else { convert(e, mut o, move v, Ty.Int { signed: true, bits: 64 }, Ty.Int { signed, bits })? }
+}
+
+/// The functions of a list without a closure.
+fn list_std(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    let list_ty = value_ty(x, args[0].value) ?? return gap(e, "a list of this type")?
+    let t = elem_ty(x, list_ty) ?? return gap(e, "a list of this type")?
+    let rest: Vec<std.meta.Expr> = []
+    let simple = true
+    for i in 1..args.len() { rest.push(args[i].value); if !inline(x, args[i].value) { simple = false } }
+    // What a call gives must be there before the other values are worked out.
+    let list = atom(if simple || is_place(x, args[0].value) { place(x, mut o, args[0].value, !simple)? } else { list_name(x, mut o, args[0].value)? })
+    if name is "std.Vec.get" | "std.Vec.get_cloned" && simple && copy_helper(x, mut o, t) is .None { return atom("${list.text}[${from_one(x, mut o, rest[0])?}]") }
+    let vs = values(x, mut o, rest, name == "std.Vec.insert")?
+    let given: Vec<Lua> = [list]
+    for v in vs { given.push(Lua { text: v.text.clone(), level: v.level }) }
+    match name {
+        "std.Vec.contains" | "std.Vec.index_of" => {
+            if eq_helper(x, mut o, e, t)? is .Some(same) { given.push(atom(same)) }
+            let at = call(use_helper(mut o, "list_find"), given)
+            return if name == "std.Vec.contains" { infix(at, "~=", atom("nil"), COMPARE) } else { at }
+        }
+        "std.Vec.get" | "std.Vec.get_cloned" => {
+            if copy_helper(x, mut o, t) is .Some(c) { given.push(atom(c)); return call(use_helper(mut o, "list_copied"), given) }
+            return atom("${given[0].text}[${wrapped(given[1], ADD)} + 1]")
+        }
+        "std.Vec.slice" => {
+            if copy_helper(x, mut o, t) is .Some(c) { given.push(atom(c)) }
+            return call(use_helper(mut o, "list_slice"), given)
+        }
+        "std.Vec.insert" => return call(use_helper(mut o, "list_insert"), given)
+        "std.Vec.remove" => return call(use_helper(mut o, "list_remove"), given)
+        "std.Vec.swap_remove" => return call(use_helper(mut o, "list_swap_remove"), given)
+        "std.Vec.sort" => {
+            let (what, after): (str, str) = match t {
+                Ty.Float => (use_helper(mut o, "list_sort"), use_helper(mut o, "after_f64"))
+                Ty.Int { signed, bits } if !signed && bits == 64 => ("table.sort", use_helper(mut o, "ult"))
+                Ty.Int | Ty.Text => ("table.sort", "")
+                _ => return gap(e, "sorting a list of this type")?
+            }
+            if after != "" { given.push(atom(after)) }
+            line(mut o, call(what, given).text)
+        }
+        "std.Vec.swap" => line(mut o, call(use_helper(mut o, "list_swap"), given).text)
+        "std.Vec.reverse" => line(mut o, call(use_helper(mut o, "list_reverse"), given).text)
+        "std.Vec.truncate" => line(mut o, call(use_helper(mut o, "list_truncate"), given).text)
+        _ => return gap(e, "a call of `$name`")?
+    }
+    atom("nil")
+}
+
+/// `Vec.filled(n, value)`: each item is a value of its own.
+fn filled_list(x: Input, mut o: Output, e: std.meta.Expr, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    let t = elem_ty(x, value_ty(x, e) ?? return gap(e, "a list of this type")?) ?? return gap(e, "a list of this type")?
+    let vs = values(x, mut o, [args[0].value, args[1].value], true)?
+    if copy_helper(x, mut o, t) is .Some(c) { vs.push(atom(c)) }
+    call(use_helper(mut o, "filled"), vs)
 }
 
 /// `text[from..to]`.

@@ -1,0 +1,220 @@
+/// Lists from `std`, with and without closures.
+namespace cases.std_lists
+
+@derive(Copy, Eq, Show) struct Pair { key: i64, at: u64 }
+@derive(Eq, Show) struct Ship { name: str, score: i64, speed: f64, shots: Vec<i64> }
+@derive(Copy, Eq, Show) enum Kind { Rock, Ship { n: i64 } }
+struct Game { ships: Vec<Ship>, order: Vec<u64>, wave: i64 }
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+fn ints(xs: Vec<i64>) -> str { std.text.join(xs.map { x => "$x" }, " ") }
+fn floats(xs: Vec<f64>) -> str { std.text.join(xs.map { x => "$x" }, " ") }
+fn pairs(xs: Vec<Pair>) -> str { std.text.join(xs.map { p => "${p.key}:${p.at}" }, " ") }
+
+fn ship(name: str, score: i64) -> Ship { Ship { name: name.clone(), score, speed: score.to_f64() / 4.0, shots: [score, 1] } }
+
+fn numbers(n: u64, seed: u64, most: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let s = seed
+    for _ in 0..n { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); out.push(((s >> 33) % most).to_i64() - (most / 2).to_i64()) }
+    out
+}
+
+fn places(mut xs: Vec<i64>, i: u64) -> str {
+    let out = ""
+    out.push(match (try xs.insert(i, 100)) { .Ok(_) => "in", .Err(_) => "no" })
+    out.push(match (try xs.remove(i)) { .Ok(v) => " $v", .Err(_) => " no" })
+    out.push(" ${xs.swap_remove(i) ?? -1} ${xs.get(i) ?? -2} ${xs.get_cloned(i + 1) ?? -3}")
+    xs.truncate(i + 1)
+    "$out | ${ints(xs)}"
+}
+
+fn found(xs: Vec<i64>, x: i64) -> i64 fails { std.NotFound } { xs.index_of(x)?.to_i64() * 10 + (if xs.contains(x) { 1 } else { 0 }) }
+
+/// A change in a part taken out must not show in the list, and the other way round.
+fn apart() -> str {
+    let a: Vec<Ship> = [ship("a", 1), ship("b", 2), ship("c", 3)]
+    let b = a.slice(0, 2)
+    b[0].score = 50
+    a[1].shots.push(9)
+    let c = a.get_cloned(2) ?? ship("none", 0)
+    c.shots.push(77)
+    let d = a.filter { s => s.score > 1 }
+    d[0].score = 60
+    let e = a.map { s => s.shots.clone() }
+    e[0].push(5)
+    let f = Vec.filled(3, ship("f", 4))
+    f[1].score = 70
+    f[2].shots.push(8)
+    let g = a.remove(0) ?? ship("none", 0)
+    a.insert(1, g.clone()) ?? ()
+    a[1].score = 80
+    "$g ${a.len()} ${a[0]} ${a[1]} ${b[0]} ${b[1]} $c ${d[0]} ${e[0].len()} ${f[0]} ${f[1]} ${f[2]}"
+}
+
+fn update(mut g: Game, limit: i64) -> i64 {
+    g.ships.retain { s => s.score > limit }
+    g.ships.sort_by { a, b => b.score.cmp(a.score) }
+    g.order = g.ships.map { s => s.score.to_u64() }
+    let total = g.ships.fold(0i64) { sum, s => sum + s.score * g.wave }
+    let i = 7i64
+    let sum = g.ships.fold(i) { i, s => i * 3 + s.shots.fold(0i64) { i, x => i + x } }
+    let best = g.ships.find_index { s => s.name == "e" } ?? 99
+    if g.ships.any({ s => s.shots.contains(4) }) { total += 1000 }
+    if g.ships.all({ s => s.shots.all({ x => x > 0 }) }) { total += 5000 }
+    total * 100 + sum + best.to_i64()
+}
+
+fn by_two(mut xs: Vec<Pair>) {
+    xs.sort_by { a, b => match a.key.cmp(b.key) { .Equal => b.at.cmp(a.at), o => o } }
+}
+
+fn by_far(mut xs: Vec<f64>, middle: f64) { xs.sort_by { a, b => (a - middle).abs().cmp((b - middle).abs()) } }
+
+fn by_last(mut xs: Vec<i64>) {
+    xs.sort_by { a, b =>
+        let p = a % 10
+        let q = b % 10
+        if p < q { .Less } else if p > q { .Greater } else { .Equal }
+    }
+}
+
+fn nested(rows: Vec<Vec<i64>>, k: i64) -> i64 {
+    let big = rows.filter { r => r.any({ x => x > k }) }
+    let sums = big.map { r =>
+        let n = 0i64
+        for x in r { if x == 0 { continue }; if x > 90 { break }; n += x }
+        n * 2
+    }
+    sums.fold(0i64) { a, b => std.num.max(a, b) }
+}
+
+const LIMIT: i64 = 3
+
+fn noted(mut log: Vec<i64>, n: i64) -> i64 { log.push(n); n }
+fn noted_list(mut log: Vec<i64>, n: i64) -> Vec<i64> { log.push(n); [n, n * 2, 3] }
+
+/// The list comes first, then the other values, each once.
+fn order_of_calls() -> str {
+    let log: Vec<i64> = []
+    let a = noted_list(mut log, 1).fold(noted(mut log, 2)) { s, x => s + x * noted(mut log, x) }
+    let b = noted_list(mut log, 3).get(noted(mut log, 1).to_u64()) ?? noted(mut log, 9)
+    let c = noted_list(mut log, 4).get_cloned({ log.push(5); 7 }) ?? noted(mut log, 6)
+    let d = noted_list(mut log, 7).contains(noted(mut log, 3))
+    let e = std.num.max(noted(mut log, 8), noted(mut log, 10)) + std.num.clamp(noted(mut log, 11), 0, noted(mut log, 12))
+    let f = Vec.filled(noted(mut log, 2).to_u64(), noted(mut log, 13))
+    let g = noted(mut log, 14).to_u64() > noted(mut log, 15).to_u64() || noted(mut log, 16).to_u64() <= noted(mut log, 17).to_u64()
+    "$a $b $c $d $e $g ${ints(f)} | ${ints(log)}"
+}
+
+fn cost(p: Pair) -> i64 { (p.key * 7 + LIMIT) % 5 }
+
+fn range(xs: Vec<i64>) -> (i64, i64) { xs.fold((1000i64, -1000i64)) { r, x => (std.num.min(r.0, x), std.num.max(r.1, x)) } }
+
+fn first_two(rows: Vec<(i64, str)>) -> (i64, str) { rows.get_cloned(1) ?? (0, "none") }
+
+fn tuples() -> str {
+    let rows: Vec<(i64, str)> = [(3, "c"), (1, "a"), (2, "b"), (1, "z")]
+    let (low, high) = range([4, -2, 9])
+    let r = range([5])
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let (n, name) = rows.remove(0) ?? (9, "x")
+    let last = rows.swap_remove(0) ?? (8, "y")
+    let (k, t) = first_two(rows)
+    let sum = rows.fold((0i64, "")) { s, row => (s.0 + row.0, "${s.1}${row.1}") }
+    let flipped = rows.map { row => (row.1.clone(), row.0) }
+    "$low $high ${r.0} ${r.1} $n$name ${last.0}${last.1} $k$t ${sum.0}${sum.1} ${flipped[0].0} ${rows.contains((2, "b"))}"
+}
+
+fn corners(xs: Vec<i64>, x: i64, i: i64) -> str {
+    let out = ""
+    // The closure's names are also the function's.
+    let a = xs.filter { x => x > i }.map { i => i * x }
+    let list = a.map { a => a + 1 }
+    let sum = list.fold(x) { x, i => x + i }
+    out.push("${ints(a)} ${ints(list)} $sum $x $i;")
+    let left = xs.clone()
+    while left.any({ y => y > 2 }) && left.len() > 1 { left.retain { y => y != left_most(left_copy(xs), y) }; left.truncate(left.len() - std.num.min(left.len(), 1)) }
+    out.push(" ${ints(left)};")
+    if xs.len() > 90 { out.push("long") } else if xs.all({ y => y < 100 }) && !xs.any({ y => y == x }) { out.push("all") } else { out.push("some") }
+    for n in 0i64..3 {
+        let c = xs.clone()
+        c.sort_by { a, b => ((a - n * 3).wrapping_mul(a - n * 3)).cmp((b - n * 3).wrapping_mul(b - n * 3)) }
+        out.push(" ${ints(c)}")
+        let best = c.find_index { y => y % 3 == n } ?? continue
+        out.push("@$best")
+    }
+    out
+}
+
+fn left_copy(xs: Vec<i64>) -> i64 { xs.len().to_i64() }
+fn left_most(n: i64, y: i64) -> i64 { if y > n { y } else { -y - 1 } }
+
+fn middle(vs: Vec<Pair>) -> Pair { vs.fold(Pair { key: 0, at: 0 }) { s, p => Pair { key: s.key + p.key, ..s } } }
+
+fn kinds(ks: Vec<Kind>) -> i64 { ks.map { k => match k { .Rock => 1i64, .Ship { n } if n > 5 => n * 2, .Ship { n } => n } }.fold(0i64) { a, b => a * 10 + b } }
+
+fn grid(n: u64) -> str {
+    let g = Vec.filled(n, Vec.filled(n, 0i64))
+    for i in 0..n { g[i][i] = 1; g[0][i] += 2 }
+    let f: Vec<f64> = Vec.filled(2, 0.5)
+    f[1] = 1.0
+    "${std.text.join(g.map { row => ints(row) }, "/")} ${floats(f)}"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0u64..6 { let xs: Vec<i64> = [5, 6, 7, 8]; say(places(mut xs, i))? }
+    let xs: Vec<i64> = [4, 8, 4, 2]
+    for x in [4i64, 2, 9] { say("${found(xs, x) ?? -1}")? }
+    let fs: Vec<f64> = [2.5, std.f64.NAN, -0.0, 0.0, std.f64.INFINITY, -1.0, std.f64.NAN, 0.0, -0.0, std.f64.NEG_INFINITY]
+    say("${fs.contains(0.0)} ${fs.index_of(0.0) ?? 99} ${fs.contains(std.f64.NAN)} ${fs.index_of(9.0) ?? 99}")?
+    fs.sort()
+    say(floats(fs))?
+    by_far(mut fs, 1.0)
+    say(floats(fs))?
+    let ts: Vec<str> = ["b", "", "a", "é", "ab", "B", "a"]
+    ts.sort()
+    say("${std.text.join(ts, ",")} ${ts.contains("ab")} ${ts.index_of("a") ?? 99}")?
+    let us: Vec<u64> = [1 << 63, 3, std.u64.MAX, 0]
+    us.sort()
+    say("${us[0]} ${us[1]} ${us[2]} ${us[3]}")?
+    us.sort_by { a, b => b.cmp(a) }
+    say("${us[0]} ${us[1]} ${us[2]} ${us[3]}")?
+    let bs: Vec<bool> = [true, false, false]
+    say("${bs.contains(false)} ${bs.index_of(false) ?? 9} ${bs.get(1) ?? true} ${bs.get(7) ?? true} ${bs.remove(1) ?? true} ${bs.swap_remove(1) ?? true} ${bs.len()} ${bs.all({ b => b })}")?
+    let ks: Vec<Kind> = [.Rock, .Ship { n: 4 }]
+    say("${ks.contains(.Ship { n: 4 })} ${ks.contains(.Ship { n: 5 })} ${ks.index_of(.Rock) ?? 9} ${ks.find_index({ k => k is .Ship { n } && n == 4 }) ?? 9}")?
+    for n in [0u64, 1, 2, 7, 8, 9, 15, 16, 17, 31, 33, 64, 100, 257, 1000] {
+        let v = numbers(n, n * 77 + 1, 12)
+        let ps: Vec<Pair> = []
+        for i in 0..v.len() { ps.push(Pair { key: v[i], at: i }) }
+        ps.sort_by { a, b => a.key.cmp(b.key) }
+        say(pairs(ps))?
+        by_two(mut ps)
+        say(pairs(ps))?
+        by_last(mut v)
+        say(ints(v))?
+        v.sort()
+        say(ints(v))?
+        v.reverse()
+        if n > 3 { v.swap(0, n - 1); v.swap(1, 1); let part = v.slice(1, 3); say("${ints(v.slice(n, n))}.${ints(part)}")?; for x in v[1..4] { say("$x")? }; for x in v[2..2] { say("no $x")? } }
+    }
+    say(apart())?
+    let g = Game { ships: [ship("a", 3), ship("b", 9), ship("c", 1), ship("d", 9), ship("e", 4), ship("f", 6)], order: [], wave: 2 }
+    say("${update(mut g, 1)} ${g.order.len()} ${g.order[0]} ${g.ships[0].name}${g.ships[1].name}${g.ships[4].name}")?
+    say("${update(mut g, 100)} ${g.ships.len()}")?
+    say("${nested([[1, 2], [0, 50, 95, 7], [], [60]], 40)}")?
+    let ps: Vec<Pair> = [Pair { key: 1, at: 2 }, Pair { key: 3, at: 4 }]
+    say("${ps.contains(Pair { key: 3, at: 4 })} ${ps.index_of(Pair { key: 3, at: 5 }) ?? 9} ${Vec.filled(0, 1i64).len()} ${ints(Vec.filled(3, 7i64))}")?
+    let calls = 0i64
+    let kept = xs.filter { x => calls += 1; x > calls }
+    say("$calls ${ints(kept)}")?
+    say(tuples())?
+    say(order_of_calls())?
+    say(corners([5, 1, 4, 1, 9, 2], 3, 1))?
+    say(corners([], 3, 1))?
+    let ps: Vec<Pair> = [Pair { key: 4, at: 0 }, Pair { key: 1, at: 1 }, Pair { key: 9, at: 2 }, Pair { key: 6, at: 3 }]
+    ps.sort_by { a, b => cost(a).cmp(cost(b)) }
+    say("${pairs(ps)} ${middle(ps)} ${kinds([.Rock, .Ship { n: 4 }, .Ship { n: 7 }])} ${grid(3)}")?
+}

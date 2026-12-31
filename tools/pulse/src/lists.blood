@@ -32,6 +32,7 @@ fn children(x: Input, id: u64) -> Vec<std.meta.Expr> {
         .Destructure { value, else_body, body, .. } => { out.push(value); if else_body is .Some(b) { out.push(b) }; out.push(body) }
         .FailValue { value, on_fail } => { out.push(value); if on_fail is .Default { fallback } { out.push(fallback) } }
         .Assert { cond, .. } => out.push(cond)
+        .Closure { closure } => out.push(closure.body)
         .Defer { action, body } | .Errdefer { action, body } => { out.push(action); out.push(body) }
         _ => ()
     }
@@ -409,7 +410,8 @@ fn from_outside(x: Input, e: std.meta.Expr, loop_ids: Vec<u64>) -> bool {
 
 /// `for item in list`.
 fn list_loop(x: Input, mut o: Output, e: std.meta.Expr, each: std.meta.ForExpr) -> bool fails { Gap } {
-    let std.meta.ForSource.Seq { access, seq } = each.source else { return gap(e, "this loop")? }
+    let std.meta.ForSource.Seq { access, seq: whole } = each.source else { return gap(e, "this loop")? }
+    let seq = if x.def.exprs[whole.id] is .ByteSlice { base, .. } { base } else { whole }
     let t = elem_ty(x, value_ty(x, seq) ?? return gap(seq, "a loop over this type")?) ?? return gap(seq, "a loop over this type")?
     let mark = o.active.len()
     let list = if direct(x, seq) { place(x, mut o, seq, false)? } else { value(x, mut o, seq)?.text }
@@ -419,9 +421,17 @@ fn list_loop(x: Input, mut o: Output, e: std.meta.Expr, each: std.meta.ForExpr) 
         line(mut o, "local $kept = $list")
         list = kept
     }
+    let ends = "1, #$list"
+    if x.def.exprs[whole.id] is .ByteSlice { start, end, .. } {
+        let vs = values(x, mut o, [start, end], false)?
+        let from = fresh(mut o, "from")
+        let to = fresh(mut o, "to")
+        line(mut o, "local $from, $to = ${call(use_helper(mut o, "list_part"), [atom(list), Lua { text: vs[0].text.clone(), level: 0 }, Lua { text: vs[1].text.clone(), level: 0 }]).text}")
+        ends = "$from, $to"
+    }
     let i = fresh(mut o, "i")
     let at = "$list[$i]"
-    line(mut o, "for $i = 1, #$list do")
+    line(mut o, "for $i = $ends do")
     o.indent += 1
     if access is .Inout {
         match x.def.pats[each.binder.id] {

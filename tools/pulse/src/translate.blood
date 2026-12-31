@@ -402,6 +402,7 @@ fn changed_args(x: Input, id: u64) -> Vec<std.meta.Expr> {
             _ => ()
         }
     }
+    if out.len() == 0 && (try reached(x, std.meta.Expr { id })) is .Ok(r) && r is .Std(name) && changes_list(name) { out.push(args[0].value) }
     out
 }
 
@@ -1350,6 +1351,16 @@ fn bind(x: Input, mut o: Output, v: std.meta.Expr, slot: Option<u32>, body: std.
         if slot is .Some(i) {
             o.names.insert(i.to_u64(), name.clone())
             if is_assigned(x, i) { let _ = o.steady.remove(name) }
+        }
+        return false
+    }
+    if x.def.exprs[v.id] is .Call { args, .. } && (try reached(x, v)) is .Ok(r) && r is .Std(what) && manner(what) is .Some(m) && m == .Loop && what != "std.Vec.retain" {
+        let name = fresh(mut o, slot_name(x, slot))
+        let _ = closure_loop(x, mut o, v, what, args, .Some(name.clone()))?
+        if slot is .Some(i) {
+            if value_ty(x, v) is .Some(t) && copies(x.world, t) { o.own.insert(i.to_u64(), v.id) }
+            if is_assigned(x, i) { let _ = o.steady.remove(name) }
+            o.names.insert(i.to_u64(), name)
         }
         return false
     }

@@ -21,7 +21,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "std_numbers", "std_exact", "std_text"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "std_numbers", "std_exact", "std_text", "std_lists"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
 ONLY_BLOODMOON = ["std_exact"]
 
@@ -45,6 +45,10 @@ STOPS = {
     "part_backwards": "let s = \"abcd\"; let t = s[n..1]; std.sys.Stdio.write_out(t)?",
     "part_of_character": "let s = \"a\\u{e9}b\"; let t = s[0..n - 1]; std.sys.Stdio.write_out(t)?",
     "part_from_character": "let s = \"a\\u{e9}b\"; let t = s[n - 1..s.len()]; std.sys.Stdio.write_out(t)?",
+    "slice": "say(xs.slice(1, n + 1).len().to_i64())?",
+    "slice_backwards": "say(xs.slice(n, 1).len().to_i64())?",
+    "loop_part": "for x in xs[1..n + 1] { say(x)? }",
+    "swap": "xs.swap(0, n); say(1)?",
     "clamp": "say(std.num.clamp(5i64, n.to_i64(), 1))?",
     "clamp_float": "say(if (1.5f64).clamp(std.f64.NAN, n.to_f64()) > 0.0 { 1 } else { 0 })?",
     "zero": "say(7 / (n.to_i64() - 3))?",
@@ -63,6 +67,7 @@ ENDS = {
     "uncaught": "fails { Bad, std.sys.IoError } { write(1)?; defer write(2)?; fail Bad { code: 1 } }",
     "one_type": "fails { Net } { let _ = try write(1); if true { fail Net.Slow { ms: 1 } } }",
     "number": "fails { std.Malformed, std.Overflow, std.sys.IoError } { write(std.num.parse_i64(\"12\")?)?; write(std.num.parse_i64(\"1x\")?)? }",
+    "missing": "fails { std.NotFound, std.sys.IoError } { let xs: Vec<i64> = [1, 2]; write(xs.remove(1)?)?; xs.insert(1, 5)?; write(xs.index_of(5)?.to_i64())?; xs.insert(4, 1)? }",
     "with_status": "-> u8 fails { std.sys.IoError } { write(1)?; 7 }",
     "written": "fails { std.sys.IoError } { for i in 0i64..5 { write(i)? } }",
     "complains": "fails { std.sys.IoError } { defer std.sys.Stdio.eprintln(\"bye\"); write(1)?; std.sys.Stdio.eprintln(\"written\") }",
@@ -251,6 +256,10 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
             lambda: f"{self.list()}.len().to_i64()", lambda: f"worth({self.e(d - 1)})", lambda: f"(o ?? {i()})", lambda: f"add(mut {r.choice(['n', 'm', 'two.n'])}, {i()})",
             lambda: f"set(mut {self.vplace()}, {self.v(d - 1)})", lambda: f"(if {self.bool(d - 1)} {{ {i()} }} else {{ {i()} }})", lambda: f"split({self.v(d - 1)}).0",
             lambda: f"{{ {r.choice(['n', 'm'])} = {i()}; {i()} }}",
+            lambda: f"({self.list()}.index_of({i()}) ?? 77).to_i64()", lambda: f"({self.list()}.{r.choice(['remove', 'swap_remove', 'get'])}({r.randint(0, 3)}) ?? {i()})", lambda: f"({self.list()}.get_cloned({i()}.to_u64()) ?? {i()})",
+            lambda: f"{self.list()}.fold({i()}) {{ s, x => (s * 3 + {self.calm('x')}) % 1000 }}", lambda: f"({self.list()}.find_index({{ x => {self.calm_bool('x')} }}) ?? 55).to_i64()", lambda: f"total({self.list()}.map {{ x => {self.calm('x')} }})",
+            lambda: f"total({self.list()}.filter {{ x => {self.calm_bool('x')} }})", lambda: f"vs.fold({i()}) {{ s, t => (s + {self.calm('t.a')}) % 1000 }}", lambda: f"(vs.index_of({self.v(d - 1)}) ?? 9).to_i64()",
+            lambda: f'("{r.choice(["$v", "$l", "$e"])}".find("{r.choice(["1", ", ", "a: ", "9"])}") ?? 66).to_i64()', lambda: f'"$two".split("{r.choice(["1", ",", " "])}").len().to_i64()', lambda: f'(std.num.parse_i64("${{{i()}}}") ?? 5)',
             lambda: f"near({self.v(d - 1)}, {self.v(d - 1)})", lambda: f"less({i()}, {i()})", lambda: f"first({i()}, {i()})", lambda: f"{{ let k = diff({self.v(d - 1)}, {self.v(d - 1)}); near(k, k) + k.a }}",
             lambda: f"(match {self.e(d - 1)} {{ .One(k) if k % 2 == 0 => k % 1000, .Has {{ v: u, .. }} | .Both(u, _) if false => 1, .Both(u, f) => if f {{ u.a }} else {{ {i()} }}, _ => {i()} }})".replace(".Has { v: u, .. } | .Both(u, _) if false => 1, ", ""),
         ])()
@@ -261,7 +270,28 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
             lambda: f"({self.int(d - 1)} {r.choice(['<', '>', '==', '!='])} {self.int(d - 1)})", lambda: f"({self.v(d - 1)} {r.choice(['==', '!='])} {self.v(d - 1)})",
             lambda: f"({self.e(d - 1)} == {self.e(d - 1)})", lambda: f"({self.e(d - 1)} is .Has {{ tag, .. }} && tag > {self.int(0)})", lambda: f"(o is .Some(k) && k > {self.int(0)})",
             lambda: "(o is .None)", lambda: f"({self.bool(d - 1)} && {self.bool(d - 1)})" if d > 0 else "true", lambda: f"(l == w.l || {self.list()}.is_empty())", lambda: "(two.p == two.q)",
+            lambda: f"{self.list()}.contains({self.int(d - 1)})", lambda: f"{self.list()}.{r.choice(['any', 'all'])}({{ x => {self.calm_bool('x')} }})", lambda: f"vs.any({{ t => t.a == {self.calm('t.a')} }})", lambda: f"vs.contains({self.v(d - 1)})", lambda: f'"$w".contains("{r.randint(0, 99)}")',
         ])()
+
+    def calm(self, x, d=1):
+        """A number inside a closure: it can't fail, and `x` is the closure's own."""
+        r = self.r
+        if d <= 0 or r.random() < 0.2:
+            return r.choice([x, x, "n", "m", "v.a", "two.n", f"{r.randint(-9, 99)}i64"])
+        i = lambda: self.calm(x, d - 1)
+        return r.choice([
+            lambda: f"(({i()} + {i()}) % 1000)", lambda: f"(({i()} * {i()}) % 997)", lambda: f"{{ let k = {i()}; (k - {i()}) % 1000 }}", lambda: f"(if {self.calm_bool(x, d - 1)} {{ {i()} }} else {{ {i()} }})", lambda: f"less({i()}, {i()})",
+            lambda: f"near(V {{ a: {i()} }}, {self.vplace()})", lambda: f"{self.list()}.fold({i()}) {{ s, y => (s + {self.calm('y', d - 1)}) % 1000 }}", lambda: f"std.num.max({i()}, {i()})",
+        ])()
+
+    def calm_bool(self, x, d=1):
+        r = self.r
+        return r.choice([lambda: f"({self.calm(x, d)} {r.choice(['<', '>', '==', '!='])} {self.calm(x, d)})", lambda: f"{self.list()}.contains({self.calm(x, 0)})", lambda: f"{self.list()}.{r.choice(['any', 'all'])}({{ y => y > {self.calm(x, 0)} }})"])()
+
+    def order(self, a, b):
+        """What a `sort_by` says. Many items are equal, so that their order shows."""
+        k = self.r.choice([2, 3, 5, 1000])
+        return self.r.choice([f"({a} % {k}).cmp({b} % {k})", f"({b} % {k}).cmp({a} % {k})", f"match ({a} % 2).cmp({b} % 2) {{ .Equal => {b}.cmp({a}), o => o }}", f"(({a} + n) % {k}).cmp(({b} + n) % {k})", f"{a}.to_f64().sin().cmp({b}.to_f64().sin())"])
 
     def list(self):
         return self.r.choice(["l", "w.l", "b.l"])
@@ -295,6 +325,11 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
             lambda: f"{r.choice(['e', 'w.e'])} = {self.e()}", lambda: f"turn(mut {r.choice(['e', 'w.e'])}, {self.v()})", lambda: f"grow(mut {self.list()}, {self.int(1)})",
             lambda: f"o = {r.choice(['.None', f'.Some({self.int()})'])}", lambda: f"w.o = {r.choice(['.None', f'.Some({self.v()})'])}", lambda: f"two = Two {{ p: {self.v()}, n: {self.int()}, ..two }}",
             lambda: f"let _ = set(mut {self.vplace()}, {self.v()})", lambda: f"let (c, t) = split({self.v()}); n = c; u = t", lambda: f"let old = {self.vplace()}; {self.vplace()}.a = {self.int(1)}; m = (m + old.a) % 1000; v = old",
+            lambda: f"{self.list()}.sort()", lambda: f"{self.list()}.reverse()", lambda: f"{self.list()}.truncate({r.randint(1, 5)})", lambda: f"{self.list()}.sort_by {{ a, b => {self.order('a', 'b')} }}", lambda: f"vs.sort_by {{ p, q => {self.order('p.a', 'q.a')} }}",
+            lambda: "vs.reverse()", lambda: f"u = vs.fold({self.v()}) {{ s, t => {self.r.choice(['diff(s, t)', 'V { a: (s.a + t.a) % 1000, ..s }', 'if s.a > t.a { s } else { t }'])} }}", lambda: f"let (lo, hi) = {self.list()}.fold(({self.int(1)}, 0i64)) {{ s, x => (std.num.min(s.0, x), std.num.max(s.1, x)) }}; n = lo; m = hi", lambda: f"vs.swap({r.randint(0, 2)}, {self.int(1)}.to_u64() % 3)", lambda: f"{self.list()}.retain {{ x => {self.calm_bool('x')} }}", lambda: f"if b.l.len() < 8 {{ let _ = try b.l.insert({r.randint(0, 5)}, {self.int()}) }}",
+            lambda: f"l = {self.list()}.map {{ x => {self.calm('x')} }}", lambda: f"let k = {self.list()}.filter {{ x => {self.calm_bool('x')} }}; k.push(1); w.l = k.slice(0, (k.len() + 1) / 2)", lambda: f"let c = vs.filter {{ t => {self.calm_bool('t.a')} }}; for t in mut c {{ t.a = 7 }}; m = c.fold(m) {{ s, t => (s + t.a) % 1000 }}",
+            lambda: f"let c = vs.map {{ t => V {{ a: {self.calm('t.a')}, ..t }} }}; c[1].a = {self.int(1)}; vs = c", lambda: f"let c = Vec.filled(3, {self.v()}); c[1].a = {self.int(1)}; vs = c", lambda: f"for x in l[0..(l.len() / 2)] {{ m = (m + x) % 1000 }}", lambda: f"let c = vs.get_cloned({r.randint(0, 4)}) ?? v; c.a = 3; u = c",
+            lambda: f"for t in vs.slice(1, 3) {{ n = (n + t.a) % 1000 }}",
             lambda: "w.l = l.clone()", lambda: f"feed(mut b, {self.int()})", lambda: f"refill(mut w, {self.int()})", lambda: f"two = moved(two, {self.v()})", lambda: "l = w.clone().l", lambda: f"for x in mut {self.list()} {{ x = (x + {self.int(0)}) % 1000 }}", lambda: f"for t in mut vs {{ t.a = (t.a + 1) % 1000; {r.choice(['', 't.bump(3)', 't = make(t.a)'])} }}",
         ]
         if d <= 0 or r.random() < 0.6:
