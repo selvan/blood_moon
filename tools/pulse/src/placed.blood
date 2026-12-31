@@ -1,0 +1,284 @@
+/// Calls whose code stands where they are, with the closure's code inside:
+///   each(xs) { x => n += x }      for i = 1, #xs do local x = xs[i]; n = n + x end
+/// That needs no Lua function, and so makes no garbage.
+namespace pulse;
+
+/// The longest function that is written in place, in nodes, and the longest for a closure that
+/// needs no garbage as a Lua function.
+const MOST_PLACED: u64 = 200
+const SHORT_PLACED: u64 = 40
+
+/// A function that is being written in place. `x`, `frame`: the code around it. `closures`: the
+/// closure for each parameter.
+struct Placing { x: Input, frame: Frame, closures: Map<u64, std.meta.Expr> }
+
+// Which calls.
+
+/// Leaving in the middle, or failing.
+fn leaves(x: Input, e: std.meta.Expr) -> bool {
+    within(x, e).any(|i| match x.def.exprs[i] {
+        .Return | .Fail | .Defer | .Errdefer | .Try => true
+        .Propagate { value } => !(how(x, value) is .Some(h) && h is .Nothing)
+        _ => false
+    })
+}
+
+/// How long the function is, if it can stand in the code that calls it.
+fn placed_size(x: Input, t: Target) -> Option<u64> {
+    let f = x.func ?? return .None
+    if t.fails.len() > 0 || f.pre.len() > 0 || f.post.len() > 0 || f.overflow is .Wrap || f.intrinsic is .Some || f.todo is .Some { return .None }
+    let all = within(x, x.body)
+    if all.len() > MOST_PLACED || leaves(x, x.body) || calls_itself(x, x.body) { return .None }
+    let calls: Map<u64, u64> = Map.new()
+    let inner: Set<u64> = Set.new()
+    for i in all {
+        if x.def.exprs[i] is .Closure { for k in within(x, std.meta.Expr { id: i }) { let _ = inner.insert(k) } }
+        if x.through.get_cloned(i) is .Some(s) { calls.insert(s.to_u64(), (calls.get_cloned(s.to_u64()) ?? 0) + 1) }
+    }
+    for i in all {
+        if x.through.contains(i) && inner.contains(i) { return .None }
+        // One that is handed on.
+        if x.def.exprs[i] is .Local | .Param && x.locals.expr_at(i) is .Some(s) && x.slot_tys.get_cloned(s.to_u64()) is .Some(t) && func_of(x.world, t) is .Some { return .None }
+    }
+    let some = false
+    for i in 0..t.params.len() {
+        if func_of(x.world, t.params[i].ty) is .None { continue }
+        if (calls.get_cloned(i) ?? 0) != 1 { return .None }
+        some = true
+    }
+    if some { .Some(all.len()) } else { .None }
+}
+
+/// Finds the functions that can be written in place. Those that call each other in a circle can't.
+fn find_placed(mut w: World, inputs: Map<u64, Input>, sorted: Vec<u64>, called: Vec<str>) {
+    let open: Vec<(u64, u64, Input)> = []
+    for i in sorted {
+        if (inputs.get_view(i) ?? continue).through.len() == 0 { continue }
+        let x = inputs.get_cloned(i) ?? continue
+        x.world = w.clone()
+        if placed_size(x, w.targets.get_cloned(called[i]) ?? continue) is .Some(n) { open.push((i, n, x)) }
+    }
+    loop {
+        let waiting: Set<u64> = Set.new()
+        for o in open { let _ = waiting.insert(o.0) }
+        let left: Vec<(u64, u64, Input)> = []
+        for (id, n, x) in open {
+            if within(x, x.body).any(|i| x.def.exprs[i] is .Call && user_target(x, std.meta.Expr { id: i }) is .Some(t) && waiting.contains(t.number)) { left.push((id, n, x.clone())) }
+            else { w.placed.insert(id, n) }
+        }
+        if left.len() == open.len() || left.len() == 0 { break }
+        open = left
+    }
+}
+
+/// Notes the calls that are written in place.
+fn mark_placed(mut x: Input) {
+    if x.world.placed.len() == 0 { return }
+    let out: Set<u64> = Set.new()
+    for i in 0..x.def.exprs.len() {
+        let e = std.meta.Expr { id: i }
+        let std.meta.ExprNode.Call { args, .. } = x.def.exprs[i] else { continue }
+        if x.guarded.contains(i) || x.through.contains(i) { continue }
+        let t = user_target(x, e) ?? continue
+        let size = x.world.placed.get_cloned(t.number) ?? continue
+        let good = args.len() == t.params.len()
+        let outside = false
+        for k in 0..args.len() {
+            if !good { break }
+            let a = args[k].value
+            if func_of(x.world, t.params[k].ty) is .None {
+                // A number that comes back is the caller's own local.
+                if t.params[k].returned && !(x.def.exprs[a.id] is .Local | .Param) { good = false }
+                continue
+            }
+            let std.meta.ExprNode.Closure { closure } = x.def.exprs[a.id] else { good = false; break }
+            if leaves(x, closure.body) { good = false }
+            if uses_outside(x, a, closure) { outside = true }
+        }
+        if good && (outside || size <= SHORT_PLACED) { let _ = out.insert(i) }
+    }
+    x.here = out
+}
+
+fn count_uses(x: Input, e: std.meta.Expr, slot: Option<u32>) -> u64 {
+    let s = slot ?? return 0
+    let n: u64 = 0
+    for i in within(x, e) { if x.def.exprs[i] is .Local | .Param && x.locals.expr_at(i) is .Some(u) && u == s { n += 1 } }
+    n
+}
+
+/// The result of a closure that does nothing else.
+fn only_result(x: Input, body: std.meta.Expr) -> std.meta.Expr {
+    loop (e: std.meta.Expr = body) { if x.def.exprs[e.id] is .Block { stmts, has_tail, tail } && has_tail && stmts.len() == 0 { continue(tail) } else { break e } }
+}
+
+/// Whether the call `e` of a closure in `y` can be just the closure's result.
+fn is_flat(y: Input, e: u64, x: Input, a: std.meta.Expr, f: Func) -> bool {
+    let std.meta.ExprNode.Closure { closure } = x.def.exprs[a.id] else { return false }
+    let std.meta.ExprNode.Call { args, .. } = y.def.exprs[e] else { return false }
+    let body = only_result(x, closure.body)
+    if f.ret is .Unit || tuple_items(x, f.ret) is .Some || !inline(x, body) || changes_around(x, a) || f.params.any(|p| p.returned || p.binder is .Move) { return false }
+    for i in 0..args.len() { if !stands_in(y, args[i].value, count_uses(x, body, closure_slot(x, a, i))) { return false } }
+    true
+}
+
+// Writing them.
+
+fn frame_of(mut o: Output) -> Frame {
+    Frame { names: o.names.clone(), split: o.split.clone(), bound: o.bound.clone(), tested: o.tested.clone(), inside: o.inside.clone(), held: o.held.clone(), own: o.own.clone(), small: o.small.clone(), caught: o.caught.clone() }
+}
+
+fn use_frame(mut o: Output, move f: Frame) {
+    let Frame { names, split, bound, tested, inside, held, own, small, caught } = f
+    o.names = names
+    o.split = split
+    o.bound = bound
+    o.tested = tested
+    o.inside = inside
+    o.held = held
+    o.own = own
+    o.small = small
+    o.caught = caught
+}
+
+/// Writes the call as statements. True if nothing after it runs.
+fn write_here(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails { Gap } {
+    if x.through.get_cloned(e.id) is .Some(slot) { closure_here(x, mut o, e, slot, dest)? } else { function_here(x, mut o, e, dest)? }
+}
+
+/// The same for a value. `into`: where it goes; `None`: new locals.
+fn value_here(x: Input, mut o: Output, e: std.meta.Expr, ret: Ty, into: Option<Vec<str>>) -> Lua fails { Gap } {
+    let names: Vec<str> = into.clone() ?? []
+    if into is .None && !(ret is .Unit) {
+        for _ in 0..result_count(x, ret) { names.push(fresh(mut o, "t")) }
+        line(mut o, "local ${listed(names)}")
+    }
+    if write_here(x, mut o, e, if names.len() == 0 || names.contains("_") { Dest.Drop } else if tuple_items(x, ret) is .Some { Dest.Parts(names.clone()) } else { Dest.Set(names[0].clone()) })? { return gap(e, "a value that is never there")? }
+    if into is .Some { atom("nil") } else { gathered(names) }
+}
+
+/// New locals for `from`, all at once.
+fn new_locals(mut o: Output, names: Vec<str>, from: Vec<str>) { if names.len() > 0 { line(mut o, "local ${listed(names)} = ${listed(from)}") } }
+
+fn function_here(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails { Gap } {
+    let std.meta.ExprNode.Call { args, .. } = x.def.exprs[e.id] else { return gap(e, "this call")? }
+    let t = user_target(x, e) ?? return gap(e, "this call")?
+    let y = o.bodies.get_cloned(t.number) ?? return gap(e, "this call")?
+    let mark = o.active.len()
+    let (given, _) = call_args(x, mut o, e, t, args)?
+    let start = o.lines.len()
+    let names: Map<u64, str> = Map.new()
+    let closures: Map<u64, std.meta.Expr> = Map.new()
+    let to: Vec<str> = []
+    let from: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i].value
+        let slot = i.to_u32()
+        if func_of(x.world, t.params[i].ty) is .Some(f) { closures.insert(i, a); continue }
+        if t.params[i].returned {
+            if !is_name(given[i].text) { return gap(e, "this call")? }
+            names.insert(i, given[i].text.clone())
+            continue
+        }
+        if is_constant(x, a) || is_name(given[i].text) && o.steady.contains(given[i].text) { names.insert(i, wrapped(given[i], ATOM)); continue }
+        let name = fresh(mut o, slot_name(y, .Some(slot)))
+        if !is_assigned(y, slot) { let _ = o.steady.insert(name.clone()) }
+        names.insert(i, name.clone())
+        to.push(name)
+        from.push(given[i].text.clone())
+    }
+    new_locals(mut o, to, from)
+    for i in 0..y.def.exprs.len() {
+        let slot = (y.through.get_cloned(i) ?? continue).to_u64()
+        let f = func_of(x.world, t.params[slot].ty) ?? continue
+        if is_flat(y, i, x, closures.get_cloned(slot) ?? continue, f) { let _ = y.flat.insert(i) } else { let _ = y.here.insert(i) }
+    }
+    o.placing.push(Placing { x: x.clone(), frame: frame_of(mut o), closures })
+    use_frame(mut o, Frame { names, split: Map.new(), bound: [], tested: Map.new(), inside: [], held: [], own: Map.new(), small: Set.new(), caught: Map.new() })
+    let last = dest is .Return
+    let gone = statement(y, mut o, y.body, dest, false)?
+    let Placing { frame, .. } = o.placing.pop() ?? return gap(e, "this call")?
+    use_frame(mut o, move frame)
+    if !last && has_locals(o, start) { enclose(mut o, start) }
+    leave_scope(mut o, mark)
+    gone
+}
+
+/// Whether the lines from `start` on make locals that outlive them, or labels.
+fn has_locals(o: Output, start: u64) -> bool {
+    let pad = ""
+    for _ in 0..o.indent { pad.push("  ") }
+    for i in start..o.lines.len() { let l = o.lines[i]; if l.starts_with("${pad}local ") || l.starts_with("$pad::") { return true } }
+    false
+}
+
+/// The closure `slot` of the function that is being written in place.
+fn closure_here(y: Input, mut o: Output, e: std.meta.Expr, slot: u32, dest: Dest) -> bool fails { Gap } {
+    let std.meta.ExprNode.Call { args, .. } = y.def.exprs[e.id] else { return gap(e, "this call")? }
+    let t = closure_target(y, slot) ?? return gap(e, "this call")?
+    let mark = o.active.len()
+    if dest is .Return && t.gives_back() {
+        // The changed parameters go back to their places first.
+        let names: Vec<str> = []
+        for _ in 0..result_count(y, t.ret) { names.push(fresh(mut o, "t")) }
+        line(mut o, "local ${listed(names)}")
+        let gone = closure_here(y, mut o, e, slot, if names.len() == 1 { Dest.Set(names[0].clone()) } else { Dest.Parts(names.clone()) })?
+        if !gone { give(y, mut o, listed(names), names.len(), false)? }
+        return true
+    }
+    let (given, places) = args_and_places(y, mut o, e, t, args)?
+    let start = o.lines.len()
+    let Placing { x, frame, closures } = o.placing.pop() ?? return gap(e, "this call")?
+    let a = closures.get_cloned(slot.to_u64()) ?? return gap(e, "this call")?
+    let std.meta.ExprNode.Closure { closure } = x.def.exprs[a.id] else { return gap(e, "this call")? }
+    let old = frame_of(mut o)
+    use_frame(mut o, move frame)
+    let to: Vec<str> = []
+    let from: Vec<str> = []
+    // Changed parameters that have to go back to their place.
+    let back: Vec<(str, str)> = []
+    let next: u64 = 0
+    for i in 0..args.len() {
+        let mutable = t.params[i].returned
+        if mutable { next += 1 }
+        let own = closure_slot(x, a, i)
+        let text = given[i].text.clone()
+        let changed = own is .Some(s) && is_assigned(x, s)
+        if own is .None || count_uses(x, closure.body, own) == 0 && !changed && !matters(y, args[i].value) { continue }
+        let s = (own ?? continue).to_u64()
+        if if mutable { is_name(text) } else { is_constant(y, args[i].value) || is_name(text) && o.steady.contains(text) } { o.names.insert(s, wrapped(given[i], ATOM)); continue }
+        let name = declare(x, mut o, own)
+        if !changed { let _ = o.steady.insert(name.clone()) }
+        to.push(name.clone())
+        from.push(text)
+        if mutable && (changed || !is_table(x.world, t.params[i].ty)) { back.push((places[next - 1].clone(), name)) }
+    }
+    new_locals(mut o, to, from)
+    let gone = statement(x, mut o, closure.body, dest, false)?
+    let kept = frame_of(mut o)
+    use_frame(mut o, move old)
+    o.placing.push(Placing { x, frame: kept, closures })
+    if !gone { for (p, name) in back { line(mut o, "$p = $name") } }
+    if has_locals(o, start) { enclose(mut o, start) }
+    leave_scope(mut o, mark)
+    gone
+}
+
+/// A closure's result as an expression.
+fn flat_value(y: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
+    let std.meta.ExprNode.Call { args, .. } = y.def.exprs[e.id] else { return gap(e, "this call")? }
+    let slot = y.through.get_cloned(e.id) ?? return gap(e, "this call")?
+    let given: Vec<Lua> = []
+    for a in args { given.push(value(y, mut o, a.value)?) }
+    let Placing { x, frame, closures } = o.placing.pop() ?? return gap(e, "this call")?
+    let a = closures.get_cloned(slot.to_u64()) ?? return gap(e, "this call")?
+    let std.meta.ExprNode.Closure { closure } = x.def.exprs[a.id] else { return gap(e, "this call")? }
+    let old = frame_of(mut o)
+    use_frame(mut o, move frame)
+    for i in 0..args.len() { if closure_slot(x, a, i) is .Some(s) { o.names.insert(s.to_u64(), wrapped(given[i], ATOM)) } }
+    let v = owned(x, mut o, only_result(x, closure.body))?
+    let kept = frame_of(mut o)
+    use_frame(mut o, move old)
+    o.placing.push(Placing { x, frame: kept, closures })
+    v
+}

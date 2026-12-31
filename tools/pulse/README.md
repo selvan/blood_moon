@@ -55,8 +55,8 @@ only `largest` if the program needs one:
 fn largest<T: std.Ord + std.Clone>(xs: Vec<T>) -> Option<T> { ... }
 ```
 
-One that nothing calls is left out, also from what a file without `main` exports, because its types aren't known. Pulse
-says so. Structs with type parameters are refused.
+A file without `main` doesn't export these, because their types aren't known. One that nothing calls is left out, and
+Pulse says so. Structs with type parameters are refused.
 
 A closure is written into the code that calls, as a loop. No function is made while the program runs:
 
@@ -80,7 +80,8 @@ list_truncate(shots, kept)
 Only `sort_by` needs a Lua function. If it uses nothing from around it, it stands once at the top of the file.
 A function's name can stand in place of a closure for a list, as in `xs.map(half)`.
 
-A function of your own can take closures or other functions. The closure becomes a Lua function that is passed:
+A function of your own can take closures or other functions. Where it can, Pulse writes the function's code in place, with
+the closure's code inside. That is faster, and makes no garbage for the closure:
 
 ```blood
 fn each_near(w: World, at: f64, r: f64, f: Enemy -> ()) { for e in w.enemies { if (e.at - at).abs() < r { f(e) } } }
@@ -89,10 +90,24 @@ each_near(w, 2.0, 5.0) { e => hits += e.power }
 ```
 
 ```lua
-each_near(w, 2.0, 5.0, function(e)
-  hits = hits + e.power
-end)
+local enemies = w.enemies
+for i = 1, #enemies do
+  local e = enemies[i]
+  if math_abs(e.at - 2.0) < 5.0 then
+    hits = hits + e.power
+  end
+end
 ```
+
+This is done if all of these hold:
+
+- The closure uses something from around it, or the function is short (40 nodes of Blood's syntax tree).
+- The function calls the closure in one place, not from inside another closure, and doesn't hand it on.
+- The function doesn't call itself, and has at most 200 nodes.
+- Neither has `return`, `fail`, `try` or `defer`, or a `?` that can leave.
+
+Otherwise the closure is passed as a Lua function, with the same result: `has(xs, function(x) ... end)`. The option
+`--pass-closures` always does that. Then:
 
 - A closure that uses nothing from around it stands once at the top of the file, as `main_step`.
 - Otherwise Lua makes the function at each call, which is some garbage.
@@ -345,6 +360,16 @@ for i = 0, #ships - 1 do
 ```
 
 A small function is some `let`s and one result, without `mut` parameters, branches with statements, loops or failures.
+
+Closures for functions of your own, written in place or passed as Lua functions (`--pass-closures`), each call with its garbage:
+
+| | Blood Moon, in place | passed | C Lua, in place | passed |
+|---|---|---|---|---|
+| `each(xs) { x => n += x }`, 100 numbers | 1.7 µs, none | 6.1 µs, 256 bytes | 0.65 µs, none | 2.7 µs, 80 bytes |
+| `sum(xs) { x => x.to_f64() * 2.0 }`, 100 numbers | 2.4 µs, none | 5.6 µs, none | 1.3 µs, none | 2.5 µs, none |
+| a frame with 60 enemies and 10 shots | 63 µs, none | 73 µs, 3,968 bytes | 32 µs, 960 bytes | 34 µs, 1,609 bytes |
+
+The 960 bytes are the shots' positions, made as structs for a call.
 
 Failures add little. A loop of calls with `?` was 4% slower in Blood Moon and 2% slower in C Lua than Lua written by hand
 that also rounds with `math.fmod`. With Lua's own `%`, which rounds negative numbers differently, the handwritten loop was

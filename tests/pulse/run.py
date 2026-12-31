@@ -4,6 +4,7 @@
     tests/pulse/run.py --blood BLOOD --bloodmoon ./bloodmoon --lua lua5.5 [--pulse tools/pulse/pulse] [--random N] [--seed S]
 
 1. Each program in `cases`, and 3 * N random functions, run natively, in Blood Moon and in C Lua, with equal output.
+   Those with closures run once more with every closure passed as a Lua function.
    Programs with a wrong index and the like stop in all three. Those that fail end with the same message and status.
 2. Each line in `refused` marked `refused: X` gives "Pulse can't translate X yet" at that line, and nothing else does.
 3. A program that Blood refuses gives Blood's own error, and a file with two `main`s an error of Pulse's own.
@@ -23,7 +24,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "generic", "passed", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "generic", "passed", "placed", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
+# With this option, closures are always passed as Lua functions.
+PASS = "--pass-closures"
 # These call the stand-in game engine in services/engine.lua.
 SERVICES = ["calls", "values", "clock", "arrays", "matrices", "turns"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
@@ -863,11 +866,11 @@ def main():
         failed.append(name)
         print(f"FAIL {name}: {text[:1500]}")
 
-    def translate(path, db):
-        out = os.path.join(work, os.path.basename(path)[:-6] + ".lua")
+    def translate(path, db, *options):
+        out = os.path.join(work, os.path.basename(path)[:-6] + "".join(options) + ".lua")
         if os.path.exists(out):
             os.remove(out)
-        code, _, err = run([pulse, path, "-o", out, "--db", os.path.join(work, db)], env=env)
+        code, _, err = run([pulse, path, "-o", out, "--db", os.path.join(work, db), *options], env=env)
         return code, err, out
 
     def native(folder, names):
@@ -876,8 +879,8 @@ def main():
             if code:
                 return fail(n, "native build: " + out + err)
 
-    def compare(path, db, name):
-        code, err, out = translate(path, db)
+    def compare(path, db, name, *options):
+        code, err, out = translate(path, db, *options)
         if code:
             return fail(name, err)
         return out
@@ -954,10 +957,13 @@ def main():
         builds += [pool.submit(native, folders[k.NAME], [k.NAME]) for k in random_engine]
         builds += [pool.submit(native, array_stops, ["array_stops." + n for n in ARRAY_STOPS])] if ARRAY_STOPS else []
         services += [pool.submit(lambda n: (n, compare(os.path.join(folders[n], n + ".blood"), "db-" + n, n)), k.NAME) for k in random_engine]
+        # The same with every closure passed as a Lua function.
+        services += [pool.submit(lambda n: (n, compare(os.path.join(folders[n], n + ".blood"), "db-passed-" + n, n, PASS)), k.NAME) for k in random_engine if k.NAME.endswith("_closures")]
         for b in builds:
             b.result()
         luas = [pool.submit(lambda n, db, path: (n, compare(path, db, n)), n, db, path) for n, db, path in
                 [("cases." + n, "db-" + n, os.path.join(cases, n + ".blood")) for n in CASES] + [("random", "db-random", os.path.join(made, "random.blood")), ("random_data", "db-random-data", os.path.join(data, "random_data.blood")), ("random_fails", "db-random-fails", os.path.join(failing, "random_fails.blood")), ("stars.dust", "db-dust", os.path.join(game, "stars/dust.blood"))]]
+        luas += [pool.submit(lambda n: ("cases." + n, compare(os.path.join(cases, n + ".blood"), "db-passed-" + n, n, PASS)), n) for n in ("passed", "placed", "generic") if n in CASES]
         ends = [pool.submit(lambda n: ("stops." + n, compare(os.path.join(stops, n + ".blood"), "db-stop-" + n, n)), n) for n in STOPS]
         ends += [pool.submit(lambda n: ("array_stops." + n, compare(os.path.join(array_stops, n + ".blood"), "db-stop-" + n, n)), n) for n in ARRAY_STOPS]
         finals = [pool.submit(lambda n: (n, compare(os.path.join(last, n + ".blood"), "db-end-" + n, n)), n) for n in ENDS]
@@ -1005,9 +1011,9 @@ def main():
             got = run(cmd)
             if got[:2] != want[:2]:
                 lines = [f"native {x!r}, {who} {y!r}" for x, y in zip(want[1].split("\n"), got[1].split("\n")) if x != y]
-                fail(f"{name} in {who}", "\n".join(lines[:3]) + got[2])
+                fail(f"{name}{PASS * (PASS in path)} in {who}", "\n".join(lines[:3]) + got[2])
             else:
-                print(f"ok {name} in {who}: {want[1].count(chr(10))} equal lines")
+                print(f"ok {name}{PASS * (PASS in path)} in {who}: {want[1].count(chr(10))} equal lines")
 
     def comments(path, word):
         with open(path) as h:
@@ -1031,9 +1037,9 @@ def main():
         for who, got in in_engine(path):
             if got != want:
                 lines = [f"native {x!r}, {who} {y!r}" for x, y in zip(want[1].split("\n"), got[1].split("\n")) if x != y]
-                fail(f"{os.path.basename(program)} in {who}", "\n".join(lines[:3]) + got[2])
+                fail(f"{os.path.basename(program)}{PASS * (PASS in path)} in {who}", "\n".join(lines[:3]) + got[2])
             else:
-                print(f"ok {os.path.basename(program)} in {who}: {want[1].count(chr(10))} equal lines")
+                print(f"ok {os.path.basename(program)}{PASS * (PASS in path)} in {who}: {want[1].count(chr(10))} equal lines")
 
     if stars and os.path.exists(os.path.join(work, "stars.native")):
         want = run([os.path.join(work, "stars.native")])

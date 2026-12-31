@@ -51,8 +51,9 @@ struct Row {
 struct Formal { ty: Ty, binder: blood.Binder, returned: bool = false }
 
 /// A function or a constant of the package, or an operation of a `service` that stands for Lua. That
-/// one has a `helper` with its Lua text. `id`: its number among the functions. `slot`: of the parameter, for a closure. `gap`: why Pulse can't call it, or "".
-struct Target { id: u64, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false, service: bool = false, helper: str = "", gap: str = "", slot: Option<u32> = Option<u32>.None }
+/// one has a `helper` with its Lua text. `id`: its number among the functions. `slot`: of the parameter, for a closure. `number`: its own, where `id` can be that of another
+/// instance with the same Lua. `gap`: why Pulse can't call it, or "".
+struct Target { id: u64, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false, service: bool = false, helper: str = "", gap: str = "", slot: Option<u32> = Option<u32>.None, number: u64 = 0 }
 
 /// What a function gets from its caller: the types for its type parameters, and the errors behind `fails E`.
 struct Given { types: Vec<Option<Ty>> = [], errors: Vec<str> = [] }
@@ -84,6 +85,8 @@ struct World {
     /// All functions and constants of the package.
     known: Set<str> = Set.new()
     small: Map<u64, Small> = Map.new()
+    /// The functions that can be written where they are called, and how long they are.
+    placed: Map<u64, u64> = Map.new()
     /// Lua text for services, by its name in the file.
     engines: Map<str, Engine> = Map.new()
     /// What each definition's references reach.

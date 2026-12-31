@@ -148,7 +148,7 @@ fn guard_calls(x: Input) -> Set<u64> {
 /// The small functions that `x` needs, also through others.
 fn bodies_for(x: Input, inputs: Map<u64, Input>) -> Map<u64, Input> {
     let out: Map<u64, Input> = Map.new()
-    if x.world.small.len() == 0 { return out }
+    if x.world.small.len() == 0 && x.here.len() == 0 { return out }
     let work = small_calls(x)
     loop (at: u64 = 0) {
         if at >= work.len() { break }
@@ -156,6 +156,7 @@ fn bodies_for(x: Input, inputs: Map<u64, Input>) -> Map<u64, Input> {
         if out.contains(id) { continue(at + 1) }
         let y = inputs.get_cloned(id) ?? continue(at + 1)
         y.world = x.world.clone()
+        mark_placed(mut y)
         for c in small_calls(y) { work.push(c) }
         out.insert(id, y)
         continue(at + 1)
@@ -166,6 +167,7 @@ fn bodies_for(x: Input, inputs: Map<u64, Input>) -> Map<u64, Input> {
 fn small_calls(x: Input) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..x.def.exprs.len() { if small_of(x, std.meta.Expr { id: i }) is .Some(s) { out.push(s.id) } }
+    for i in x.here.items_view() { if user_target(x, std.meta.Expr { id: i }) is .Some(t) { out.push(t.number) } }
     out
 }
 
@@ -261,16 +263,8 @@ fn small_call(x: Input, mut o: Output, e: std.meta.Expr, s: Small, parts: Option
         line(mut o, "local ${listed(to)} = ${listed(from)}")
     }
     let y = o.bodies.remove(s.id) ?? return gap(e, "this call")?
-    let f = Frame { names: o.names.clone(), split: o.split.clone(), bound: o.bound.clone(), tested: o.tested.clone(), inside: o.inside.clone(), held: o.held.clone(), own: o.own.clone(), small: o.small.clone(), caught: o.caught.clone() }
-    o.names = names
-    o.split = split
-    o.bound = []
-    o.tested = Map.new()
-    o.inside = []
-    o.held = []
-    o.own = Map.new()
-    o.small = Set.new()
-    o.caught = Map.new()
+    let f = frame_of(mut o)
+    use_frame(mut o, Frame { names, split, bound: [], tested: Map.new(), inside: [], held: [], own: Map.new(), small: Set.new(), caught: Map.new() })
     let result = result_of_body(y)
     loop (at: std.meta.Expr = y.body) {
         if at.id == result.id { break }
@@ -281,16 +275,7 @@ fn small_call(x: Input, mut o: Output, e: std.meta.Expr, s: Small, parts: Option
         }
     }
     let out = if parts is .Some(ms) { Lua { text: made_parts(y, mut o, result, ms)?, level: 0 } } else { owned(y, mut o, result)? }
-    let Frame { names: n, split: sp, bound: b, tested: te, inside: ins, held: h, own: ow, small: sm, caught: ca } = f
-    o.names = n
-    o.split = sp
-    o.bound = b
-    o.tested = te
-    o.inside = ins
-    o.held = h
-    o.own = ow
-    o.small = sm
-    o.caught = ca
+    use_frame(mut o, move f)
     o.bodies.insert(s.id, y)
     out
 }

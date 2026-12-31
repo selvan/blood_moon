@@ -43,6 +43,9 @@ struct Input {
     local_names: Vec<str>
     /// Expressions in guards.
     guarded: Set<u64> = Set.new()
+    /// Calls written in place, and calls of closures that are just the closure's result.
+    here: Set<u64> = Set.new()
+    flat: Set<u64> = Set.new()
 }
 
 /// Where an expression's value goes.
@@ -99,6 +102,8 @@ struct Output {
     before: Vec<str> = []
     /// The small functions that can be written in here.
     bodies: Map<u64, Input> = Map.new()
+    /// The functions being written in place at this point, innermost last.
+    placing: Vec<Placing> = []
 }
 
 struct Function { id: u64, name: str, constant: bool, params: Vec<str>, before: Vec<str>, lines: Vec<str>, helpers: Vec<str>, calls: Vec<u64> }
@@ -430,7 +435,7 @@ fn changed_args(x: Input, id: u64) -> Vec<std.meta.Expr> {
 /// The function a call reaches, if some of its `mut` arguments come back as results.
 fn giving_back(x: Input, e: std.meta.Expr) -> Option<Target> {
     match x.def.exprs[e.id] { .Call => (), .Propagate => { let c = called(x, e); return if c.id == e.id { .None } else { giving_back(x, c) } }, _ => return .None }
-    match (try reached(x, e)) { .Ok(r) => match r { Reached.User(t) => if t.gives_back() || changes_by_closure(x, e) { .Some(t.clone()) } else { .None }, _ => .None }, .Err(_) => .None }
+    match (try reached(x, e)) { .Ok(r) => match r { Reached.User(t) => if t.gives_back() || x.here.contains(e.id) || changes_by_closure(x, e) { .Some(t.clone()) } else { .None }, _ => .None }, .Err(_) => .None }
 }
 
 fn convert(e: std.meta.Expr, mut o: Output, move v: Lua, from: Ty, to: Ty) -> Lua fails { Gap } {
@@ -473,6 +478,8 @@ fn inline(x: Input, e: std.meta.Expr) -> bool {
         }
         .Binary { lhs, rhs, .. } => inline(x, lhs) && inline(x, rhs)
         .Call { args, .. } => {
+            if x.here.contains(e.id) { return false }
+            if x.flat.contains(e.id) { return args.all(|a| inline(x, a.value)) }
             let own = user_target(x, e) is .Some
             for a in args { if !(own && is_passed(x, a.value)) && !inline(x, a.value) { return false } }
             if giving_back(x, e) is .Some { return false }
@@ -857,21 +864,29 @@ fn written_text(x: Input, mut o: Output, text: std.meta.Expr) -> Lua fails { Gap
 
 /// The arguments of a call, and the places that get the changed `mut` ones, as `, a, b.c`.
 fn call_args(x: Input, mut o: Output, e: std.meta.Expr, t: Target, all: Vec<std.meta.CallArg>) -> (Vec<Lua>, str) fails { Gap } {
+    let (given, places) = args_and_places(x, mut o, e, t, all)?
+    let back = ""
+    for p in places { back.push(", $p") }
+    (given, back)
+}
+
+/// The arguments, and the places that the changed ones come back to.
+fn args_and_places(x: Input, mut o: Output, e: std.meta.Expr, t: Target, all: Vec<std.meta.CallArg>) -> (Vec<Lua>, Vec<str>) fails { Gap } {
     let args = lua_args(t, all)
     let changes = t.params.any(|p| p.binder is .Mut)
     let last = 0
     for i in 0..args.len() { if !is_passed(x, args[i].value) && !inline(x, args[i].value) { last = i } }
     let given: Vec<Lua> = []
-    let back = ""
+    let back: Vec<str> = []
     let late = read_late(x, e, args.len())
     for i in 0..args.len() {
         let a = args[i].value
         let p = t.params[i]
-        if func_of(x.world, p.ty) is .Some(f) { given.push(passed(x, mut o, a, f)?); continue }
+        if func_of(x.world, p.ty) is .Some(f) { given.push(if x.here.contains(e.id) { atom("nil") } else { passed(x, mut o, a, f)? }); continue }
         if p.binder is .Mut {
             if p.returned {
                 let to = place(x, mut o, a, true)?
-                back.push(", $to")
+                back.push(to.clone())
                 // Read first, which stops the program at a wrong index.
                 given.push(if x.def.exprs[a.id] is .Index { checked(to, value_ty(x, a), mut o) } else { atom(to) })
             } else { given.push(if i < last { held_place(x, mut o, a)? } else { value(x, mut o, a)? }) }
@@ -888,6 +903,8 @@ fn call_args(x: Input, mut o: Output, e: std.meta.Expr, t: Target, all: Vec<std.
 /// Calls a function of the package. Its `mut` arguments that Lua passes by value come back as
 /// results after its own. `into`: where its own result goes; `None`: a new local, if it needs one.
 fn user_call(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std.meta.CallArg>, into: Option<Vec<str>>) -> Lua fails { Gap } {
+    if x.here.contains(e.id) { return value_here(x, mut o, e, t.ret, into)? }
+    if x.flat.contains(e.id) { return flat_value(x, mut o, e)? }
     let (given, back) = call_args(x, mut o, e, t, args)?
     calls_on(mut o, t)
     let made = call(callee_name(o, t), given)
@@ -1238,6 +1255,7 @@ fn nested(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) -> 
 /// Writes `e` as statements. `tail` says that nothing in the innermost loop's body follows it, so
 /// that a `continue` there needs no jump.
 fn statement(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) -> bool fails { Gap } {
+    if x.here.len() > 0 { let c = called(x, e); if x.here.contains(c.id) { return write_here(x, mut o, c, dest)? } }
     match x.def.exprs[e.id] {
         .Let { value: v, body, .. } if text_pieces(x, e) is .None => {
             let slot = x.locals.expr_at(e.id)

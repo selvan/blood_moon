@@ -2,9 +2,10 @@
 /// and writes the file's functions, and what they call in the package, as one Lua file.
 namespace pulse;
 
-const USAGE: str = "usage: pulse FILE.blood -o FILE.lua [--db FOLDER]"
+const USAGE: str = "usage: pulse FILE.blood -o FILE.lua [--db FOLDER] [--pass-closures]"
 
-struct Options { file: str, out: str, db: str }
+/// `passes`: closures are always passed as Lua functions, never written in place.
+struct Options { file: str, out: str, db: str, passes: bool = false }
 
 fn options(args: Vec<str>) -> Option<Options> {
     let o = Options { file: "", out: "", db: "" }
@@ -16,6 +17,7 @@ fn options(args: Vec<str>) -> Option<Options> {
             if a == "-o" { o.out = args[i + 1].clone() } else { o.db = args[i + 1].clone() }
             continue(i + 2)
         }
+        if a == "--pass-closures" { o.passes = true; continue(i + 1) }
         if o.file != "" || a.starts_with("-") { return .None }
         o.file = a.clone()
         continue(i + 1)
@@ -248,9 +250,9 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     let exports: Vec<str> = []
     let main: Option<str> = .None
     starts.sort_by { (a: (u32, u64), b: (u32, u64)) -> Ordering => a.0.cmp(b.0) }
-    let unknown: Vec<str> = []
+    let unknown: Vec<u64> = []
     for s in starts {
-        if generic[s.1] { if public.contains(ids[s.1]) { unknown.push(names[s.1].label.clone()) }; continue }
+        if generic[s.1] { if public.contains(ids[s.1]) { unknown.push(s.1) }; continue }
         work.push(s.1)
         if names[s.1].label == "main" {
             if main is .Some(_) { std.sys.Stdio.eprintln("pulse: ${o.file} has more than one `main`"); return 1 }
@@ -352,6 +354,7 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     }
     world.replaced = replaced
     find_small(mut world, inputs, sorted)
+    if !o.passes { find_placed(mut world, inputs, sorted, called) }
 
     let fs: Vec<Function> = []
     let told: Set<str> = Set.new()
@@ -364,7 +367,13 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
             whole.world = world.clone()
             let target = world.targets.get_cloned(called[i]) ?? continue
             if i < constants.len() && constants[i] { whole.world.small = Map.new() }
+            mark_placed(mut whole)
             let made = try translate(whole, i, target, taken, bodies_for(whole, inputs))
+            if made is .Err && whole.here.len() > 0 {
+                whole.world.placed = Map.new()
+                whole.here = Set.new()
+                made = try translate(whole, i, target, taken, bodies_for(whole, inputs))
+            }
             if made is .Err && whole.world.small.len() > 0 {
                 // It may be too long, or need a call where only an expression can stand.
                 whole.world.small = Map.new()
@@ -383,7 +392,8 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     }
     fs = [f.clone() for f in fs if world.targets.get_cloned(called[f.id]) is .Some(t) && t.id == f.id]
     if gaps > 0 { return 1 }
-    if main is .None { for n in unknown { std.sys.Stdio.eprintln("pulse: the file doesn't export `$n`: it can have any types, so call it from a function with fixed ones") } }
+    // One that the file uses is a helper, and needs no message.
+    if main is .None { for n in unknown { if !from.slice(names.len(), from.len()).contains(n) { std.sys.Stdio.eprintln("pulse: the file leaves out `${names[n].label}`: it has type parameters or takes a closure, and nothing calls it") } } }
     fs = needed(fs, main, exports)
     load_arrays(mut world, fs)
     let helpers: Vec<str> = []
@@ -452,7 +462,7 @@ fn describe(x: Input, id: u64, name: str) -> Target {
             params.push(Formal { ty, binder })
         }
     }
-    Target { id, name: name.clone(), ret: node_ty(x, x.cfg.header.ret) ?? Ty.Unit, params, constant: x.func is .None, fails: x.fails.clone(), can_fail: x.forwards || x.fails.len() > 0 }
+    Target { id, number: id, name: name.clone(), ret: node_ty(x, x.cfg.header.ret) ?? Ty.Unit, params, constant: x.func is .None, fails: x.fails.clone(), can_fail: x.forwards || x.fails.len() > 0 }
 }
 
 /// Which `mut` parameters come back as results: those Lua passes by value, those that get a whole
