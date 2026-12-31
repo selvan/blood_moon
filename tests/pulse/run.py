@@ -23,7 +23,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "generic", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "generic", "passed", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
 # These call the stand-in game engine in services/engine.lua.
 SERVICES = ["calls", "values", "clock", "arrays", "matrices", "turns"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
@@ -729,6 +729,111 @@ def with_passing(base):
     return Passing
 
 
+CLOSURES = """
+fn c_each<T>(l: Vec<T>, f: T -> ()) { for x in l { f(x) } }
+fn c_each_at<T>(l: Vec<T>, f: (i64, T) -> ()) { for i in 0..l.len() { f(i.to_i64(), l[i]) } }
+fn c_sum<T>(l: Vec<T>, f: T -> i64) -> i64 { let s = 0i64; for x in l { s = (s * 3 + f(x)) % 1000 }; s }
+fn c_has<T>(l: Vec<T>, f: T -> bool) -> bool { for x in l { if f(x) { return true } }; false }
+fn c_change<T>(mut l: Vec<T>, f: (mut T) -> ()) { for i in 0..l.len() { f(mut l[i]) } }
+fn c_change_all<T>(mut l: Vec<T>, f: (mut T) -> i64) -> i64 { let s = 0i64; for x in mut l { s = (s + f(mut x)) % 1000 }; s }
+fn c_make<T>(n: i64, f: i64 -> T) -> Vec<T> { let l: Vec<T> = []; for i in 0i64..n { l.push(f(i)) }; l }
+fn c_twice(f: () -> i64) -> i64 { let k = f(); (k * 7 - f()) % 1000 }
+fn c_step(mut n: i64, f: (mut i64, i64) -> i64) -> i64 { let k = f(mut n, 3); n = (n + 1) % 1000; (k + f(mut n, k)) % 1000 }
+fn c_on(mut v: V, by: i64, f: (mut V, i64) -> i64) -> i64 { if v.a > 500 { return by % 1000 }; let k = f(mut v, by); v.a = (v.a + k) % 1000; k }
+fn c_deep(l: Vec<i64>, n: i64, f: i64 -> i64) -> i64 { if n <= 0 { c_sum(l, f) } else { c_deep(l, n - 1) { x => (f(x) + n) % 1000 } } }
+fn c_pair(n: i64, f: i64 -> (i64, V)) -> i64 { let (k, v) = f(n); (k - v.a) % 1000 }
+fn c_best<T: std.Clone>(l: Vec<T>, or: T, f: (T, T) -> bool) -> T { let k = or.clone(); for x in l { if f(x, k) { k = x.clone() } }; k }
+fn c_until(n: i64, f: i64 -> bool) -> i64 { let k = 0i64; for i in 0i64..n { if i == 1 { continue }; if f(i) { break }; k += i + 1 }; k }
+fn c_two(n: i64, f: i64 -> i64, g: i64 -> i64) -> i64 { (g(f(n)) - f(g(n))) % 1000 }
+fn c_line(n: i64, f: i64 -> i64) -> i64 { f(n) }
+"""
+
+FAILING_CLOSURES = """
+fn f_sum<T>(l: Vec<T>, f: T -> i64 fails E) -> i64 fails E { let s = 0i64; for x in l { s = (s * 3 + f(x)?) % 1000 }; s }
+fn f_own(l: Vec<i64>, f: i64 -> i64 fails E) -> i64 fails { Y, E } { let s = 0i64; for x in l { if x == 5 { fail Y.Big { n: s } }; s = (s + f(x)?) % 1000 }; s }
+fn f_change<T>(mut l: Vec<T>, f: (mut T) -> () fails E) fails E { for i in 0..l.len() { f(mut l[i])? } }
+fn f_step(mut n: i64, mut l: Vec<i64>, f: (mut i64, i64) -> i64 fails E) -> i64 fails E { defer note(mut l, n); errdefer note(mut l, -n); let k = f(mut n, 3)?; n = (n + k) % 1000; k }
+fn f_wrap(l: Vec<i64>, f: i64 -> i64 fails E) -> i64 fails { Y, E } { (f_own(l) { x => (f(x)? + 1) % 1000 }? + f_sum(l, f)?) % 1000 }
+fn f_pair(n: i64, f: i64 -> (i64, V) fails E) -> i64 fails E { let (k, v) = f(n)?; (k - v.a) % 1000 }
+"""
+
+
+def with_closures(base):
+    """The same random functions, which also call functions that take closures."""
+    fails = base is RandomFails
+
+    class Closures(base):
+        NAME = base.NAME + "_closures"
+        BUILD = True
+        HEAD = base.HEAD.replace("namespace " + base.NAME, "namespace " + base.NAME + "_closures") + CLOSURES + (FAILING_CLOSURES if fails else "")
+
+        def step(self, x, result, bad, d):
+            """A statement of a closure with the number `x`. `result`: what it can return early. `bad`: it can fail."""
+            r = self.r
+            c = lambda: self.calm(x)
+            if bad and r.random() < 0.3:
+                return r.choice([lambda: f"let _ = risk({c()})?", lambda: f"if {self.calm_bool(x)} {{ fail {r.choice(['Y.Zero', f'Y.Big {{ n: {c()} }}'])} }}", lambda: f"m = risky(mut n, {c()})?", lambda: f"let k = risk_v(v, mut u)?; m = k.a", lambda: f"defer {{ m = ({c()} + 1) % 1000 }}", lambda: f"errdefer {{ n = {c()} }}"])()
+            return r.choice([
+                lambda: f"n = {c()}", lambda: f"m = (m + {c()}) % 1000", lambda: f"u = V {{ a: {c()} }}", lambda: f"u.a = {c()}", lambda: f"w.v.a = {c()}", lambda: f"{self.list()}.push({c()})", lambda: f"let k = {c()}; n = (k - n) % 1000", lambda: f"two.q = V {{ a: {c()}, ..two.p }}",
+                lambda: f"if {self.calm_bool(x)} {{ {self.step(x, result, bad, d - 1)} }}" if d > 0 else "n = 1", lambda: f"if {self.calm_bool(x)} {{ return {result()} }}",
+                lambda: f"for i in 0i64..{r.randint(1, 4)} {{ if {self.calm_bool('i')} {{ {r.choice(['continue', 'break'])} }}; {self.step('i', result, bad, d - 1)} }}" if d > 0 else "m = 2",
+                lambda: f"c_each({self.list()}) {{ y => {self.step('y', lambda: '()', False, d - 1)} }}" if d > 0 else "u.a = 3", lambda: f"e = {r.choice(['E.No', f'E.One({c()})', f'E.Has {{ v: u, tag: {c()} }}'])}", lambda: f"let _ = add(mut {r.choice(['n', 'm'])}, {c()})",
+            ])()
+
+        def body(self, x, result, bad=False):
+            r = self.r
+            steps = [self.step(x, result, bad, 1) for _ in range(r.choice([0, 0, 1, 1, 2, 3]))]
+            if bad:
+                steps.append(r.choice([f"let _ = risk({self.calm(x)})?", f"n = risky(mut m, {self.calm(x)})?", f"if {self.calm_bool(x)} {{ fail Y.Zero }}"]))
+            return "; ".join(steps + [result()])
+
+        def num(self, x, bad=False):
+            return self.body(x, lambda: self.calm(x), bad)
+
+        def int(self, d=2):
+            r = self.r
+            if d <= 0 or r.random() < 0.65:
+                return super().int(d)
+            i = lambda: self.int(d - 1)
+            if fails and r.random() < 0.4:
+                end = r.choice(["?", f" ?? {i()}"])
+                return "(" + r.choice([
+                    lambda: f"f_sum({self.list()}) {{ x => {self.num('x', True)} }}", lambda: f"f_sum(vs) {{ t => {self.num('t.a', True)} }}", lambda: f"f_own({self.list()}) {{ x => {self.num('x', True)} }}", lambda: f"f_wrap({self.list()}) {{ x => {self.num('x', True)} }}",
+                    lambda: f"f_step(mut {r.choice(['n', 'm', 'two.n'])}, mut log) {{ mut t, k => {r.choice(['t = (t + k) % 1000', 't = 5', 't = risk(k)?'])}; {self.num(r.choice(['t', 'k']), True)} }}", lambda: f"f_pair({i()}) {{ x => {self.body('x', lambda: f'({self.calm(chr(120))}, u)', True)} }}",
+                    lambda: f"f_sum({self.list()}, risk)", lambda: f"f_own({self.list()}, risk)", lambda: f"f_pair({i()}, risk_two)", lambda: f"f_step(mut n, mut log, risky)",
+                ])() + end + ")"
+            return "(" + r.choice([
+                lambda: f"c_sum({self.list()}) {{ x => {self.num('x')} }}", lambda: f"c_sum(vs) {{ t => {self.num('t.a')} }}", lambda: f"c_change_all(mut {self.list()}) {{ mut x => {r.choice(['x = (x * 2) % 1000', 'x += 1; if x > 5 { return 3 }'])}; {self.num('x')} }}", lambda: f"c_change_all(mut vs) {{ mut t => {r.choice(['t.a = (t.a * 2) % 1000', 't = V { a: 7, ..t }'])}; {self.num('t.a')} }}",
+                lambda: f"total(c_make({r.randint(0, 5)}) {{ x => {self.num('x')} }})", lambda: f"c_twice() {{ {self.num('m')} }}", lambda: f"c_step(mut {r.choice(['n', 'm', 'two.n'])}) {{ mut t, k => {r.choice(['t = (t + k) % 1000', 't = 5', 'if k > 5 { t = 1 }'])}; {self.num(r.choice(['t', 'k']))} }}",
+                lambda: f"c_on(mut {self.vplace()}, {i()}) {{ mut t, k => {r.choice(['t.a = k % 1000', 't = V { a: 7, ..t }', 't.bump(k)'])}; {self.num(r.choice(['t.a', 'k']))} }}", lambda: f"c_deep({self.list()}, {r.randint(0, 3)}) {{ x => {self.num('x')} }}", lambda: f"c_pair({i()}) {{ x => {self.body('x', lambda: f'({self.calm(chr(120))}, {self.vplace()})')} }}",
+                lambda: f"c_until({r.randint(0, 6)}) {{ x => {self.body('x', lambda: self.calm_bool('x'))} }}", lambda: f"c_two({i()}, {{ x => {self.num('x')} }}, {{ x => {self.calm('x')} }})", lambda: f"c_line({i()}) {{ x => {self.num('x')} }}", lambda: f"({i()} + c_line({i()}) {{ x => {self.num('x')} }} - {i()}) % 1000",
+                lambda: f"c_best({self.list()}, {i()}) {{ x, y => {self.calm('x')} > {self.calm('y')} }}", lambda: f"c_best(vs, {self.v(d - 1)}) {{ x, y => {self.calm('x.a')} > {self.calm('y.a')} }}.a",
+                lambda: f"c_two({i()}, worth_of, {{ x => {self.calm('x')} }})", lambda: f"c_step(mut {r.choice(['n', 'm'])}, add)", lambda: f"c_pair({i()}) {{ x => split(make(x)) }}", lambda: f"c_on(mut {self.vplace()}, {i()}, bumped)", lambda: f"total({self.list()}.map(worth_of))",
+            ])() + ")"
+
+        def bool(self, d=2):
+            if d <= 0 or self.r.random() < 0.85:
+                return super().bool(d)
+            return f"(c_has({self.list()}) {{ x => {self.body('x', lambda: self.calm_bool('x'))} }})"
+
+        def statement(self, d):
+            r = self.r
+            if r.random() < 0.65:
+                return super().statement(d)
+            none = lambda: "()"
+            if fails and r.random() < 0.3:
+                return r.choice([lambda: f"f_change(mut {self.list()}) {{ mut x => x = risk(x)?; {self.body('x', none, True)} }}?", lambda: f"f_change(mut vs) {{ mut t => t.bump(3); {self.body('t.a', none, True)} }}?"])()
+            return r.choice([
+                lambda: f"c_each({self.list()}) {{ x => {self.body('x', none)} }}", lambda: f"c_each(vs) {{ t => {self.body('t.a', none)} }}", lambda: f"c_each_at({self.list()}) {{ i, x => {self.body(r.choice(['i', 'x']), none)} }}", lambda: f"c_each_at(vs) {{ i, t => {self.body(r.choice(['i', 't.a']), none)} }}",
+                lambda: f"c_change(mut {self.list()}) {{ mut x => x = (x * 3) % 1000; {self.body('x', none)} }}", lambda: f"c_change(mut vs) {{ mut t => {r.choice(['t = V { a: t.a, b: 1.5 }', 't.a -= 1', 't.bump(2)'])}; {self.body('t.a', none)} }}",
+                lambda: f"for i in 0i64..{r.randint(1, 4)} {{ if {self.bool(1)} {{ {r.choice(['continue', 'break'])} }}; c_each({self.list()}) {{ x => {self.body(r.choice(['i', 'x']), none)} }} }}",
+                lambda: f"vs = c_make(3) {{ x => {self.body('x', lambda: f'V {{ a: {self.calm(chr(120))} }}')} }}", lambda: f"l = c_make({r.randint(0, 5)}) {{ x => {self.num('x')} }}",
+            ])()
+
+    Closures.HEAD += "fn worth_of(n: i64) -> i64 { (n * 3) % 1000 }\nfn bumped(mut v: V, n: i64) -> i64 { v.bump(n); n % 10 }\n"
+    return Closures
+
+
 def run(cmd, cwd=None, env=None, stdout=None):
     if stdout:
         with open(stdout, "w") as out:
@@ -800,7 +905,7 @@ def main():
         with open(os.path.join(game, part, "package.blood"), "w") as h:
             h.write(text)
     engine = os.path.join(game, "services/engine.lua")
-    random_engine = [extra(kind)(a.seed, min(a.random, most)) for extra in (with_engine, with_arrays, with_passing) for kind, most in ((RandomData, 40), (RandomFails, 34))]
+    random_engine = [extra(kind)(a.seed, min(a.random, most)) for extra in (with_engine, with_arrays, with_passing, with_closures) for kind, most in ((RandomData, 40), (RandomFails, 34))]
 
     def member(name):
         """A package in a workspace of its own, with a copy of `pulse`. So several can be checked at once."""

@@ -22,6 +22,28 @@ fn closure_of(x: Input, a: std.meta.Expr) -> std.meta.Closure fails { Gap } {
     closure.clone()
 }
 
+fn is_closure(x: Input, a: std.meta.Expr) -> bool { match x.def.exprs[a.id] { .Move { value } => is_closure(x, value), .Def | .Local | .Param => false, _ => true } }
+
+/// A call of a function that stands where a closure could.
+fn function_value(x: Input, mut o: Output, a: std.meta.Expr, given: Vec<Lua>) -> Lua fails { Gap } {
+    let (name, ret, fails) = match x.def.exprs[a.id] {
+        .Move { value } => return function_value(x, mut o, value, given)?
+        .Def { target, .. } => {
+            let t = x.world.targets.get_cloned(ref_name(x, target)) ?? return gap(a, "a function like this used as a value")?
+            if t.constant { return gap(a, "a value of this type")? }
+            calls_on(mut o, t)
+            (t.name.clone(), t.ret, t.fails.clone())
+        }
+        _ => {
+            let f = func_of(x.world, value_ty(x, a) ?? return gap(a, "a value of this type")?) ?? return gap(a, "a value of this type")?
+            (local_name(x, o, a)?, f.ret, f.fails.clone())
+        }
+    }
+    if fails.len() > 0 { return gap(a, "a function that can fail here")? }
+    let made = call(name, given)
+    if tuple_items(x, ret) is .Some { Lua { text: "{ ${made.text} }", level: ATOM - 1 } } else { made }
+}
+
 fn closure_slot(x: Input, a: std.meta.Expr, i: u64) -> Option<u32> { x.locals.binder_at(a.id, i) }
 
 /// A closure's code as statements at this point, and its result.
@@ -56,7 +78,7 @@ fn closure_loop(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<
     if is_map_std(name) { return map_loop(x, mut o, e, name, args, into)? }
     if elem_ty(x, value_ty(x, args[0].value) ?? return gap(e, "a list of this type")?) is .None { return gap(e, "a list of this type")? }
     let f = args[args.len() - 1].value
-    let c = closure_of(x, f)?
+    let c: Option<std.meta.Closure> = if is_closure(x, f) { .Some(closure_of(x, f)?) } else { .None }
     let what = last_label(name)
     if what is "map" | "filter" && value_ty(x, e) is .None { return gap(e, "a result of this type")? }
     let hint = match what { "map" | "filter" => "list", "fold" => "sum", "find_index" => "at", _ => "found" }
@@ -84,7 +106,7 @@ fn closure_loop(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<
     line(mut o, "local $item = $list[$i]")
     if !(slot is .Some(s) && is_assigned(x, s)) { let _ = o.steady.insert(item.clone()) }
     let t = elem_ty(x, value_ty(x, args[0].value) ?? return gap(e, "a list of this type")?) ?? return gap(e, "a list of this type")?
-    let v = closure_value(x, mut o, c.body, what is "map" | "fold")?
+    let v = if c is .Some(own) { closure_value(x, mut o, own.body, what is "map" | "fold")? } else { function_value(x, mut o, f, if what == "fold" { [atom(out), atom(item)] } else { [atom(item)] })? }
     match what {
         "map" => line(mut o, "$out[$i] = ${v.text}")
         "fold" => line(mut o, "$out = ${v.text}")
@@ -134,10 +156,10 @@ fn uses_outside(x: Input, f: std.meta.Expr, c: std.meta.Closure) -> bool {
 /// `list.sort_by { a, b => ... }`. The Lua function says whether `a` has to come after `b`.
 fn sort_call(x: Input, mut o: Output, e: std.meta.Expr, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
     let f = args[1].value
-    let c = closure_of(x, f)?
+    let c: Option<std.meta.Closure> = if is_closure(x, f) { .Some(closure_of(x, f)?) } else { .None }
     let list = place(x, mut o, args[0].value, false)?
     let what = use_helper(mut o, "list_sort")
-    let apart = !uses_outside(x, f, c)
+    let apart = c is .Some(own) && !uses_outside(x, f, own) && !calls_itself(x, own.body)
     let mark = o.active.len()
     let start = o.lines.len()
     let depth = o.indent
@@ -147,7 +169,7 @@ fn sort_call(x: Input, mut o: Output, e: std.meta.Expr, args: Vec<std.meta.CallA
     let b = declare(x, mut o, closure_slot(x, f, 1))
     let _ = o.steady.insert(a.clone())
     let _ = o.steady.insert(b.clone())
-    let end = loop (at: std.meta.Expr = c.body) { if x.def.exprs[at.id] is .Block { stmts, has_tail, tail } && has_tail && stmts.len() == 0 { continue(tail) } else { break at } }
+    let end = loop (at: std.meta.Expr = if c is .Some(own) { own.body } else { f }) { if x.def.exprs[at.id] is .Block { stmts, has_tail, tail } && has_tail && stmts.len() == 0 { continue(tail) } else { break at } }
     let v = if x.def.exprs[end.id] is .Call { args: both, .. } && reached(x, end)? is .Std(n) && n is "std.Ord.cmp" | "std.text.cmp" && inline(x, both[0].value) && inline(x, both[1].value) {
         let vs = values(x, mut o, [both[0].value, both[1].value], false)?
         match value_ty(x, both[0].value) ?? return gap(end, "comparing values of this type")? {
@@ -156,7 +178,7 @@ fn sort_call(x: Input, mut o: Output, e: std.meta.Expr, args: Vec<std.meta.CallA
             Ty.Int | Ty.Text => infix(vs[0], ">", vs[1], COMPARE)
             _ => return gap(end, "comparing values of this type")?
         }
-    } else { infix(closure_value(x, mut o, end, false)?, "==", atom("\"Greater\""), COMPARE) }
+    } else { infix(if c is .Some { closure_value(x, mut o, end, false)? } else { function_value(x, mut o, f, [atom(a), atom(b)])? }, "==", atom("\"Greater\""), COMPARE) }
     line(mut o, "return ${v.text}")
     o.indent = depth
     leave_scope(mut o, mark)

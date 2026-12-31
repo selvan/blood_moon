@@ -78,7 +78,30 @@ list_truncate(shots, kept)
 ```
 
 Only `sort_by` needs a Lua function. If it uses nothing from around it, it stands once at the top of the file.
-A closure that can fail, one that is stored, and one for a function of your own are refused.
+A function's name can stand in place of a closure for a list, as in `xs.map(half)`.
+
+A function of your own can take closures or other functions. The closure becomes a Lua function that is passed:
+
+```blood
+fn each_near(w: World, at: f64, r: f64, f: Enemy -> ()) { for e in w.enemies { if (e.at - at).abs() < r { f(e) } } }
+
+each_near(w, 2.0, 5.0) { e => hits += e.power }
+```
+
+```lua
+each_near(w, 2.0, 5.0, function(e)
+  hits = hits + e.power
+end)
+```
+
+- A closure that uses nothing from around it stands once at the top of the file, as `main_step`.
+- Otherwise Lua makes the function at each call, which is some garbage.
+- `mut` parameters of a closure come back as results, as for other functions.
+- A closure that can fail (`f: T -> U fails E`) returns nil and the error. The function that takes it is translated once
+  for each set of errors, so one that gets a closure that can't fail has no checks for it.
+
+Refused: a closure in a variable, struct or list, or as a result; one that can fail in a call of Blood's own library; and
+types like `fn(i64) -> bool`.
 
 A `Map` keeps its items in Blood's order, which a Lua table doesn't. So it is three tables, and a `Set` two (`keys`, `at`):
 

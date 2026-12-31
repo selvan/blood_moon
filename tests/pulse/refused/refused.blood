@@ -106,7 +106,7 @@ fn applied(a: i64) -> i64 {
 }
 
 fn named(xs: Vec<i64>) -> Vec<i64> {
-    xs.map(half_whole) // refused: a function used as a value
+    xs.map(i64.abs) // refused: a function like this used as a value
 }
 
 fn half_whole(a: i64) -> i64 { a / 2 }

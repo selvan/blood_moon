@@ -7,6 +7,7 @@
 ///   Vec, array, slice   { a, b, c }
 ///   Map, Set            { keys = { "a" }, values = { 1 }, at = { a = 1 } }, without `values` for a Set
 ///   pulse.F32s, Mat4    an array or matrix of the `simd` library
+///   T -> U              a Lua function, only as a parameter
 ///   Result              { tag = "Ok", value = v } or { tag = "Err", error = e }
 namespace pulse;
 
@@ -29,6 +30,8 @@ enum Form {
     Map { key: Ty, value: Ty }
     /// An array of the package. `kind`: `f32`, `f64` or `mat4`.
     Array { kind: str }
+    /// A closure's type. Each `mut` parameter comes back. `fails`: the errors of what is passed here.
+    Func { params: Vec<Formal>, ret: Ty, fails: Vec<str>, can_fail: bool }
 }
 
 struct Row {
@@ -48,8 +51,11 @@ struct Row {
 struct Formal { ty: Ty, binder: blood.Binder, returned: bool = false }
 
 /// A function or a constant of the package, or an operation of a `service` that stands for Lua. That
-/// one has a `helper` with its Lua text. `id`: its number among the functions. `gap`: why Pulse can't call it, or "".
-struct Target { id: u64, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false, service: bool = false, helper: str = "", gap: str = "" }
+/// one has a `helper` with its Lua text. `id`: its number among the functions. `slot`: of the parameter, for a closure. `gap`: why Pulse can't call it, or "".
+struct Target { id: u64, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false, service: bool = false, helper: str = "", gap: str = "", slot: Option<u32> = Option<u32>.None }
+
+/// What a function gets from its caller: the types for its type parameters, and the errors behind `fails E`.
+struct Given { types: Vec<Option<Ty>> = [], errors: Vec<str> = [] }
 
 /// Lua text for a service, and the helpers it uses.
 struct Engine { uses: Vec<str>, text: str }
@@ -73,6 +79,10 @@ struct World {
     writes: Writes = .Checked
     /// The fields that some code gives a new value: `row.field`.
     replaced: Set<str> = Set.new()
+    /// The functions with type parameters or closures, which are translated once for each use.
+    generic: Set<str> = Set.new()
+    /// All functions and constants of the package.
+    known: Set<str> = Set.new()
     small: Map<u64, Small> = Map.new()
     /// Lua text for services, by its name in the file.
     engines: Map<str, Engine> = Map.new()
@@ -371,8 +381,8 @@ fn path_end(mut w: World, mut read: blood.drive.Qv2Read, slots: Vec<Option<blood
 }
 
 /// The type of one of a checked body's nodes. A name's path starts in the body's own slots and
-/// goes on through what each definition on the way refers to. `given`: the types for its type parameters.
-fn checked_ty(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, slots: Vec<Option<blood_core.DefId>>, types: blood.Types, given: Vec<Option<Ty>>, t: blood.TyId) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+/// goes on through what each definition on the way refers to. 
+fn checked_ty(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, slots: Vec<Option<blood_core.DefId>>, types: blood.Types, given: Given, t: blood.TyId) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
     match types.nodes[blood.Ordinal.index(t)] {
         .Unit => .Some(Ty.Unit)
         .Bool => .Some(Ty.Bool)
@@ -393,7 +403,22 @@ fn checked_ty(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.
             let id = path_end(mut w, mut read, slots, slot.slots)? ?? return .None
             named(mut w, mut read, full, id, own)?
         }
-        .Param { index } => given.get_cloned(index.to_u64()) ?? .None
+        .Param { index } => given.types.get_cloned(index.to_u64()) ?? .None
+        .Closure { params, ret, forwards_fails } => {
+            let own: Vec<Formal> = []
+            let key = "("
+            for p in params {
+                let ty = checked_ty(mut w, mut read, full, slots, types, given, p.ty)? ?? return .None
+                let mark = match p.binder { .Mut => "mut ", .Move => "move ", _ => "" }
+                own.push(Formal { ty, binder: p.binder, returned: p.binder is .Mut })
+                key.push("$mark${small_name(w, ty)},")
+            }
+            let ty = checked_ty(mut w, mut read, full, slots, types, given, ret)? ?? return .None
+            let fails: Vec<str> = if forwards_fails { given.errors.clone() } else { [] }
+            key.push(")->${small_name(w, ty)}")
+            if forwards_fails { key.push("!${std.text.join(fails, ",")}") }
+            .Some(add_row(mut w, key, "", "function", Form.Func { params: own, ret: ty, fails, can_fail: forwards_fails }, false))
+        }
         _ => .None
     }
 }
@@ -408,7 +433,7 @@ fn held(r: Row) -> Vec<Ty> {
         .Tuple { items } => { for f in items { out.push(f.ty) } }
         .List { elem, .. } | .Maybe { elem } => out.push(elem)
         .Map { key, value } => { out.push(key); out.push(value) }
-        .Array => ()
+        .Array | .Func => ()
     }
     out
 }
@@ -657,6 +682,7 @@ fn type_helper(w: World, key: str) -> Option<(Vec<str>, str)> {
             else if what == "eq" { out.push("  if #a ~= #b then return false end\n  for i = 1, #a do\n    if not (${equal(w, elem, atom("a[i]"), atom("b[i]"), mut uses).text}) then return false end\n  end\n  return true\n") }
             else { out.push("  local out = {}\n  for i = 1, #v do out[i] = ${shown(w, elem, atom("v[i]"), true, mut uses).text} end\n  return \"[\" .. table.concat(out, \", \") .. \"]\"\n") }
         }
+        .Func => ()
     }
     out.push("end")
     .Some((uses, out))

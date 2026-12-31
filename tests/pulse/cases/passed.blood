@@ -1,0 +1,151 @@
+/// The program's own functions that take closures, or functions.
+namespace cases.passed
+
+@derive(Show, Eq)
+struct Enemy { name: str, power: i64, at: f64 }
+struct World { enemies: Vec<Enemy>, turn: i64 }
+@derive(Show) enum Low { Low { by: i64 }, None }
+@derive(Show) struct Tired { hours: i64 }
+
+fn each<T>(xs: Vec<T>, f: T -> ()) { for x in xs { f(x) } }
+fn each_near(w: World, at: f64, r: f64, f: Enemy -> ()) { for e in w.enemies { if (e.at - at).abs() < r { f(e) } } }
+fn best<T>(xs: Vec<T>, score: T -> f64) -> Option<u64> {
+    let at: Option<u64> = .None
+    let top = 0.0
+    for i in 0..xs.len() {
+        let s = score(xs[i])
+        if at is .None || s > top { at = .Some(i); top = s }
+    }
+    at
+}
+fn has<T>(xs: Vec<T>, f: T -> bool) -> bool { for x in xs { if f(x) { return true } }; false }
+fn change<T>(mut xs: Vec<T>, f: (mut T) -> ()) { for i in 0..xs.len() { f(mut xs[i]) } }
+fn step(mut n: i64, f: (mut i64, i64) -> i64) -> i64 { let k = f(mut n, 3); k * 100 + n }
+fn twice(f: () -> i64) -> i64 { let a = f(); let b = f(); a * 10 + b }
+fn take(f: (move Vec<i64>) -> i64) -> i64 { f([1, 2]) }
+fn deep(xs: Vec<i64>, f: i64 -> i64) -> i64 { xs.map(f).fold(0) { a, b => a * 3 + b } }
+fn deeper(xs: Vec<i64>, f: i64 -> i64) -> i64 { deep(xs, f) + deep(xs) { x => f(f(x)) } }
+fn both(f: i64 -> (i64, str), n: i64) -> str { let (a, b) = f(n); "$a$b" }
+fn count_down(n: i64, f: i64 -> ()) { if n > 0 { f(n); count_down(n - 1, f) } }
+fn count_up(n: i64, f: i64 -> ()) { if n > 0 { count_up(n - 1) { k => f(k * 2) }; f(n) } }
+fn order(a: i64, f: i64 -> i64, b: i64) -> i64 { a * 100 + f(b) }
+fn World.each(s: World, f: Enemy -> ()) { for e in s.enemies { f(e) } }
+fn World.change(mut s: World, f: (mut Enemy) -> ()) { s.turn += 1; for e in mut s.enemies { f(mut e) } }
+fn pick<T: std.Clone>(a: T, b: T, first: (T, T) -> bool) -> T { if first(a, b) { a.clone() } else { b.clone() } }
+fn two(f: i64 -> i64, g: i64 -> i64, x: i64) -> i64 { g(f(x)) }
+fn text_step(mut s: str, f: (mut str) -> ()) { f(mut s); s.push("|"); f(mut s) }
+fn make<T>(n: u64, f: u64 -> T) -> Vec<T> { let out: Vec<T> = []; for i in 0..n { out.push(f(i)) }; out }
+
+fn half(a: i64) -> i64 { a / 2 }
+fn is_big(e: Enemy) -> bool { e.power > 5 }
+fn power(e: Enemy) -> f64 { e.power.to_f64() }
+fn Enemy.grow(mut s: Enemy) { s.power += 1 }
+fn renew(mut e: Enemy) { e = Enemy { name: "${e.name}!", power: e.power * 2, at: e.at } }
+fn add_on(mut n: i64, by: i64) -> i64 { n += by; n * 2 }
+fn swap(a: i64) -> (i64, str) { (-a, "s") }
+
+// Failing.
+fn try_each<T>(xs: Vec<T>, f: T -> () fails E) fails E { for x in xs { f(x)? } }
+fn sum_of(xs: Vec<i64>, f: i64 -> i64 fails E) -> i64 fails { Tired, E } {
+    let sum = 0i64
+    for x in xs { if x == 99 { fail Tired { hours: sum } }; sum += f(x)? }
+    sum
+}
+fn outer(xs: Vec<i64>, f: i64 -> i64 fails E) -> i64 fails { Tired, E } { sum_of(xs) { x => f(x)? + 1 }? }
+fn straight(xs: Vec<i64>, f: i64 -> i64 fails E) -> i64 fails { Tired, E } { sum_of(xs, f)? }
+fn low(x: i64) -> i64 fails { Low } { if x < 0 { fail Low.Low { by: x } }; x * 2 }
+fn low_or_tired(x: i64) -> i64 fails { Low, Tired } { if x > 50 { fail Tired { hours: x } }; low(x)? }
+fn retry(n: i64, f: i64 -> bool fails E) -> i64 fails E { for i in 0i64..n { if f(i)? { return i } }; -1 }
+fn guard_it(mut log: str, f: () -> i64 fails E) -> i64 fails E {
+    log.push("(")
+    defer { log.push(")") }
+    errdefer { log.push("!") }
+    f()?
+}
+fn pair_of(x: i64, f: (mut i64, i64) -> (i64, i64) fails E) -> i64 fails E { let n = x; let (a, b) = f(mut n, 2)?; a * 100 + b * 10 + n }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = World { enemies: [Enemy { name: "a", power: 3, at: 1.0 }, Enemy { name: "b", power: 9, at: 4.0 }, Enemy { name: "c", power: 6, at: 30.0 }], turn: 0 }
+    let hits = 0i64
+    each_near(w, 2.0, 5.0) { e => hits += e.power }
+    std.sys.Stdio.write_out("near $hits\n")?
+    std.sys.Stdio.write_out("best ${best(w.enemies, power)} ${best(w.enemies) { e => e.at }} ${best<i64>([]) { x => 1.0 }} ${best<i64>([4, 9, 2]) { x => x.to_f64() * -1.0 }}\n")?
+    let seen = ""
+    let found = has<i64>([1, 2, 5, 7]) { x => if x > 3 { return true }; seen.push("$x,"); false }
+    std.sys.Stdio.write_out("has $found $seen ${has(w.enemies, is_big)} ${has(w.enemies) { e => e.name == "z" }}\n")?
+    change(mut w.enemies) { mut e => e.power += hits }
+    change(mut w.enemies, Enemy.grow)
+    change(mut w.enemies, renew)
+    std.sys.Stdio.write_out("changed ${w.enemies}\n")?
+    let nums: Vec<i64> = [1i64, 2, 3]
+    change(mut nums) { mut n => n = n * n + 1 }
+    let texts: Vec<str> = ["x", "yy"]
+    change(mut texts) { mut t => t.push("-${t.len}") }
+    std.sys.Stdio.write_out("changed $nums $texts\n")?
+    let k = 5i64
+    let r = step(mut k) { mut a, b => a += b; b * 2 }
+    std.sys.Stdio.write_out("step $r $k ${step(mut k, add_on)} $k\n")?
+    let c = 0i64
+    std.sys.Stdio.write_out("twice ${twice() { c += 1; c }} $c ${take() { move v => v.push(3); v.len().to_i64() }}\n")?
+    std.sys.Stdio.write_out("deep ${deep([2, 4, 9], half)} ${deep([1]) { x => x * c }} ${deeper([1, 2, 3]) { x => x + c }} ${deeper([10, 20], half)}\n")?
+    std.sys.Stdio.write_out("both ${both({ a => (a + 1, "z") }, 3)} ${both(swap, 4)}\n")?
+    let log = ""
+    count_down(3) { n => log.push("$n ") }
+    count_up(3) { n => log.push("$n ") }
+    std.sys.Stdio.write_out("log $log\n")?
+    let q = 1i64
+    let o = order({ q += 1; q }, { x => x * k }, { q += 10; q })
+    std.sys.Stdio.write_out("order $o $q\n")?
+    // A `return` ends only the closure, and loops around it go on.
+    let n = 0i64
+    each<i64>([1, 2, 3]) { x => if x == 2 { return }; n += x * 100 }
+    for i in 0i64..4 {
+        if i == 2 { continue }
+        each<i64>([1, 2]) { x =>
+            for j in 0i64..5 { if j == 1 { continue }; if j > i + x { break }; n += j }
+        }
+        if n > 100000 { break }
+    }
+    std.sys.Stdio.write_out("loops $n\n")?
+    let m = 3i64
+    let sums: Vec<i64> = [m + twice() { m += 1; m }, m * 2 - twice() { m += 1; m } * m, order(m, { x => m += x; m }, 2) + m]
+    std.sys.Stdio.write_out("changed first $m $sums\n")?
+    let late = add_on(mut m, m + twice() { m += 5; m })
+    std.sys.Stdio.write_out("late $m $late\n")?
+    each<i64>([1, 2]) { x => each<i64>([10, 20]) { y => each<str>(["p"]) { z => log = "$log$x$y$z"; n += x * y } } }
+    std.sys.Stdio.write_out("inside $n $log\n")?
+    w.each() { e => n += e.power }
+    w.change() { mut e => e = Enemy { name: e.name.clone(), power: 1, at: e.at + w_at() } }
+    std.sys.Stdio.write_out("method $n ${w.turn} ${w.enemies.map { e => e.at }}\n")?
+    std.sys.Stdio.write_out("pick ${pick(3i64, 4) { a, b => a > b }} ${pick("q", "r") { a, b => a < b }} ${pick(w.enemies[0], w.enemies[1]) { a, b => a.at > b.at }.name}\n")?
+    let xs: Vec<i64> = [5, 6]
+    let x = 7i64
+    let i = 1u64
+    std.sys.Stdio.write_out("names ${two({ f => f + x }, { g => g * x }, x)} ${two(half, { x => x + xs[i] }, 9)} ${make<i64>(3) { x => x.to_i64() + xs[i] }} ${make<Vec<i64>>(2) { i => xs.clone() }}\n")?
+    let s = "s"
+    text_step(mut s) { mut t => t.push("${t.len}"); n += 1 }
+    std.sys.Stdio.write_out("text $s ${xs.map(half)} ${w.enemies.filter(is_big).len()}\n")?
+
+    let sum = 0i64
+    try { try_each<i64>([1, 2, -3, 4]) { x => sum += low(x)? }? } catch { Low.Low { by } => std.sys.Stdio.write_out("low $by $sum\n")?, Low.None => () }
+    try_each<i64>([1, 2]) { x => sum += x }
+    let lists: Vec<Vec<i64>> = [[1, 2], [1, 99, 2], [3, -4], [70, 1]]
+    for list in lists {
+        let a = try { "${sum_of(list, low)?}" } catch { Tired { hours } => "tired $hours", Low.Low { by } => "low $by", Low.None => "none" }
+        let b = try { "${sum_of(list, low_or_tired)?}" } catch { Tired { hours } => "tired $hours", Low.Low { by } => "low $by", Low.None => "none" }
+        let c = try { "${outer(list) { x => sum += 1; low(x)? }?}" } catch { Tired { hours } => "tired $hours", Low.Low { by } => "low $by", Low.None => "none" }
+        let d = try { "${straight(list) { x => x + sum }?}" } catch { Tired { hours } => "tired $hours" }
+        let e = try sum_of(list) { x => x * 2 }
+        std.sys.Stdio.write_out("fails $a; $b; $c; $d; ${e is .Ok} ${sum_of(list, low) ?? -1}\n")?
+    }
+    std.sys.Stdio.write_out("retry ${retry(5) { i => low(i)? == 4 } ?? -7} ${retry(5) { i => i == 3 }} ${retry(2) { i => low(-i)? > 0 } ?? -7}\n")?
+    let trail = ""
+    let g = guard_it(mut trail) { low(4)? } ?? -1
+    let h = guard_it(mut trail) { low(-4)? } ?? -1
+    std.sys.Stdio.write_out("guard $g $h $trail\n")?
+    let p = pair_of(4) { mut a, b => a += low(b)?; (a, b) } ?? -1
+    let z = pair_of(4) { mut a, b => a = 9; let v = low(-b)?; (v, b) } ?? -1
+    let y = pair_of(4) { mut a, b => a = 9; (b, b) }
+    std.sys.Stdio.write_out("pair $p $z $y\n")?
+}
+fn w_at() -> f64 { 0.5 }

@@ -1,0 +1,220 @@
+/// The program's own functions that take closures. A closure becomes a Lua function:
+///   each(xs) { x => n += x }      each(xs, function(x) n = n + x end)
+/// One that uses nothing from around it stands once at the top of the file.
+namespace pulse;
+
+/// What `Output` knows about the Lua function being written. A closure has its own.
+struct Body { returned: Vec<str>, values: u64, errors: u64, ways: Vec<Way>, loops: Vec<Loop> }
+
+struct Func { params: Vec<Formal>, ret: Ty, fails: Vec<str>, can_fail: bool }
+
+fn form_in(w: World, t: Ty) -> Option<Form> { match t { Ty.Shape(i) => .Some(w.rows[i].form.clone()), _ => .None } }
+
+fn func_of(w: World, t: Ty) -> Option<Func> {
+    let Form.Func { params, ret, fails, can_fail } = form_in(w, t) ?? return .None else { return .None }
+    // A write that fails ends the program there.
+    let left = [f.clone() for f in fails if !(w.writes is .Fast && f == WRITE_ERROR)]
+    .Some(Func { params, ret, fails: left, can_fail })
+}
+
+/// Whether a function takes a closure.
+fn takes_closure(d: blood.Def, f: blood.DefFn) -> bool {
+    f.params.any(|p| { let ty = match p.binder { .View { ty } | .Mut { ty } | .Move { ty } => ty }; d.types[ty.id] is .Closure | .ClosureFrom })
+}
+
+/// The closure in a parameter, as something to call.
+fn closure_target(x: Input, slot: u32) -> Option<Target> {
+    let f = func_of(x.world, x.slot_tys.get_cloned(slot.to_u64()) ?? return .None) ?? return .None
+    .Some(Target { id: 1 << 40, name: "", ret: f.ret, params: f.params.clone(), fails: f.fails.clone(), can_fail: f.can_fail, slot: .Some(slot) })
+}
+
+fn callee_name(o: Output, t: Target) -> str { if t.slot is .Some(s) { o.names.get_cloned(s.to_u64()) ?? t.name } else { t.name.clone() } }
+
+/// Whether the argument is a closure or a function, which needs no statements before the call.
+fn is_passed(x: Input, a: std.meta.Expr) -> bool {
+    match x.def.exprs[a.id] {
+        .Closure => true
+        .Move { value } => is_passed(x, value)
+        .Def { target, .. } => x.world.targets.get_cloned(ref_name(x, target)) is .Some(t) && !t.constant
+        _ => false
+    }
+}
+
+/// Whether a closure of the call does. Then nothing that is read before the call can stay behind it.
+fn changes_by_closure(x: Input, e: std.meta.Expr) -> bool { if x.def.exprs[e.id] is .Call { args, .. } { args.any(|a| changes_around(x, a.value)) } else { false } }
+
+/// Whether a closure changes something that its function has.
+fn changes_around(x: Input, a: std.meta.Expr) -> bool {
+    match x.def.exprs[a.id] {
+        .Closure { closure } => {
+            let own: Set<u32> = Set.new()
+            for i in 0..closure.params.len() { if closure_slot(x, a, i) is .Some(s) { let _ = own.insert(s) } }
+            let all = within(x, closure.body)
+            for i in all { if x.def.exprs[i] is .Let && x.locals.expr_at(i) is .Some(s) { let _ = own.insert(s) } }
+            for i in all {
+                let changed: Vec<std.meta.Expr> = match x.def.exprs[i] { .Assign { place: to, .. } => [to], .Call => changed_args(x, i), _ => [] }
+                for c in changed { if !(root_slot(x, c) is .Some(s) && own.contains(s)) { return true } }
+            }
+            false
+        }
+        .Move { value } => changes_around(x, value)
+        _ => false
+    }
+}
+
+/// The local that a place is in.
+fn root_slot(x: Input, e: std.meta.Expr) -> Option<u32> {
+    match x.def.exprs[e.id] {
+        .Local | .Param => x.locals.expr_at(e.id)
+        .Field { base, .. } | .Index { base, .. } => root_slot(x, base)
+        _ => .None
+    }
+}
+
+/// Adds what a closure or function given as an argument fails with. False: not known yet.
+fn passed_errors(x: Input, a: std.meta.Expr, mut out: Vec<str>) -> bool {
+    match x.def.exprs[a.id] {
+        .Closure { closure } => {
+            for i in within(x, closure.body) {
+                match x.def.exprs[i] {
+                    .Call => ()
+                    .Def { target, .. } => { let n = ref_name(x, target); if x.world.known.contains(n) && !x.world.targets.contains(n) { return false }; continue }
+                    _ => continue
+                }
+                let name = x.keys.get_cloned(i) ?? called_name(x, i) ?? continue
+                if (x.world.generic.contains(name) || x.world.known.contains(name) || x.keys.contains(i)) && !x.world.targets.contains(name) { return false }
+            }
+            raised(x, closure.body, mut out)
+        }
+        .Move { value } => return passed_errors(x, value, mut out)
+        .Def { target, .. } => {
+            let n = ref_name(x, target)
+            match x.world.targets.get_cloned(n) { .Some(t) => { for f in t.fails { add_error(mut out, f) } }, .None => if x.world.known.contains(n) { return false } }
+        }
+        .Local | .Param => if value_ty(x, a) is .Some(t) && func_of(x.world, t) is .Some(f) { for n in f.fails { add_error(mut out, n) } }
+        _ => ()
+    }
+    true
+}
+
+/// A closure or function as an argument for a parameter of type `f`.
+fn passed(x: Input, mut o: Output, a: std.meta.Expr, f: Func) -> Lua fails { Gap } {
+    match x.def.exprs[a.id] {
+        .Closure { closure } => closure_text(x, mut o, a, closure, f)?
+        .Move { value } => passed(x, mut o, value, f)?
+        .Def { target, .. } => {
+            let t = x.world.targets.get_cloned(ref_name(x, target)) ?? return gap(a, "a function like this used as a value")?
+            if t.constant { return gap(a, "a value of this type")? }
+            calls_on(mut o, t)
+            adapted(x, mut o, t.name, [p.returned for p in t.params], t.fails, f, true)
+        }
+        .Local | .Param => {
+            let g = func_of(x.world, value_ty(x, a) ?? return gap(a, "a value of this type")?) ?? return gap(a, "a value of this type")?
+            let name = local_name(x, o, a)?
+            adapted(x, mut o, name, [p.returned for p in g.params], g.fails, f, false)
+        }
+        _ => gap(a, "a closure from an expression")?
+    }
+}
+
+/// A function that gives its changed parameters or its error's type in another way than `f` says
+/// gets one around it.
+fn adapted(x: Input, mut o: Output, name: str, back: Vec<bool>, fails: Vec<str>, f: Func, apart: bool) -> Lua {
+    let same = (fails.len() > 1) == (f.fails.len() > 1) && !f.params.any(|p| p.returned)
+    // Without parameters to give back, a missing error at the end is a nil.
+    if same { return atom(name) }
+    let mark = o.active.len()
+    let params: Vec<str> = []
+    for _ in f.params { params.push(fresh(mut o, "a")) }
+    let own: Vec<str> = []
+    for _ in 0..result_count(x, f.ret) { own.push(fresh(mut o, "r")) }
+    let to = own.clone()
+    let out = own.clone()
+    if fails.len() > 0 { to.push(fresh(mut o, "err")) }
+    if f.fails.len() > 0 { out.push(if fails.len() > 0 { to[own.len()].clone() } else { "nil" }) }
+    if fails.len() > 1 { to.push(fresh(mut o, "kind")) }
+    if f.fails.len() > 1 { out.push(if fails.len() > 1 { to[own.len() + 1].clone() } else if fails.len() == 1 { lua_text(fails[0]) } else { "nil" }) }
+    let news = to.len()
+    for i in 0..params.len() { if back[i] { to.push(params[i].clone()) }; if f.params[i].returned { out.push(params[i].clone()) } }
+    let lines: Vec<str> = []
+    if to.len() == 0 { lines.push("  $name(${listed(params)})") }
+    else if news == to.len() { lines.push("  local ${listed(to)} = $name(${listed(params)})") }
+    else { if news > 0 { lines.push("  local ${listed(to.slice(0, news))}") }; lines.push("  ${listed(to)} = $name(${listed(params)})") }
+    lines.push("  return ${listed(out)}")
+    leave_scope(mut o, mark)
+    placed(mut o, params, lines, apart)
+}
+
+/// A function with these lines: at the top of the file, or right here.
+fn placed(mut o: Output, params: Vec<str>, lines: Vec<str>, apart: bool) -> Lua {
+    let text = "(${listed(params)})\n"
+    let pad = ""
+    if !apart { for _ in 0..o.indent { pad.push("  ") } }
+    for l in lines { text.push(pad); text.push(if apart { l.clone() } else { l.replace("\n", "\n$pad") }); text.push("\n") }
+    if !apart { return Lua { text: "function$text${pad}end", level: 0 } }
+    text.push("end")
+    // The same function may be there already.
+    for i in 0..o.before.len() { if o.before[i].starts_with("local function ") && o.before[i].ends_with(text) { return atom(o.before[i][15..o.before[i].len - text.len].clone()) } }
+    let name = "${o.own_name}_step"
+    let n: u64 = 1
+    while o.taken.contains(name) || o.active.contains(name) { n += 1; name = "${o.own_name}_step_$n" }
+    let _ = o.taken.insert(name.clone())
+    o.before.push("local function $name$text")
+    o.before.push("")
+    atom(name)
+}
+
+fn calls_itself(x: Input, e: std.meta.Expr) -> bool {
+    within(x, e).any(|i| (x.ops_at.get_cloned(i) ?? []).any(|k| x.ops[k] is .Call { callee, .. } && callee is .SelfRef))
+}
+
+/// Whether the lines name one of these locals. A name inside a text counts too, which is harmless.
+fn names_any(lines: Vec<str>, names: Vec<str>) -> bool {
+    for l in lines {
+        let bytes: [u8] = l
+        let start: u64 = 0
+        for i in 0..l.len + 1 {
+            if i < l.len && is_letter(bytes[i]) { continue }
+            if i > start && names.contains(l[start..i]) { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+fn is_letter(b: u8) -> bool { b >= 97u8 && b <= 122u8 || b >= 65u8 && b <= 90u8 || b >= 48u8 && b <= 57u8 || b == 95u8 }
+
+fn closure_text(x: Input, mut o: Output, a: std.meta.Expr, c: std.meta.Closure, f: Func) -> Lua fails { Gap } {
+    let old = Body { returned: o.returned.clone(), values: o.values, errors: o.errors, ways: o.ways.clone(), loops: move o.loops }
+    let mark = o.active.len()
+    let start = o.lines.len()
+    let depth = o.indent
+    o.returned = []
+    o.values = result_count(x, f.ret)
+    o.errors = f.fails.len()
+    o.ways = []
+    o.loops = []
+    o.indent = 1
+    let params: Vec<str> = []
+    for i in 0..c.params.len() {
+        let slot = closure_slot(x, a, i)
+        let name = declare(x, mut o, slot)
+        if !(slot is .Some(s) && is_assigned(x, s)) { let _ = o.steady.insert(name.clone()) }
+        if f.params[i].returned { o.returned.push(name.clone()) }
+        params.push(name)
+    }
+    let gone = statement(x, mut o, c.body, if f.ret is .Unit { Dest.Drop } else { Dest.Return }, false)?
+    if f.ret is .Unit && !gone && o.returned.len() > 0 { line(mut o, "return ${more_results(o)}") }
+    let Body { returned, values, errors, ways, loops } = old
+    o.returned = returned
+    o.values = values
+    o.errors = errors
+    o.ways = ways
+    o.loops = loops
+    o.indent = depth
+    leave_scope(mut o, mark)
+    let lines = o.lines.slice(start, o.lines.len())
+    o.lines.truncate(start)
+    let apart = !calls_itself(x, c.body) && !names_any(lines, o.active)
+    placed(mut o, params, lines, apart)
+}

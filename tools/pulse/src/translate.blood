@@ -10,7 +10,13 @@ struct Gap { at: Option<u64>, what: str }
 struct Input {
     /// Its full name in Blood, and the types for its type parameters.
     name: str
-    types: Vec<Option<Ty>>
+    given: Given
+    /// Whether it says `fails E`: what its closures fail with.
+    forwards: bool
+    /// The parameter behind each call of a closure, by its slot. The tree has them as ordinary calls.
+    through: Map<u64, u32>
+    /// The full name with types for each call of a generic function.
+    keys: Map<u64, str> = Map.new()
     def: blood.Def
     /// `None`: a constant, whose value is `body`.
     func: Option<blood.DefFn>
@@ -342,7 +348,8 @@ fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
     let std.meta.ExprNode.Call { callee, type_args, has_member, args, .. } = x.def.exprs[e.id] else { return gap(e, "this call")? }
     let name = ref_name(x, callee)
     let cloned = args.len() == 1 && (x.methods.get_cloned(e.id) ?? "") == "clone"
-    let key = name.clone()
+    if x.through.get_cloned(e.id) is .Some(slot) { return Reached.User(closure_target(x, slot) ?? return gap(e, "this call")?) }
+    let key = x.keys.get_cloned(e.id) ?? name
     let sure = false
     for i in rows(x, e) {
         // What the code around does with the result can follow the call itself.
@@ -361,15 +368,14 @@ fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
                     return Reached.Cast { from, to }
                 }
             }
-            .Call { callee: found, args: given, type_args: types, .. } => match found {
+            .Call { callee: found, args: given, .. } => match found {
                 .Slot { slot } => {
                     name = x.slots[slot.to_u64()].clone()
-                    key = instance_key(x.world, x.tys, name, types)
+                    if !x.keys.contains(e.id) { key = name.clone() }
                     if given.len() != args.len() { return gap(e, "a call that leaves out arguments")? }
                     sure = true
                 }
                 .SelfRef => {
-                    key = instance_key(x.world, x.tys, name, types)
                     if given.len() != args.len() { return gap(e, "a call that leaves out arguments")? }
                     sure = true
                 }
@@ -397,7 +403,7 @@ fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
     if !has_member && x.world.targets.get_cloned(key) is .Some(t) && !t.constant { return Reached.User(t) }
     if cloned { return Reached.Clone }
     if key.len > MOST_TYPES { return gap(e, "a function that needs ever more types")? }
-    if key != name && !name.starts_with("std.") { return gap(e, "a call of `$name` with these types")? }
+    if x.world.generic.contains(name) { return gap(e, "a call of `$name` with these types")? }
     if type_args.len() > 0 { return gap(e, "a call with type arguments")? }
     gap(e, if name == "" { "this call" } else { "a call of `$name`" })?
 }
@@ -424,7 +430,7 @@ fn changed_args(x: Input, id: u64) -> Vec<std.meta.Expr> {
 /// The function a call reaches, if some of its `mut` arguments come back as results.
 fn giving_back(x: Input, e: std.meta.Expr) -> Option<Target> {
     match x.def.exprs[e.id] { .Call => (), .Propagate => { let c = called(x, e); return if c.id == e.id { .None } else { giving_back(x, c) } }, _ => return .None }
-    match (try reached(x, e)) { .Ok(r) => match r { Reached.User(t) => if t.gives_back() { .Some(t.clone()) } else { .None }, _ => .None }, .Err(_) => .None }
+    match (try reached(x, e)) { .Ok(r) => match r { Reached.User(t) => if t.gives_back() || changes_by_closure(x, e) { .Some(t.clone()) } else { .None }, _ => .None }, .Err(_) => .None }
 }
 
 fn convert(e: std.meta.Expr, mut o: Output, move v: Lua, from: Ty, to: Ty) -> Lua fails { Gap } {
@@ -467,7 +473,8 @@ fn inline(x: Input, e: std.meta.Expr) -> bool {
         }
         .Binary { lhs, rhs, .. } => inline(x, lhs) && inline(x, rhs)
         .Call { args, .. } => {
-            for a in args { if !inline(x, a.value) { return false } }
+            let own = user_target(x, e) is .Some
+            for a in args { if !(own && is_passed(x, a.value)) && !inline(x, a.value) { return false } }
             if giving_back(x, e) is .Some { return false }
             if small_of(x, e) is .Some(s) { return small_inline(x, s, args) }
             // `xs.pop()` gives nil if it fails, so that `or` can follow.
@@ -853,13 +860,14 @@ fn call_args(x: Input, mut o: Output, e: std.meta.Expr, t: Target, all: Vec<std.
     let args = lua_args(t, all)
     let changes = t.params.any(|p| p.binder is .Mut)
     let last = 0
-    for i in 0..args.len() { if !inline(x, args[i].value) { last = i } }
+    for i in 0..args.len() { if !is_passed(x, args[i].value) && !inline(x, args[i].value) { last = i } }
     let given: Vec<Lua> = []
     let back = ""
     let late = read_late(x, e, args.len())
     for i in 0..args.len() {
         let a = args[i].value
         let p = t.params[i]
+        if func_of(x.world, p.ty) is .Some(f) { given.push(passed(x, mut o, a, f)?); continue }
         if p.binder is .Mut {
             if p.returned {
                 let to = place(x, mut o, a, true)?
@@ -882,9 +890,9 @@ fn call_args(x: Input, mut o: Output, e: std.meta.Expr, t: Target, all: Vec<std.
 fn user_call(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std.meta.CallArg>, into: Option<Vec<str>>) -> Lua fails { Gap } {
     let (given, back) = call_args(x, mut o, e, t, args)?
     calls_on(mut o, t)
-    let made = call(t.name, given)
+    let made = call(callee_name(o, t), given)
     let items = tuple_items(x, t.ret)
-    if back == "" && into is .None { return if items is .Some { Lua { text: "{ ${made.text} }", level: ATOM - 1 } } else { made } }
+    if back == "" && into is .None && !changes_by_closure(x, e) { return if items is .Some { Lua { text: "{ ${made.text} }", level: ATOM - 1 } } else { made } }
     let to: Vec<str> = []
     // Lua sets several places in no fixed order. In Blood the result comes last.
     let later: Vec<(str, str)> = []
@@ -903,7 +911,7 @@ fn user_call(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std
         line(mut o, "local ${listed(to)}")
     }
     let left = "${listed(to)}$back"
-    line(mut o, "${if to.len() == 0 { left[2..left.len] } else { left[0..left.len] }} = ${made.text}")
+    line(mut o, if left == "" { made.text.clone() } else { "${if to.len() == 0 { left[2..left.len] } else { left[0..left.len] }} = ${made.text}" })
     for (n, t) in later { line(mut o, "$n = $t") }
     if into is .Some || t.ret is .Unit { return atom("nil") }
     if items is .Some { Lua { text: "{ ${listed(to)} }", level: ATOM - 1 } } else { atom(to[0]) }
@@ -1002,7 +1010,7 @@ fn binary(x: Input, mut o: Output, e: std.meta.Expr, op: std.meta.BinOp, lhs: st
         return infix(a, match op { .Lt => "<", .Le => "<=", .Gt => ">", _ => ">=" }, b, COMPARE)
     }
     // On a type parameter the compiler has no operator, only a call of `std.Ord`.
-    if op is .Lt | .Le | .Gt | .Ge && x.types.len() > 0 && value_ty(x, lhs) is .Some(t) && t is .Float | .Int { return compared(x, mut o, op, t, lhs, rhs, vs) }
+    if op is .Lt | .Le | .Gt | .Ge && x.given.types.len() > 0 && value_ty(x, lhs) is .Some(t) && t is .Float | .Int { return compared(x, mut o, op, t, lhs, rhs, vs) }
     let t = operand_ty(x, e)?
     let (float, signed, bits): (bool, bool, u8) = match t {
         Ty.Float => (true, true, 64)
@@ -1076,7 +1084,7 @@ fn finish(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails {
             // The caller gets the same results and the same error.
             let (given, _) = call_args(x, mut o, v, t, args)?
             calls_on(mut o, t)
-            line(mut o, "return ${call(t.name, given).text}")
+            line(mut o, "return ${call(callee_name(o, t), given).text}")
             return true
         }
         if dest is .Drop {
@@ -1310,7 +1318,7 @@ fn statement(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) 
             true
         }
         .Return { value: v } => {
-            if node_ty(x, x.cfg.header.ret) is .Some(t) && t is .Unit {
+            if o.values == 0 {
                 if statement(x, mut o, v, Dest.Drop, false)? { return true }
                 give(x, mut o, "", 0, false)?
                 return true
@@ -1490,7 +1498,7 @@ fn loop_body(x: Input, mut o: Output, body: std.meta.Expr) -> bool fails { Gap }
             let pad = ""
             for _ in 0..o.indent + 1 { pad.push("  ") }
             o.lines.push("${pad}do")
-            for l in body_lines { o.lines.push("  $l") }
+            for l in body_lines { o.lines.push("  ${l.replace("\n", "\n  ")}") }
             o.lines.push("${pad}end")
         }
         o.indent += 1

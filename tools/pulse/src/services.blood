@@ -201,6 +201,7 @@ fn lua_args(t: Target, args: Vec<std.meta.CallArg>) -> Vec<std.meta.CallArg> {
 
 /// Notes in `o` that this function needs `t`.
 fn calls_on(mut o: Output, t: Target) {
+    if t.slot is .Some { return }
     if t.service { if t.helper != "" { let _ = use_helper(mut o, t.helper) } } else { o.calls.push(t.id) }
 }
 

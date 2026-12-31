@@ -32,7 +32,7 @@ fn result_of_body(x: Input) -> std.meta.Expr {
 fn may_be_small(x: Input) -> bool {
     let f = x.func ?? return false
     if f.pre.len() > 0 || f.post.len() > 0 || f.overflow is .Wrap || f.intrinsic is .Some || f.todo is .Some || x.fails.len() > 0 { return false }
-    if f.params.any(|p| !(p.binder is .View)) { return false }
+    if f.params.any(|p| !(p.binder is .View)) || x.through.len() > 0 { return false }
     let all = within(x, x.body)
     if all.len() > MOST_NODES { return false }
     all.all(|i| x.def.exprs[i] is .Lit | .Local | .Param | .Def | .Unary | .Binary | .Field | .Index | .StructInit | .StructUpdate | .EnumInit | .Let | .Block | .If | .Call)

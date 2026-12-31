@@ -80,6 +80,8 @@ fn raised(x: Input, e: std.meta.Expr, mut out: Vec<str>) {
             if again { for n in own { add_error(mut out, n) } }
             return
         }
+        // What gets the closure says whether its errors come out.
+        .Closure => return
         .FailValue { value, on_fail } if on_fail is .Result && !(x.def.exprs[value.id] is .Call) => return
         _ => ()
     }
@@ -129,7 +131,7 @@ fn enclose(mut o: Output, start: u64) {
     let body = o.lines.slice(start, o.lines.len())
     o.lines.truncate(start)
     line(mut o, "do")
-    for l in body { o.lines.push("  $l") }
+    for l in body { o.lines.push("  ${l.replace("\n", "\n  ")}") }
     line(mut o, "end")
 }
 
@@ -269,7 +271,7 @@ fn attempt(x: Input, mut o: Output, e: std.meta.Expr, into: Option<Vec<str>>) ->
             all.push(err.clone())
             let kind = lua_text(t.fails[0])
             if t.fails.len() > 1 { kind = fresh(mut o, "kind"); all.push(kind.clone()) }
-            let made = call(t.name, given)
+            let made = call(callee_name(o, t), given)
             if back == "" { line(mut o, "local ${listed(all)} = ${made.text}") }
             else { line(mut o, "local ${listed(all)}"); line(mut o, "${listed(all)}$back = ${made.text}") }
             Tried { names, failed: err.clone(), err, kind, mark }
