@@ -1,64 +1,121 @@
 # Blood Moon Performance
 
-Head-to-head benchmarks comparing **Blood Moon** (`--opt 3 --lto thin`, native arm64) against **official PUC-Rio C Lua 5.5.0** (`gcc -O2`).
+**Blood Moon** against **official C Lua 5.5.0**, and what calls between Lua and Blood cost.
 
-All timings are **median wall-clock milliseconds across 7 runs** (including cold process startup) on Apple Silicon (macOS arm64).
+Measured on December 31, 2026, on x86-64 Linux (a cloud machine with an Intel Xeon at 2.3 GHz), with Blood 0.0.26. Times are medians of wall-clock time and include starting the process. C Lua is conda-forge's build of 5.5.0 (`-O2`). Other machines and arm64 weren't measured this time, so numbers from earlier versions of this page, which came from Apple Silicon, can't be compared with these.
 
 ---
 
-## Summary vs. Official C Lua 5.5.0 (`-O2`)
+## Against C Lua 5.5.0
 
-| Benchmark | C Lua 5.5.0 (`-O2`) | Blood Moon (`--opt 3 --lto thin`) | Ratio (Blood / C) |
+Scripts that run for 0.1 to 0.5 seconds, 11 runs each:
+
+| Script | What it does | C Lua 5.5.0 | Blood Moon | Ratio |
+| :--- | :--- | ---: | ---: | ---: |
+| `strings` | `string.format`, `table.concat`, `gmatch`, `gsub` | 145 ms | **199 ms** | **1.4x** |
+| `coroutines` | 2 million switches there and back | 155 ms | **232 ms** | **1.5x** |
+| `loop50m` | 50 million rounds with integers | 267 ms | **516 ms** | **1.9x** |
+| `objects` | 2 million method calls that each make a table with a metatable | 213 ms | **412 ms** | **1.9x** |
+| `nbody` | floats in the fields of tables | 183 ms | **360 ms** | **2.0x** |
+| `sort` | `table.sort` with 200,000 numbers, without and with a Lua function | 175 ms | **350 ms** | **2.0x** |
+| `fib32` | recursion | 101 ms | **256 ms** | **2.5x** |
+
+Short scripts, 50 runs each:
+
+| Script | C Lua 5.5.0 | Blood Moon | Ratio |
 | :--- | ---: | ---: | ---: |
-| **Micro: 20k tables alloc + rw** | 3.28 ms | **5.32 ms** | **1.62x** |
-| **Micro: 500k integer loop** | 3.35 ms | **12.02 ms** | **3.59x** |
-| **Micro: `fib(25)` recursion** | 4.29 ms | **17.13 ms** | **3.99x** |
-| **Shared compute bench** (200k loop + `fib(25)` + 5k tables) | 4.75 ms | **21.36 ms** | **4.50x** |
-| **Micro: `pairs` over 5k string keys** | 3.14 ms | **10.95 ms** | **3.48x** |
+| `empty`: starting and ending | 1.10 ms | **1.55 ms** | **1.4x** |
+| `pairs5k`: `pairs` over 5,000 string keys, 20 times | 5.82 ms | **6.80 ms** | **1.2x** |
+| `tables20k`: 20,000 small tables | 2.73 ms | **4.37 ms** | **1.6x** |
+| `loop500k`: 500,000 rounds | 3.71 ms | **6.64 ms** | **1.8x** |
+| `shared`: a loop, `fib(25)` and 5,000 tables | 6.06 ms | **13.01 ms** | **2.1x** |
+| `fib25`: recursion | 4.63 ms | **10.34 ms** | **2.2x** |
+
+The scripts are in [`blood-vm-perf-patches/bench`](blood-vm-perf-patches/bench). They are small and written for this, so a real program can have other ratios.
+
+These are for the released compiler. With optional, unofficial patches for the Blood compiler, Blood Moon was faster still when that was measured: see [their results](blood-vm-perf-patches/RESULTS.md).
 
 ---
 
-## Key Optimizations Applied
+## Calls between Lua and Blood
 
-1. **Hoisted Dispatch State & Raw Opcode Matching (`vm.blood`)**:
-   - Inner `execute_loop` hoists `pid`, `pid_u`, `base`, `pc`, `code_len`, and `has_hook` into locals (mirroring C Lua's `savepc` pattern), flushing `pc` back only around calls, returns, hooks, and metamethods.
-   - Dispatches directly on raw `u32` opcodes (`inst & 0x7F`) instead of `Option<OpCode>`.
-   - Uses direct `vm.stack[base + r]` register access inside validated frames.
-2. **Wrapping Integer Math (`@overflow(wrap)`) (`vm.blood`)**:
-   - Removes release-mode integer overflow trap branches in `execute_loop` and `try_arith`, matching Lua 5.5 two's-complement wrapping semantics.
-3. **Pre-Interned Metamethod Names (`vm.tm_handles`)**:
-   - Interns all 26 `__*` tag method names once at `Vm.new`, eliminating string-pool hash lookups on every metamethod check.
-4. **Single-Map Table Hash Part (`table.blood`)**:
-   - Merged `hash` and `hash_keys` into a single `Map<ValueKey, HashEntry>`, halving hash operations and removing a second `Map` allocation per table.
-5. **Earlier Foundation Wins**:
-   - O(1) in-place table mutation (`std.mem.replace` + `move` instead of `Table.clone()`).
-   - Zero-allocation `OP_CALL`, `OP_RETURN0`, and `OP_RETURN1` stack fast paths.
-   - Deduplicated remembered set, O(young) `__gc` scan, and adaptive `minor_threshold` scaling.
-   - Pre-interned constant pool (`vm.proto_consts`) and lazy `lines[pc]` lookup.
+For programs and packages made by [moonbind](tools/moonbind/README.md), on the same machine.
+
+**Lua calls Blood** (`moonbind build`). Each is the time of one call, without that of the loop around it:
+
+| Call | Time |
+| :--- | ---: |
+| For comparison: a Lua function, `b - a` | 29 ns |
+| For comparison: `math.abs(x)` | 22 ns |
+| Direct call with two numbers | 56 ns |
+| Direct call that returns a text | 128 ns |
+| Host call: a method of a handle, `w:count()` | 284 ns |
+| Host call that makes a handle, which is freed later | 327 ns |
+| Blood calls the Lua function it was given, in a direct call | 0.2 µs |
+| The same in a host call | 1.4 µs |
+
+**Blood calls Lua** (`moonbind package`):
+
+| Call | Time |
+| :--- | ---: |
+| Numbers, with types from comments | 94 ns |
+| Numbers, without comments | 74 ns |
+| Text there and back | 365 ns |
+| A small struct there and back | 1.6 to 2.4 µs |
+| A list of 1,000 numbers | 80 to 120 µs |
+| Into a script that uses Blood packages | 450 ns |
+| The same, with three calls to Blood that use handles | 1.7 µs |
 
 ---
 
-## Why C Lua 5.5 Is Still Faster on Dispatch-Bound Workloads
+## What makes it fast
 
-PUC-Rio C Lua 5.5 (`lvm.c`, `lobject.h`, `ltable.c`) trades memory safety for bare-metal C tricks:
+1. **Main loop (`src/vm/vm.blood`)**: `pc`, `base` and the function are in local variables, and written back only for calls, returns, hooks and metamethods. It matches on the raw `u32` opcode. Integer math wraps around without overflow checks, as Lua wants it, and floats are calculated in the loop, too.
+2. **Bytecode**: the compiler emits about as many instructions as C Lua. A comparison and its jump are done in one turn.
+3. **Tables (`src/runtime/table.blood`)**: an array part, and a flat hash part that finds free places as C Lua does. They change in place, string keys are compared by handle, and `next` goes on from where the last key is, without a search from the start.
+4. **Built-in functions**: `math.floor`, `type`, `select`, `string.sub`, `ipairs` and about 25 more read their arguments from the stack and put their results there, without lists.
+5. **Calls and coroutines**: calls and returns between Lua functions need no lists. A coroutine switch doesn't copy its values twice.
+6. **Names of metamethods and constants** are interned once.
+7. **Memory**: scoped values are freed without the collector, and small collections look only at new values. See [Zero-GC Memory Management](README.md#zero-gc-memory-management-mem).
 
-1. **Computed-goto dispatch (`goto *disptab[op]`)**: gives the CPU a distinct indirect branch predictor slot per opcode, whereas Blood uses a structured `match` loop.
-2. **Raw register-pinned C pointers (`pc`, `base`, `k`)**: `*pc++` and `base[a]` compile to single loads with zero bounds checks.
-3. **Direct heap pointers (`Table *`, `LClosure *`)**: Blood Moon routes container access through ABA-safe generational arena handles (`Handle { index, gen }`) to guarantee memory safety and O(1) Tier 0 arena rollback.
-4. **Custom single-allocation open-addressing hash table**: C Lua's `Table` uses a flat Brent-variation node array instead of a generic hash map; `Table.next_entry` still scans `keys_view()` linearly on `pairs`.
+For work with many numbers, the [`simd` library](README.md#arrays-and-matrices-simd) and [compute tasks](README.md#structured-concurrency--memory-isolation-task) help: `simd` works on whole arrays at once, and tasks use other processor cores.
 
 ---
 
-## Reproducing the Benchmarks
+## Why C Lua is still faster
+
+- **Each instruction costs more.** Blood checks bounds, and looks up code and constants through safe references. C Lua follows raw pointers. This shows most in `loop50m`.
+- **Calls.** Each call copies its arguments and clears the other registers of the new frame. C Lua leaves the arguments where they are. This shows most in `fib32`.
+- **Handles.** Tables and functions are reached through handles with a generation, so that a freed one is an error and never someone else's memory.
+
+---
+
+## Measuring it yourself
 
 ```bash
-# Build Blood Moon native binary
 blood build --opt 3 --lto thin -o bloodmoon
+```
 
-# Run the 77-check conformance suite
-./bloodmoon run tests/lua55_conformance.lua
+`lua` stands for the path of C Lua 5.5, from [lua.org](https://www.lua.org/ftp/) or a package manager.
 
-# Compare against C Lua 5.5.0 (after building lua-5.5.0 from lua.org/ftp)
-time ./bloodmoon run /tmp/lua_bench_shared.lua
-time /tmp/lua-5.5.0/src/lua /tmp/lua_bench_shared.lua
+```bash
+python3 blood-vm-perf-patches/bench/bench.py -n 50 "C-Lua=lua" "bloodmoon=./bloodmoon run"
+```
+
+```bash
+python3 blood-vm-perf-patches/bench/bench.py -n 11 --long "C-Lua=lua" "bloodmoon=./bloodmoon run"
+```
+
+Lua to Blood, with a program that moonbind makes. Blood to Lua is measured by `tests/moonbind/lua.py`, and functions given to Blood by `tests/moonbind/build.py`.
+
+```bash
+echo 'require("blood/physics")' > speed_app.lua
+```
+
+```bash
+./moonbind build speed_app.lua --path examples/moonbind -o speed_app
+```
+
+```bash
+python3 tests/moonbind/speed.py ./speed_app --made
 ```

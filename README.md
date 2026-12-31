@@ -12,9 +12,9 @@
 
 - **Game Engines & Real-Time Interactive Apps**: wrap per-frame updates in `mem.scope(...)` with `<close>` and compiler loop-local auto-`<close>` so per-tick temporary tables, sprite batches, draw descriptors, and transient texture/GPU handles are released deterministically in O(1) inside tight 60–120 FPS game loops—eliminating GC stutter and VRAM/handle lag.
 - **Safe Plugin & Extension Systems**: audit untrusted plugins before execution with `caps` / `verify_capabilities`, restrict APIs with `StdlibConfig.sandbox()` or `StdlibConfig.embedded()`, and expose typed host functions via `ToLua` / `FromLua`.
-- **Browser-Side Scripting & Edge Workers**: deploy `bloodmoon.wasm` (~571 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
+- **Browser-Side Scripting & Edge Workers**: deploy `bloodmoon.wasm` (~956 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
 - **Multi-Tenant Rules, Webhooks & Automation**: run untrusted user compute inside isolated `s:spawn({ kind = "compute" }, ...)` worker VMs (heap dropped wholesale on exit) and orchestrate cooperative I/O with `s:spawn` and `task.race`.
-- **Dynamic / REPL-Driven UI & Live Configuration**: iterate on UI layouts, shaders, or app configs at runtime using ~3 ms startup, interactive `repl`, and dynamic host bindings.
+- **Dynamic / REPL-Driven UI & Live Configuration**: iterate on UI layouts, shaders, or app configs at runtime using ~2 ms startup, interactive `repl`, and dynamic host bindings.
 - **Memory-Safe Scripting for Blood Applications**: native Blood-first Lua 5.5 scripting without C FFI impedance mismatch or raw-pointer UB.
 
 ---
@@ -26,9 +26,9 @@
 - **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs on other threads).
 - **Pre-Execution Static Auditing (`caps`)**: statically inspect every reachable prototype and nested closure in compiled bytecode to see which globals, libraries, and methods a script touches *before* running a single instruction.
 - **Blood packages with `require`**: `require("blood/physics")` in a script is enough. [`moonbind`](tools/moonbind/README.md) writes the wrappers and builds one program.
-- **Lua functions in Blood**: `rules.hit(mut lua, ann, 30)` calls a function of `rules.lua`. With `---@param` comments, Blood checks the types when it compiles. Such a script can use Blood packages, too. [`moonbind package`](tools/moonbind/README.md#lua-functions-in-blood) makes the package.
+- **Lua functions in Blood**: `rules.hit(mut lua, ann, 30)` calls a function of `rules.lua`. With `---@param` comments, Blood checks the types when it compiles. Such a script can use Blood packages, too, and files or the network only if you allow it. See [Calling Lua Functions from Blood](#calling-lua-functions-from-blood).
 - **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: in your own Blood program, expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
-- **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~571 KB, zero JS host imports).
+- **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~956 KB, zero JS host imports).
 
 ---
 
@@ -37,7 +37,7 @@
 ### Build & Run (Native)
 
 ```bash
-# Type-check & run all 95 Blood unit/e2e tests
+# Type-check & run all 120 Blood unit/e2e tests
 blood check
 blood test
 
@@ -232,7 +232,7 @@ blood build moonbind.main -o moonbind
 
 Register functions yourself, as shown below, if:
 
-- your own Blood program runs Lua. moonbind only builds whole programs.
+- your own Blood program runs Lua code that it gets only while it runs. For scripts that you have when you build it, see [Calling Lua Functions from Blood](#calling-lua-functions-from-blood).
 - Lua has to reach something your program already has, such as a window or a game world.
 - Lua has to call C, or needs values that moonbind can't convert.
 
@@ -340,6 +340,54 @@ std.sync.Sink.release(move done)
 ```
 
 In a job, a task that isn't ready doesn't hold up your program: `run_jobs` returns, and a later call goes on with the result. If all jobs only wait for compute tasks, `vm.wait_for_worker()` waits until one ends. Outside a job, `await` waits itself. [`examples/host_calls`](examples/host_calls) shows this too.
+
+---
+
+## Calling Lua Functions from Blood
+
+The other direction: keep rules, prices or settings in a Lua script, and call its functions from a Blood program like any other. [**moonbind**](tools/moonbind/README.md#lua-functions-in-blood) makes a Blood package of the script:
+
+```lua
+-- shop.lua
+local json = require("blood/std/json")
+local shop = {}
+
+---@class Order
+---@field item string
+---@field count integer
+
+---@param text string
+---@return Order
+function shop.read(text)
+    local v = assert(json.Value.parse(text))
+    return { item = v:get("item"):as_str(), count = v:get("count"):as_i64() }
+end
+
+return shop
+```
+
+```bash
+./moonbind package shop.lua -o lua/shop
+```
+
+```blood
+let lua = shop.new_lua()?
+let order = shop.read(mut lua, "{\"item\": \"bread\", \"count\": 2}")?
+std.sys.Stdio.eprintln("${order.count} ${order.item}")
+```
+
+- **Types come from the comments**: `---@param`, `---@return` and `---@class` become Blood types, structs, lists and `Option`, and Blood checks each call when it compiles. Without comments, values are checked when the program runs. What Lua returns is always checked.
+- **Errors** in Lua are failures in Blood, with file and line. The next call works as usual.
+- **Blood packages** work in the script as [above](#1-use-a-blood-package-with-require). Such a package has a Lua of its own, made with its `new_lua()`. For all other scripts, it is `moonbind_run.new_lua()`, and several can share one.
+- **Files and the network** are there only with `--allow fs,net`, and only through Blood packages. All functions of the package then say so, such as `needs { std.sys.Fs }`, and Blood refuses a caller that doesn't.
+- moonbind prints the lines to add to your `workspace.blood` and `package.blood`.
+- Maps, methods, `...` and Blood closures for Lua functions don't work yet.
+
+Two whole examples: [`rules`](examples/moonbind/rules) for a game, and [`orders`](examples/moonbind/orders) with `std.json`.
+
+```bash
+blood run orders_app.main
+```
 
 ---
 
@@ -597,9 +645,9 @@ bloodmoon/
 
 ## Performance
 
-Blood Moon achieves **~1.6x–4.5x of official PUC-Rio C Lua 5.5.0 (`-O2`)** across table allocation, loops, and recursion while maintaining 100% memory safety and zero-GC scoped arenas.
+Most benchmark scripts take **1.2 to 2.5 times as long as with official C Lua 5.5.0**, measured on x86-64 Linux. A direct call from Lua to Blood takes about 60 ns, and a call from Blood to Lua about 90 ns.
 
-Read the full benchmark methodology, optimization breakdown, and C Lua 5.5.0 / LuaJIT comparisons in **[PERFORMANCE.md](PERFORMANCE.md)**.
+All numbers, what makes it fast, why C Lua is still faster and how to measure it yourself are in **[PERFORMANCE.md](PERFORMANCE.md)**.
 
 ---
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""bench.py [-n RUNS] label=cmd-prefix ... : median wall ms incl. startup, interleaved runs."""
+"""bench.py [-n RUNS] [--long] label=cmd-prefix ... : median wall ms incl. startup, interleaved runs. --long: the scripts in long/."""
 import subprocess, sys, time, statistics as st, os
 a = sys.argv[1:]; n = 7
 if a and a[0] == "-n": n = int(a[1]); a = a[2:]
 here = os.path.dirname(os.path.abspath(__file__))
-bins = [x.split("=", 1) for x in a]; names = ["tables20k", "loop500k", "fib25", "shared"]
+long = bool(a) and a[0] == "--long"
+if long: a = a[1:]; here += "/long"
+bins = [x.split("=", 1) for x in a]; names = ["empty", "tables20k", "loop500k", "fib25", "shared", "pairs5k"]
+if long: names = sorted(f[:-4] for f in os.listdir(here))
 print(f"{'bench':<11}" + "".join(f"{l:>20}" for l, _ in bins))
 for b in names:
     t = {l: [] for l, _ in bins}; outs = {}

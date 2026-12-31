@@ -2,6 +2,7 @@
 -- Full 85-opcode Lua 5.5 ISA + Two-Tier Memory (Zero-GC Arenas + Incremental Suspect Tracer)
 
 print("=== 1. Lua 5.5 global declaration & named varargs ===")
+global<const> *  -- the names that Lua has, such as print. Without it, a `global` line hides them
 global version_tag = "blood-lua-5.5"
 
 local function sum_varargs(...args)

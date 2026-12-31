@@ -103,6 +103,8 @@ scripts/bench.sh    # stock against this checkout; LUA=/path/to/lua adds C Lua
 python3 bench/fuzz.py 1 500 ref=/path/to/lua "new=.work/bm-current run"    # random programs against C Lua 5.5
 ```
 
+`python3 bench/bench.py --long NAME=COMMAND ...` runs the longer scripts in `bench/long`. [PERFORMANCE.md](../PERFORMANCE.md) has current numbers.
+
 For the patched compiler, which takes about 5 GB of free RAM to build:
 
 ```bash
