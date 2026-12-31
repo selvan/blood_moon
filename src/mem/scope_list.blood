@@ -1,0 +1,94 @@
+namespace bloodmoon.mem
+
+/// What the running `mem.scope` calls have made in one arena, oldest first. Places in the arena don't tell:
+/// a new object can get one that is older than its scope.
+pub struct ScopeList {
+    items: Vec<Handle> = []
+    /// Where the innermost scope begins.
+    start: u64 = 0
+    /// At this length, objects that are gone are taken out.
+    limit: u64 = SHORT_LIST
+}
+
+priv const SHORT_LIST: u64 = 1024
+
+/// Begins a scope. The result is for `end`.
+pub fn ScopeList.begin(mut l: ScopeList) -> u64 {
+    let outer = l.start
+    l.start = l.items.len()
+    outer
+}
+
+/// Ends the innermost scope, after `next` has given all that it made.
+pub fn ScopeList.end(mut l: ScopeList, outer: u64) {
+    l.start = outer
+}
+
+@inline(always)
+pub fn ScopeList.add<T>(mut l: ScopeList, a: Arena<T>, h: Handle) {
+    if l.items.len() >= l.limit { shorten(mut l, a) }
+    l.items.push(h)
+}
+
+/// The next object to free at the end of the innermost scope, if there is one.
+pub fn ScopeList.next<T>(mut l: ScopeList, a: Arena<T>) -> Option<Handle> {
+    while l.items.len() > l.start {
+        let h = l.items[l.items.len() - 1]
+        l.items.truncate(l.items.len() - 1)
+        if a.tier_of(h) == .Some(.Scoped) { return .Some(h) }
+    }
+    .None
+}
+
+/// Takes out what the innermost scope has already lost. Outer scopes keep their places.
+@cold
+priv fn shorten<T>(mut l: ScopeList, a: Arena<T>) {
+    let kept = l.start
+    for i in l.start..l.items.len() {
+        let h = l.items[i]
+        if a.tier_of(h) != .Some(.Scoped) { continue }
+        l.items[kept] = h
+        kept += 1
+    }
+    l.items.truncate(kept)
+    // Twice as long as what is left, so that this stays a small part of the work.
+    l.limit = kept + (if kept > SHORT_LIST { kept } else { SHORT_LIST })
+}
+
+test "a scope list gives back only what its scope made and still has" {
+    let a = Arena.new<i64>()
+    let l = ScopeList {}
+    let old = a.alloc_with_tier(0, .YoungSuspect)
+    let hole = a.alloc_with_tier(0, .YoungSuspect)
+    assert a.free(hole)
+
+    let outer = l.begin()
+    let first = a.alloc_with_tier(1, .Scoped)
+    // The place is older than the scope.
+    assert first.index == hole.index
+    l.add(a, first)
+    let inner = l.begin()
+    // Many that go soon keep the list short.
+    for i in 0..100_000i64 {
+        let one = a.alloc_with_tier(i, .Scoped)
+        l.add(a, one)
+        let two = a.alloc_with_tier(i, .Scoped)
+        l.add(a, two)
+        assert a.free(one) && a.free(two)
+    }
+    assert l.items.len() <= SHORT_LIST
+    let second = a.alloc_with_tier(2, .Scoped)
+    l.add(a, second)
+    let left = a.alloc_with_tier(3, .Scoped)
+    l.add(a, left)
+    a.set_tier(left, .Old)
+    assert l.next(a) == .Some(second)
+    assert a.free(second)
+    assert l.next(a) == .None
+    l.end(inner)
+    assert l.next(a) == .Some(first)
+    assert a.free(first)
+    assert l.next(a) == .None
+    l.end(outer)
+    assert a.is_alive(old) && a.is_alive(left)
+}

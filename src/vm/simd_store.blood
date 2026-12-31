@@ -19,8 +19,6 @@ pub struct SimdState {
     unused: Vec<u64> = []
     /// The metatables, in the order of `NumKind`.
     mts: Vec<bloodmoon.mem.Handle> = []
-    /// What the running `mem.scope` calls have made, oldest first.
-    scoped: Vec<bloodmoon.mem.Handle> = []
     /// The memory of all numbers, in bytes.
     bytes: u64 = 0
     /// How much of that `strings.fresh` includes since the last full collection.
@@ -76,7 +74,7 @@ priv fn new_array(mut vm: Vm, move a: NumArray) -> bloodmoon.runtime.Value {
     let mt = vm.simd.mts[kind_place(kind)]
     let tier: bloodmoon.mem.SlotTier = if vm.in_arena_scope { .Scoped } else { .YoungSuspect }
     let h = vm.alloc_userdata(kind_name(kind), SIMD_PAYLOAD + at, .Some(mt), tier)
-    if tier == .Scoped { vm.simd.scoped.push(h) }
+    if tier == .Scoped { vm.scopes.userdata.add(vm.userdata, h) }
     .UserData(h)
 }
 
@@ -123,16 +121,6 @@ priv fn free_userdata(mut vm: Vm, h: bloodmoon.mem.Handle) -> bool {
         vm.simd.unused.push(at)
     }
     vm.userdata.free(h)
-}
-
-/// Frees the arrays that the scope which began with `from` of them has made.
-priv fn rollback_arrays(mut vm: Vm, from: u64) {
-    while vm.simd.scoped.len() > from {
-        let h = vm.simd.scoped[vm.simd.scoped.len() - 1]
-        vm.simd.scoped.truncate(vm.simd.scoped.len() - 1)
-        // A `<close>` variable may have freed it.
-        if vm.userdata.is_alive(h) { let _ = free_userdata(mut vm, h) }
-    }
 }
 
 /// Frees the arrays that a full collection hasn't marked.

@@ -81,10 +81,10 @@ Objects allocated in Tier 0 live in the `Scoped` tier, **never enter the tracer*
    local sum = mem.scope(function()
        local a = { 10, 20, 30 }
        local b = { x = a[1] + a[2], y = a[3] }
-       return b.x + b.y -- primitive survives; `a` and `b` are freed in O(1) on exit
+       return b.x + b.y -- primitive survives; `a` and `b` are freed on exit
    end)
    ```
-   When `mem.scope` exits, the VM rolls back every `Scoped` allocation created inside that scope in O(1) without scanning the heap.
+   When `mem.scope` exits, the VM rolls back every `Scoped` allocation created inside that scope without scanning the heap. Numbers, strings and booleans can leave the scope. A table, function or array made inside is gone afterwards, also if it is returned or thrown with `error`. `tests/scopes.lua` tests this.
 
 2. **Loop-Local Auto-`<close>` Escape Analysis**:
    At compile time (`src/compiler/ast.blood` + `codegen.blood`), the compiler analyzes local variables declared inside loops. If a loop-local table or closure does not escape the iteration, the compiler automatically attaches deterministic close/release semantics so temporary per-iteration tables are freed immediately on each iteration without ever waking the tracer.

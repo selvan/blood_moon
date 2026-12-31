@@ -315,33 +315,7 @@ priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>)
             }
             [.Bool(freed)]
         }
-        NAT_ARENA_SCOPE => {
-            let func = arg_or_nil(args, 0)
-            let t_mark = vm.tables.slots.len()
-            let c_mark = vm.closures.slots.len()
-            let u_mark = vm.upvalues.slots.len()
-            let a_mark = vm.simd.scoped.len()
-            let prev_scoped = vm.in_arena_scope
-            vm.in_arena_scope = true
-            let res = try {
-                vm.call_value(func, [])?
-            } catch {
-                e => {
-                    vm.in_arena_scope = prev_scoped
-                    rollback_tables(mut vm, t_mark)
-                    let _ = vm.closures.rollback_scoped(c_mark)
-                    let _ = vm.upvalues.rollback_scoped(u_mark)
-                    rollback_arrays(mut vm, a_mark)
-                    fail e
-                }
-            }
-            vm.in_arena_scope = prev_scoped
-            rollback_tables(mut vm, t_mark)
-            let _ = vm.closures.rollback_scoped(c_mark)
-            let _ = vm.upvalues.rollback_scoped(u_mark)
-            rollback_arrays(mut vm, a_mark)
-            res
-        }
+        NAT_ARENA_SCOPE => call_in_scope(mut vm, arg_or_nil(args, 0))?
         NAT_ARENA_TRACER => {
             if args.len() > 0 {
                 vm.tracer.enabled = !args[0].is_falsy()

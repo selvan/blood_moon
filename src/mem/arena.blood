@@ -176,19 +176,7 @@ pub fn Arena.free<T>(mut a: Arena<T>, h: Handle) -> bool {
     true
 }
 
-/// Reclaims all Tier 0 Scoped slots at or above `from_len`, leaving Young/Old/Pinned intact.
-pub fn Arena.rollback_scoped<T>(mut a: Arena<T>, from_len: u64) -> u64 {
-    let freed: u64 = 0
-    for i in from_len..a.slots.len() {
-        if a.slots[i].tier == .Scoped && a.slots[i].state is .Occupied(_) {
-            let h = Handle { index: i.to_u32(), gen: a.slots[i].gen }
-            if a.free(h) { freed += 1 }
-        }
-    }
-    freed
-}
-
-test "arena generational ABA safety and scoped rollback" {
+test "arena generational ABA safety" {
     let a = Arena.new<i64>()
     let h1 = a.alloc_with_tier(42, .Scoped)
     assert a.live_count == 1
@@ -213,13 +201,4 @@ test "arena generational ABA safety and scoped rollback" {
         StaleHandleError { .. } => true
     }
     assert stale_hit == true
-
-    // Scoped rollback frees only Scoped slots >= watermark
-    let mark = a.slots.len()
-    let s1 = a.alloc_with_tier(10, .Scoped)
-    let y1 = a.alloc_with_tier(20, .YoungSuspect)
-    let freed = a.rollback_scoped(mark)
-    assert freed == 1
-    assert a.is_alive(s1) == false
-    assert a.is_alive(y1) == true
 }

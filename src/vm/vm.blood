@@ -120,6 +120,15 @@ pub struct Vm {
     stop: u64 = 0
     ticks: u64 = 0
     pub simd: SimdState = SimdState {}
+    scopes: Scopes = Scopes {}
+}
+
+/// What the running `mem.scope` calls have made.
+pub struct Scopes {
+    tables: bloodmoon.mem.ScopeList = bloodmoon.mem.ScopeList {}
+    closures: bloodmoon.mem.ScopeList = bloodmoon.mem.ScopeList {}
+    upvalues: bloodmoon.mem.ScopeList = bloodmoon.mem.ScopeList {}
+    userdata: bloodmoon.mem.ScopeList = bloodmoon.mem.ScopeList {}
 }
 
 pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
@@ -289,6 +298,8 @@ pub fn Vm.alloc_table_raw(mut vm: Vm, arr_hint: u64, hash_hint: u64, tier: blood
     if at < vm.table_data.len() { vm.table_data[at] = move t } else { vm.table_data.push(move t) }
     if actual_tier == .YoungSuspect {
         vm.tracer.register_young(.Table, h)
+    } else if actual_tier == .Scoped {
+        vm.scopes.tables.add(vm.tables, h)
     }
     h
 }
@@ -299,10 +310,27 @@ pub fn Vm.free_table(mut vm: Vm, h: bloodmoon.mem.Handle) -> bool {
     true
 }
 
-/// Frees the tables from slot `from` on that belong to a scope.
-priv fn rollback_tables(mut vm: Vm, from: u64) {
-    for i in from..vm.tables.slots.len() {
-        if vm.tables.slots[i].tier == .Scoped { let _ = vm.free_table(bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.tables.slots[i].gen }) }
+/// Calls `func` as `mem.scope` does: what it makes is freed when it ends, also after an error.
+priv fn call_in_scope(mut vm: Vm, func: bloodmoon.runtime.Value) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let was_in_scope = vm.in_arena_scope
+    let tables = vm.scopes.tables.begin()
+    let closures = vm.scopes.closures.begin()
+    let upvalues = vm.scopes.upvalues.begin()
+    let userdata = vm.scopes.userdata.begin()
+    vm.in_arena_scope = true
+    let res: Result<Vec<bloodmoon.runtime.Value>, VmError> = try vm.call_value(func, [])
+    vm.in_arena_scope = was_in_scope
+    while vm.scopes.tables.next(vm.tables) is .Some(h) { let _ = vm.free_table(h) }
+    while vm.scopes.closures.next(vm.closures) is .Some(h) { let _ = vm.closures.free(h) }
+    while vm.scopes.upvalues.next(vm.upvalues) is .Some(h) { let _ = vm.upvalues.free(h) }
+    while vm.scopes.userdata.next(vm.userdata) is .Some(h) { let _ = free_userdata(mut vm, h) }
+    vm.scopes.tables.end(tables)
+    vm.scopes.closures.end(closures)
+    vm.scopes.upvalues.end(upvalues)
+    vm.scopes.userdata.end(userdata)
+    match move res {
+        .Ok(vals) => move vals
+        .Err(e) => fail e
     }
 }
 
@@ -330,6 +358,8 @@ pub fn Vm.alloc_closure_raw(mut vm: Vm, proto_id: u32, move upvals: Vec<bloodmoo
     let h = vm.closures.alloc_with_tier(move c, actual_tier)
     if actual_tier == .YoungSuspect {
         vm.tracer.register_young(.Closure, h)
+    } else if actual_tier == .Scoped {
+        vm.scopes.closures.add(vm.closures, h)
     }
     h
 }
@@ -340,6 +370,8 @@ pub fn Vm.alloc_upvalue_raw(mut vm: Vm, state: bloodmoon.runtime.UpvalueState, t
     let h = vm.upvalues.alloc_with_tier(move u, actual_tier)
     if actual_tier == .YoungSuspect {
         vm.tracer.register_young(.Upvalue, h)
+    } else if actual_tier == .Scoped {
+        vm.scopes.upvalues.add(vm.upvalues, h)
     }
     h
 }
