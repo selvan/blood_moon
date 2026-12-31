@@ -265,6 +265,9 @@ points.transform(camera)          // points: x, y, z, 1.0 of each
 | Undo | `invert()`: `false` if that is impossible, and then the matrix stays as it is |
 | Read | `get(i)`, `to_list()`: the numbers stand column after column, `get(12)` to `get(14)` are the movement |
 
+`examples/pulse/dust.blood` moves 10,000 particles over a floor, with a camera. A frame takes 0.04 ms in Blood Moon and
+about 3 ms in C Lua, and makes no garbage.
+
 `rotate` and `perspective` use `sin` and `cos`, so their last digits can differ in C Lua (see below).
 
 ## Where Lua differs
@@ -327,6 +330,20 @@ One operation on a map with 1,000 text keys, next to a plain Lua table written b
 | `insert` and `remove` | 660 ns | 147 ns | 170 ns | 54 ns |
 | one step of a loop over all items | 17 ns | 37 ns | 5 ns | 25 ns |
 | look up a struct of two numbers | 203 ns | | 128 ns | |
+
+One `x.add_scaled(vx, dt)`, next to the same loop over a `Vec<f64>`, in µs:
+
+| Numbers | Blood Moon: loop | `F32s` | `F64s` | C Lua: loop | `F32s` | `F64s` |
+|---|---|---|---|---|---|---|
+| 3 | 0.22 | 0.16 | 0.15 | 0.09 | 0.26 | 0.13 |
+| 10 | 0.56 | 0.16 | 0.16 | 0.25 | 0.58 | 0.24 |
+| 100 | 4.7 | 0.22 | 0.26 | 2.1 | 4.5 | 1.7 |
+| 1,000 | 46 | 0.7 | 1.1 | 21 | 44 | 19 |
+| 10,000 | 460 | 5.2 | 9.3 | 290 | 630 | 190 |
+
+So in Blood Moon arrays pay off from about 3 numbers. C Lua has no SIMD: `F64s` is a little faster there than the loop, and
+`F32s` takes twice as long, because each number is rounded to 32 bits. Use `F64s` if the script must run well in C Lua.
+Reading or writing a single number is slower than in a `Vec`.
 
 If you don't need the order and keys are numbers from 0, a list is faster than a map. A random number takes 0.12 µs
 (`next`), 0.17 µs (`unit`), 0.48 µs (`range_i64`) and 0.69 µs (`normal`) in Blood Moon, and 0.04 to 0.19 µs in C Lua.

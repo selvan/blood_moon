@@ -9,7 +9,7 @@
 3. A program that Blood refuses gives Blood's own error, and a file with two `main`s an error of Pulse's own.
    After any error, no Lua file is written.
 4. The programs in `services` call a stand-in game engine in Lua, natively a layer that writes the same lines.
-   So does the game in `examples/pulse`, with its own engine. `services/arrays.blood` tries every function of the package's arrays. In `services/wrong.blood`, the engine returns wrong types, which gives the message in each comment.
+   So does the game in `examples/pulse`, with its own engine; `dust.blood` there needs none. `services/arrays.blood` tries every function of the package's arrays. In `services/wrong.blood`, the engine returns wrong types, which gives the message in each comment.
 """
 import argparse
 import concurrent.futures
@@ -789,7 +789,7 @@ def main():
         builds = [pool.submit(native, cases, ["cases." + n for n in CASES]), pool.submit(native, made, ["random"]), pool.submit(native, data, ["random_data"]), pool.submit(native, failing, ["random_fails"]), pool.submit(native, last, ["ends." + n for n in ENDS]), pool.submit(native, stops, ["stops." + n for n in STOPS])]
         builds += [pool.submit(native, os.path.join(game, "services"), ["services." + n for n in SERVICES])]
         services = [pool.submit(lambda n: (n, compare(os.path.join(game, "services", n + ".blood"), "db-services-" + n, n)), n) for n in SERVICES + ["wrong"]]
-        builds += [pool.submit(native, os.path.join(game, "stars"), ["stars.native"])]
+        builds += [pool.submit(native, os.path.join(game, "stars"), ["stars.native", "stars.dust"])]
         stars = pool.submit(compare, os.path.join(game, "stars/stars.blood"), "db-stars", "stars")
         builds += [pool.submit(native, folders[k.NAME], [k.NAME]) for k in random_engine]
         builds += [pool.submit(native, array_stops, ["array_stops." + n for n in ARRAY_STOPS])] if ARRAY_STOPS else []
@@ -797,7 +797,7 @@ def main():
         for b in builds:
             b.result()
         luas = [pool.submit(lambda n, db, path: (n, compare(path, db, n)), n, db, path) for n, db, path in
-                [("cases." + n, "db-" + n, os.path.join(cases, n + ".blood")) for n in CASES] + [("random", "db-random", os.path.join(made, "random.blood")), ("random_data", "db-random-data", os.path.join(data, "random_data.blood")), ("random_fails", "db-random-fails", os.path.join(failing, "random_fails.blood"))]]
+                [("cases." + n, "db-" + n, os.path.join(cases, n + ".blood")) for n in CASES] + [("random", "db-random", os.path.join(made, "random.blood")), ("random_data", "db-random-data", os.path.join(data, "random_data.blood")), ("random_fails", "db-random-fails", os.path.join(failing, "random_fails.blood")), ("stars.dust", "db-dust", os.path.join(game, "stars/dust.blood"))]]
         ends = [pool.submit(lambda n: ("stops." + n, compare(os.path.join(stops, n + ".blood"), "db-stop-" + n, n)), n) for n in STOPS]
         ends += [pool.submit(lambda n: ("array_stops." + n, compare(os.path.join(array_stops, n + ".blood"), "db-stop-" + n, n)), n) for n in ARRAY_STOPS]
         finals = [pool.submit(lambda n: (n, compare(os.path.join(last, n + ".blood"), "db-end-" + n, n)), n) for n in ENDS]
