@@ -361,6 +361,11 @@ priv fn write_values(mut vm: Vm, file: bloodmoon.runtime.Value, args: Vec<bloodm
         }
         vm.os_io.files[fid].changed = true
     }
+    if fid == STDOUT && vm.host.out_mode is .Unbuffered && (written_output(mut vm) is .Some(p)) {
+        let out = file_error(mut vm, p.text, p.code)
+        out.push(.Int(0))
+        return out
+    }
     [file]
 }
 
@@ -462,7 +467,7 @@ pub fn call_io_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -
         NAT_FILE_FLUSH | NAT_IO_FLUSH => {
             let fid = if id == NAT_FILE_FLUSH { open_file(mut vm, args)? } else { default_file(vm, vm.os_io.output, "output")? }
             save_file(mut vm, fid)
-            if fid == STDOUT { vm.flush_output() }
+            if fid == STDOUT && (written_output(mut vm) is .Some(p)) { return file_error(mut vm, p.text, p.code) }
             [.Bool(true)]
         }
         NAT_FILE_SETVBUF => {

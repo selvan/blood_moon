@@ -19,6 +19,8 @@ pub enum HostAsk {
 
 pub enum HostReply {
     Synced
+    /// Instead of `Synced`: a write failed since the last answer. The host tries the next one again.
+    SyncFailed { text: str, code: i64 }
     Input { bytes: Vec<u8> }
     CpuTime { us: i64 }
 }
@@ -88,10 +90,19 @@ pub fn Vm.flush_output(mut vm: Vm) {
     let _ = ask_host(vm, .Out { bytes: move bytes }, false)
 }
 
-/// Returns when all output is written.
-pub fn Vm.sync_output(mut vm: Vm) {
+/// Output that couldn't be written: C's message and number for the reason.
+pub struct OutProblem { pub text: str, pub code: i64 }
+
+/// Returns when all output is written, or says why it wasn't.
+priv fn written_output(mut vm: Vm) -> Option<OutProblem> {
     vm.flush_output()
-    if has_console(vm) { let _ = ask_host(vm, .Sync, true) }
+    if !has_console(vm) { return .None }
+    if ask_host(vm, .Sync, true) is .Some(.SyncFailed { text, code }) { .Some(OutProblem { text: text.clone(), code }) } else { .None }
+}
+
+/// Returns when all output is written. What failed is kept in `Host.out_lost`.
+pub fn Vm.sync_output(mut vm: Vm) {
+    if written_output(mut vm) is .Some(p) { vm.host.out_lost = .Some(OutProblem { text: p.text.clone(), code: p.code }) }
 }
 
 priv fn console_write(mut vm: Vm, text: str) {

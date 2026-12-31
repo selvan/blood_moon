@@ -31,6 +31,8 @@ pub struct Host {
     pub out_waits: Vec<u8> = []
     /// The standard input ended, at least for the call that reads now.
     pub in_ended: bool = false
+    /// Output that wasn't written, and that no script was told about.
+    pub out_lost: Option<OutProblem> = .None
 }
 
 /// From `from` on, in seconds since 1970, local time is `ahead` seconds ahead of UTC.

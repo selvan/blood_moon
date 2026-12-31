@@ -2,7 +2,7 @@
 
 run.py --bloodmoon BLOODMOON [--lua LUA]
 """
-import argparse, os, pty, select, subprocess, sys, tempfile, time
+import argparse, os, pty, resource, select, signal, subprocess, sys, tempfile, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--bloodmoon", required=True)
@@ -23,6 +23,11 @@ def check(name, ok, got=""):
     if not ok:
         failures += 1
         print(f"FAILED {name}\n  got {got!r}")
+
+
+def small_files():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
 
 
 def script(text):
@@ -152,6 +157,36 @@ if os.path.exists("/dev/full"):
     with open("/dev/full", "w") as full:
         r = subprocess.run(PROGRAMS["bloodmoon"] + [script('print("x")')], stdout=full, stderr=subprocess.PIPE, timeout=60)
     check("output that can't be written", r.returncode != 0 and r.stderr != b"", r)
+    # A script is told when a flush or a write without a buffer fails, and can go on.
+    tell = ' local function tell(...) io.stderr:write(tostring((...)), " ", tostring((select(2, ...))), " ", tostring((select(3, ...))), "\\n") end '
+    lost, fine = b"nil No space left on device 28\n", b"true nil nil\n"
+    # Without a buffer, C Lua has nothing left to flush. In Blood Moon nothing is left after the script was told.
+    for name, text, want in (
+        ("flush", 'io.write("x") tell(io.flush()) os.exit(0)', lost),
+        ("file:flush", 'io.write("x") tell(io.stdout:flush()) os.exit(0)', lost),
+        ("write without a buffer", 'io.stdout:setvbuf("no") tell(io.write("x")) tell(io.stdout:write("y")) tell(io.flush())', lost * 2 + fine),
+        ("nothing to flush", 'tell(io.flush())', fine),
+    ):
+        for who, cmd in PROGRAMS.items():
+            with open("/dev/full", "w") as full:
+                r = subprocess.run(cmd + [script(tell + text)], stdout=full, stderr=subprocess.PIPE, timeout=60)
+            check(f"a full disk, {name} ({who})", (r.returncode, r.stderr) == (0, want), r)
+    # What nobody was told about still ends the program.
+    for text in ('print("x")', 'io.write("x")', 'io.write("x") io.flush() print("y")', 'io.write("x") os.exit(0)', 'print("x") io.read()'):
+        with open("/dev/full", "w") as full:
+            r = subprocess.run(PROGRAMS["bloodmoon"] + [script(text)], stdout=full, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
+        check(f"a full disk, not told: {text}", r.returncode == 1 and b"IoError" in r.stderr, r)
+    # Output works again when there is room: a file that may only get 4096 bytes, and is then made short.
+    room = os.path.join(tmp.name, "room")
+    text = 'io.write(("x"):rep(6000)) tell(io.flush()) io.read() io.write("again") tell(io.flush())'
+    with open(room, "wb") as f:
+        p = subprocess.Popen(PROGRAMS["bloodmoon"] + [script(tell + text)], stdout=f, stdin=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=small_files)
+        first = p.stderr.readline()
+        f.truncate(0)
+        f.seek(0)
+        rest = p.communicate(b"\n", 60)[1]
+    with open(room, "rb") as f: left = f.read()
+    check("output works again", first.startswith(b"nil File too large") and rest == fine and left == b"again" and p.returncode == 0, (first, rest, left, p.returncode))
 
 # Processor time grows when the program is busy, not while it waits.
 clock = 'local t = os.clock() io.read() local waited = os.clock() - t t = os.clock() for i = 1, 3e7 do end print(waited < 0.2, os.clock() - t > 0.02, math.type(t))'

@@ -325,7 +325,7 @@ Known differences from C Lua 5.5:
 - `string.dump` has a format of its own. `load` reads chunks of C Lua, but C Lua doesn't read these.
 - A `__close` handler can't yield while an error is on its way.
 
-Output, typed or piped input and processor time (`os.clock`) work as in C Lua. The VM itself still has no access to the machine: `run`, `-e` and `repl` answer what it asks for from a thread of their own, so one `os.clock` call takes about 10 µs. A VM that you create in Blood collects its output in `Vm.output`, unless you call `Vm.connect_console`. `tests/io/run.py` tests this with C Lua 5.5.
+Output, typed or piped input and processor time (`os.clock`) work as in C Lua. The VM itself still has no access to the machine: `run`, `-e` and `repl` answer what it asks for from a thread of their own, so one `os.clock` call takes about 10 µs. `io.flush`, and `io.write` after `setvbuf("no")`, wait until the output is written and return `nil`, a message and a number if that fails. A failed `print` ends the program with status 1. A VM that you create in Blood collects its output in `Vm.output`, unless you call `Vm.connect_console`. `tests/io/run.py` tests this with C Lua 5.5.
 
 Run the full conformance suite:
 

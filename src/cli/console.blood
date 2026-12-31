@@ -22,7 +22,27 @@ priv fn write_waiting(mut out: Vec<u8>, mut failed: Option<std.sys.IoError>) nee
     out.clear()
 }
 
-/// Does what the VM asks for, until `asks` is closed. Raises `ready` once it runs. Returns the first failed write.
+/// C's number for the reason. The system gives no other numbers for these.
+priv fn error_number(kind: std.sys.IoKind) -> i64 {
+    match kind {
+        .NotPermitted => 1
+        .NotFound => 2
+        .WouldBlock => std.os.EAGAIN.to_i64()
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .Invalid => 22
+        .BrokenPipe => 32
+        .NotEmpty => std.os.ENOTEMPTY.to_i64()
+        .TimedOut => std.os.ETIMEDOUT.to_i64()
+        .UnexpectedEof => 5
+        .Other { code } => code.to_i64()
+    }
+}
+
+/// Does what the VM asks for, until `asks` is closed. Raises `ready` once it runs. Returns a failed write that
+/// the VM wasn't told about.
 priv fn serve_console(
     asks: std.sync.Channel<bloodmoon.vm.HostAsk>,
     replies: std.sync.Sink<bloodmoon.vm.HostReply>,
@@ -45,7 +65,11 @@ priv fn serve_console(
                 }
                 .Sync => {
                     write_waiting(mut out, mut failed)
-                    let _ = replies.send(.Synced)
+                    let _ = replies.send(match failed {
+                        .Some(e) => .SyncFailed { text: e.kind.message(), code: error_number(e.kind) }
+                        .None => .Synced
+                    })
+                    failed = .None
                 }
                 .Read => {
                     write_waiting(mut out, mut failed)
@@ -137,6 +161,7 @@ priv fn run_with_console(job: Job, cfg: bloodmoon.vm.StdlibConfig) -> u8 needs {
         std.sync.Channel.close(asks)
         std.tasks.Task.join_ok(move crew)
         failed = std.tasks.Task.join_ok(move server)
+        if vm.host.out_lost is .Some(p) { failed = .Some(std.sys.IoError { kind: .Other { code: p.code.to_i32() }, path: "<stdout>" }) }
     }
     std.sync.WaitFlag.close(move ready)
     bloodmoon.vm.drop_tasks(move tasks)
