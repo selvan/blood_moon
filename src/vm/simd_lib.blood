@@ -1,0 +1,261 @@
+namespace bloodmoon.vm
+
+// The `simd` library: arrays of numbers with operations on all of them at once.
+
+pub const NAT_SIMD_F32: u32 = 260
+pub const NAT_SIMD_F64: u32 = 261
+pub const NAT_SIMD_MAT4: u32 = 262
+const NAT_SIMD_LEN: u32 = 263
+const NAT_SIMD_CLOSE: u32 = 264
+const NAT_SIMD_TO_TABLE: u32 = 265
+const NAT_SIMD_ADD: u32 = 266
+const NAT_SIMD_SUB: u32 = 267
+const NAT_SIMD_MUL: u32 = 268
+const NAT_SIMD_DIV: u32 = 269
+const NAT_SIMD_MIN: u32 = 270
+const NAT_SIMD_MAX: u32 = 271
+const NAT_SIMD_ADD_SCALED: u32 = 272
+const NAT_SIMD_LERP: u32 = 273
+const NAT_SIMD_CLAMP: u32 = 274
+const NAT_SIMD_NEG: u32 = 275
+const NAT_SIMD_ABS: u32 = 276
+const NAT_SIMD_SQRT: u32 = 277
+const NAT_SIMD_FLOOR: u32 = 278
+const NAT_SIMD_FILL: u32 = 279
+const NAT_SIMD_COPY: u32 = 280
+const NAT_SIMD_SUM: u32 = 281
+const NAT_SIMD_DOT: u32 = 282
+const NAT_SIMD_LOWEST: u32 = 283
+const NAT_SIMD_HIGHEST: u32 = 284
+
+pub fn register_simd_lib(mut vm: Vm) fails { VmError } {
+    let own: Vec<(str, u32)> = [
+        ("add", NAT_SIMD_ADD), ("sub", NAT_SIMD_SUB), ("mul", NAT_SIMD_MUL), ("div", NAT_SIMD_DIV),
+        ("min", NAT_SIMD_MIN), ("max", NAT_SIMD_MAX), ("add_scaled", NAT_SIMD_ADD_SCALED), ("lerp", NAT_SIMD_LERP),
+        ("clamp", NAT_SIMD_CLAMP), ("neg", NAT_SIMD_NEG), ("abs", NAT_SIMD_ABS), ("sqrt", NAT_SIMD_SQRT),
+        ("floor", NAT_SIMD_FLOOR), ("fill", NAT_SIMD_FILL), ("copy", NAT_SIMD_COPY), ("sum", NAT_SIMD_SUM),
+        ("dot", NAT_SIMD_DOT), ("lowest", NAT_SIMD_LOWEST), ("highest", NAT_SIMD_HIGHEST),
+        ("to_table", NAT_SIMD_TO_TABLE), ("transform", NAT_SIMD_TRANSFORM),
+    ]
+    let methods = vm.alloc_table_raw(0, 32, .Pinned)
+    for (name, id) in own { vm.table_raw_set_str(methods, name, .NativeFn(id))? }
+    vm.simd.mts.push(array_metatable(mut vm, .F32, methods)?)
+    vm.simd.mts.push(array_metatable(mut vm, .F64, methods)?)
+    register_mat4(mut vm)?
+
+    let t = vm.alloc_table_raw(0, 4, .Pinned)
+    vm.table_raw_set_str(t, "f32", .NativeFn(NAT_SIMD_F32))?
+    vm.table_raw_set_str(t, "f64", .NativeFn(NAT_SIMD_F64))?
+    vm.table_raw_set_str(t, "mat4", .NativeFn(NAT_SIMD_MAT4))?
+    vm.set_global("simd", .Table(t))?
+}
+
+priv fn array_metatable(mut vm: Vm, kind: NumKind, methods: bloodmoon.mem.Handle) -> bloodmoon.mem.Handle fails { VmError } {
+    let mt = vm.alloc_table_raw(0, 8, .Pinned)
+    vm.table_raw_set_str(mt, "__name", .Str(vm.intern_str(kind_name(kind))))?
+    vm.table_raw_set_str(mt, "__index", .Table(methods))?
+    vm.table_raw_set_str(mt, "__len", .NativeFn(NAT_SIMD_LEN))?
+    vm.table_raw_set_str(mt, "__close", .NativeFn(NAT_SIMD_CLOSE))?
+    // The methods are the same for every script, also after one that isn't trusted.
+    vm.table_raw_set_str(mt, "__metatable", .Bool(false))?
+    mt
+}
+
+/// The array or matrix in argument `i`.
+priv fn numbers_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> u64 fails { VmError } {
+    let .Some(at) = array_place(vm, arg_or_nil(args, i)) else { fail wrong_type(mut vm, args, i, "simd array") }
+    at
+}
+
+/// The array in argument `i`.
+priv fn array_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> u64 fails { VmError } {
+    let at = numbers_arg(mut vm, args, i)?
+    if vm.simd.arrays[at].kind == .Mat4 { fail wrong_type(mut vm, args, i, "simd array") }
+    at
+}
+
+/// How many numbers of the array in place `at` to work on: argument `i`, or all.
+priv fn count_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, at: u64) -> u64 fails { VmError } {
+    let all = vm.simd.arrays[at].count()
+    if arg_or_nil(args, i) is .Nil { return all }
+    let n = int_arg(mut vm, args, i)?
+    if n < 0 || n.to_u64() > all { fail bad_arg(i, "count must be from 0 to $all") }
+    n.to_u64()
+}
+
+/// The place of the array in argument `i`, which must fit the one in place `at` for `n` numbers. Without a count,
+/// both have the same size.
+priv fn matching_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, at: u64, n: u64, counted: bool) -> u64 fails { VmError } {
+    let from = array_arg(mut vm, args, i)?
+    let want = vm.simd.arrays[at].kind
+    if vm.simd.arrays[from].kind != want { fail wrong_type(mut vm, args, i, kind_name(want)) }
+    let has = vm.simd.arrays[from].count()
+    if counted {
+        if has < n { fail bad_arg(i, "array has $has numbers, not $n") }
+    } else if has != n {
+        fail bad_arg(i, "array has $has numbers, not $n")
+    }
+    from
+}
+
+/// Changes the array in argument 0 with `op`. Its second operand is argument 1 if `with_other`. `p` and `q` are
+/// what else the operation needs, and the count is argument `count_at`.
+priv fn change(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, op: NumOp, with_other: bool, p: f64, q: f64, count_at: u64) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    let at = array_arg(mut vm, args, 0)?
+    let n = count_arg(mut vm, args, count_at, at)?
+    let other: Other = .Number
+    let from = at
+    let k = 0.0
+    if with_other {
+        let y = arg_or_nil(args, 1)
+        match y {
+            .Float(f) => k = f
+            .Int(whole) => k = whole.to_f64()
+            .UserData(_) => {
+                from = matching_arg(mut vm, args, 1, at, n, !(arg_or_nil(args, count_at) is .Nil))?
+                other = if from == at { .Itself } else { .Array }
+            }
+            _ => fail wrong_type(mut vm, args, 1, "number or ${kind_name(vm.simd.arrays[at].kind)}")
+        }
+    }
+    if vm.simd.arrays[at].kind == .F32 {
+        let own = std.mem.take(mut vm.simd.arrays[at].f32s)
+        calculate32(mut own, vm.simd.arrays[from].f32s, n, op, other, k.to_f32(), p.to_f32(), q.to_f32())
+        vm.simd.arrays[at].f32s = move own
+    } else {
+        let own = std.mem.take(mut vm.simd.arrays[at].f64s)
+        calculate64(mut own, vm.simd.arrays[from].f64s, n, op, other, k, p, q)
+        vm.simd.arrays[at].f64s = move own
+    }
+    [args[0]]
+}
+
+/// `simd.f32(...)` and its like: a size with an optional start value, a table of numbers, or an array to copy.
+priv fn make_array(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, kind: NumKind) -> bloodmoon.runtime.Value fails { VmError } {
+    let a = NumArray { kind }
+    match arg_or_nil(args, 0) {
+        .Table(h) => {
+            let count = vm.table_raw_len(h)?.to_u64()
+            check_size(count)?
+            reserve(mut a, count)
+            for i in 0..count {
+                let v = vm.table_raw_get(h, .Int(i.to_i64() + 1))?
+                match v {
+                    .Float(f) => push_number(mut a, f)
+                    .Int(n) => push_number(mut a, n.to_f64())
+                    _ => fail bad_arg(0, "${vm.shown_type(v)} value at index ${i + 1} of the table, not a number")
+                }
+            }
+        }
+        .UserData(_) => {
+            let from = numbers_arg(mut vm, args, 0)?
+            let count = vm.simd.arrays[from].count()
+            reserve(mut a, count)
+            for i in 0..count { push_number(mut a, vm.simd.arrays[from].at(i)) }
+        }
+        _ => {
+            let count = int_arg(mut vm, args, 0)?
+            if count < 0 { fail bad_arg(0, "size must not be negative") }
+            check_size(count.to_u64())?
+            let start = if arg_or_nil(args, 1) is .Nil { 0.0 } else { float_arg(mut vm, args, 1)? }
+            if kind == .F32 {
+                a.f32s = Vec.filled<f32>(count.to_u64(), start.to_f32())
+            } else {
+                a.f64s = Vec.filled<f64>(count.to_u64(), start)
+            }
+        }
+    }
+    new_array(mut vm, move a)
+}
+
+priv fn check_size(count: u64) fails { VmError } {
+    if count > MAX_NUMBERS { fail bad_arg(0, "an array can have at most $MAX_NUMBERS numbers") }
+}
+
+priv fn reserve(mut a: NumArray, count: u64) {
+    if a.kind == .F32 { a.f32s = Vec.with_capacity<f32>(count) } else { a.f64s = Vec.with_capacity<f64>(count) }
+}
+
+priv fn push_number(mut a: NumArray, x: f64) {
+    if a.kind == .F32 { a.f32s.push(x.to_f32()) } else { a.f64s.push(x) }
+}
+
+priv fn call_simd_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    match id {
+        NAT_SIMD_F32 => [make_array(mut vm, args, .F32)?]
+        NAT_SIMD_F64 => [make_array(mut vm, args, .F64)?]
+        NAT_SIMD_MAT4 => call_mat4_native(mut vm, id, args)?
+        NAT_SIMD_LEN => {
+            let at = numbers_arg(mut vm, args, 0)?
+            [.Int(vm.simd.arrays[at].count().to_i64())]
+        }
+        NAT_SIMD_CLOSE => {
+            let at = numbers_arg(mut vm, args, 0)?
+            drop_numbers(mut vm, at)
+            []
+        }
+        NAT_SIMD_TO_TABLE => {
+            let at = numbers_arg(mut vm, args, 0)?
+            let n = count_arg(mut vm, args, 1, at)?
+            let t = vm.alloc_table_raw(n, 0, .YoungSuspect)
+            let place = t.index.to_u64()
+            for i in 0..n { vm.table_data[place].array.push(.Float(vm.simd.arrays[at].at(i))) }
+            [.Table(t)]
+        }
+        NAT_SIMD_ADD => change(mut vm, args, .Add, true, 0.0, 0.0, 2)?
+        NAT_SIMD_SUB => change(mut vm, args, .Sub, true, 0.0, 0.0, 2)?
+        NAT_SIMD_MUL => change(mut vm, args, .Mul, true, 0.0, 0.0, 2)?
+        NAT_SIMD_DIV => change(mut vm, args, .Div, true, 0.0, 0.0, 2)?
+        NAT_SIMD_MIN => change(mut vm, args, .Min, true, 0.0, 0.0, 2)?
+        NAT_SIMD_MAX => change(mut vm, args, .Max, true, 0.0, 0.0, 2)?
+        NAT_SIMD_ADD_SCALED => {
+            let k = float_arg(mut vm, args, 2)?
+            change(mut vm, args, .AddScaled, true, k, 0.0, 3)?
+        }
+        NAT_SIMD_LERP => {
+            let part = float_arg(mut vm, args, 2)?
+            change(mut vm, args, .Lerp, true, part, 0.0, 3)?
+        }
+        NAT_SIMD_CLAMP => {
+            let low = float_arg(mut vm, args, 1)?
+            let high = float_arg(mut vm, args, 2)?
+            if !(low <= high) { fail bad_arg(2, "must not be less than the lower limit") }
+            change(mut vm, args, .Clamp, false, low, high, 3)?
+        }
+        NAT_SIMD_NEG => change(mut vm, args, .Neg, false, 0.0, 0.0, 1)?
+        NAT_SIMD_ABS => change(mut vm, args, .Abs, false, 0.0, 0.0, 1)?
+        NAT_SIMD_SQRT => change(mut vm, args, .Sqrt, false, 0.0, 0.0, 1)?
+        NAT_SIMD_FLOOR => change(mut vm, args, .Floor, false, 0.0, 0.0, 1)?
+        NAT_SIMD_FILL => {
+            let _ = float_arg(mut vm, args, 1)?
+            change(mut vm, args, .Put, true, 0.0, 0.0, 2)?
+        }
+        NAT_SIMD_COPY => {
+            let _ = numbers_arg(mut vm, args, 1)?
+            change(mut vm, args, .Put, true, 0.0, 0.0, 2)?
+        }
+        NAT_SIMD_SUM => {
+            let at = array_arg(mut vm, args, 0)?
+            let n = count_arg(mut vm, args, 1, at)?
+            let a = vm.simd.arrays[at]
+            [.Float(if a.kind == .F32 { total32(a.f32s, [], n) } else { total64(a.f64s, [], n) })]
+        }
+        NAT_SIMD_DOT => {
+            let at = array_arg(mut vm, args, 0)?
+            let n = count_arg(mut vm, args, 2, at)?
+            let from = matching_arg(mut vm, args, 1, at, n, !(arg_or_nil(args, 2) is .Nil))?
+            let a = vm.simd.arrays[at]
+            let b = vm.simd.arrays[from]
+            [.Float(if a.kind == .F32 { total32(a.f32s, b.f32s, n) } else { total64(a.f64s, b.f64s, n) })]
+        }
+        NAT_SIMD_LOWEST | NAT_SIMD_HIGHEST => {
+            let at = array_arg(mut vm, args, 0)?
+            let n = count_arg(mut vm, args, 1, at)?
+            if n == 0 { return [.Nil] }
+            let greatest = id == NAT_SIMD_HIGHEST
+            let a = vm.simd.arrays[at]
+            [.Float(if a.kind == .F32 { extreme32(a.f32s, n, greatest).to_f64() } else { extreme64(a.f64s, n, greatest) })]
+        }
+        _ => fail vm_err(.RuntimeError, "unknown simd function id $id", 0, 0)
+    }
+}

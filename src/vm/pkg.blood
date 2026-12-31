@@ -57,7 +57,7 @@ pub fn register_package_lib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
 /// Lists the libraries that there are in `package.loaded`, once all of them are.
 pub fn list_loaded_libs(mut vm: Vm) fails { VmError } {
     let names: Vec<str> = [
-        "_G", "package", "coroutine", "table", "io", "os", "string", "math", "utf8", "debug", "task", "mem",
+        "_G", "package", "coroutine", "table", "io", "os", "string", "math", "utf8", "debug", "task", "mem", "simd",
     ]
     for name in names {
         let lib = vm.get_global(name)?

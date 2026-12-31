@@ -128,7 +128,7 @@ priv fn collect_garbage(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> Vec<b
         }
         "count" => {
             let live = vm.tables.live_count.to_u64() + vm.closures.live_count.to_u64() + vm.upvalues.live_count.to_u64()
-            let bytes = vm.string_bytes + vm.strings.fresh + live * OBJECT_COST
+            let bytes = vm.string_bytes + vm.strings.fresh + (vm.simd.bytes - vm.simd.fresh) + live * OBJECT_COST
             for t in vm.table_data { bytes += (t.array.cap() + 2 * t.nodes.len()) * 16 }
             [.Float(bytes.to_f64() / 1024.0)]
         }

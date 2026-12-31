@@ -1,0 +1,183 @@
+namespace bloodmoon.vm
+
+// Where the numbers of the `simd` library are. Each array or matrix is a userdata value whose payload is the
+// number of its place in `SimdState.arrays`. The collector frees both together.
+
+@derive(Copy, Eq)
+pub enum NumKind { F32, F64, Mat4 }
+
+/// The numbers of one array, in the list for its type. A matrix has 16 in `f64s`, column after column.
+pub struct NumArray {
+    kind: NumKind
+    f32s: Vec<f32> = []
+    f64s: Vec<f64> = []
+}
+
+pub struct SimdState {
+    arrays: Vec<NumArray> = []
+    /// Places in `arrays` that are free.
+    unused: Vec<u64> = []
+    /// The metatables, in the order of `NumKind`.
+    mts: Vec<bloodmoon.mem.Handle> = []
+    /// What the running `mem.scope` calls have made, oldest first.
+    scoped: Vec<bloodmoon.mem.Handle> = []
+    /// The memory of all numbers, in bytes.
+    bytes: u64 = 0
+    /// How much of that `strings.fresh` includes since the last full collection.
+    fresh: u64 = 0
+}
+
+/// Payloads from here on are places in `SimdState.arrays`. Other userdata has smaller ones.
+priv const SIMD_PAYLOAD: u64 = 0x1_0000_0000
+/// What an array takes besides its numbers.
+priv const ARRAY_COST: u64 = 128
+priv const MAX_NUMBERS: u64 = 100_000_000
+
+@inline(always)
+pub fn NumArray.count(a: NumArray) -> u64 {
+    if a.kind == .F32 { a.f32s.len() } else { a.f64s.len() }
+}
+
+pub fn NumArray.size(a: NumArray) -> u64 { ARRAY_COST + a.f32s.cap() * 4 + a.f64s.cap() * 8 }
+
+@inline(always)
+pub fn NumArray.at(a: NumArray, i: u64) -> f64 {
+    if a.kind == .F32 { a.f32s[i].to_f64() } else { a.f64s[i] }
+}
+
+@inline(always)
+pub fn NumArray.put(mut a: NumArray, i: u64, x: f64) {
+    if a.kind == .F32 { a.f32s[i] = x.to_f32() } else { a.f64s[i] = x }
+}
+
+priv fn kind_name(k: NumKind) -> str {
+    match k {
+        .F32 => "simd.f32"
+        .F64 => "simd.f64"
+        .Mat4 => "simd.mat4"
+    }
+}
+
+/// Makes `a` a value of the program.
+priv fn new_array(mut vm: Vm, move a: NumArray) -> bloodmoon.runtime.Value {
+    let kind = a.kind
+    let bytes = a.size()
+    vm.simd.bytes += bytes
+    // Counts towards the next collection as new texts do.
+    vm.strings.fresh += bytes
+    vm.simd.fresh += bytes
+    let at = vm.simd.arrays.len()
+    if (try vm.simd.unused.pop()).ok() is .Some(place) {
+        at = place
+        vm.simd.arrays[at] = move a
+    } else {
+        vm.simd.arrays.push(move a)
+    }
+    let mt = vm.simd.mts[kind_place(kind)]
+    let tier: bloodmoon.mem.SlotTier = if vm.in_arena_scope { .Scoped } else { .YoungSuspect }
+    let h = vm.alloc_userdata(kind_name(kind), SIMD_PAYLOAD + at, .Some(mt), tier)
+    if tier == .Scoped { vm.simd.scoped.push(h) }
+    .UserData(h)
+}
+
+priv fn kind_place(k: NumKind) -> u64 {
+    match k {
+        .F32 => 0
+        .F64 => 1
+        .Mat4 => 2
+    }
+}
+
+/// The place of `v` in `SimdState.arrays`, if it is an array or a matrix.
+@inline(always)
+priv fn array_place(vm: Vm, v: bloodmoon.runtime.Value) -> Option<u64> {
+    let .UserData(h) = v else { return .None }
+    let ud = vm.userdata.get_view(h) catch { _ => return .None }
+    if ud.payload_id < SIMD_PAYLOAD { return .None }
+    .Some(ud.payload_id - SIMD_PAYLOAD)
+}
+
+/// Gives back the memory of the numbers in place `at`. The array is empty then.
+priv fn drop_numbers(mut vm: Vm, at: u64) {
+    let had = vm.simd.arrays[at].size()
+    vm.simd.arrays[at].f32s = []
+    vm.simd.arrays[at].f64s = []
+    let bytes = had - vm.simd.arrays[at].size()
+    vm.simd.bytes -= bytes
+    forget_bytes(mut vm, bytes)
+}
+
+/// What is freed before a collection doesn't bring the next one closer.
+priv fn forget_bytes(mut vm: Vm, bytes: u64) {
+    let less = if vm.simd.fresh > bytes { bytes } else { vm.simd.fresh }
+    vm.simd.fresh -= less
+    vm.strings.fresh -= less
+}
+
+/// Frees userdata, with the numbers if it is an array.
+priv fn free_userdata(mut vm: Vm, h: bloodmoon.mem.Handle) -> bool {
+    if array_place(vm, .UserData(h)) is .Some(at) {
+        drop_numbers(mut vm, at)
+        vm.simd.bytes -= ARRAY_COST
+        forget_bytes(mut vm, ARRAY_COST)
+        vm.simd.unused.push(at)
+    }
+    vm.userdata.free(h)
+}
+
+/// Frees the arrays that the scope which began with `from` of them has made.
+priv fn rollback_arrays(mut vm: Vm, from: u64) {
+    while vm.simd.scoped.len() > from {
+        let h = vm.simd.scoped[vm.simd.scoped.len() - 1]
+        vm.simd.scoped.truncate(vm.simd.scoped.len() - 1)
+        // A `<close>` variable may have freed it.
+        if vm.userdata.is_alive(h) { let _ = free_userdata(mut vm, h) }
+    }
+}
+
+/// Frees the arrays that a full collection hasn't marked.
+priv fn sweep_arrays(mut vm: Vm) -> u64 {
+    let freed: u64 = 0
+    for i in 0..vm.userdata.slots.len() {
+        let tier = vm.userdata.slots[i].tier
+        if vm.userdata.slots[i].color != .White || tier == .Scoped || tier == .Pinned { continue }
+        if !(vm.userdata.slots[i].state is .Occupied(ud) && ud.payload_id >= SIMD_PAYLOAD) { continue }
+        let h = bloodmoon.mem.Handle { index: i.to_u32(), gen: vm.userdata.slots[i].gen }
+        if free_userdata(mut vm, h) { freed += 1 }
+    }
+    freed
+}
+
+/// `a[key]` for the array in place `at`, or its method `key`.
+priv fn array_field(vm: Vm, at: u64, key: bloodmoon.runtime.Value) -> bloodmoon.runtime.Value fails { VmError } {
+    let i = match key {
+        .Int(n) => n
+        .Float(_) => key.to_int() ?? 0
+        .Str(h) => {
+            let mt = vm.simd.mts[kind_place(vm.simd.arrays[at].kind)]
+            return match table_at(vm, mt)?.get_str(vm.tm_handles[TM_INDEX.to_u64()]) {
+                .Table(methods) => table_at(vm, methods)?.get_str(h)
+                _ => .Nil
+            }
+        }
+        _ => return .Nil
+    }
+    if i < 1 || i.to_u64() > vm.simd.arrays[at].count() { return .Nil }
+    .Float(vm.simd.arrays[at].at(i.to_u64() - 1))
+}
+
+/// `a[key] = val` for the array in place `at`.
+priv fn set_array_field(mut vm: Vm, at: u64, key: bloodmoon.runtime.Value, val: bloodmoon.runtime.Value) fails { VmError } {
+    let count = vm.simd.arrays[at].count()
+    let i: i64 = if key is .Int(_) || key is .Float(_) { key.to_int() ?? 0 } else { 0 }
+    if i < 1 || i.to_u64() > count {
+        let shown = if key is .Int(_) || key is .Float(_) { vm.value_to_str(key)? } else { "a ${vm.shown_type(key)} value" }
+        fail run_err(.Nameless, "index $shown is outside the array (size $count)")
+    }
+    let x = match val {
+        .Float(f) => f
+        .Int(n) => n.to_f64()
+        _ => fail run_err(.Nameless, "attempt to store a ${vm.shown_type(val)} value in an array of numbers")
+    }
+    vm.simd.arrays[at].put(i.to_u64() - 1, x)
+}

@@ -119,6 +119,7 @@ pub struct Vm {
     /// In a worker, the flag that ends its task, and how long until the next look at it.
     stop: u64 = 0
     ticks: u64 = 0
+    pub simd: SimdState = SimdState {}
 }
 
 pub fn Vm.new(cfg: StdlibConfig) -> Vm fails { VmError } {
@@ -596,6 +597,7 @@ pub fn Vm.table_get_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon
             }
             return .Nil
         }
+        if array_place(vm, cur) is .Some(at) { return array_field(vm, at, key)? }
         if vm.get_metamethod(cur, TM_INDEX)? is .Some(mm) {
             match mm {
                 .Closure(_) | .NativeFn(_) => {
@@ -646,6 +648,7 @@ pub fn Vm.table_set_val(mut vm: Vm, obj: bloodmoon.runtime.Value, key: bloodmoon
             vm.table_raw_set(th, key, val)?
             return
         }
+        if array_place(vm, cur) is .Some(at) { return set_array_field(mut vm, at, key, val)? }
         if vm.get_metamethod(cur, TM_NEWINDEX)? is .Some(mm) {
             match mm {
                 .Closure(_) | .NativeFn(_) => {
@@ -868,7 +871,7 @@ priv fn close_tbc_slots(mut vm: Vm, from: u64, err: bloodmoon.runtime.Value) fai
             }
             .UserData(uh) => {
                 if vm.userdata.tier_of(uh) == .Some(.Scoped) {
-                    let _ = vm.userdata.free(uh)
+                    let _ = free_userdata(mut vm, uh)
                 }
             }
             _ => {}
@@ -991,9 +994,10 @@ priv fn mark_value(mut vm: Vm, v: bloodmoon.runtime.Value, minor_only: bool) {
                 vm.tracer.push_gray(.Closure, h)
             }
         }
-        // Minor collections neither free strings nor coroutines, and look at every coroutine.
+        // Minor collections free neither strings, coroutines nor userdata, and look at every coroutine.
         .Str(h) => if !minor_only { vm.strings.arena.set_color(h, .Black) }
         .Thread(h) => if !minor_only { mark_thread(mut vm, h) }
+        .UserData(h) => if !minor_only { vm.userdata.set_color(h, .Black) }
         .NativeFn(id) => {
             if minor_only { return }
             if id >= NATIVE_CLOSURE_BASE {
@@ -1087,6 +1091,11 @@ priv fn is_garbage(vm: Vm, v: bloodmoon.runtime.Value) -> bool {
     let (tier, color) = match v {
         .Table(h) => (vm.tables.tier_of(h), vm.tables.color_of(h))
         .Closure(h) => (vm.closures.tier_of(h), vm.closures.color_of(h))
+        .UserData(h) => {
+            // Other userdata stays.
+            if array_place(vm, v) is .None { return false }
+            (vm.userdata.tier_of(h), vm.userdata.color_of(h))
+        }
         _ => return false
     }
     (tier == .Some(.YoungSuspect) || tier == .Some(.Old)) && color == .Some(.White)
@@ -1590,6 +1599,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     }
     for i in 0..vm.strings.arena.slots.len() { vm.strings.arena.slots[i].color = .White }
     for i in 0..vm.threads.slots.len() { vm.threads.slots[i].color = .White }
+    for i in 0..vm.userdata.slots.len() { vm.userdata.slots[i].color = .White }
     clear_unused_registers(mut vm)
     vm.ephemerons.clear()
     mark_roots(mut vm, false)
@@ -1631,7 +1641,7 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     freed += sweep_threads(mut vm)
     sweep_native_closures(mut vm)
     let (lost, text_bytes) = vm.strings.sweep()
-    freed += lost
+    freed += lost + sweep_arrays(mut vm)
     // What is left counts as old.
     for sr in vm.tracer.young_suspects {
         match sr.kind {
@@ -1653,8 +1663,9 @@ pub fn Vm.tracer_collect_major(mut vm: Vm) -> u64 {
     vm.tracer.created = 0
     vm.tracer.major_threshold = if live > FIRST_MAJOR { live } else { FIRST_MAJOR }
     vm.strings.fresh = 0
+    vm.simd.fresh = 0
     vm.string_bytes = text_bytes
-    let heap = text_bytes + live * OBJECT_COST
+    let heap = text_bytes + vm.simd.bytes + live * OBJECT_COST
     vm.strings.allowance = if heap > bloodmoon.runtime.MIN_ALLOWANCE { heap } else { bloodmoon.runtime.MIN_ALLOWANCE }
     run_finalizers(mut vm, doomed)
     vm.tracer.busy = false
@@ -1971,6 +1982,12 @@ priv fn slow_get(mut vm: Vm, fidx: u64, pc: u64, inst: u32) fails { VmError } {
     }
     let a = base + bloodmoon.isa.decode_a(inst).to_u64()
     let res: bloodmoon.runtime.Value = .Nil
+    if array_place(vm, obj) is .Some(at) {
+        res = array_field(vm, at, key)?
+        if op == 20 { vm.stack[a + 1] = obj }
+        vm.stack[a] = res
+        return
+    }
     if key is .Str(h) { res = inherited_field(vm, obj, h)? }
     if res is .Nil && !(key is .Str(_) && has_no_metatable(vm, obj)) { res = vm.table_get_val(obj, key)? }
     // Not before: a collection while a handler runs empties the registers that the instruction has yet to set.
@@ -2028,6 +2045,7 @@ priv fn slow_set(mut vm: Vm, fidx: u64, pc: u64, inst: u32) fails { VmError } {
         }
         return
     }
+    if array_place(vm, obj) is .Some(at) { return set_array_field(mut vm, at, key, val)? }
     vm.table_set_val(obj, key, val)?
 }
 

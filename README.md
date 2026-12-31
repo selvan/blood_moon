@@ -106,6 +106,50 @@ Only objects that escape Tier 0 (e.g., long-lived globals, closures captured acr
 
 ---
 
+## Arrays and Matrices (`simd`)
+
+`simd` calculates with whole arrays of numbers in one call, using the processor's SIMD instructions. Results go into arrays that exist already, so nothing is left for the collector:
+
+```lua
+local x, vx = simd.f32(10000), simd.f32(10000, 1.5)   -- size, start value
+x:add_scaled(vx, dt):clamp(0, width)                  -- changes x and returns it
+
+local points = simd.f32 { 1, 2, 3, 1,  4, 5, 6, 1 }   -- x, y, z, w of two points
+local camera = simd.mat4():perspective(1, 16 / 9, 0.1, 100):translate(0, 0, -20)
+points:transform(camera)
+print(#points, points[1], points:sum())
+```
+
+One `add_scaled` call, compared with the same loop over a table (Blood Moon on an x86-64 server):
+
+| Numbers | Lua loop | `simd.f32` | `simd.f64` |
+| ---: | ---: | ---: | ---: |
+| 10 | 0.5 µs | 0.1 µs | 0.1 µs |
+| 100 | 4.6 µs | 0.15 µs | 0.2 µs |
+| 1,000 | 47 µs | 0.56 µs | 1.0 µs |
+| 10,000 | 420 µs | 4.4 µs | 8.4 µs |
+
+| | |
+| :--- | :--- |
+| Create | `simd.f32(...)`, `simd.f64(...)`: a size with a start value, a table, or an array to copy |
+| Change with an array or a number `b` | `add(b)`, `sub(b)`, `mul(b)`, `div(b)`, `min(b)`, `max(b)`, `add_scaled(b, k)`, `lerp(b, t)` |
+| Change | `clamp(low, high)`, `neg()`, `abs()`, `sqrt()`, `floor()`, `fill(number)`, `copy(array)`, `transform(matrix)` |
+| Read | `sum()`, `dot(array)`, `lowest()`, `highest()`, `#a`, `a[i]`, `ipairs(a)`, `to_table()` |
+| Matrix, `simd.mat4(...)` | `identity()`, `mul(b)`, `mul(a, b)`, `translate(x, y, z)`, `rotate(angle, x, y, z)`, `scale(x, y, z)`, `invert()`, `perspective(angle, aspect, near, far)`, `ortho(left, right, bottom, top, near, far)`, `look_at(eye x, y, z, target x, y, z, up x, y, z)`, `copy(m)`, `m[i]` |
+
+- Array functions take a last argument that limits them to the first numbers: `x:add(y, alive)`.
+- Both arrays need the same type, and the same size unless there is a limit. Reading outside an array gives `nil`, writing there is an error.
+- `f32` is faster and smaller but rounds: 0.1 reads back as 0.10000000149. `f64` is as exact as Lua's numbers.
+- `sum` and `dot` add in a fixed order of their own, so their last digits can differ from a Lua loop.
+- Reading or writing a single `a[i]` is slower than in a table. Use `simd` where one call does the work of a loop.
+- Matrices are for column vectors and stored column after column: `m[13]`, `m[14]` and `m[15]` are the movement. `rotate` and the others apply before what `m` already does. Depth goes from -1 to 1, as in OpenGL. `invert` returns `nil` if there is no inverse.
+- `mem.scope` frees arrays made inside it, `<close>` one array, and the collector the rest. Compute tasks get copies.
+- C Lua doesn't have this library, and PulseScript has no types for it.
+
+[`examples/particles.lua`](examples/particles.lua) moves 20,000 particles. `tests/simd.lua` compares every function with a plain loop.
+
+---
+
 ## Structured Concurrency & Memory Isolation (`task`)
 
 Blood Moon exposes structured concurrency via `task.scope`, separating **cooperative I/O** from **isolated parallel compute** so users control memory and isolation overhead explicitly:
@@ -430,7 +474,7 @@ let vm = bloodmoon.vm.Vm.new(cfg)?
 
 | Capability | `full` | `embedded` | `sandbox` |
 | :--- | :---: | :---: | :---: |
-| **Core** (`base`, `math`, `string`, `table`, `utf8`, `coroutine`, `package`, `task` I/O) | Yes | Yes | Yes |
+| **Core** (`base`, `math`, `string`, `table`, `utf8`, `coroutine`, `package`, `simd`, `task` I/O) | Yes | Yes | Yes |
 | **Metatables & raw ops** (`meta`: `setmetatable`, `rawget`, `rawset`) | Yes | Yes | **No** |
 | **Dynamic code loading** (`load`, `loadfile`, `dofile`) | Yes | Yes | **No** |
 | **Zero-GC Arena API** (`mem.scope`, `mem.collect`, `mem.stats`) | Yes | Yes | **No** |

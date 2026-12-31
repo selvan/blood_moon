@@ -427,6 +427,8 @@ priv fn worker_config(vm: Vm) -> StdlibConfig {
         2 => vm.task_meta.parent_cfg
         _ => StdlibConfig.sandbox()
     }
+    // Arrays can be passed on only where both sides have them.
+    cfg.simd = vm.task_meta.parent_cfg.simd
     cfg.task_compute = false
     cfg.max_workers = 0
     cfg

@@ -1,0 +1,273 @@
+namespace bloodmoon.vm
+
+// 4x4 matrices of the `simd` library, for column vectors: `m:mul(a, b)` applies `b` first. The 16 numbers are
+// stored column after column, as OpenGL and WebGPU expect them.
+
+const NAT_MAT_IDENTITY: u32 = 290
+const NAT_MAT_MUL: u32 = 291
+const NAT_MAT_TRANSLATE: u32 = 292
+const NAT_MAT_ROTATE: u32 = 293
+const NAT_MAT_SCALE: u32 = 294
+const NAT_MAT_INVERT: u32 = 295
+const NAT_MAT_PERSPECTIVE: u32 = 296
+const NAT_MAT_ORTHO: u32 = 297
+const NAT_MAT_LOOK_AT: u32 = 298
+const NAT_MAT_COPY: u32 = 299
+const NAT_SIMD_TRANSFORM: u32 = 300
+
+priv fn register_mat4(mut vm: Vm) fails { VmError } {
+    let own: Vec<(str, u32)> = [
+        ("identity", NAT_MAT_IDENTITY), ("mul", NAT_MAT_MUL), ("translate", NAT_MAT_TRANSLATE),
+        ("rotate", NAT_MAT_ROTATE), ("scale", NAT_MAT_SCALE), ("invert", NAT_MAT_INVERT),
+        ("perspective", NAT_MAT_PERSPECTIVE), ("ortho", NAT_MAT_ORTHO), ("look_at", NAT_MAT_LOOK_AT),
+        ("copy", NAT_MAT_COPY), ("to_table", NAT_SIMD_TO_TABLE),
+    ]
+    let methods = vm.alloc_table_raw(0, 16, .Pinned)
+    for (name, id) in own { vm.table_raw_set_str(methods, name, .NativeFn(id))? }
+    vm.simd.mts.push(array_metatable(mut vm, .Mat4, methods)?)
+}
+
+priv fn identity() -> [f64; 16] {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+/// The place of the matrix in argument `i`.
+priv fn mat4_arg(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> u64 fails { VmError } {
+    let at = array_place(vm, arg_or_nil(args, i)) ?? 0
+    if array_place(vm, arg_or_nil(args, i)) is .None || vm.simd.arrays[at].kind != .Mat4 {
+        fail wrong_type(mut vm, args, i, "simd.mat4")
+    }
+    if vm.simd.arrays[at].f64s.len() != 16 { fail bad_arg(i, "matrix is closed") }
+    at
+}
+
+priv fn mat4_at(vm: Vm, at: u64) -> [f64; 16] {
+    let m = identity()
+    for i in 0..16u64 { m[i] = vm.simd.arrays[at].f64s[i] }
+    m
+}
+
+priv fn set_mat4(mut vm: Vm, at: u64, m: [f64; 16]) {
+    for i in 0..16u64 { vm.simd.arrays[at].f64s[i] = m[i] }
+}
+
+/// `a * b`.
+priv fn product(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let out = identity()
+    for col in 0..4u64 {
+        for row in 0..4u64 {
+            out[col * 4 + row] = a[row] * b[col * 4] + a[4 + row] * b[col * 4 + 1] + a[8 + row] * b[col * 4 + 2] + a[12 + row] * b[col * 4 + 3]
+        }
+    }
+    out
+}
+
+/// The inverse of `m`, unless there is none.
+priv fn inverse(m: [f64; 16]) -> Option<[f64; 16]> {
+    // Determinants of the 2x2 parts of the first two and of the last two columns.
+    let a0 = m[0] * m[5] - m[1] * m[4]
+    let a1 = m[0] * m[6] - m[2] * m[4]
+    let a2 = m[0] * m[7] - m[3] * m[4]
+    let a3 = m[1] * m[6] - m[2] * m[5]
+    let a4 = m[1] * m[7] - m[3] * m[5]
+    let a5 = m[2] * m[7] - m[3] * m[6]
+    let b0 = m[8] * m[13] - m[9] * m[12]
+    let b1 = m[8] * m[14] - m[10] * m[12]
+    let b2 = m[8] * m[15] - m[11] * m[12]
+    let b3 = m[9] * m[14] - m[10] * m[13]
+    let b4 = m[9] * m[15] - m[11] * m[13]
+    let b5 = m[10] * m[15] - m[11] * m[14]
+    let det = a0 * b5 - a1 * b4 + a2 * b3 + a3 * b2 - a4 * b1 + a5 * b0
+    if det == 0.0 || det != det { return .None }
+    let out: [f64; 16] = [
+        m[5] * b5 - m[6] * b4 + m[7] * b3, m[2] * b4 - m[1] * b5 - m[3] * b3,
+        m[13] * a5 - m[14] * a4 + m[15] * a3, m[10] * a4 - m[9] * a5 - m[11] * a3,
+        m[6] * b2 - m[4] * b5 - m[7] * b1, m[0] * b5 - m[2] * b2 + m[3] * b1,
+        m[14] * a2 - m[12] * a5 - m[15] * a1, m[8] * a5 - m[10] * a2 + m[11] * a1,
+        m[4] * b4 - m[5] * b2 + m[7] * b0, m[1] * b2 - m[0] * b4 - m[3] * b0,
+        m[12] * a4 - m[13] * a2 + m[15] * a0, m[9] * a2 - m[8] * a4 - m[11] * a0,
+        m[5] * b1 - m[4] * b3 - m[6] * b0, m[0] * b3 - m[1] * b1 + m[2] * b0,
+        m[13] * a1 - m[12] * a3 - m[14] * a0, m[8] * a3 - m[9] * a1 + m[10] * a0,
+    ]
+    for i in 0..16u64 { out[i] = out[i] / det }
+    .Some(out)
+}
+
+/// The vector with length 1 in the same direction, or an error for argument `i` if it has none.
+priv fn direction(x: f64, y: f64, z: f64, i: u64) -> (f64, f64, f64) fails { VmError } {
+    let len = std.f64.sqrt(x * x + y * y + z * z)
+    if !(len > 0.0) { fail bad_arg(i, "vector has no direction") }
+    (x / len, y / len, z / len)
+}
+
+/// Argument `i`, or `other` if it is missing.
+priv fn float_arg_or(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, other: f64) -> f64 fails { VmError } {
+    if arg_or_nil(args, i) is .Nil { other } else { float_arg(mut vm, args, i)? }
+}
+
+/// The turn by `angle` around the axis in arguments 2 to 4.
+priv fn rotation(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> [f64; 16] fails { VmError } {
+    let angle = float_arg(mut vm, args, 1)?
+    let ax = float_arg(mut vm, args, 2)?
+    let ay = float_arg(mut vm, args, 3)?
+    let az = float_arg(mut vm, args, 4)?
+    let (x, y, z) = direction(ax, ay, az, 2)?
+    let s = std.f64.sin(angle)
+    let c = std.f64.cos(angle)
+    let t = 1.0 - c
+    [
+        x * x * t + c, x * y * t + z * s, x * z * t - y * s, 0.0,
+        x * y * t - z * s, y * y * t + c, y * z * t + x * s, 0.0,
+        x * z * t + y * s, y * z * t - x * s, z * z * t + c, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+priv fn perspective(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> [f64; 16] fails { VmError } {
+    let angle = float_arg(mut vm, args, 1)?
+    let aspect = float_arg(mut vm, args, 2)?
+    let near = float_arg(mut vm, args, 3)?
+    let far = float_arg(mut vm, args, 4)?
+    if !(angle > 0.0 && angle < 3.141592653589793) { fail bad_arg(1, "angle must be between 0 and pi") }
+    if !(aspect > 0.0) { fail bad_arg(2, "must be greater than 0") }
+    if !(near > 0.0) { fail bad_arg(3, "must be greater than 0") }
+    if !(far > near) { fail bad_arg(4, "must be greater than the near distance") }
+    let f = std.f64.cos(angle / 2.0) / std.f64.sin(angle / 2.0)
+    let m = identity()
+    m[0] = f / aspect
+    m[5] = f
+    m[10] = (far + near) / (near - far)
+    m[11] = -1.0
+    m[14] = 2.0 * far * near / (near - far)
+    m[15] = 0.0
+    m
+}
+
+/// The box from arguments 1 to 6: left, right, bottom, top, near, far.
+priv fn ortho(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> [f64; 16] fails { VmError } {
+    let m = identity()
+    for axis in 0..3u64 {
+        let low = float_arg(mut vm, args, 1 + axis * 2)?
+        let high = float_arg(mut vm, args, 2 + axis * 2)?
+        if !(low != high) { fail bad_arg(2 + axis * 2, "must differ from the one before") }
+        m[axis * 5] = (if axis == 2 { -2.0 } else { 2.0 }) / (high - low)
+        m[12 + axis] = -(high + low) / (high - low)
+    }
+    m
+}
+
+/// The view from arguments 1 to 3 to arguments 4 to 6. Arguments 7 to 9 say where up is, by default y.
+priv fn look_at(mut vm: Vm, args: Vec<bloodmoon.runtime.Value>) -> [f64; 16] fails { VmError } {
+    let v: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..9u64 { v[i] = if i < 6 { float_arg(mut vm, args, i + 1)? } else { float_arg_or(mut vm, args, i + 1, v[i])? } }
+    let (fx, fy, fz) = direction(v[3] - v[0], v[4] - v[1], v[5] - v[2], 4)?
+    let (sx, sy, sz) = direction(fy * v[8] - fz * v[7], fz * v[6] - fx * v[8], fx * v[7] - fy * v[6], 7)?
+    let ux = sy * fz - sz * fy
+    let uy = sz * fx - sx * fz
+    let uz = sx * fy - sy * fx
+    [
+        sx, ux, -fx, 0.0,
+        sy, uy, -fy, 0.0,
+        sz, uz, -fz, 0.0,
+        -(sx * v[0] + sy * v[1] + sz * v[2]), -(ux * v[0] + uy * v[1] + uz * v[2]), fx * v[0] + fy * v[1] + fz * v[2], 1.0,
+    ]
+}
+
+/// Multiplies each four of the first `n` numbers, a point, with `m`.
+priv fn transform32(mut a: [f32], n: u64, m: [f64; 16]) {
+    let cols: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0)]
+    for c in 0..4u64 {
+        cols[c] = std.simd.f32x4.from_array([m[c * 4].to_f32(), m[c * 4 + 1].to_f32(), m[c * 4 + 2].to_f32(), m[c * 4 + 3].to_f32()])
+    }
+    let i: u64 = 0
+    while i + 4 <= n {
+        let x = std.simd.f32x4.splat(a[i])
+        let y = std.simd.f32x4.splat(a[i + 1])
+        let z = std.simd.f32x4.splat(a[i + 2])
+        let w = std.simd.f32x4.splat(a[i + 3])
+        std.simd.f32x4.store_slice(cols[0] * x + cols[1] * y + cols[2] * z + cols[3] * w, mut a, i)
+        i += 4
+    }
+}
+
+priv fn transform64(mut a: [f64], n: u64, m: [f64; 16]) {
+    let i: u64 = 0
+    while i + 4 <= n {
+        let x = std.simd.f64x2.splat(a[i])
+        let y = std.simd.f64x2.splat(a[i + 1])
+        let z = std.simd.f64x2.splat(a[i + 2])
+        let w = std.simd.f64x2.splat(a[i + 3])
+        for half in 0..2u64 {
+            let c0 = std.simd.f64x2.load_slice(m, half * 2)
+            let c1 = std.simd.f64x2.load_slice(m, 4 + half * 2)
+            let c2 = std.simd.f64x2.load_slice(m, 8 + half * 2)
+            let c3 = std.simd.f64x2.load_slice(m, 12 + half * 2)
+            std.simd.f64x2.store_slice(c0 * x + c1 * y + c2 * z + c3 * w, mut a, i + half * 2)
+        }
+        i += 4
+    }
+}
+
+priv fn call_mat4_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
+    if id == NAT_SIMD_TRANSFORM {
+        let at = array_arg(mut vm, args, 0)?
+        let m = mat4_at(vm, mat4_arg(mut vm, args, 1)?)
+        let n = count_arg(mut vm, args, 2, at)?
+        if n % 4 != 0 { fail bad_arg(if arg_or_nil(args, 2) is .Nil { 0 } else { 2 }, "points need 4 numbers each, and $n is no multiple of 4") }
+        if vm.simd.arrays[at].kind == .F32 { transform32(mut vm.simd.arrays[at].f32s, n, m) } else { transform64(mut vm.simd.arrays[at].f64s, n, m) }
+        return [args[0]]
+    }
+    if id == NAT_SIMD_MAT4 {
+        let a = NumArray { kind: .Mat4 }
+        let m = identity()
+        if arg_or_nil(args, 0) is .Table(h) {
+            let count = vm.table_raw_len(h)?
+            if count != 16 { fail bad_arg(0, "a matrix needs 16 numbers, not $count") }
+            for i in 0..16u64 {
+                let v = vm.table_raw_get(h, .Int(i.to_i64() + 1))?
+                if !(v is .Int(_) || v is .Float(_)) { fail bad_arg(0, "${vm.shown_type(v)} value at index ${i + 1} of the table, not a number") }
+                m[i] = v.to_float() ?? 0.0
+            }
+        } else if !(arg_or_nil(args, 0) is .Nil) {
+            m = mat4_at(vm, mat4_arg(mut vm, args, 0)?)
+        }
+        a.f64s = Vec.with_capacity<f64>(16)
+        for i in 0..16u64 { a.f64s.push(m[i]) }
+        return [new_array(mut vm, move a)]
+    }
+    let at = mat4_arg(mut vm, args, 0)?
+    let own = mat4_at(vm, at)
+    let m = match id {
+        NAT_MAT_IDENTITY => identity()
+        NAT_MAT_COPY => mat4_at(vm, mat4_arg(mut vm, args, 1)?)
+        NAT_MAT_MUL => {
+            let a = mat4_at(vm, mat4_arg(mut vm, args, 1)?)
+            if arg_or_nil(args, 2) is .Nil { product(own, a) } else { product(a, mat4_at(vm, mat4_arg(mut vm, args, 2)?)) }
+        }
+        NAT_MAT_TRANSLATE => {
+            let by = identity()
+            for i in 0..3u64 { by[12 + i] = float_arg(mut vm, args, i + 1)? }
+            product(own, by)
+        }
+        NAT_MAT_ROTATE => product(own, rotation(mut vm, args)?)
+        NAT_MAT_SCALE => {
+            let x = float_arg(mut vm, args, 1)?
+            let by = identity()
+            by[0] = x
+            by[5] = float_arg_or(mut vm, args, 2, x)?
+            by[10] = float_arg_or(mut vm, args, 3, x)?
+            product(own, by)
+        }
+        NAT_MAT_INVERT => {
+            let from = if arg_or_nil(args, 1) is .Nil { own } else { mat4_at(vm, mat4_arg(mut vm, args, 1)?) }
+            let .Some(inv) = inverse(from) else { return [.Nil] }
+            inv
+        }
+        NAT_MAT_PERSPECTIVE => perspective(mut vm, args)?
+        NAT_MAT_ORTHO => ortho(mut vm, args)?
+        NAT_MAT_LOOK_AT => look_at(mut vm, args)?
+        _ => fail vm_err(.RuntimeError, "unknown matrix function id $id", 0, 0)
+    }
+    set_mat4(mut vm, at, m)
+    [args[0]]
+}

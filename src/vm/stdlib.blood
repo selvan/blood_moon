@@ -18,6 +18,7 @@ pub struct StdlibConfig {
     pub os: bool = true
     pub debug_lib: bool = true
     pub mem: bool = true
+    pub simd: bool = true
     pub console: bool = true
     /// Maximum number of `s:spawn({ kind = "compute" }, ...)` worker VMs allowed per `task.scope` (0 disables compute).
     pub max_workers: u32 = 4
@@ -47,6 +48,7 @@ pub fn StdlibConfig.none() -> StdlibConfig {
         os: false
         debug_lib: false
         mem: false
+        simd: false
         console: false
         max_workers: 0
         worker_preset: 0
@@ -123,6 +125,7 @@ pub fn StdlibConfig.set_lib(mut cfg: StdlibConfig, name: str, enabled: bool) -> 
     if name == "os" { cfg.os = enabled; return true }
     if name == "debug" { cfg.debug_lib = enabled; return true }
     if name == "mem" { cfg.mem = enabled; return true }
+    if name == "simd" { cfg.simd = enabled; return true }
     if name == "console" { cfg.console = enabled; return true }
     false
 }
@@ -156,6 +159,7 @@ pub fn register_stdlib(mut vm: Vm, cfg: StdlibConfig) fails { VmError } {
         vm.table_raw_set_str(m_tbl, "collect", .NativeFn(NAT_ARENA_COLLECT))?
         vm.set_global("mem", .Table(m_tbl))?
     }
+    if cfg.simd { register_simd_lib(mut vm)? }
     if cfg.package {
         register_package_lib(mut vm, cfg)?
         list_loaded_libs(mut vm)?
@@ -278,6 +282,8 @@ priv fn call_library(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) ->
         19 | 20 => call_debug_native(mut vm, id, args)?
         21 | 22 => call_os_native(mut vm, id, args)?
         23 | 24 | 25 => call_io_native(mut vm, id, args)?
+        26 | 27 | 28 => call_simd_native(mut vm, id, args)?
+        29 | 30 => call_mat4_native(mut vm, id, args)?
         _ => fail vm_err(.RuntimeError, "unknown native function id $id", 0, 0)
     }
 }
@@ -285,11 +291,12 @@ priv fn call_library(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) ->
 priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     match id {
         NAT_ARENA_STATS => {
-            let st = vm.alloc_table_raw(0, 10, .YoungSuspect)
+            let st = vm.alloc_table_raw(0, 11, .YoungSuspect)
             vm.table_raw_set_str(st, "tables", .Int(vm.tables.live_count.to_i64()))?
             vm.table_raw_set_str(st, "closures", .Int(vm.closures.live_count.to_i64()))?
             vm.table_raw_set_str(st, "upvalues", .Int(vm.upvalues.live_count.to_i64()))?
             vm.table_raw_set_str(st, "strings", .Int(vm.strings.arena.live_count.to_i64()))?
+            vm.table_raw_set_str(st, "arrays", .Int((vm.simd.arrays.len() - vm.simd.unused.len()).to_i64()))?
             vm.table_raw_set_str(st, "scoped", .Int((vm.tables.scoped_count + vm.closures.scoped_count).to_i64()))?
             vm.table_raw_set_str(st, "young_suspects", .Int(vm.tracer.young_suspects.len().to_i64()))?
             vm.table_raw_set_str(st, "old", .Int((vm.tables.old_count + vm.closures.old_count).to_i64()))?
@@ -303,6 +310,7 @@ priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>)
             let freed = match v {
                 .Table(h) => vm.free_table(h)
                 .Closure(h) => vm.closures.free(h)
+                .UserData(h) => array_place(vm, v) is .Some(_) && free_userdata(mut vm, h)
                 _ => false
             }
             [.Bool(freed)]
@@ -312,6 +320,7 @@ priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>)
             let t_mark = vm.tables.slots.len()
             let c_mark = vm.closures.slots.len()
             let u_mark = vm.upvalues.slots.len()
+            let a_mark = vm.simd.scoped.len()
             let prev_scoped = vm.in_arena_scope
             vm.in_arena_scope = true
             let res = try {
@@ -322,6 +331,7 @@ priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>)
                     rollback_tables(mut vm, t_mark)
                     let _ = vm.closures.rollback_scoped(c_mark)
                     let _ = vm.upvalues.rollback_scoped(u_mark)
+                    rollback_arrays(mut vm, a_mark)
                     fail e
                 }
             }
@@ -329,6 +339,7 @@ priv fn call_mem_native(mut vm: Vm, id: u32, args: Vec<bloodmoon.runtime.Value>)
             rollback_tables(mut vm, t_mark)
             let _ = vm.closures.rollback_scoped(c_mark)
             let _ = vm.upvalues.rollback_scoped(u_mark)
+            rollback_arrays(mut vm, a_mark)
             res
         }
         NAT_ARENA_TRACER => {

@@ -16,6 +16,8 @@ priv enum Item {
     Text(u32)
     Table(u32)
     Func(u32)
+    /// An array or a matrix of the `simd` library, by its place in `numbers`.
+    Numbers(u32)
     /// A place in `natives`.
     Native(u32)
     /// The table of globals. Each VM has its own.
@@ -44,6 +46,7 @@ pub struct Packed {
     cells: Vec<Item> = []
     /// The numbers of built-in functions, which are the same everywhere, and where they come from.
     natives: Vec<(u32, str)> = []
+    numbers: Vec<NumArray> = []
     /// The code of `funcs` for a worker. Empty on the way back: `proto` is then the program's number.
     protos: Vec<bloodmoon.isa.Proto> = []
 }
@@ -63,6 +66,7 @@ priv struct Packer {
     tables: Map<bloodmoon.mem.Handle, u32> = Map.new()
     funcs: Map<bloodmoon.mem.Handle, u32> = Map.new()
     cells: Map<bloodmoon.mem.Handle, u32> = Map.new()
+    numbers: Map<bloodmoon.mem.Handle, u32> = Map.new()
     /// The functions of the program that a worker knows, by the worker's number.
     protos: Vec<u32> = []
     proto_at: Map<u32, u32> = Map.new()
@@ -129,7 +133,14 @@ priv fn pack_value(vm: Vm, mut p: Packer, v: bloodmoon.runtime.Value, from: Orig
             .Native((p.out.natives.len() - 1).to_u32())
         }
         .Thread(_) => fail refuse(vm, "a coroutine", from)
-        .UserData(_) => fail refuse(vm, "a userdata value", from)
+        .UserData(h) => {
+            let .Some(place) = array_place(vm, v) else { fail refuse(vm, "a userdata value", from) }
+            if p.numbers.lookup(h) is .Some(at) { return .Numbers(at) }
+            let at = p.out.numbers.len().to_u32()
+            p.out.numbers.push(vm.simd.arrays[place].clone())
+            p.numbers.insert(h, at)
+            .Numbers(at)
+        }
     }
 }
 
@@ -217,6 +228,7 @@ priv fn unpack(mut vm: Vm, p: Packed, first_proto: u32) -> Vec<bloodmoon.runtime
 /// The new places of what is in a `Packed`.
 priv struct Unpacked {
     texts: Vec<bloodmoon.mem.Handle> = []
+    numbers: Vec<bloodmoon.runtime.Value> = []
     tables: Vec<bloodmoon.mem.Handle> = []
     funcs: Vec<bloodmoon.mem.Handle> = []
     /// The built-in functions that the program can reach, once that is needed.
@@ -226,6 +238,7 @@ priv struct Unpacked {
 priv fn unpack_all(mut vm: Vm, p: Packed, first_proto: u32) -> Vec<bloodmoon.runtime.Value> fails { VmError } {
     let u = Unpacked {}
     for s in p.texts { u.texts.push(vm.intern_str(s)) }
+    for a in p.numbers { u.numbers.push(new_array(mut vm, a.clone())) }
     for t in p.tables { u.tables.push(vm.alloc_table_raw(t.array.len(), t.pairs.len() / 2, .YoungSuspect)) }
     let cells: Vec<bloodmoon.mem.Handle> = []
     for _ in p.cells { cells.push(vm.alloc_upvalue_raw(.Closed(.Nil), .YoungSuspect)) }
@@ -262,6 +275,7 @@ priv fn unpack_item(vm: Vm, mut u: Unpacked, p: Packed, item: Item) -> bloodmoon
         .Float(f) => .Float(f)
         .Text(at) => .Str(u.texts[at.to_u64()])
         .Table(at) => .Table(u.tables[at.to_u64()])
+        .Numbers(at) => u.numbers[at.to_u64()]
         .Func(at) => .Closure(u.funcs[at.to_u64()])
         .Globals => .Table(vm.env)
         .Native(at) => {
@@ -279,6 +293,8 @@ priv fn unpack_item(vm: Vm, mut u: Unpacked, p: Packed, item: Item) -> bloodmoon
 /// The built-in functions among the globals and in the tables there.
 priv fn library_functions(vm: Vm) -> Set<u32> {
     let out: Set<u32> = Set.new()
+    // The methods of arrays are in no table that programs can reach by name.
+    if vm.simd.mts.len() > 0 { for id in NAT_SIMD_LEN..=NAT_SIMD_TRANSFORM { out.insert(id) } }
     let globals = table_at(vm, vm.env) catch { _ => return out }
     for node in globals.nodes {
         match node.val {
