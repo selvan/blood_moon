@@ -397,7 +397,7 @@ blood run orders_app.main
 
 Blood Moon ships with two layers of automated verification:
 
-1. **Blood Unit & End-to-End Suite (`blood test` — 95 tests)**:
+1. **Blood Unit & End-to-End Suite (`blood test` — 122 tests)**:
    Verifies ISA encoding/decoding, binary chunk serialization, generational handle ABA safety, Tier 0 rollback, Tier 1 cycle collection, write barriers, `StdlibConfig` sandboxing, static capability auditing, coroutines, `task.scope`, and `ToLua`/`FromLua` host bindings.
 2. **Lua 5.5 Conformance Suite ([`tests/lua55_conformance.lua`](tests/lua55_conformance.lua) — 175 checks)**:
    Exercises end-to-end Lua 5.5 semantics across the entire language and standard library:
@@ -451,9 +451,12 @@ Capabilities for plugin.lua:
   dynamic_env: true
 ```
 
-It looks through all functions of the script, also nested ones. `dynamic_env` is true if the script names `_G`, `load` or `loadlib`, as it can then use more than the list shows.
+It looks through all functions of the script, also nested ones. `dynamic_env` is true if the script can use more than the list shows, because it
 
-**This is an overview, not protection.** `caps` sees only names that are written out. `local e = _ENV; e["o" .. "s"]` isn't in the list, and doesn't make `dynamic_env` true. For code that you don't trust, use `check` and the sandbox. In Blood, the same is there as `bloodmoon.isa.inspect_capabilities` and `verify_capabilities`, with the same limits.
+- uses the table of globals itself, as in `local e = _ENV; e["o" .. "s"]`, or has a variable of its own called `_ENV`, or
+- names `_G`, `load`, `loadfile`, `dofile`, `require`, `package` or `debug`.
+
+With `dynamic_env: false`, the list has every global that the script reads. **It says nothing about what the script does with them:** for that, there are `check` and the sandbox. In Blood, the same is there as `bloodmoon.isa.inspect_capabilities`, and `verify_capabilities` gives the lines that use something you don't allow.
 
 ### 2. Its instructions (`disasm`)
 
@@ -505,7 +508,7 @@ It reports:
 
 **Nothing found does not mean that a program is safe:** loops that only end late, and what the globals of the host can do, are not found. Untrusted programs still need a host that gives them only safe functions and stops them after a while.
 
-**Blood Moon doesn't check bytecode by itself.** Its `load` accepts bytecode from C Lua and from its own `string.dump`. If that is broken, a bounds check of Blood ends the whole program: safe for the memory, but `pcall` can't catch it. So `check` a file from outside first, or turn `load` off (`--deny load`; `--sandbox` does that). `check` doesn't read what Blood Moon's own `string.dump` makes.
+**Blood Moon's `load` checks bytecode for damage by itself**, from C Lua and from its own `string.dump`. If the code uses a register, constant, function or jump target that doesn't exist, `load` returns `nil` and `bad binary format (damaged code)`. Such code used to end the whole program. This doesn't look for dangerous code, and code that passes can still do the wrong thing, or run forever. For bytecode that you don't trust, use `check` first, or turn `load` off (`--deny load`; `--sandbox` does that). `check` doesn't read what Blood Moon's own `string.dump` makes. `tests/damaged_bytecode.lua` tests `load`.
 
 `tests/lift/run.py` tests it with C Lua 5.5: harmless, disguised and damaged programs.
 
@@ -663,6 +666,7 @@ bloodmoon/
 │   ├── moonbind/              # Tests of moonbind
 │   ├── workers/               # Tests of compute tasks: what is copied, how they run, wait and stop
 │   ├── builtin_calls.lua      # Built-in functions with all sorts of arguments, called in every way
+│   ├── damaged_bytecode.lua   # Damaged bytecode, which must never end the program
 │   ├── operators.lua          # Every operator with all sorts of operands, as variables and constants
 │   ├── tables.lua             # Table reads and writes, metatables, methods and results, checked against a slow way
 │   └── lua55_conformance.lua  # 175-check Lua 5.5 conformance suite

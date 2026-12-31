@@ -3084,9 +3084,9 @@ priv fn run_loop(mut vm: Vm, stop_depth: u64) -> Vec<bloodmoon.runtime.Value> fa
                     if k {
                         let extra = vm.protos[pid_u].code[pc]
                         pc += 1
-                        arr_hint += bloodmoon.isa.decode_ax(extra).to_u64() * 1024
+                        // Only hints: loaded bytecode could ask for far too much.
+                        arr_hint = std.num.min(arr_hint + bloodmoon.isa.decode_ax(extra).to_u64() * 1024, 1048576)
                     }
-                    // Only a hint: loaded bytecode could ask for far too much.
                     let hash_hint: u64 = if vb > 0 { 1 << (if vb > 17 { 16 } else { (vb - 1).to_u64() }) } else { 0 }
                     safe_point_for(mut vm, 1)
                     let th = vm.alloc_table_raw(arr_hint, hash_hint, .YoungSuspect)

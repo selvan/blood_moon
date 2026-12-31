@@ -3253,3 +3253,29 @@ test "big table constructors" {
     let res = vm.run_proto(compile_chunk(mut vm, src, "big")?)?
     assert res[0] is .Bool(true)
 }
+
+priv fn dynamic_env_of(src: str) -> bool fails { CompileError, bloodmoon.vm.VmError } {
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let _ = compile_chunk(mut vm, src, "t")?
+    let dynamic = bloodmoon.isa.inspect_capabilities(vm.protos.clone()).uses_dynamic_env
+    // Both see the same.
+    let found = bloodmoon.isa.verify_capabilities(vm.protos, true, true, true, true, true, true, false, true, false)
+    assert dynamic == (found.len() > 0)
+    dynamic
+}
+
+test "capabilities show every use of the table of globals" {
+    assert !dynamic_env_of("local x = _ENV.os print(x) y = 1 local function f() return math end")?
+    assert dynamic_env_of("local e = _ENV")?
+    assert dynamic_env_of("local function f(_ENV) return os end f(_G)")?
+    assert dynamic_env_of("local function f() return _ENV end")?
+    assert dynamic_env_of("local x = _ENV['o' .. 's']")?
+    assert dynamic_env_of("_ENV = {}")?
+    assert dynamic_env_of("local _ENV = {} x = 1")?
+    assert dynamic_env_of("return require('x')")?
+    assert dynamic_env_of("return loadfile('x')")?
+
+    let vm = bloodmoon.vm.Vm.new(bloodmoon.vm.StdlibConfig.full())?
+    let _ = compile_chunk(mut vm, "local x = _ENV.os", "t")?
+    assert bloodmoon.isa.inspect_capabilities(vm.protos).globals == ["os"]
+}

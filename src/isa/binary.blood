@@ -162,6 +162,7 @@ priv fn BinReader.read_str(mut r: BinReader) -> Option<str> {
 }
 
 priv fn load_proto_from(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<u32> {
+    if r.depth > MAX_NESTING { return .None }
     let .Some(name) = r.read_str() else { return .None }
     let .Some(num_params) = r.read_u8() else { return .None }
     let .Some(va_b) = r.read_u8() else { return .None }
@@ -234,10 +235,12 @@ priv fn load_proto_from(mut r: BinReader, mut out_protos: Vec<Proto>) -> Option<
     }
 
     let .Some(plen) = r.read_u32_le() else { return .None }
+    r.depth += 1
     for _ in 0..plen.to_u64() {
         let .Some(cpid) = load_proto_from(mut r, mut out_protos) else { return .None }
         p.protos.push(cpid)
     }
+    r.depth -= 1
 
     let pid = out_protos.len().to_u32()
     out_protos.push(move p)
@@ -479,18 +482,31 @@ priv fn luac_read_lines(mut r: BinReader, ncode: u64, first_line: u64) -> Option
     .Some(lines)
 }
 
-/// Adds the functions of a chunk from `string.dump` or C Lua's `luac`. Returns the main one.
+/// Adds the functions of a chunk from `string.dump` or C Lua's `luac`. Returns the main one. Adds nothing if
+/// the chunk is damaged, also in its code.
 pub fn load_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Result<u32, str> {
     let first = out_protos.len()
     let pid = match read_binary_chunk(move data, mut out_protos) {
         .Ok(p) => p
-        .Err(msg) => return .Err(msg.clone())
+        .Err(msg) => {
+            drop_protos(mut out_protos, first)
+            return .Err(msg.clone())
+        }
+    }
+    if !code_fits(out_protos, first) {
+        drop_protos(mut out_protos, first)
+        return .Err("bad binary format (damaged code)")
     }
     // Only the main function carries the name of the source.
     let name = out_protos[pid.to_u64()].name.clone()
     let source = if name.is_empty() { "?" } else { chunk_id(name).clone() }
     for i in first..out_protos.len() { out_protos[i].source = source.clone() }
     .Ok(pid)
+}
+
+/// Takes out the functions from `first` on.
+priv fn drop_protos(mut protos: Vec<Proto>, first: u64) {
+    while protos.len() > first { let _ = try protos.pop() }
 }
 
 priv fn read_binary_chunk(move data: Vec<u8>, mut out_protos: Vec<Proto>) -> Result<u32, str> {

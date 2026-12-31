@@ -9,6 +9,7 @@ pub struct CapViolation {
 pub struct CapReport {
     pub globals: Vec<str> = []
     pub methods: Vec<str> = []
+    /// The script can also use what `globals` doesn't show.
     pub uses_dynamic_env: bool = false
 }
 
@@ -28,28 +29,71 @@ priv fn env_upval_idx(p: Proto) -> Option<u8> {
     .None
 }
 
+/// Globals that give a program the other globals, or run code that isn't in it.
+priv fn opens_more(name: str) -> bool {
+    match name {
+        "_G" | "_ENV" | "load" | "loadfile" | "dofile" | "require" | "package" | "debug" => true
+        _ => false
+    }
+}
+
+/// How the instruction at `pc` uses the table of globals.
+enum EnvUse {
+    None
+    /// Reads the global with this name.
+    Named(str)
+    /// Uses the table itself, and what for isn't followed.
+    Whole
+}
+
+priv fn env_use(p: Proto, pc: u64, env: Option<u8>) -> EnvUse {
+    let .Some(env_uv) = env else { return .None }
+    let inst = p.code[pc]
+    let .Some(op) = decode_op(inst) else { return .None }
+    let name = match op {
+        .GetTabUp => if decode_b(inst) == env_uv { decode_c(inst).to_u64() } else { return .None }
+        .SetUpval => return if decode_b(inst) == env_uv { .Whole } else { .None }
+        .GetUpval => {
+            if decode_b(inst) != env_uv { return .None }
+            // `_ENV.x` puts the field where the table was, so nothing keeps the table.
+            let a = decode_a(inst)
+            if pc + 1 >= p.code.len() { return .Whole }
+            let next = p.code[pc + 1]
+            if decode_op(next) != .Some(.GetField) || decode_a(next) != a || decode_b(next) != a { return .Whole }
+            decode_c(next).to_u64()
+        }
+        _ => return .None
+    }
+    if name < p.consts.len() && p.consts[name] is .Str(s) { .Named(s.clone()) } else { .Whole }
+}
+
+/// The first line of a variable that is called `_ENV`. Names of globals are fields of it then.
+priv fn own_env_line(p: Proto) -> Option<u32> {
+    for l in p.locals {
+        if l.name == "_ENV" { return .Some(if l.start_pc < p.lines.len() { p.lines[l.start_pc] } else { 0 }) }
+    }
+    .None
+}
+
 /// Statically scans ALL Protos (top-level + every nested closure/callback) for `_ENV` global
 /// accesses (`OP_GETTABUP`/`OP_SETTABUP`) and method calls (`OP_SELF`) before execution.
 pub fn inspect_capabilities(protos: Vec<Proto>) -> CapReport {
     let rep = CapReport {}
     for p in protos {
         let env_uv = env_upval_idx(p)
+        if own_env_line(p) is .Some(_) { rep.uses_dynamic_env = true }
         for pc in 0..p.code.len() {
             let inst = p.code[pc]
+            match env_use(p, pc, env_uv) {
+                .Named(gname) => {
+                    push_unique(mut rep.globals, gname)
+                    if opens_more(gname) { rep.uses_dynamic_env = true }
+                }
+                .Whole => rep.uses_dynamic_env = true
+                .None => {}
+            }
             let .Some(op) = decode_op(inst) else { continue }
             match op {
-                .GetTabUp => {
-                    let b = decode_b(inst)
-                    let c = decode_c(inst).to_u64()
-                    if env_uv == .Some(b) && c < p.consts.len() {
-                        if p.consts[c] is .Str(gname) {
-                            push_unique(mut rep.globals, gname)
-                            if gname == "_G" || gname == "_ENV" || gname == "load" {
-                                rep.uses_dynamic_env = true
-                            }
-                        }
-                    }
-                }
                 .OpSelf => {
                     let k = decode_k(inst)
                     let c = decode_c(inst).to_u64()
@@ -146,6 +190,8 @@ priv fn spawn_opts_requests_compute(p: Proto, self_pc: u64) -> bool {
     false
 }
 
+const DYNAMIC_ENV: str = "dynamic access to globals disabled in strict mode"
+
 /// Checks compiled Protos against capability flags BEFORE executing a single instruction.
 pub fn verify_capabilities(
     protos: Vec<Proto>,
@@ -162,34 +208,31 @@ pub fn verify_capabilities(
     let out: Vec<CapViolation> = []
     for p in protos {
         let env_uv = env_upval_idx(p)
+        if own_env_line(p) is .Some(line) && !allow_dynamic_env {
+            out.push(CapViolation { symbol: "_ENV", reason: DYNAMIC_ENV, line })
+        }
         for pc in 0..p.code.len() {
             let inst = p.code[pc]
             let line: u32 = if pc < p.lines.len() { p.lines[pc] } else { 0 }
+            let reason = match env_use(p, pc, env_uv) {
+                .Named(gname) => match gname {
+                    "print" => if allow_console { "" } else { "console capability disabled" }
+                    "mem" => if allow_mem { "" } else { "mem capability disabled" }
+                    "setmetatable" | "getmetatable" | "rawget" | "rawset" => if allow_meta { "" } else { "meta capability disabled" }
+                    "coroutine" => if allow_coro { "" } else { "coroutine capability disabled" }
+                    "task" => if allow_task { "" } else { "task capability disabled" }
+                    "load" | "loadfile" | "dofile" => if allow_load { "" } else { "dynamic load capability disabled" }
+                    _ => if opens_more(gname) && !allow_dynamic_env { DYNAMIC_ENV } else { "" }
+                }
+                .Whole => if allow_dynamic_env { "" } else { DYNAMIC_ENV }
+                .None => ""
+            }
+            if !reason.is_empty() {
+                let symbol = if env_use(p, pc, env_uv) is .Named(gname) { gname.clone() } else { "_ENV" }
+                out.push(CapViolation { symbol, reason, line })
+            }
             let .Some(op) = decode_op(inst) else { continue }
             match op {
-                .GetTabUp => {
-                    let b = decode_b(inst)
-                    let c = decode_c(inst).to_u64()
-                    if env_uv == .Some(b) && c < p.consts.len() {
-                        if p.consts[c] is .Str(gname) {
-                            if gname == "print" && !allow_console {
-                                out.push(CapViolation { symbol: gname.clone(), reason: "console capability disabled", line })
-                            } else if gname == "mem" && !allow_mem {
-                                out.push(CapViolation { symbol: gname.clone(), reason: "mem capability disabled", line })
-                            } else if (gname == "setmetatable" || gname == "getmetatable" || gname == "rawget" || gname == "rawset") && !allow_meta {
-                                out.push(CapViolation { symbol: gname.clone(), reason: "meta capability disabled", line })
-                            } else if gname == "coroutine" && !allow_coro {
-                                out.push(CapViolation { symbol: gname.clone(), reason: "coroutine capability disabled", line })
-                            } else if gname == "task" && !allow_task {
-                                out.push(CapViolation { symbol: gname.clone(), reason: "task capability disabled", line })
-                            } else if gname == "load" && !allow_load {
-                                out.push(CapViolation { symbol: gname.clone(), reason: "dynamic load capability disabled", line })
-                            } else if (gname == "_G" || gname == "_ENV") && !allow_dynamic_env {
-                                out.push(CapViolation { symbol: gname.clone(), reason: "dynamic _G/_ENV reflection disabled in strict mode", line })
-                            }
-                        }
-                    }
-                }
                 .OpSelf => {
                     let k = decode_k(inst)
                     let c = decode_c(inst).to_u64()

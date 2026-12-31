@@ -1,0 +1,204 @@
+namespace bloodmoon.isa
+
+// Blood Moon runs its instructions without asking each time whether what they name exists. For code from its
+// own compiler that is always so. Bytecode from outside is checked here before it can run.
+
+/// What an instruction names, as numbers one above the highest. 0 for nothing.
+struct Needs {
+    regs: u64 = 0
+    consts: u64 = 0
+    upvals: u64 = 0
+    /// Instructions, for a jump or one that is read together with the next.
+    code: u64 = 0
+    /// A jump to before the function.
+    before: bool = false
+}
+
+priv fn Needs.reg(mut n: Needs, r: u64) {
+    if r >= n.regs { n.regs = r + 1 }
+}
+
+priv fn Needs.value(mut n: Needs, c: u64, is_const: bool) {
+    if is_const { n.consts = std.num.max(n.consts, c + 1) } else { n.reg(c) }
+}
+
+priv fn Needs.jump(mut n: Needs, to: i64) {
+    if to < 0 { n.before = true } else { n.code = to.to_u64() + 1 }
+}
+
+/// What the instruction at `pc` needs. The same registers, constants and jumps as in the VM's `run_loop`.
+priv fn needs_of(p: Proto, pc: u64, op: OpCode) -> Needs {
+    let inst = p.code[pc]
+    let a = decode_a(inst).to_u64()
+    let b = decode_b(inst).to_u64()
+    let c = decode_c(inst).to_u64()
+    let k = decode_k(inst)
+    let bx = decode_bx(inst).to_u64()
+    let next = pc.to_i64() + 1
+    let n = Needs {}
+    match op {
+        .LoadI | .LoadF | .LoadFalse | .LFalseSkip | .LoadTrue | .Tbc | .Test | .EqI | .LtI | .LeI | .GtI | .GeI
+        | .MmBinI | .Return1 | .Closure => n.reg(a)
+        .LoadK => {
+            n.reg(a)
+            n.consts = bx + 1
+        }
+        .LoadKX => {
+            n.reg(a)
+            n.code = pc + 2
+            if pc + 1 < p.code.len() { n.consts = decode_ax(p.code[pc + 1]).to_u64() + 1 }
+        }
+        .LoadNil => n.reg(a + b)
+        .GetUpval | .SetUpval => {
+            n.reg(a)
+            n.upvals = b + 1
+        }
+        .GetTabUp => {
+            n.reg(a)
+            n.upvals = b + 1
+            n.consts = c + 1
+        }
+        .SetTabUp => {
+            n.upvals = a + 1
+            n.consts = b + 1
+            n.value(c, k)
+        }
+        .Move | .GetI | .AddI | .ShlI | .ShrI | .Unm | .BNot | .Not | .Len | .Eq | .Lt | .Le | .TestSet | .MmBin => {
+            n.reg(a)
+            n.reg(b)
+        }
+        .GetField | .AddK | .SubK | .MulK | .ModK | .PowK | .DivK | .IDivK | .BAndK | .BOrK | .BXorK => {
+            n.reg(a)
+            n.reg(b)
+            n.consts = c + 1
+        }
+        .GetTable | .Add | .Sub | .Mul | .Mod | .Pow | .Div | .IDiv | .BAnd | .BOr | .BXor | .Shl | .Shr => {
+            n.reg(a)
+            n.reg(b)
+            n.reg(c)
+        }
+        .SetTable => {
+            n.reg(a)
+            n.reg(b)
+            n.value(c, k)
+        }
+        .SetI => {
+            n.reg(a)
+            n.value(c, k)
+        }
+        .SetField => {
+            n.reg(a)
+            n.consts = b + 1
+            n.value(c, k)
+        }
+        .NewTable => {
+            n.reg(a)
+            if k { n.code = pc + 2 }
+        }
+        .OpSelf => {
+            n.reg(a + 1)
+            n.reg(b)
+            n.value(c, k)
+        }
+        .MmBinK | .EqK => {
+            n.reg(a)
+            n.consts = b + 1
+        }
+        // At least one value, as the VM starts with the last.
+        .Concat => n.reg(if b == 0 { 256 } else { a + b - 1 })
+        .Jmp => n.jump(next + decode_sj(inst).to_i64())
+        .Call => n.reg(a + std.num.max(std.num.max(b, 1) - 1, if c > 1 { c - 2 } else { 0 }))
+        .TailCall => n.reg(a + std.num.max(b, 1) - 1)
+        .Return => if b != 1 { n.reg(a + std.num.max(b, 2) - 2) }
+        .ForLoop => {
+            n.reg(a + 2)
+            n.jump(next - bx.to_i64())
+        }
+        .ForPrep => {
+            n.reg(a + 2)
+            n.jump(next + bx.to_i64() + 1)
+        }
+        .TForPrep => {
+            n.reg(a + 3)
+            n.jump(next + bx.to_i64())
+        }
+        .TForCall => n.reg(a + 2 + std.num.max(c, 1))
+        .TForLoop => {
+            n.reg(a + 3)
+            n.jump(next - bx.to_i64())
+        }
+        .SetList => {
+            n.reg(a + decode_vb(inst).to_u64())
+            if k { n.code = pc + 2 }
+        }
+        .VarArg => {
+            n.reg(a + (if c > 1 { c - 2 } else { 0 }))
+            if k { n.reg(b) }
+        }
+        .GetVArg => {
+            n.reg(a)
+            n.reg(c)
+        }
+        .ErrNNil => {
+            n.reg(a)
+            n.consts = bx
+        }
+        // The table of extra arguments goes above the parameters.
+        .VarArgPrep => if k { n.reg(p.num_params.to_u64()) }
+        .Close | .Return0 | .ExtraArg => {}
+    }
+    n
+}
+
+/// Whether everything that the functions from `first` on name exists. `protos` must have all that they contain.
+pub fn code_fits(protos: Vec<Proto>, first: u64) -> bool {
+    for i in first..protos.len() {
+        let p = protos[i]
+        let regs = p.max_stack.to_u64()
+        if p.num_params.to_u64() > regs { return false }
+        for l in p.locals {
+            if l.reg.to_u64() >= regs { return false }
+        }
+        for pc in 0..p.code.len() {
+            let .Some(op) = decode_op(p.code[pc]) else { return false }
+            // C Lua's numbers for the metamethods, from `__add` to `__shr`.
+            if op == .MmBin || op == .MmBinI || op == .MmBinK {
+                let event = decode_c(p.code[pc])
+                if event < 6 || event > 17 { return false }
+            }
+            let n = needs_of(p, pc, op)
+            if n.before || n.regs > regs || n.consts > p.consts.len() || n.upvals > p.upvals.len() || n.code > p.code.len() { return false }
+            if op == .Closure {
+                let bx = decode_bx(p.code[pc]).to_u64()
+                if bx >= p.protos.len() { return false }
+                for u in protos[p.protos[bx].to_u64()].upvals {
+                    if u.idx.to_u64() >= (if u.in_stack { regs } else { p.upvals.len() }) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn fits(move code: Vec<u32>) -> bool {
+    let p = Proto { max_stack: 3, code: move code, consts: [.Str("x")] }
+    code_fits([move p], 0)
+}
+
+test "code may only name what its function has" {
+    let ret = encode_abc(.Return0, 0, 1, 0, false)
+    assert fits([encode_abc(.Move, 2, 1, 0, false), encode_abx(.LoadK, 0, 0), ret])
+    assert !fits([encode_abc(.Move, 3, 1, 0, false), ret])
+    assert !fits([encode_abx(.LoadK, 0, 1), ret])
+    assert !fits([encode_abc(.GetUpval, 0, 0, 0, false), ret])
+    assert !fits([encode_abx(.Closure, 0, 0), ret])
+    assert !fits([encode_abc(.Call, 1, 3, 1, false), ret])
+    assert !fits([encode_abc(.Concat, 0, 0, 0, false), ret])
+    assert fits([encode_sj(.Jmp, -1), ret])
+    assert !fits([encode_sj(.Jmp, -2), ret])
+    assert !fits([encode_sj(.Jmp, 1), ret])
+    assert !fits([encode_abx(.LoadKX, 0, 0)])
+    assert fits([encode_abc(.MmBin, 0, 1, 6, false), ret])
+    assert !fits([encode_abc(.MmBin, 0, 1, 40, false), ret])
+    assert !fits([~0u32, ret])
+}
