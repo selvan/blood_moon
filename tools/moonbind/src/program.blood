@@ -1,16 +1,26 @@
 /// Makes the program around a script.
 namespace moonbind
 
-/// The folder of Blood Moon: `given`, or the nearest one above moonbind itself.
+/// The folder of Blood Moon: `given`, or the nearest one above moonbind itself, or above the current folder, as `blood run`
+/// keeps moonbind somewhere else.
 pub fn bloodmoon_folder(given: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
-    let folder = if given == "" { folder_of(std.sys.Fs.resolve(std.sys.Process.self_path()?)?) } else { std.sys.Fs.resolve(given)? }
-    while true {
-        if std.sys.Fs.exists(std.path.join(folder, "src/bind/lua.blood"))? { return folder }
-        if given != "" || folder == "/" || folder == "." { break }
-        folder = folder_of(folder)
+    if given != "" {
+        let folder = std.sys.Fs.resolve(given)?
+        if !is_bloodmoon(folder)? { fail Problem { text: "$given isn't Blood Moon's folder" } }
+        return folder
     }
-    fail Problem { text: if given == "" { "moonbind isn't in Blood Moon's folder. Say where that is with --bloodmoon FOLDER" } else { "$given isn't Blood Moon's folder" } }
+    for start in [folder_of(std.sys.Fs.resolve(std.sys.Process.self_path()?)?), std.sys.Fs.resolve(".")?] {
+        let folder = start.clone()
+        while true {
+            if is_bloodmoon(folder)? { return folder }
+            if folder == "/" || folder == "." { break }
+            folder = folder_of(folder)
+        }
+    }
+    fail Problem { text: "Blood Moon's folder isn't here. Say where it is with --bloodmoon FOLDER" }
 }
+
+fn is_bloodmoon(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists(std.path.join(folder, "src/bind/lua.blood"))? }
 
 /// The names under which the program knows its scripts: their paths from the folder of the first one.
 fn script_names(s: Scripts) -> Vec<str> {

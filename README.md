@@ -26,7 +26,7 @@
 - **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs on other threads).
 - **Finds dangerous code (`check`)**: in Lua source and in C Lua 5.5 bytecode, without running it, also when it is disguised. Finds broken bytecode, too. See [Checking Lua Code](#checking-lua-code).
 - **Linter with fixes (`lint --fix`)**: finds tables and functions that Lua source creates again and again, and rewrites the lines so that it doesn't. See [below](#2-less-garbage-in-lua-source-lint).
-- **Blood packages with `require`**: `require("blood/physics")` in a script is enough. [`moonbind`](tools/moonbind/README.md) writes the wrappers and builds one program.
+- **Blood packages with `require`**: `require("blood/physics")` in a script is enough. [A tool](tools/moonbind/README.md) writes the wrappers and builds one program.
 - **Lua functions in Blood**: `rules.hit(mut lua, ann, 30)` calls a function of `rules.lua`. With `---@param` comments, Blood checks the types when it compiles. Such a script can use Blood packages, too, and files or the network only if you allow it. See [Calling Lua Functions from Blood](#calling-lua-functions-from-blood).
 - **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: in your own Blood program, expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
 - **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~956 KB, zero JS host imports).
@@ -204,10 +204,18 @@ For a script that uses Blood packages, `require` is all you write. Registering f
 
 ### 1. Use a Blood package with `require`
 
-A script requires a Blood package by its name, and [**moonbind**](tools/moonbind/README.md) builds one program with both. It writes the wrappers for you:
+A script requires a Blood package by its name, and one command builds a program with both. For example, beside Blood Moon's folder you have a folder `mygame` with your script `game.lua` and a Blood package, here a copy of [`physics`](examples/moonbind/physics):
+
+```text
+mygame/
+├── game.lua
+└── physics/
+    ├── package.blood
+    └── physics.blood
+```
 
 ```lua
--- game.lua
+-- mygame/game.lua
 local physics = require("blood/physics")
 local w = physics.World.new(10.0)
 w:add(2.0)
@@ -215,27 +223,28 @@ w:step(0.1)
 print(physics.distance(1.0, 4.0), w:height(0))
 ```
 
-```bash
-blood build moonbind.main -o moonbind
-```
+Build it, in Blood Moon's folder:
 
 ```bash
-./moonbind build game.lua --path examples/moonbind -o game
+blood run moonbind.main -- build ../mygame/game.lua -o ../mygame/game
 ```
+
+Run it:
 
 ```bash
-./game
+../mygame/game
 ```
 
-- `--path` names the folder with the package, here [`physics`](examples/moonbind/physics). Without it, moonbind looks beside the script, and in Blood's own packages. `blood/std/...` is Blood's `std`.
+- `moonbind.main` is no file of yours, but the tool in [`tools/moonbind`](tools/moonbind/README.md) that writes the wrappers and builds the program.
+- It looks for packages beside the script, and among Blood's own. `--path FOLDER` names another place. `blood/std/...` is Blood's `std`.
 - Lua functions can be passed as closures. Functions that need files or the network are only there with `--allow fs,net`.
-- Functions with lists or maps, generic ones and packages that run C code don't work yet. [Its README](tools/moonbind/README.md) has all the rules.
+- Functions with lists or maps, generic ones and packages that run C code don't work yet. [The tool's README](tools/moonbind/README.md) has all the rules.
 
 Register functions yourself, as shown below, if:
 
 - your own Blood program runs Lua code that it gets only while it runs. For scripts that you have when you build it, see [Calling Lua Functions from Blood](#calling-lua-functions-from-blood).
 - Lua has to reach something your program already has, such as a window or a game world.
-- Lua has to call C, or needs values that moonbind can't convert.
+- Lua has to call C, or needs values that the tool can't convert.
 
 ### 2. Register functions and modules in your own program
 
@@ -346,10 +355,10 @@ In a job, a task that isn't ready doesn't hold up your program: `run_jobs` retur
 
 ## Calling Lua Functions from Blood
 
-The other direction: keep rules, prices or settings in a Lua script, and call its functions from a Blood program like any other. [**moonbind**](tools/moonbind/README.md#lua-functions-in-blood) makes a Blood package of the script:
+The other direction: keep rules, prices or settings in a Lua script, and call its functions from a Blood program like any other. [The same tool](tools/moonbind/README.md#lua-functions-in-blood) makes a Blood package of the script. Your program is in a folder of its own, here `myshop` beside Blood Moon's folder:
 
 ```lua
--- shop.lua
+-- myshop/shop.lua
 local json = require("blood/std/json")
 local shop = {}
 
@@ -368,7 +377,7 @@ return shop
 ```
 
 ```bash
-./moonbind package shop.lua -o lua/shop
+blood run moonbind.main -- package ../myshop/shop.lua -o ../myshop/lua/shop
 ```
 
 ```blood
@@ -377,11 +386,12 @@ let order = shop.read(mut lua, "{\"item\": \"bread\", \"count\": 2}")?
 std.sys.Stdio.eprintln("${order.count} ${order.item}")
 ```
 
+- After a change in `shop.lua`, run the command again.
 - **Types come from the comments**: `---@param`, `---@return` and `---@class` become Blood types, structs, lists and `Option`, and Blood checks each call when it compiles. Without comments, values are checked when the program runs. What Lua returns is always checked.
 - **Errors** in Lua are failures in Blood, with file and line. The next call works as usual.
 - **Blood packages** work in the script as [above](#1-use-a-blood-package-with-require). Such a package has a Lua of its own, made with its `new_lua()`. For all other scripts, it is `bloodmoon.bind.new_lua()`, and several can share one.
 - **Files and the network** are there only with `--allow fs,net`, and only through Blood packages. All functions of the package then say so, such as `needs { std.sys.Fs }`, and Blood refuses a caller that doesn't.
-- moonbind prints the lines to add to your `workspace.blood` and `package.blood`.
+- The command prints the lines to add to your `workspace.blood` and `package.blood`.
 - Maps, methods, `...` and Blood closures for Lua functions don't work yet.
 
 Two whole examples: [`rules`](examples/moonbind/rules) for a game, and [`orders`](examples/moonbind/orders) with `std.json`.

@@ -32,7 +32,7 @@ In Blood Moon's folder, with [Blood](https://github.com/anomalyco/blood) 0.0.26 
 blood build moonbind.main -o moonbind
 ```
 
-It needs Blood Moon's folder later, too. If you move it out of there, use `--bloodmoon FOLDER`.
+It needs Blood Moon's folder later, too. If neither the tool nor the folder you are in is inside of that, use `--bloodmoon FOLDER`.
 
 ## Use
 

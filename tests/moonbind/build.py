@@ -275,7 +275,7 @@ def mistakes(tmp):
     write(tmp, "many/many.blood", "namespace many\npub struct T { priv n: u64 }\n" + "".join("pub fn f%d() -> T { T { n: %d } }\n" % (i, i) for i in range(1001)))
     refused("1001 functions with handles, and a program can have 1000", write(tmp, "m.lua", 'require("blood/many")'))
     alone = shutil.copy(MOONBIND, os.path.join(tmp, "alone"))
-    status, _, err = run(alone, "build", plain, "--blood", BLOOD)
+    status, _, err = run(alone, "build", plain, "--blood", BLOOD, cwd=tmp)
     assert status == 1 and "--bloodmoon" in err, err
 
 
