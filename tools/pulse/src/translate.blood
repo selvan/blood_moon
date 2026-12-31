@@ -32,6 +32,8 @@ struct Input {
     methods: Map<u64, str>
     locals: blood.PresLocalTable
     local_names: Vec<str>
+    /// Expressions in guards.
+    guarded: Set<u64> = Set.new()
 }
 
 /// Where an expression's value goes.
@@ -81,6 +83,8 @@ struct Output {
     jumped: Set<str> = Set.new()
     /// Locals for an error of one of several types: where the error is, and its type.
     caught: Map<u64, (str, str)> = Map.new()
+    /// The small functions that can be written in here.
+    bodies: Map<blood_core.DefId, Input> = Map.new()
 }
 
 struct Function { id: blood_core.DefId, name: str, constant: bool, params: Vec<str>, lines: Vec<str>, helpers: Vec<str>, calls: Vec<blood_core.DefId> }
@@ -428,6 +432,7 @@ fn inline(x: Input, e: std.meta.Expr) -> bool {
         .Call { args, .. } => {
             for a in args { if !inline(x, a.value) { return false } }
             if giving_back(x, e) is .Some { return false }
+            if small_of(x, e) is .Some(s) { return small_inline(x, s, args) }
             // `xs.pop()` gives nil if it fails, so that `or` can follow.
             if call_errors(x, e).len() > 0 { return (try reached(x, e)) is .Ok(r) && r is .Pop }
             match (try reached(x, e)) { .Ok(r) => !(r is .Push | .Append | .Clear), .Err(_) => true }
@@ -561,7 +566,7 @@ fn value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
         .Propagate { value: inner } => unwrap(x, mut o, e, inner)?
         .Move { value: inner } => value(x, mut o, inner)?
         .Call { args, .. } => match reached(x, e)? {
-            .User(t) => user_call(x, mut o, e, t, args, .None)?
+            .User(t) => if small_of(x, e) is .Some(s) { small_call(x, mut o, e, s, .None)? } else { user_call(x, mut o, e, t, args, .None)? }
             .Sqrt => { let v = value(x, mut o, args[0].value)?; call(use_helper(mut o, "sqrt"), [v]) }
             .Cast { from, to } => { let v = value(x, mut o, args[0].value)?; convert(e, mut o, move v, from, to)? }
             .WriteOut(text) => { let v = written_text(x, mut o, text)?; call(use_helper(mut o, "write_out"), [v]) }
@@ -1120,7 +1125,7 @@ fn tuple_parts(x: Input, mut o: Output, e: std.meta.Expr, ms: Vec<Member>) -> st
 fn is_call(x: Input, e: std.meta.Expr) -> bool {
     match x.def.exprs[e.id] {
         .Propagate => { let c = called(x, e); c.id != e.id && is_call(x, c) }
-        .Call => match (try reached(x, e)) { .Ok(r) => r is .User || r is .WriteOut || r is .Complain, .Err(_) => false }
+        .Call => match (try reached(x, e)) { .Ok(r) => r is .User && small_of(x, e) is .None || r is .WriteOut || r is .Complain, .Err(_) => false }
         _ => false
     }
 }
@@ -1342,14 +1347,14 @@ fn unchanged(x: Input, t: Ty, body: std.meta.Expr) -> bool {
 /// The fields of a struct or tuple that can be locals: no code uses the whole value.
 fn in_parts(x: Input, slot: u32, v: std.meta.Expr) -> Option<Vec<Member>> {
     let all = x.named.get_cloned(slot.to_u64()) ?? 0
-    if all == 0 || (x.parted.get_cloned(slot.to_u64()) ?? 0) != all { return .None }
+    if all == 0 || (x.parted.get_cloned(slot.to_u64()) ?? 0) + handed_on(x, slot) != all { return .None }
     let t = value_ty(x, v) ?? return .None
     let ms = fields_of(x, t) ?? return .None
     if ms.len() == 0 || ms.len() > 8 { return .None }
     let good = match x.def.exprs[v.id] {
-        .StructInit | .Tuple => true
-        .StructUpdate { base, .. } => is_place(x, base) && inline(x, base)
-        .Call => tuple_items(x, t) is .Some && !((try reached(x, v)) is .Err)
+        .Tuple => true
+        .StructInit | .StructUpdate => is_maker(x, v)
+        .Call => is_maker(x, v) || tuple_items(x, t) is .Some && !((try reached(x, v)) is .Err)
         _ => false
     }
     if good { .Some(ms) } else { .None }
@@ -1359,15 +1364,9 @@ fn bind_parts(x: Input, mut o: Output, v: std.meta.Expr, slot: u32, ms: Vec<Memb
     let text = ""
     let back = giving_back(x, v) is .Some
     if !back {
-        text = match x.def.exprs[v.id] {
-            .StructInit { fields, .. } => listed(field_values(x, mut o, v, ms, fields, .None)?)
-            .StructUpdate { fields, base, .. } => listed(field_values(x, mut o, v, ms, fields, .Some(base))?)
-            _ => tuple_parts(x, mut o, v, ms)?
-        }
+        text = if is_maker(x, v) { made_parts(x, mut o, v, ms)? } else { tuple_parts(x, mut o, v, ms)? }
     }
-    let names: Vec<str> = []
-    let base = slot_name(x, .Some(slot))
-    for m in ms { names.push(fresh(mut o, "${base}_${if m.suffix.starts_with("[") { m.name.clone() } else { m.suffix[1..m.suffix.len].clone() }}")) }
+    let names = part_locals(mut o, slot_name(x, .Some(slot)), ms)
     line(mut o, if back { "local ${listed(names)}" } else { "local ${listed(names)} = $text" })
     if back { let _ = finish(x, mut o, v, Dest.Parts(names.clone()))? }
     o.split.insert(slot.to_u64(), names)
@@ -1553,9 +1552,9 @@ fn node_text(n: std.meta.ExprNode) -> str {
 
 fn whole<T>(what: str) -> T fails { Gap } { fail Gap { at: .None, what: what.clone() } }
 
-/// `taken` holds the Lua names of the package's functions.
-fn translate(x: Input, id: blood_core.DefId, target: Target, taken: Set<str>) -> Function fails { Gap } {
-    let o = Output { taken: taken.clone() }
+/// `taken` holds the Lua names of the package's functions, `bodies` the small ones that this one calls.
+fn translate(x: Input, id: blood_core.DefId, target: Target, taken: Set<str>, bodies: Map<blood_core.DefId, Input>) -> Function fails { Gap } {
+    let o = Output { taken: taken.clone(), bodies: bodies.clone() }
     let params: Vec<str> = []
     if x.func is .Some(f) {
         if f.type_params.len() > 0 { return whole("a function with type parameters")? }

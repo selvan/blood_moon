@@ -21,7 +21,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small"]
 
 # Each of these must stop the program, natively and in Lua. What they wrote before must be equal.
 STOPS = {
@@ -211,6 +211,12 @@ fn add(mut n: i64, by: i64) -> i64 { n = (n + by) % 1000; n * 2 }
 fn turn(mut e: E, v: V) { e = match e { .No => .One(v.a), .One(n) => .Has { v, tag: n % 1000 }, .Has { v: old, tag } if tag > 5 => .Both(old, true), .Has { .. } => .No, .Both(old, _) => .Both(old, v.a > 3) } }
 fn grow(mut l: Vec<i64>, n: i64) { if l.len() > 6 { l.clear() } else { l.push(n % 1000) } }
 fn total(l: [i64]) -> i64 { let s = 0i64; for x in l { s += x }; s % 1000 }
+fn diff(v: V, w: V) -> V { V { a: (v.a - w.a) % 1000, b: v.b - w.b } }
+fn near(v: V, w: V) -> i64 { let d = diff(v, w); let k = (d.a + v.a) % 1000; d.a * k % 997 }
+fn mixed(v: V, by: i64) -> V { let m = diff(v, V { a: by }); V { b: m.b, ..diff(m, v) } }
+fn moved(t: Two, v: V) -> Two { Two { p: diff(v, t.q), q: t.p, ..t } }
+fn less(n: i64, m: i64) -> i64 { (n - m) % 1000 }
+fn first(n: i64, m: i64) -> i64 { n }
 fn split(v: V) -> (i64, V) { (v.a % 10, V { a: 1, ..v }) }
 fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 0 } => v.a, .Has { v: V { a, .. }, tag } => (a - tag) % 1000, .Both(v, true) => v.a, .Both(v, _) => -v.a } }
 """
@@ -230,6 +236,7 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
             lambda: f"{self.list()}.len().to_i64()", lambda: f"worth({self.e(d - 1)})", lambda: f"(o ?? {i()})", lambda: f"add(mut {r.choice(['n', 'm', 'two.n'])}, {i()})",
             lambda: f"set(mut {self.vplace()}, {self.v(d - 1)})", lambda: f"(if {self.bool(d - 1)} {{ {i()} }} else {{ {i()} }})", lambda: f"split({self.v(d - 1)}).0",
             lambda: f"{{ {r.choice(['n', 'm'])} = {i()}; {i()} }}",
+            lambda: f"near({self.v(d - 1)}, {self.v(d - 1)})", lambda: f"less({i()}, {i()})", lambda: f"first({i()}, {i()})", lambda: f"{{ let k = diff({self.v(d - 1)}, {self.v(d - 1)}); near(k, k) + k.a }}",
             lambda: f"(match {self.e(d - 1)} {{ .One(k) if k % 2 == 0 => k % 1000, .Has {{ v: u, .. }} | .Both(u, _) if false => 1, .Both(u, f) => if f {{ u.a }} else {{ {i()} }}, _ => {i()} }})".replace(".Has { v: u, .. } | .Both(u, _) if false => 1, ", ""),
         ])()
 
@@ -253,6 +260,7 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
             return self.vplace()
         return r.choice([
             lambda: f"make({self.int(d - 1)})", lambda: f"(V {{ a: {self.int(d - 1)} }})", lambda: f"(V {{ a: {self.int(d - 1)}, ..{self.vplace()} }})", lambda: f"same({self.v(d - 1)})",
+            lambda: f"diff({self.v(d - 1)}, {self.v(d - 1)})", lambda: f"mixed({self.v(d - 1)}, {self.int(d - 1)})", lambda: f"moved(two, {self.v(d - 1)}).{r.choice('pq')}",
             lambda: f"(if {self.bool(d - 1)} {{ {self.v(d - 1)} }} else {{ {self.v(d - 1)} }})", lambda: f"{{ {self.vplace()}.a = {self.int(d - 1)}; {self.v(d - 1)} }}",
             lambda: f"split({self.v(d - 1)}).1", lambda: f"(w.o ?? {self.v(d - 1)})", lambda: f"{{ let t = {self.v(d - 1)}; t.a -= 1; t }}",
             lambda: f"(match {self.e(d - 1)} {{ .Has {{ v: k, .. }} => k, .Both(k, _) => k, _ => {self.v(d - 1)} }})",
@@ -272,7 +280,7 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
             lambda: f"{r.choice(['e', 'w.e'])} = {self.e()}", lambda: f"turn(mut {r.choice(['e', 'w.e'])}, {self.v()})", lambda: f"grow(mut {self.list()}, {self.int(1)})",
             lambda: f"o = {r.choice(['.None', f'.Some({self.int()})'])}", lambda: f"w.o = {r.choice(['.None', f'.Some({self.v()})'])}", lambda: f"two = Two {{ p: {self.v()}, n: {self.int()}, ..two }}",
             lambda: f"let _ = set(mut {self.vplace()}, {self.v()})", lambda: f"let (c, t) = split({self.v()}); n = c; u = t", lambda: f"let old = {self.vplace()}; {self.vplace()}.a = {self.int(1)}; m = (m + old.a) % 1000; v = old",
-            lambda: "w.l = l.clone()", lambda: "l = w.clone().l", lambda: f"for x in mut {self.list()} {{ x = (x + {self.int(0)}) % 1000 }}", lambda: f"for t in mut vs {{ t.a = (t.a + 1) % 1000; {r.choice(['', 't.bump(3)', 't = make(t.a)'])} }}",
+            lambda: "w.l = l.clone()", lambda: f"two = moved(two, {self.v()})", lambda: "l = w.clone().l", lambda: f"for x in mut {self.list()} {{ x = (x + {self.int(0)}) % 1000 }}", lambda: f"for t in mut vs {{ t.a = (t.a + 1) % 1000; {r.choice(['', 't.bump(3)', 't = make(t.a)'])} }}",
         ]
         if d <= 0 or r.random() < 0.6:
             return r.choice(simple)()

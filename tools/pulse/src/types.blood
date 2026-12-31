@@ -61,6 +61,7 @@ struct World {
     /// `std.Eq game.Point` for each hand-written implementation.
     own_impls: Set<str> = Set.new()
     writes: Writes = .Checked
+    small: Map<blood_core.DefId, Small> = Map.new()
     /// What each definition's references reach.
     reach: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>> = Map.new()
 }

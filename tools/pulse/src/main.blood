@@ -294,13 +294,23 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
         }
     }
 
+    for i in sorted { let x = inputs.get_cloned(i) ?? continue; x.guarded = guard_calls(x); inputs.insert(i, x) }
+    find_small(mut world, inputs, sorted, ids)
+
     let fs: Vec<Function> = []
     for i in sorted {
         let ctx = read.sites.context(names[i]) ?? continue
         let whole = inputs.get_cloned(i) ?? continue
         whole.world = world.clone()
         let target = world.targets.get_cloned(blood.declared_join(names[i].ns, names[i].label)) ?? continue
-        match (try translate(whole, ids[i], target, taken)) {
+        if constants[i] { whole.world.small = Map.new() }
+        let made = try translate(whole, ids[i], target, taken, bodies_for(whole, inputs, index))
+        if made is .Err && whole.world.small.len() > 0 {
+            // It may be too long, or need a call where only an expression can stand.
+            whole.world.small = Map.new()
+            made = try translate(whole, ids[i], target, taken, Map.new())
+        }
+        match made {
             .Ok(f) => fs.push(f)
             .Err(g) => {
                 gaps += 1
@@ -309,6 +319,7 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
         }
     }
     if gaps > 0 { return 1 }
+    fs = needed(fs, main, exports)
     let helpers: Vec<str> = []
     let done: Set<str> = Set.new()
     for h in helper_order() { if fs.any(|f| f.helpers.contains(h)) { helper_after(world, h, mut done, mut helpers) } }
@@ -325,6 +336,26 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     }
     std.sys.Fs.write(o.out, std.bytes.of_str(lua_file(file_name(o.file), world, helpers, fs, exports, start)))?
     0
+}
+
+/// The functions and constants that `main` or an exported function reaches.
+fn needed(fs: Vec<Function>, main: Option<str>, exports: Vec<str>) -> Vec<Function> {
+    if main is .None && exports.len() == 0 { return fs.clone() }
+    let at: Map<blood_core.DefId, u64> = Map.new()
+    let work: Vec<u64> = []
+    for i in 0..fs.len() {
+        at.insert(fs[i].id, i)
+        if main is .Some(m) { if fs[i].name == m { work.push(i) } } else if exports.contains(fs[i].name) { work.push(i) }
+    }
+    let seen: Set<u64> = Set.new()
+    loop (k: u64 = 0) {
+        if k >= work.len() { break }
+        if seen.insert(work[k]) { for c in fs[work[k]].calls { if at.get_cloned(c) is .Some(i) { work.push(i) } } }
+        continue(k + 1)
+    }
+    let out: Vec<Function> = []
+    for i in 0..fs.len() { if seen.contains(i) { out.push(fs[i].clone()) } }
+    out
 }
 
 /// Notes `impl std.Eq for Point`.
