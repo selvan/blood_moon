@@ -1,0 +1,48 @@
+/// Calls odd-names.lua. For tests/moonbind/lua.py.
+namespace odd_app
+
+fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
+    let lua = moonbind_run.new_lua()?
+    assert odd_names.plus(mut lua, 1.5)? == 2.5
+    assert !odd_names.inside(mut lua, true)?
+    assert odd_names.r(mut lua, "a", 5, true)? == "a5"
+    let sum: i64 = odd_names.scripts(mut lua, 1, 2, 3, 4, 5, 6, "seven")?
+    assert sum == 26
+    let (a1, b1, c1) = odd_names.maybe(mut lua)?
+    assert a1 is .None && b1 is .None && c1 is .None
+    let (a2, b2, c2) = odd_names.maybe(mut lua, .None, .Some(2), .Some("c"), .Some(0.5))?
+    assert a2 == .Some(2) && b2 == .Some("c") && c2 == .Some(0.5)
+    assert odd_names.gap(mut lua, .None, 3)? == 3
+    let s: str = odd_names.unknown(mut lua, "a", 1i64, "b")?
+    assert s == "a1b"
+    let (a, b): (str, i64) = odd_names.half(mut lua)?
+    assert a == "a" && b == 2
+    let apart: str = odd_names.apart(mut lua, "no comment")?
+    assert apart == "no comment"
+    let m: i64 = odd_names.r#match(mut lua, 1i64)?
+    let n: i64 = odd_names.std(mut lua, 2i64)?
+    let o: i64 = odd_names.str(mut lua, 3i64)?
+    let o2: i64 = odd_names.R(mut lua, 3i64)?
+    let p: i64 = odd_names.r#fn(mut lua, 4i64)?
+    let q: i64 = odd_names.UPPER(mut lua, 5i64)?
+    assert m + n + o + o2 + p + q == 18
+    odd_names.nested(mut lua)?
+    let early: Option<str> = odd_names.early(mut lua, 1i64)?
+    let none: Option<str> = odd_names.early(mut lua, 2i64)?
+    assert early == .Some("one") && none is .None
+    let text: str = odd_names.text(mut lua)?
+    assert text == "$$ $${x} \" \\ \n\t\u{0} ü 🌙 $$$$"
+    let shout: str = odd_names.shout(mut lua, "hey")?
+    assert shout == "HEY!"
+    for (r, want) in [(try odd_names.where(mut lua), "odd-names.lua:76: here"), (try odd_names.utils_where(mut lua), "./parts/utils.lua:2: in utils")] {
+        let .Err(e) = r else { assert false; return }
+        if e.message != want { std.sys.Stdio.eprintln(e.message) }
+        assert e.message == want
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+    }
+}

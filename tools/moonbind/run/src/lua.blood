@@ -9,6 +9,9 @@ pub struct LuaError { pub message: str }
 pub struct Lua {
     vm: bloodmoon.vm.Vm
     collector: Collector = Collector {}
+    /// What each script returned that Blood has called, and all texts, by their names.
+    modules: Map<str, bloodmoon.mem.Handle> = Map.new()
+    texts: Map<str, str> = Map.new()
 }
 
 /// Nothing is bound to tables here.
@@ -31,19 +34,27 @@ pub fn Lua.output(mut l: Lua) -> str {
     out
 }
 
-/// The function `f` of the script `name`, which runs first if it hasn't yet. To call before the arguments are made: the
-/// collector runs only while Lua does, so from then on it can't free them.
-pub fn Lua.function(mut l: Lua, name: str, text: str, f: str) -> bloodmoon.runtime.Value fails { LuaError } {
+/// The function `f` of the script `name`, which runs first if it hasn't yet. `scripts` are the texts of its file and of those that
+/// it gets with `require`. To call before the arguments are made: the collector runs only while Lua does, so from then on it
+/// can't free them.
+pub fn Lua.function(mut l: Lua, name: str, scripts: fn() -> Vec<(str, str)>, f: str) -> bloodmoon.runtime.Value fails { LuaError } {
     l.collector.run(mut l.vm, mut Unbound {})
+    let module = match l.modules.lookup(name) { .Some(h) => h, .None => l.load(name, scripts())? }
+    let key = l.vm.intern_str(f)
+    let v = (try l.vm.table_raw_get(module, .Str(key))).ok() ?? .Nil
+    if v is .Closure(_) || v is .NativeFn(_) { return v }
+    fail LuaError { message: "$name.$f is no function any more, but a ${l.vm.shown_type(v)} value" }
+}
+
+fn Lua.load(mut l: Lua, name: str, scripts: Vec<(str, str)>) -> bloodmoon.mem.Handle fails { LuaError } {
+    for (file, text) in scripts {
+        if l.texts.get_view(file) is .Some(other) && other != text { fail LuaError { message: "two packages have different scripts named $file. Rename one, or give each package a Lua of its own" } }
+    }
+    for (file, text) in scripts { l.texts.insert(file.clone(), text.clone()); l.vm.add_module_source(file, text) }
     let depth = l.vm.frames.len()
     let top = l.vm.top
-    match try { load_module(mut l.vm, name, text)? } {
-        .Ok(module) => {
-            let key = l.vm.intern_str(f)
-            let v = (try l.vm.table_raw_get(module, .Str(key))).ok() ?? .Nil
-            if v is .Closure(_) || v is .NativeFn(_) { return v }
-            fail LuaError { message: "$name.$f is no function any more, but a ${l.vm.shown_type(v)} value" }
-        }
+    match try load_module(mut l.vm, name, scripts[0].0, scripts[0].1) {
+        .Ok(h) => { l.modules.insert(name.clone(), h); h }
         .Err(e) => fail l.caught(depth, top, e)
     }
 }
@@ -65,14 +76,19 @@ fn Lua.caught(mut l: Lua, depth: u64, top: u64, e: bloodmoon.vm.VmError) -> LuaE
     LuaError { message: text ?? "(error object is a ${v.type_name()} value)" }
 }
 
-/// What the script returns. `require` finds it, too.
-fn load_module(mut vm: bloodmoon.vm.Vm, name: str, text: str) -> bloodmoon.mem.Handle fails { bloodmoon.vm.VmError } {
+/// What the script `name` returns. `require` finds it, too.
+fn load_module(mut vm: bloodmoon.vm.Vm, name: str, file: str, text: str) -> bloodmoon.mem.Handle fails { bloodmoon.vm.VmError } {
     let key = vm.intern_str(name)
-    if vm.table_raw_get(vm.pkg.loaded_tbl, .Str(key))? is .Table(t) { return t }
-    let main = try { bloodmoon.compiler.compile_chunk(mut vm, without_start(text), "$name.lua")? } catch { bloodmoon.compiler.CompileError { msg, line } => fail failure("$name.lua:$line: $msg") }
-    let v = arg(vm.run_main(main, [])?, 0)
-    let .Table(t) = v else { fail failure("$name.lua returns a ${vm.shown_type(v)} value instead of a table") }
-    vm.table_raw_set_str(vm.pkg.loaded_tbl, name, v)?
+    let v = vm.table_raw_get(vm.pkg.loaded_tbl, .Str(key))?
+    if v is .Nil {
+        let main = try { bloodmoon.compiler.compile_chunk(mut vm, without_start(text), file)? } catch { bloodmoon.compiler.CompileError { msg, line } => fail failure("$file:$line: $msg") }
+        v = arg(vm.run_main(main, [])?, 0)
+        vm.table_raw_set_str(vm.pkg.loaded_tbl, name, v)?
+    }
+    let .Table(t) = v else { fail failure("$file returns a ${vm.shown_type(v)} value instead of a table") }
+    // A script can take it out of `package.loaded`.
+    let keep = vm.alloc_table_raw(1, 0, .Pinned)
+    set(mut vm, keep, "module", v)?
     t
 }
 

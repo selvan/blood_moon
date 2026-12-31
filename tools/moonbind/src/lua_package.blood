@@ -1,0 +1,380 @@
+/// Makes a Blood package of a Lua script, so that Blood code can call its functions.
+namespace moonbind
+
+/// A function in the table that the script returns.
+struct LuaFunction {
+    name: str
+    line: u64
+    params: Vec<str>
+    /// Whether it returns a value somewhere.
+    gives: bool = false
+    notes: Notes = Notes {}
+    /// Why Blood doesn't get it, or empty.
+    skipped: str = ""
+}
+
+/// A Lua file, while its functions are looked for.
+struct Reader {
+    s: bloodmoon.lint.Source
+    /// Each comment that is alone on its lines, by its last line: its first line, and the text.
+    comments: Map<u64, (u64, str)> = Map.new()
+    /// Functions with a name of their own: the expression, and the line where they start.
+    locals: Map<str, (u32, u64)> = Map.new()
+    found: Vec<LuaFunction> = []
+}
+
+/// Finds the functions of the script `file`.
+fn lua_functions(file: str, text: str) -> Vec<LuaFunction> fails { Problem } {
+    let s = match bloodmoon.lint.read_source(text) { .Ok(s) => s, .Err(why) => fail Problem { text: "$file: $why" } }
+    let r = Reader { s }
+    for (from, to) in r.s.comments.clone() {
+        let first = bloodmoon.lint.line_at(r.s.lines, from)
+        if r.s.text[r.s.lines[first]..from].trim() == "" { r.comments.insert(bloodmoon.lint.line_at(r.s.lines, to - 1), (first, r.s.text[from..to].clone())) }
+    }
+    let table = ""
+    let own: Option<u32> = .None
+    for st in r.s.tree.blocks[0].clone() {
+        match r.s.ast.stmts[st.to_u64()] {
+            .Return { values, .. } => if values.len() == 1 {
+                match returned(r.s.ast, values[0]) {
+                    .Var(name) => table = name.clone()
+                    .Table { .. } => own = .Some(values[0])
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if table == "" && own is .None { fail Problem { text: "$file doesn't end with `return` and a table of functions" } }
+    for st in r.s.tree.blocks[0].clone() {
+        let line = r.start(r.s.ast.stmt_spans[st.to_u64()].0)
+        match r.s.ast.stmts[st.to_u64()].clone() {
+            .Local { names, values, .. } => for i in 0..std.num.min(names.len(), values.len()) { r.name(table, names[i], values[i], line) }
+            .Global { names, values, .. } => for i in 0..std.num.min(names.len(), values.len()) { r.name(table, names[i], values[i], line) }
+            .Assign { targets, values, .. } => for i in 0..std.num.min(targets.len(), values.len()) {
+                match r.s.ast.exprs[targets[i].to_u64()].clone() {
+                    .Var(name) => r.name(table, name, values[i], line)
+                    .Field { obj, name } => match r.s.ast.exprs[obj.to_u64()].clone() {
+                        .Var(of) => if of == table && table != "" { r.add(name, values[i], line, r.is_method(targets[i])) }
+                        .Field { obj: outer, name: inner } => {
+                            let is_function = r.s.ast.exprs[values[i].to_u64()] is .Func { .. }
+                            if is_function && (r.s.ast.exprs[outer.to_u64()] is .Var(of) && of == table) { r.found.push(LuaFunction { name: "$inner.$name", line, params: [], skipped: "it is in a table inside the table" }) }
+                        }
+                        _ => {}
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if own is .Some(t) { r.entries(t) }
+    // The last function with a name is the one that Lua has.
+    let out: Vec<LuaFunction> = []
+    for i in 0..r.found.len() {
+        let later = false
+        for k in i + 1..r.found.len() { later = later || r.found[k].name == r.found[i].name }
+        if !later { out.push(r.found[i].clone()) }
+    }
+    out
+}
+
+/// `t` for `return t` and `return setmetatable(t, ...)`.
+fn returned(ast: bloodmoon.compiler.Ast, e: u32) -> bloodmoon.compiler.Expr {
+    match ast.exprs[e.to_u64()].clone() {
+        .Call { callee, args } => if args.len() > 0 && (ast.exprs[callee.to_u64()] is .Var(f) && f == "setmetatable") { ast.exprs[args[0].to_u64()].clone() } else { bloodmoon.compiler.Expr.Nil }
+        x => x
+    }
+}
+
+/// The line, from 0, of a token.
+fn Reader.start(r: Reader, token: u32) -> u64 { bloodmoon.lint.line_at(r.s.lines, r.s.places[token.to_u64()].0) }
+
+fn Reader.is_method(r: Reader, target: u32) -> bool {
+    let last = r.s.ast.spans[target.to_u64()].1.to_u64()
+    last > 0 && r.s.tokens[last - 1].kind is .Colon
+}
+
+/// A variable `name` gets a value.
+fn Reader.name(mut r: Reader, table: str, name: str, value: u32, line: u64) {
+    match r.s.ast.exprs[value.to_u64()] {
+        .Func { .. } => { r.locals.insert(name.clone(), (value, line)) }
+        .Table { .. } => if name == table { r.entries(value) }
+        _ => {}
+    }
+}
+
+/// The functions inside `{ f = function() end, g = g }`.
+fn Reader.entries(mut r: Reader, table: u32) {
+    let .Table { entries } = r.s.ast.exprs[table.to_u64()].clone() else { return }
+    for e in entries { if e is .Field { name, val } { r.add(name, val, r.start(r.s.ast.spans[val.to_u64()].0), false) } }
+}
+
+/// The table gets `value` as its field `name`.
+fn Reader.add(mut r: Reader, name: str, value: u32, line: u64, is_method: bool) {
+    let f = value
+    let notes = r.notes_above(line)
+    let at = line
+    if r.s.ast.exprs[value.to_u64()] is .Var(other) {
+        let .Some((own, first)) = r.locals.get_cloned(other) else { return }
+        f = own
+        at = first
+        if notes.params.len() + notes.results.len() + notes.text.len() == 0 { notes = r.notes_above(first) }
+    }
+    let .Func { params, is_vararg, body, .. } = r.s.ast.exprs[f.to_u64()].clone() else { return }
+    let why = if is_method { "it is a method" } else if is_vararg { "it takes `...`" } else if name == "main" { "in Blood, `main` is the start of a program" } else if name == "Option" || name == "moonbind_run" { "in Blood, `$name` is something else" } else { "" }
+    r.found.push(LuaFunction { name: name.clone(), line: at, params, gives: gives(r.s.ast, body), notes, skipped: why })
+}
+
+/// What the comments that end on the line above `line` say.
+fn Reader.notes_above(r: Reader, line: u64) -> Notes {
+    let blocks: Vec<(u64, str)> = []
+    let at = line
+    while at > 0 {
+        let .Some((first, text)) = r.comments.get_cloned(at - 1) else { break }
+        blocks.push((first, text))
+        at = first
+    }
+    let out = Notes {}
+    while (try blocks.pop()) is .Ok((first, text)) { if text.starts_with("---") && !text.starts_with("----") { out.read(text[3..text.len()], first + 1) } }
+    out
+}
+
+/// Whether a block has a `return` with a value. Functions inside don't count.
+fn gives(ast: bloodmoon.compiler.Ast, body: Vec<u32>) -> bool {
+    for st in body {
+        let inside: Vec<Vec<u32>> = []
+        match ast.stmts[st.to_u64()].clone() {
+            .Return { values, .. } => if values.len() > 0 { return true }
+            .Do { body: b, .. } | .While { body: b, .. } | .Repeat { body: b, .. } | .ForNum { body: b, .. } | .ForIn { body: b, .. } => inside.push(b)
+            .If { then_body, elseifs, else_body, .. } => { inside.push(then_body); inside.push(else_body); for e in elseifs { inside.push(e.body.clone()) } }
+            _ => {}
+        }
+        for b in inside { if gives(ast, b) { return true } }
+    }
+    false
+}
+
+// --- The Blood code ---
+
+const KEYWORDS: [str; 26] = [
+    "break", "const", "continue", "else", "enum", "ensures", "false", "fn", "for", "if", "let", "loop", "match", "mut", "move", "namespace", "priv", "requires",
+    "return", "self", "Self", "struct", "test", "true", "while", "_"
+]
+
+fn blood_word(name: str) -> str { if name != "_" && KEYWORDS.to_vec().contains(name) { "r#$name" } else { name.clone() } }
+
+/// `base`, with `_` behind it as often as it takes to be a new name.
+fn free(base: str, mut used: Set<str>) -> str {
+    let name = base.clone()
+    while !used.insert(name.clone()) { name.push("_") }
+    name
+}
+
+/// The function `f` of the script that Lua knows as `script`. Notes about its comments go to `says`.
+fn lua_wrapper(f: LuaFunction, script: str, texts: str, file: str, mut says: Vec<str>) -> str {
+    let used: Set<str> = Set.new()
+    let _ = used.insert(texts.clone())
+    let _ = used.insert("moonbind_run")
+    let names = [free(if p == "_" { "arg" } else { p }, mut used) for p in f.params]
+    let types = [f.type_of(p, file, mut says) for p in f.params]
+    let lua = free("lua", mut used)
+    let function = free("f", mut used)
+    let results = free("r", mut used)
+    for p in f.notes.params { if p.name != "..." && !f.params.contains(p.name) { says.push("$file:${p.line}: '${f.name}' has no parameter '${p.name}'") } }
+
+    let generics: Vec<str> = []
+    let params: Vec<str> = ["mut $lua: moonbind_run.Lua"]
+    let given: Vec<str> = []
+    // Those at the end that can be nil can be left out.
+    let needed = names.len()
+    while needed > 0 && types[needed - 1].starts_with("Option<") { needed -= 1 }
+    for i in 0..names.len() {
+        let ty = types[i].clone()
+        if ty == "" { ty = "T${i + 1}"; generics.push("$ty: moonbind_run.ToLua") }
+        params.push("${blood_word(names[i])}: $ty${if i >= needed { " = .None" } else { "" }}")
+        given.push("$lua.give(${blood_word(names[i])}, ${quoted(f.params[i])}, ${quoted("$script.${f.name}")})?")
+    }
+    let gets: Vec<str> = []
+    for i in 0..f.notes.results.len() {
+        let r = f.notes.results[i]
+        if r.ty == "" { says.push("$file:${r.line}: '${f.name}' returns '${r.lua}', which moonbind doesn't know. The type is checked when it runs") }
+        gets.push(r.ty.clone())
+    }
+    if gets.len() == 0 && f.gives { gets.push("") }
+    for i in 0..gets.len() { if gets[i] == "" { gets[i] = if gets.len() == 1 { "R" } else { "R${i + 1}" }; generics.push("${gets[i]}: moonbind_run.FromLua") } }
+
+    let out = "\n"
+    for t in f.notes.text { out.push(if t == "" { "///\n" } else { "/// $t\n" }) }
+    let result = if gets.len() == 0 { "" } else if gets.len() == 1 { " -> ${gets[0]}" } else { " -> (${std.text.join(gets, ", ")})" }
+    out.push("pub fn ${blood_word(f.name)}${if generics.len() == 0 { "" } else { "<${std.text.join(generics, ", ")}>" }}(${std.text.join(params, ", ")})$result fails { moonbind_run.LuaError } {\n")
+    out.push("    let $function = $lua.function(${quoted(script)}, $texts, ${quoted(f.name)})?\n")
+    let call = "$lua.call($function, [${std.text.join(given, ", ")}])?"
+    if gets.len() == 0 { return "$out    let _ = $call\n}\n" }
+    let takes = ["$lua.take($results, $i, ${quoted("$script.${f.name}")})?" for i in 0..gets.len()]
+    "$out    let $results = $call\n    ${if takes.len() == 1 { takes[0].clone() } else { "(${std.text.join(takes, ", ")})" }}\n}\n"
+}
+
+/// The type in Blood of a parameter, or empty.
+fn LuaFunction.type_of(f: LuaFunction, param: str, file: str, mut says: Vec<str>) -> str {
+    for p in f.notes.params {
+        if p.name != param { continue }
+        if p.ty == "" && p.lua != "" { says.push("$file:${p.line}: '$param' of '${f.name}' is '${p.lua}', which moonbind doesn't know. The type is checked when it runs") }
+        return p.ty.clone()
+    }
+    ""
+}
+
+// --- The folder ---
+
+const MADE: str = "// Made by moonbind"
+
+/// Writes the package for the script of `o` to `o.out`.
+fn make_package(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let s = read_scripts(o.script)?
+    for i in s.imports { fail Problem { text: "${i.file}:${i.line}: a script that Blood calls can't use Blood packages yet" } }
+    check_scripts(s)?
+    let names = script_names(s)
+    let script = if names[0].ends_with(".lua") { names[0][0..names[0].len() - 4].clone() } else { names[0].clone() }
+    if is_library(script) { fail Problem { text: "Lua has a library named '$script' already. Give the script another name" } }
+    let package = package_name(script)?
+    let functions = lua_functions(o.script, moonbind_run.without_start(s.texts[0]))?
+    let says: Vec<str> = []
+    let body = ""
+    let taken: Set<str> = Set.new()
+    for f in functions { let _ = taken.insert(f.name.clone()); for p in f.params { let _ = taken.insert(p.clone()) } }
+    let texts = free("scripts", mut taken)
+    let count: u64 = 0
+    for f in functions {
+        if f.skipped != "" { says.push("${o.script}:${f.line + 1}: Blood doesn't get '${f.name}': ${f.skipped}"); continue }
+        body.push(lua_wrapper(f, script, texts, o.script, mut says))
+        count += 1
+    }
+    for t in says { std.sys.Stdio.eprintln(t) }
+    if count == 0 { fail Problem { text: "${o.script} has no functions that Blood can call" } }
+    let all: Vec<str> = []
+    for i in 0..names.len() { all.push("        (${quoted(names[i])}, ${quoted(s.texts[i])})") }
+
+    let bloodmoon = bloodmoon_folder(o.bloodmoon)?
+    let out = whole_path(o.out)?
+    can_replace(out)?
+    // `blood` takes only packages inside the project.
+    let project = project_of(out)?
+    let needs: Vec<str> = []
+    let run = std.path.join(bloodmoon, "tools/moonbind/run")
+    if inside(bloodmoon, project) { needs.push(run.clone()); needs.push(bloodmoon) } else {
+        run = std.path.join(folder_of(out), "moonbind_run")
+        let copy = std.path.join(folder_of(out), "bloodmoon")
+        can_replace(run)?
+        can_replace(copy)?
+        copy_made(std.path.join(bloodmoon, "tools/moonbind/run"), run, "../../..", "../bloodmoon")?
+        copy_made(bloodmoon, copy, "", "")?
+        needs.push(run.clone())
+        needs.push(copy)
+    }
+    // The script had another name before.
+    if std.sys.Fs.exists(std.path.join(out, "package.blood"))? {
+        let old = std.path.join(out, "src/${read_manifest(std.path.join(out, "package.blood"))?.name}.blood")
+        if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? }
+    }
+    std.sys.Fs.make_dir_all(std.path.join(out, "src"))?
+    std.sys.write_text(std.path.join(out, "package.blood"), "$MADE\nPackage {\n    name: ${quoted(package)}\n    deps: [Dep { name: \"moonbind_run\", source: .Path { path: ${quoted(std.path.relative(out, run))} }, allow_ffi: true }]\n}\n")?
+    std.sys.write_text(std.path.join(out, "src/$package.blood"), "/// The functions of ${std.path.file_name(o.script) ?? ""}. Made by moonbind: after a change in the script, run `moonbind package` again.\nnamespace $package\n$body\nfn $texts() -> Vec<(str, str)> {\n    [\n${std.text.join(all, "\n")}\n    ]\n}\n")?
+    needs.push(out)
+    explain(package, count, needs, project)?
+}
+
+/// Says what the program needs so that it can use the package.
+fn explain(package: str, count: u64, folders: Vec<str>, project: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let workspace = std.sys.Fs.read_text(std.path.join(project, "workspace.blood")) ?? ""
+    let members: Vec<str> = []
+    for f in folders { let m = quoted(std.path.relative(project, f)); if !workspace.contains(m) { members.push(m) } }
+    std.sys.Stdio.write_out("$package: $count function${if count == 1 { "" } else { "s" }}\n")?
+    if members.len() == 0 { return }
+    std.sys.Stdio.write_out("\nIn the `members` of ${std.path.join(project, "workspace.blood")}:\n    ${std.text.join(members, ", ")}\nIn the `deps` of your package.blood:\n    Dep { name: \"$package\" }\n    Dep { name: \"moonbind_run\", allow_ffi: true }\n")?
+}
+
+/// The name of the package for a script.
+fn package_name(script: str) -> str fails { Problem } {
+    let out = ""
+    for c in script.chars() { if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' { std.text.push_scalar(mut out, c) } else { out.push("_") } }
+    if out == "" || out.byte(0) >= '0' && out.byte(0) <= '9' { out = "_$out" }
+    if out == "std" || out == "bloodmoon" || out == "moonbind_run" || KEYWORDS.to_vec().contains(out) { fail Problem { text: "a Blood package can't be named '$out'. Give the script another name" } }
+    out
+}
+
+/// The path from the root, also of a folder that doesn't exist yet.
+fn whole_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return std.sys.Fs.resolve(path)? }
+    let up = folder_of(path)
+    std.path.normalize(std.path.join(if up == path { std.sys.Fs.resolve(".")? } else { whole_path(up)? }, std.path.file_name(path) ?? path))
+}
+
+fn inside(path: str, folder: str) -> bool { path == folder || path.starts_with(if folder.ends_with("/") { folder.clone() } else { "$folder/" }) }
+
+/// The nearest folder above with a `workspace.blood`, or the current one.
+fn project_of(out: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = folder_of(out)
+    while true {
+        if std.sys.Fs.exists(std.path.join(at, "workspace.blood"))? { return at }
+        if at == "/" || at == "." { break }
+        at = folder_of(at)
+    }
+    let here = std.sys.Fs.resolve(".")?
+    if inside(out, here) { here } else { folder_of(out) }
+}
+
+/// Only what moonbind made itself can go.
+fn can_replace(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !std.sys.Fs.exists(folder)? { return }
+    let empty = std.sys.Fs.stat(folder)?.kind is .Dir && std.sys.Fs.list(folder)?.len() == 0
+    let text = std.sys.Fs.read_text(std.path.join(folder, "package.blood")) ?? ""
+    if !empty && !text.starts_with(MADE) { fail Problem { text: "$folder exists, and moonbind didn't make it" } }
+}
+
+/// Copies a package, in which the path `old` becomes `new`.
+fn copy_made(from: str, to: str, old: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(to)? { std.sys.Fs.remove_tree(to)? }
+    copy_package(std.path.join(from, "src"), std.path.join(to, "src"))?
+    let text = std.sys.Fs.read_text(std.path.join(from, "package.blood")) ?? ""
+    std.sys.write_text(std.path.join(to, "package.blood"), "$MADE\n${if old == "" { text } else { text.replace(quoted(old), quoted(new)) }}")?
+}
+
+test "functions of a script" {
+    let text = """
+        --- Not for `a`
+
+        ---Adds.
+        ---@param x number
+        -- in between
+        ---@return number
+        local function a(x) return x end
+        local M = { c = function(x) if x then return 1 end end, n = 5 }
+        --- B
+        M.b = function() return end
+        function M.d(...) end
+        function M:e() end
+        function M.main() end
+        function M.t.g() end
+        M.a = a
+        M.x, M.y = function() local f = function() return 1 end end, function(p, q) for _ in p do return q end end
+        M.max = math.max
+        function M.b(z) end
+        return setmetatable(M, {})
+        """
+    let all = lua_functions("s.lua", text)?
+    let shown = ["${f.name} ${f.line + 1} ${std.text.join(f.params, ",")} ${f.gives} ${f.skipped != ""} ${f.notes.params.len()} ${std.text.join(f.notes.text, "|")}" for f in all]
+    assert shown == [
+        "c 8 x true false 0 ", "d 11  false true 0 ", "e 12 self false true 0 ", "main 13  false true 0 ", "t.g 14  false true 0 ", "a 7 x true false 1 Adds.",
+        "x 16  false false 0 ", "y 16 p,q true false 0 ", "b 18 z false false 0 "
+    ]
+    assert lua_functions("s.lua", "local function f() end return { f = f, g = function(a) return a end }")?.len() == 2
+    for bad in ["return 1", "local M = {} function M.f() end", "return f(M)"] { assert (try lua_functions("s.lua", bad)) is .Err(_) }
+}
+
+test "names of packages" {
+    assert package_name("my-rules")? == "my_rules" && package_name("1a")? == "_1a"
+    assert (try package_name("std")) is .Err(_) && (try package_name("match")) is .Err(_)
+    let used: Set<str> = Set.new()
+    assert free("f", mut used) == "f" && free("f", mut used) == "f_" && free("f", mut used) == "f__"
+}

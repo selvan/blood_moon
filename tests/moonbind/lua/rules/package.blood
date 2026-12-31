@@ -1,4 +1,0 @@
-Package {
-    name: "rules"
-    deps: [Dep { name: "moonbind_run", source: .Path { path: "../../../../tools/moonbind/run" }, allow_ffi: true }]
-}

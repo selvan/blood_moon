@@ -1,0 +1,127 @@
+/// Types that a Lua script names in comments, such as `---@param base number`.
+namespace moonbind
+
+/// What the `---` lines above a function say.
+pub struct Notes {
+    /// The text without the lines that start with `@`.
+    pub text: Vec<str> = []
+    pub params: Vec<ParamNote> = []
+    pub results: Vec<ResultNote> = []
+}
+
+/// `---@param name type`. `ty` is a type in Blood, or empty if there is none for it.
+pub struct ParamNote { pub name: str, pub ty: str, pub lua: str, pub line: u64 }
+pub struct ResultNote { pub ty: str, pub lua: str, pub line: u64 }
+
+/// Reads one line after `---`. It is line `line` of the script.
+pub fn Notes.read(mut n: Notes, text: str, line: u64) {
+    let s = text.trim()
+    if s.starts_with("@param ") {
+        let rest = s[7..s.len()].trim().clone()
+        let end = word_end(rest)
+        let name = rest[0..end].clone()
+        let lua = first_type(rest[end..rest.len()]).0
+        let maybe = name.ends_with("?")
+        if maybe { name = name[0..name.len() - 1].clone() }
+        let ty = blood_name(if maybe && lua != "" { "($lua)?" } else { lua })
+        n.params.push(ParamNote { name, ty, lua, line })
+    } else if s.starts_with("@return ") {
+        // More types can follow after commas. After a name or text, a comma is only a comma.
+        let rest = s[8..s.len()].clone()
+        while true {
+            let (lua, after) = first_type(rest)
+            if lua == "" { break }
+            n.results.push(ResultNote { ty: blood_name(lua), lua, line })
+            if !after.starts_with(",") { break }
+            rest = after[1..after.len()].clone()
+        }
+    } else if !s.starts_with("@") { n.text.push(s) }
+}
+
+fn word_end(s: str) -> u64 {
+    for i in 0..s.len() { if is_blank(s.byte(i)) { return i } }
+    s.len()
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// The type at the start of `text`, and what follows. A type can have blanks inside brackets, around `|` and after `):`.
+fn first_type(text: str) -> (str, str) {
+    let s = text.trim()
+    let open: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } }
+        else if c == '"' || c == '\'' { quote = c }
+        else if c == '(' || c == '<' || c == '[' || c == '{' { open += 1 }
+        else if c == ')' || c == '>' || c == ']' || c == '}' { if open == 0 { break }; open -= 1 }
+        else if c == ',' && open == 0 { break }
+        else if is_blank(c) && open == 0 {
+            let next = i
+            while next < s.len() && is_blank(s.byte(next)) { next += 1 }
+            let goes_on = s.byte(i - 1) == '|' || s.byte(i - 1) == ':' || next < s.len() && s.byte(next) == '|'
+            if !goes_on { break }
+            i = next
+            continue
+        }
+        i += 1
+    }
+    (s[0..i].clone(), s[i..s.len()].trim().clone())
+}
+
+/// The type in Blood for one in a comment, or empty.
+fn blood_name(lua: str) -> str {
+    let maybe = false
+    let one = ""
+    for part in choices(lua) {
+        if part == "nil" { maybe = true; continue }
+        let s = part.clone()
+        while s.ends_with("?") { maybe = true; s = s[0..s.len() - 1].trim().clone() }
+        let ty = if s.starts_with("(") && s.ends_with(")") { blood_name(s[1..s.len() - 1]) } else {
+            match s { "number" => "f64", "integer" => "i64", "string" => "str", "boolean" => "bool", _ => "" }
+        }
+        if ty == "" || one != "" && one != ty { return "" }
+        one = ty
+    }
+    if one.starts_with("Option<") || one == "" || !maybe { one } else { "Option<$one>" }
+}
+
+/// The parts between each `|` that isn't in brackets.
+fn choices(lua: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open: u64 = 0
+    let from: u64 = 0
+    for i in 0..lua.len() {
+        let c = lua.byte(i)
+        if c == '(' || c == '<' || c == '[' || c == '{' { open += 1 }
+        if (c == ')' || c == '>' || c == ']' || c == '}') && open > 0 { open -= 1 }
+        if c == '|' && open == 0 { out.push(lua[from..i].trim()); from = i + 1 }
+    }
+    out.push(lua[from..lua.len()].trim())
+    out
+}
+
+test "types in comments" {
+    for (lua, want) in [
+        ("number", "f64"), ("integer", "i64"), ("string", "str"), ("boolean", "bool"), ("string?", "Option<str>"), ("nil|number", "Option<f64>"),
+        ("integer | nil", "Option<i64>"), ("(string)?", "Option<str>"), ("(string|nil)?", "Option<str>"), ("string|number", ""), ("string[]", ""),
+        ("table<string, number>", ""), ("Player", ""), ("fun(a: number): string", ""), ("any", ""), ("nil", ""), ("", ""), ("string|string", "str"), ("\"a\"|\"b\"", "")
+    ] { assert blood_name(lua) == want }
+}
+
+test "lines" {
+    let n = Notes {}
+    let lines = [
+        " What it does", "@param a number  the first, and more", "@param b?   string|nil", "@param c", "@param f fun(x: number, y: number): string  text", "@return number, string? name",
+        "@return integer the count, always positive", "@return string | nil", "@deprecated", "@param ... any", "@return table<string, number> all"
+    ]
+    for i in 0..lines.len() { n.read(lines[i], i) }
+    assert n.text == ["What it does"]
+    assert std.text.join([p.name.clone() for p in n.params], ";") == "a;b;c;f;..."
+    assert std.text.join([p.ty.clone() for p in n.params], ";") == "f64;Option<str>;;;"
+    assert n.params[3].lua == "fun(x: number, y: number): string"
+    assert std.text.join([r.ty.clone() for r in n.results], ";") == "f64;Option<str>;i64;Option<str>;"
+    assert n.results[2].line == 6
+}

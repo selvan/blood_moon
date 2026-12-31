@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Tests calls from Blood to Lua: tests/moonbind/lua.py BLOOD
+"""Tests calls from Blood to Lua: tests/moonbind/lua.py MOONBIND BLOOD
 
-- right and wrong values, errors in Lua, memory and speed (lua/app)
-- calls that must not compile
+- calls: right and wrong values, errors in Lua, memory and speed (lua/app), with the package that moonbind makes of rules.lua
+- refused: calls that must not compile
+- odd: unusual functions, names and comments, and a script that needs others (odd-names.lua, lua/odd)
+- together: two packages in one program
+- within: a project with Blood Moon in it
+- again: a package is made anew, and folders of others stay as they are
+- mistakes: what moonbind says to scripts that it can't use
 """
+import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,8 +19,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-BLOOD = os.path.abspath(sys.argv[1])
-PARTS = ["tools/moonbind/run", "tests/moonbind/lua/rules", "tests/moonbind/lua/app"]
+LUA = os.path.join(HERE, "lua")
+MOONBIND, BLOOD = (os.path.abspath(a) for a in sys.argv[1:3])
 
 # What `blood check` says to these calls
 REFUSED = [
@@ -27,44 +34,191 @@ REFUSED = [
 ]
 
 
-def blood(root, *args):
-    p = subprocess.run([BLOOD, *args], cwd=root, capture_output=True, text=True)
+# What moonbind says to the odd script
+NOTES = """odd-names.lua:52: 'list' of 'unknown' is 'string[]', which moonbind doesn't know. The type is checked when it runs
+odd-names.lua:53: 'who' of 'unknown' is 'Player', which moonbind doesn't know. The type is checked when it runs
+odd-names.lua:54: 'unknown' has no parameter 'nmae'
+odd-names.lua:55: 'unknown' returns 'Player', which moonbind doesn't know. The type is checked when it runs
+odd-names.lua:58: 'half' returns 'Player', which moonbind doesn't know. The type is checked when it runs
+odd-names.lua:80: Blood doesn't get 'method': it is a method
+odd-names.lua:81: Blood doesn't get 'dots': it takes `...`
+odd-names.lua:82: Blood doesn't get 'main': in Blood, `main` is the start of a program
+odd-names.lua:83: Blood doesn't get 'Option': in Blood, `Option` is something else
+odd-names.lua:84: Blood doesn't get 'moonbind_run': in Blood, `moonbind_run` is something else
+odd-names.lua:86: Blood doesn't get 'sub.f': it is in a table inside the table
+"""
+
+MISTAKES = [
+    ("a.lua", "local M = {}\nfunction M.f( end\nreturn M", "a.lua:2: "),
+    ("a.lua", "local M = {}\nlocal w = require('blood/physics')\nreturn M", "a.lua:2: a script that Blood calls can't use Blood packages yet"),
+    ("a.lua", "return 5", "a.lua doesn't end with `return` and a table of functions"),
+    ("a.lua", "return { n = 1 }", "a.lua has no functions that Blood can call"),
+    ("a.lua", "return { f = function(...) end }", "a.lua:1: Blood doesn't get 'f': it takes `...`\n"),
+    ("a.lua", b"return { f = function() return '\xff' end }", "a.lua isn't UTF-8"),
+    ("string.lua", "return { f = function() end }", "Lua has a library named 'string' already"),
+    ("match.lua", "return { f = function() end }", "a Blood package can't be named 'match'"),
+]
+
+
+def run(folder, *args):
+    p = subprocess.run(args, cwd=folder, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stdout + p.stderr
 
 
-def main():
-    failed = False
+def write(folder, name, text):
+    path = os.path.join(folder, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(text if isinstance(text, bytes) else text.encode())
+    return path
+
+
+def make(root, script, out, bloodmoon=ROOT):
+    """Makes a package, and puts what moonbind prints into the workspace. Returns what it says."""
+    status, text = run(root, MOONBIND, "package", script, "-o", out, "--bloodmoon", bloodmoon)
+    assert status == 0, text
+    path = os.path.join(root, "workspace.blood")
+    with open(path) as f:
+        workspace = f.read()
+    lines = re.search(r"In the `members` of (.*):\n    (.*)\n", text)
+    assert os.path.samefile(lines[1], path), text
+    write(root, "workspace.blood", workspace.replace("]", ", %s]" % lines[2]))
+    return text
+
+
+def project(root, app):
+    shutil.copytree(os.path.join(LUA, app), os.path.join(root, "app"))
+    write(root, "workspace.blood", 'Workspace { members: ["app"] }\n')
+
+
+def start(root, name):
+    status, text = run(root, BLOOD, "build", name + ".main", "--opt", "3", "-o", "a.out")
+    assert status == 0, text
+    status, text = run(root, os.path.join(root, "a.out"))
+    assert status == 0 and text.endswith("ok\n"), text
+    return text
+
+
+def calls(root):
+    project(root, "app")
+    make(root, os.path.join(LUA, "rules.lua"), "lua/rules")
+    return start(root, "lua_app")
+
+
+def refused(root, line, want):
+    project(root, "app")
+    make(root, os.path.join(LUA, "rules.lua"), "lua/rules")
+    path = os.path.join(root, "app/src/main.blood")
+    with open(path) as f:
+        source = f.read()
+    first = "    let lua = moonbind_run.new_lua()?\n"
+    assert first in source
+    write(root, "app/src/main.blood", source.replace(first, first + "    " + line + "\n", 1))
+    status, text = run(root, BLOOD, "check")
+    assert status != 0 and want in text, text
+
+
+def odd(root):
+    project(root, "odd")
+    text = make(root, os.path.join(LUA, "odd-names.lua"), "lua/odd")
+    assert text.replace(LUA + "/", "").endswith("\n" + NOTES), text
+    start(root, "odd_app")
+
+
+TOGETHER = """namespace app
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let lua = moonbind_run.new_lua()?
+            let a: str = one.f(mut lua)?
+            let b: str = %s.f(mut lua)?
+            std.sys.Stdio.eprintln("$a $b")
+            0
+        } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+    }
+}
+"""
+
+
+def together(root):
+    deps = 'Package { name: "app", entry: "app.main", deps: [Dep { name: "one" }, Dep { name: "%s" }, Dep { name: "moonbind_run", allow_ffi: true }] }\n'
+    get = "local h = require('help')\nreturn { f = function() return h.name() end }"
+    write(root, "a/one.lua", get)
+    write(root, "a/two.lua", get)
+    write(root, "a/help.lua", "return { name = function() return 'a' end }")
+    write(root, "b/three.lua", get)
+    write(root, "b/help.lua", "return { name = function() return 'b' end }")
+    write(root, "workspace.blood", 'Workspace { members: ["app"] }\n')
+    write(root, "app/package.blood", deps % "two")
+    write(root, "app/src/main.blood", TOGETHER % "two")
+    make(root, "a/one.lua", "lua/one")
+    make(root, "a/two.lua", "lua/two")
+    make(root, "b/three.lua", "lua/three")
+    status, text = run(root, BLOOD, "run", "app.main")
+    assert status == 0 and text == "a a\n", text
+    write(root, "app/package.blood", deps % "three")
+    write(root, "app/src/main.blood", TOGETHER % "three")
+    status, text = run(root, BLOOD, "run", "app.main")
+    assert status == 1 and "two packages have different scripts named help.lua" in text, text
+
+
+def within(root):
+    """A project that has Blood Moon in it, which then isn't copied."""
+    moon = os.path.join(root, "moon")
+    shutil.copytree(os.path.join(ROOT, "src"), os.path.join(moon, "src"))
+    shutil.copytree(os.path.join(ROOT, "tools/moonbind/run"), os.path.join(moon, "tools/moonbind/run"))
+    shutil.copy(os.path.join(ROOT, "package.blood"), moon)
+    project(root, "odd")
+    make(root, os.path.join(LUA, "odd-names.lua"), "lua/odd", moon)
+    assert os.listdir(os.path.join(root, "lua")) == ["odd"]
+    start(root, "odd_app")
+
+
+def again(root):
+    write(root, "workspace.blood", "Workspace { members: [\"x\"] }\n")
+    write(root, "a.lua", "return { f = function() end }")
+    write(root, "b.lua", "return { g = function() end }")
+    make(root, "a.lua", "lua/x")
+    status, text = run(root, MOONBIND, "package", "a.lua", "-o", "lua/x", "--bloodmoon", ROOT)
+    assert status == 0 and text == "a: 1 function\n", text
+    write(root, "lua/x/src/own.blood", "namespace a\n")
+    status, text = run(root, MOONBIND, "package", "b.lua", "-o", "lua/x", "--bloodmoon", ROOT)
+    assert status == 0 and sorted(os.listdir(os.path.join(root, "lua/x/src"))) == ["b.blood", "own.blood"], text
+    for folder in ["own", "lua2/bloodmoon"]:
+        write(root, folder + "/notes.txt", "mine")
+        out = "own" if folder == "own" else "lua2/x"
+        status, text = run(root, MOONBIND, "package", "a.lua", "-o", out, "--bloodmoon", ROOT)
+        assert status == 1 and "exists, and moonbind didn't make it" in text, text
+        assert os.listdir(os.path.join(root, folder)) == ["notes.txt"]
+    assert os.listdir(os.path.join(root, "lua2")) == ["bloodmoon"]
+
+
+def mistake(root, name, script, want):
+    write(root, name, script)
+    status, text = run(root, MOONBIND, "package", name, "-o", "out", "--bloodmoon", ROOT)
+    assert status == 1 and want in text and not os.path.exists(os.path.join(root, "out")), text
+
+
+def attempt(test):
+    name, f, *args = test
     with tempfile.TemporaryDirectory() as root:
-        shutil.copytree(os.path.join(ROOT, "src"), os.path.join(root, "src"))
-        for name in os.listdir(ROOT):
-            if name.endswith(".blood") and name != "workspace.blood":
-                shutil.copy(os.path.join(ROOT, name), root)
-        for part in PARTS:
-            shutil.copytree(os.path.join(ROOT, part), os.path.join(root, part))
-        with open(os.path.join(root, "workspace.blood"), "w") as f:
-            f.write("Workspace { members: [\".\", %s] }\n" % ", ".join('"%s"' % p for p in PARTS))
+        try:
+            return name, True, f(os.path.realpath(root), *args) or ""
+        except Exception as e:
+            return name, False, "%s: %s\n" % (type(e).__name__, e)
 
-        app = os.path.join(root, "a.out")
-        status, text = blood(root, "build", "lua_app.main", "--opt", "3", "-o", app)
-        if status == 0:
-            p = subprocess.run([app], capture_output=True, text=True, timeout=100)
-            status, text = p.returncode, p.stdout + p.stderr
-        good = status == 0 and text.endswith("ok\n")
-        print("%s calls\n%s" % ("ok  " if good else "FAIL", text))
-        failed = failed or not good
 
-        path = os.path.join(root, PARTS[2], "src/main.blood")
-        with open(path) as f:
-            source = f.read()
-        start = "    let lua = moonbind_run.new_lua()?\n"
-        for line, want in REFUSED:
-            with open(path, "w") as f:
-                f.write(source.replace(start, start + "    " + line + "\n", 1))
-            status, text = blood(root, "check")
-            good = status != 0 and want in text
-            print("%s refused: %s%s" % ("ok  " if good else "FAIL", line, "" if good else "\n" + text))
-            failed = failed or not good
-    sys.exit(failed)
+def main():
+    # What measures the speed runs alone.
+    results = [attempt(("calls", calls))]
+    tests = [("odd", odd), ("together", together), ("within", within), ("again", again)]
+    tests += [("refused: " + line, refused, line, want) for line, want in REFUSED]
+    tests += [("mistake: " + want.strip(), mistake, name, text, want) for name, text, want in MISTAKES]
+    with concurrent.futures.ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+        results += pool.map(attempt, tests)
+    for name, good, text in results:
+        print("%s %s%s" % ("ok  " if good else "FAIL", name, "\n" + text.rstrip() if text else ""))
+    sys.exit(not all(good for _, good, _ in results))
 
 
 main()
