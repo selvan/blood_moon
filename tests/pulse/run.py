@@ -9,7 +9,7 @@
 3. A program that Blood refuses gives Blood's own error, and a file with two `main`s an error of Pulse's own.
    After any error, no Lua file is written.
 4. The programs in `services` call a stand-in game engine in Lua, natively a layer that writes the same lines.
-   In `services/wrong.blood`, the engine returns wrong types, which gives the message in each comment.
+   So does the game in `examples/pulse`, with its own engine. In `services/wrong.blood`, the engine returns wrong types, which gives the message in each comment.
 """
 import argparse
 import concurrent.futures
@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
 # These call the stand-in game engine in services/engine.lua.
-SERVICES = ["calls", "values"]
+SERVICES = ["calls", "values", "clock"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
 ONLY_BLOODMOON = ["std_exact", "std_normal"]
 
@@ -630,19 +630,20 @@ def main():
                 h.write(text)
         return folder
 
-    # A game with the package `pulse` beside it, in one workspace.
+    # Games with the package `pulse` beside them, in one workspace.
     game = os.path.join(work, "game")
-    for part, source in (("services", os.path.join(HERE, "services")), ("pulse", os.path.join(ROOT, "tools/pulse/package"))):
+    for part, source in (("services", os.path.join(HERE, "services")), ("pulse", os.path.join(ROOT, "tools/pulse/package")), ("stars", os.path.join(ROOT, "examples/pulse"))):
         shutil.rmtree(os.path.join(game, part), ignore_errors=True)
         shutil.copytree(source, os.path.join(game, part))
     with open(os.path.join(game, "workspace.blood"), "w") as h:
-        h.write('Workspace { members: ["pulse", "services"] }\n')
-    with open(os.path.join(game, "services/package.blood")) as h:
-        text = h.read().replace("../../../tools/pulse/package", "../pulse")
-    with open(os.path.join(game, "services/package.blood"), "w") as h:
-        h.write(text)
+        h.write('Workspace { members: ["pulse", "services", "stars"] }\n')
+    for part in ("services", "stars"):
+        with open(os.path.join(game, part, "package.blood")) as h:
+            text = re.sub(r'"[./]+tools/pulse/package"', '"../pulse"', h.read())
+        with open(os.path.join(game, part, "package.blood"), "w") as h:
+            h.write(text)
     engine = os.path.join(game, "services/engine.lua")
-    random_engine = [with_engine(kind)(a.seed, min(a.random, 40)) for kind in (RandomData, RandomFails)]
+    random_engine = [with_engine(kind)(a.seed, min(a.random, most)) for kind, most in ((RandomData, 40), (RandomFails, 34))]
     for kind in random_engine:
         folder = os.path.join(game, kind.NAME)
         os.makedirs(folder, exist_ok=True)
@@ -654,7 +655,7 @@ def main():
             h.write(members)
         kind.program(blood, folder)
 
-    def in_engine(path):
+    def in_engine(path, engine=engine):
         """Runs the Lua file with the engine. Blood Moon may read only a folder that is named."""
         folder = os.path.join(work, "lua-" + os.path.basename(path)[:-4])
         os.makedirs(folder, exist_ok=True)
@@ -676,6 +677,8 @@ def main():
         builds = [pool.submit(native, cases, ["cases." + n for n in CASES]), pool.submit(native, made, ["random"]), pool.submit(native, data, ["random_data"]), pool.submit(native, failing, ["random_fails"]), pool.submit(native, last, ["ends." + n for n in ENDS]), pool.submit(native, stops, ["stops." + n for n in STOPS])]
         builds += [pool.submit(native, os.path.join(game, "services"), ["services." + n for n in SERVICES])]
         services = [pool.submit(lambda n: (n, compare(os.path.join(game, "services", n + ".blood"), "db-services-" + n, n)), n) for n in SERVICES + ["wrong"]]
+        builds += [pool.submit(native, os.path.join(game, "stars"), ["stars.native"])]
+        stars = pool.submit(compare, os.path.join(game, "stars/stars.blood"), "db-stars", "stars")
         builds += [pool.submit(native, os.path.join(game, k.NAME), [k.NAME]) for k in random_engine]
         services += [pool.submit(lambda n: (n, compare(os.path.join(game, n, n + ".blood"), "db-" + n, n)), k.NAME) for k in random_engine]
         for b in builds:
@@ -688,6 +691,7 @@ def main():
         programs = [l.result() for l in luas]
         ends = [e.result() for e in ends]
         services = [s.result() for s in services]
+        stars = stars.result()
     stopped = 0
     for name, path in ends:
         if not path or not os.path.exists(os.path.join(work, "stops." + name)):
@@ -756,6 +760,14 @@ def main():
                 fail(f"{os.path.basename(program)} in {who}", "\n".join(lines[:3]) + got[2])
             else:
                 print(f"ok {os.path.basename(program)} in {who}: {want[1].count(chr(10))} equal lines")
+
+    if stars and os.path.exists(os.path.join(work, "stars.native")):
+        want = run([os.path.join(work, "stars.native")])
+        for who, got in in_engine(stars, os.path.join(game, "stars/engine.lua")):
+            if got != want:
+                fail(f"examples/pulse in {who}", f"native {want}, {who} {got}")
+            else:
+                print(f"ok examples/pulse in {who}: {want[1].count(chr(10))} equal lines")
 
     for path in (os.path.join(HERE, "refused/refused.blood"), os.path.join(game, "services/refused.blood")):
         want = comments(path, "refused")

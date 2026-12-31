@@ -26,6 +26,9 @@ fn is_lua_path(path: str) -> bool {
     path.split(".").all(|p| p != "" && is_name(p) && !is_digits(p[0..1]) && !keyword(p))
 }
 
+/// The names that a function made here uses for itself: `a1`, `r1`, `ok`, `why`.
+fn own_word(name: str) -> bool { name is "ok" | "why" || name.len > 1 && (name.starts_with("a") || name.starts_with("r")) && is_digits(name[1..name.len]) }
+
 /// What the helpers use of Lua's own.
 fn lua_global(name: str) -> bool { name is "type" | "utf8" | "pcall" | "require" | "pairs" | "ipairs" | "next" | "print" | "rawequal" | "setmetatable" | "load" }
 
@@ -35,7 +38,7 @@ fn file_name_for(wanted: str, mut taken: Set<str>) -> str {
     let bytes: [u8] = wanted
     for i in 0..wanted.len { name.push(if is_name(wanted[i..i + 1]) { wanted[i..i + 1] } else { "_" }) }
     if name == "" || bytes[0] >= 48u8 && bytes[0] <= 57u8 { name = "_$name" }
-    while reserved(name) || lua_global(name) || taken.contains(name) { name.push("_") }
+    while reserved(name) || own_word(name) || lua_global(name) || taken.contains(name) { name.push("_") }
     let _ = taken.insert(name.clone())
     name
 }
@@ -70,8 +73,10 @@ fn load_service(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_cor
         source = "require(${lua_text(m)})"
         if m == "" { problem = "`@pulse.require` without a name" }
     } else { problem = "a service without `@pulse.lua` or `@pulse.require`" }
-    let table_name = if problem == "" { file_name_for(last_part(shown), mut taken) } else { "" }
-    if problem == "" { w.engines.insert(table_name.clone(), Engine { uses: [], text: "local $table_name = $source" }) }
+    // These need no local: Pulse never uses their names for anything else.
+    let own = path is .Some(p) && p is "math" | "string" | "table" | "io" | "os"
+    let table_name = if own { source.clone() } else if problem == "" { file_name_for(last_part(shown), mut taken) } else { "" }
+    if problem == "" && !own { w.engines.insert(table_name.clone(), Engine { uses: [], text: "local $table_name = $source" }) }
     for i in 0..ops.len() {
         let op = ops[i]
         let t = Target { id, name: "", service: true, gap: problem.clone() }
@@ -119,20 +124,29 @@ fn is_result(w: World, t: Ty) -> bool {
 
 fn is_lua_value(w: World, t: Ty) -> bool { t is .Shape(i) && w.rows[i].full == VALUE }
 
-/// The checked value `v` of type `t`. `label`: the Lua function, for the message.
-fn checked_result(t: Ty, v: str, label: str, mut uses: Vec<str>) -> str {
-    let (helper, more) = match t {
-        Ty.Bool => ("as_bool", "")
-        Ty.Text => ("as_text", "")
-        Ty.Float => ("as_f64", "")
-        Ty.Int { signed, bits } if signed && bits == 64 => ("as_i64", "")
-        // Blood keeps the upper half of a u64 as a negative number, which Lua code would not mean.
-        Ty.Int { signed, bits } if bits == 64 => ("as_int", "0, math.maxinteger, ")
-        Ty.Int { signed, bits } => ("as_int", if signed { "${-(1i64 << (bits.to_i64() - 1))}, ${(1i64 << (bits.to_i64() - 1)) - 1}, " } else { "0, ${(1i64 << bits.to_i64()) - 1}, " })
-        _ => ("as_value", "")
+/// The line that checks the result `v` of type `t`. A helper is called only if something is wrong, or
+/// if a number is of the other kind. `label`: the Lua function, for the message.
+fn result_check(w: World, t: Ty, v: str, label: str, mut uses: Vec<str>) -> str {
+    let maybe = maybe_of_row(w, t)
+    let there = if maybe is .Some { "$v ~= nil and " } else { "" }
+    match maybe ?? t {
+        Ty.Bool => { uses.push("wrong_result"); "if $there$v ~= true and $v ~= false then wrong_result($label, \"true or false\", $v) end" }
+        Ty.Text => { uses.push("as_text"); if maybe is .Some { "if $v ~= nil then as_text($v, $label) end" } else { "as_text($v, $label)" } }
+        Ty.Float => { uses.push("math_type"); uses.push("as_f64"); "if ${there}math_type($v) ~= \"float\" then $v = as_f64($v, $label) end" }
+        Ty.Int { signed, bits } if signed && bits == 64 => { uses.push("math_type"); uses.push("as_i64"); "if ${there}math_type($v) ~= \"integer\" then $v = as_i64($v, $label) end" }
+        Ty.Int { signed, bits } => {
+            // Blood keeps the upper half of a u64 as a negative number, which Lua code would not mean.
+            let half = 1i64 << (bits.to_i64() - 1)
+            let (least, most) = if bits == 64 { ("0", "math.maxinteger") } else if signed { ("${-half}", "${half - 1}") } else { ("0", "${half * 2 - 1}") }
+            uses.push("math_type")
+            uses.push("as_int")
+            let outside = if bits == 64 { "$v < 0" } else { "$v < $least or $v > $most" }
+            let wrong = "math_type($v) ~= \"integer\" or $outside"
+            "if ${if maybe is .Some { "$v ~= nil and ($wrong)" } else { wrong }} then $v = as_int($v, $least, $most, $label) end"
+        }
+        // The engine's own.
+        _ => if maybe is .Some { "" } else { uses.push("wrong_result"); "if $v == nil then wrong_result($label, \"a value\", $v) end" }
     }
-    if !uses.contains(helper) { uses.push(helper.clone()) }
-    "$helper($v, $more$label)"
 }
 
 /// Gives the operation its Lua name: that of the engine's function, or of a small one that calls it,
@@ -141,7 +155,7 @@ fn write_operation(mut w: World, mut t: Target, table_name: str, name: str, show
     let kinds = results(w, t.ret)
     if kinds.len() == 0 && !method && !t.can_fail {
         t.name = "$table_name.$name"
-        t.helper = table_name.clone()
+        if w.engines.contains(table_name) { t.helper = table_name.clone() }
         return
     }
     t.name = file_name_for("${table_name}_$name", mut taken)
@@ -161,30 +175,20 @@ fn write_operation(mut w: World, mut t: Target, table_name: str, name: str, show
     }
     let label = lua_text(shown)
     let out = "local function ${t.name}(${listed(args)})\n"
-    if kinds.len() == 1 && !t.can_fail && maybe_of_row(w, kinds[0]) is .None {
-        out.push("  return ${checked_result(kinds[0], made, label, mut uses)}\n")
-    } else if kinds.len() == 0 && !t.can_fail {
-        out.push("  $made\n")
-    } else {
-        let names: Vec<str> = []
-        for i in 0..kinds.len() { names.push("r${i + 1}") }
-        if t.can_fail {
-            uses.push("lua_error")
-            let nils = ""
-            for _ in kinds { nils.push("nil, ") }
-            let first = if kinds.len() == 0 { "why" } else { "r1" }
-            out.push("  local ok, ${if kinds.len() == 0 { "why" } else { listed(names) }} = $made\n  if not ok then return ${nils}lua_error($first) end\n")
-        } else { out.push("  local ${listed(names)} = $made\n") }
-        let given: Vec<str> = []
-        for i in 0..kinds.len() {
-            if maybe_of_row(w, kinds[i]) is .Some(elem) {
-                if is_lua_value(w, elem) { given.push(names[i].clone()); continue }
-                out.push("  if ${names[i]} ~= nil then ${names[i]} = ${checked_result(elem, names[i], label, mut uses)} end\n")
-                given.push(names[i].clone())
-            } else { given.push(checked_result(kinds[i], names[i], label, mut uses)) }
-        }
-        if given.len() > 0 { out.push("  return ${listed(given)}\n") }
+    let names: Vec<str> = []
+    for i in 0..kinds.len() { names.push("r${i + 1}") }
+    if t.can_fail {
+        uses.push("lua_error")
+        let nils = ""
+        for _ in kinds { nils.push("nil, ") }
+        let why = if kinds.len() == 0 { "why" } else { "r1" }
+        out.push("  local ok, ${if kinds.len() == 0 { why } else { listed(names) }} = $made\n  if not ok then return ${nils}lua_error($why) end\n")
+    } else { out.push(if kinds.len() == 0 { "  $made\n" } else { "  local ${listed(names)} = $made\n" }) }
+    for i in 0..kinds.len() {
+        let check = result_check(w, kinds[i], names[i], label, mut uses)
+        if check != "" { out.push("  $check\n") }
     }
+    if kinds.len() > 0 { out.push("  return ${listed(names)}\n") }
     out.push("end")
     w.engines.insert(t.name.clone(), Engine { uses, text: out })
 }
@@ -197,7 +201,7 @@ fn lua_args(t: Target, args: Vec<std.meta.CallArg>) -> Vec<std.meta.CallArg> {
 
 /// Notes in `o` that this function needs `t`.
 fn calls_on(mut o: Output, t: Target) {
-    if t.service { let _ = use_helper(mut o, t.helper) } else { o.calls.push(t.id) }
+    if t.service { if t.helper != "" { let _ = use_helper(mut o, t.helper) } } else { o.calls.push(t.id) }
 }
 
 /// The engine's tables that this helper needs.

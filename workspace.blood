@@ -1,1 +1,1 @@
-Workspace { members: [".", "examples/host_calls", "tools/pulse/package", "tests/pulse/services"] }
+Workspace { members: [".", "examples/host_calls", "tools/pulse/package", "tests/pulse/services", "examples/pulse"] }

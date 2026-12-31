@@ -1,0 +1,5 @@
+Package {
+    name: "stars"
+    entry: "stars.native.main"
+    deps: [Dep { name: "pulse", source: .Path { path: "../../tools/pulse/package" } }]
+}

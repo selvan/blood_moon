@@ -32,3 +32,18 @@ pub fn Value.id(v: Value) -> u64 { v.id }
 /// The error of a Lua function whose service says `fails { pulse.LuaError }`.
 @derive(Eq, Show)
 pub struct LuaError { message: str }
+
+/// The time. For new random numbers in each game: `std.rand.seeded(pulse.Os.time().to_u64())`.
+@pulse.lua("os")
+pub service Os default Os.Native {
+    /// Seconds since 1970.
+    fn time() -> i64
+    /// Seconds, to measure how long something takes: only the difference between two calls means something.
+    /// Lua counts the time that the processor worked, native Blood the time that passed.
+    fn clock() -> f64
+}
+
+pub layer Os.Native: Os needs { std.sys.Clock } {
+    fn time() -> i64 { std.sys.Clock.wall().ns / 1000000000 }
+    fn clock() -> f64 { std.sys.Clock.now().to_f64() / 1e9 }
+}

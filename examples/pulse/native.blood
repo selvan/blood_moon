@@ -1,0 +1,13 @@
+/// The same loop as in engine.lua, for native Blood.
+namespace stars.native
+
+pub fn main() needs { std.sys.Stdio, stars.Graphics, stars.Images, stars.Keyboard, stars.Sound } fails { std.sys.IoError } {
+    let game = stars.start(7)
+    for frame in 1..61 {
+        stars.update(mut game, 1.0 / 30.0)
+        if frame % 10 == 0 {
+            std.sys.Stdio.write_out("frame $frame\n")?
+            stars.draw(game)
+        }
+    }
+}

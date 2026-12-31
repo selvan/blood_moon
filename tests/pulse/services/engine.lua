@@ -75,7 +75,7 @@ function probe.sum(l, n) say("sum", #l, l[#l], n) return #l + n end
 function probe.handle(n) say("handle", n) return image_of(n) end
 function image:number(n) say("number", self.id, n) return self.id + n end
 
-engine = { graphics = graphics, images = images, probe = probe }
+engine = { graphics = graphics, images = images, probe = probe, a1 = { r1 = function(a, b) return a + b end } }
 package.preload["engine.words-2"] = function()
   return {
     join = function(a, b) say("join", a, b) return a .. "+" .. b end,

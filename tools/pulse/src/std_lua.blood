@@ -3,6 +3,7 @@ namespace pulse;
 
 fn std_helper(name: str) -> Option<(Vec<str>, str)> {
     let text = match name {
+        "math_type" => "local math_type = math.type"
         "math_abs" => "local math_abs = math.abs"
         "math_sin" => "local math_sin = math.sin"
         "math_cos" => "local math_cos = math.cos"
@@ -672,18 +673,9 @@ end"#
   if n < least or n > most then wrong_result(name, "a number from " .. least .. " to " .. most, v) end
   return n
 end"#
-        "as_bool" => r#"local function as_bool(v, name)
-  if v == true or v == false then return v end
-  wrong_result(name, "true or false", v)
-end"#
         "as_text" => r#"local function as_text(v, name)
   if type(v) ~= "string" then wrong_result(name, "a text", v) end
   if not utf8.len(v) then wrong_result(name, "a text in UTF-8", v) end
-  return v
-end"#
-        "as_value" => r#"local function as_value(v, name)
-  if v == nil then wrong_result(name, "a value", v) end
-  return v
 end"#
         "lua_error" => r#"local function lua_error(why)
   local text = tostring(why)
@@ -717,7 +709,7 @@ end"#
         "rng_range_f64" => ["rng_unit"]
         "rng_normal" => ["rng_unit", "sqrt", "math_log"]
         "text_replace" => ["text_split"]
-        "as_f64" | "as_i64" | "as_bool" | "as_text" | "as_value" => ["wrong_result"]
+        "as_f64" | "as_i64" | "as_text" => ["wrong_result"]
         "as_int" => ["as_i64"]
         _ => []
     }

@@ -14,7 +14,7 @@ tools/pulse/pulse game.blood -o game.lua
 ```
 
 The `.blood` file must be in a package: a folder with a `package.blood`. If the file has a `main`, the Lua file runs it.
-Otherwise it returns a table of the file's `pub` functions.
+Otherwise it returns a table of the file's functions, except those marked `priv`.
 
 `setup.sh` needs git, curl, Clang and LLD. It downloads the pinned Blood release and its source into
 `blood-vm-perf-patches/.work` and builds Pulse with it. Pulse uses Blood's own compiler to load and check the program.
@@ -86,7 +86,7 @@ Integers, `bool`, text and enums without data are keys as they are. A struct, tu
 `at`, such as `"3,-7"`. Text in it gets its length in front (`"3:a,b,1:c"`), so different keys never give the same text.
 A key can't have an `f64`, a list, or an `Eq` or `Hash` of your own.
 
-A seed gives the same random numbers in Blood and in Lua. `std.sys.Random`, the system's own, is refused.
+A seed gives the same random numbers in Blood and in Lua. `std.sys.Random`, the system's own, is refused: see `pulse.Os` below.
 
 | Blood | Lua |
 |---|---|
@@ -114,7 +114,7 @@ A function that fails returns `nil` and the error. No table is made if it doesn'
 | `try { ... } catch { ... }` | a block, which a failure leaves with `goto`, and `if err then ... end` after it |
 | `defer`, `errdefer` | the action, written before each way out |
 
-This also holds for the `pub` functions of a file without `main`. If a function can fail with several types, the type's
+This also holds for the functions that a file without `main` returns. If a function can fail with several types, the type's
 name follows: `return nil, err, "game.Bad"`. A function without a result returns only the error. Changed `mut` parameters
 come last, also after a failure.
 
@@ -144,7 +144,7 @@ local graphics = engine.graphics
     graphics.circle("fill", s.x, s.y, 4.0)
 ```
 
-Blood then checks each call. For native Blood, a layer stands in for the engine, for example one that does nothing:
+The engine's table must be there when the script is loaded. Blood checks each call. For native Blood, a layer stands in for the engine, for example one that does nothing:
 
 ```blood
 layer NoGraphics: Graphics {
@@ -184,6 +184,21 @@ In a layer, `pulse.Value.stand_in(1)` makes one and `v.id()` gives the number ba
 **Errors:** with `fails { pulse.LuaError }`, an error in Lua's function is a failure that the script can catch. It has a
 `message`. Without it, an error stops the program. A result of the wrong type always does.
 
+**The time** is in the ready service `pulse.Os`: `time()` gives the seconds since 1970, `clock()` seconds for measuring.
+For other random numbers in each game, use `std.rand.seeded(pulse.Os.time().to_u64())`.
+
+`examples/pulse` is a small game with a stand-in engine. These two write the same frames:
+
+```bash
+mkdir -p build && tools/pulse/pulse examples/pulse/stars.blood -o build/stars.lua && ./bloodmoon run --read build examples/pulse/engine.lua build/stars.lua
+```
+
+```bash
+blood run stars.native.main
+```
+
+The engine calls the script's functions, as in `stars.update(game, dt)`. A script can't give a function to the engine.
+
 The package is the folder `tools/pulse/package`. Copy it beside your game, and name both in a `workspace.blood` above them:
 
 ```blood
@@ -192,6 +207,12 @@ Workspace { members: ["pulse", "game"] }
 
 ```blood
 Package { name: "game", deps: [Dep { name: "pulse", source: .Path { path: "../pulse" } }] }
+```
+
+Or let `blood pkg lock` fetch it. `.Clock` is for `pulse.Os`, and `rev` a commit of this repository:
+
+```blood
+Dep { name: "pulse", source: .Git { url: "https://github.com/selvan/bloodmoon.git", rev: "...", path: "tools/pulse/package" }, caps: [.Clock] }
 ```
 
 ## Where Lua differs
@@ -217,6 +238,9 @@ show it, each write is done at once, as in native Blood. That is slower: about 2
 
 In a small game with 60 ships (`tests/pulse/speed`), a frame took 0.33 ms in Blood Moon and 0.15 ms in C Lua. The same game
 written by hand took 0.29 ms and 0.12 ms. It made almost no garbage, Pulse's Lua 7 KB a frame in C Lua.
+
+A call of an engine function without a result costs the same as one written by hand. Checking a result adds about
+75 ns in Blood Moon and 20 to 35 ns in C Lua, and catching errors about as much on top of a `pcall`.
 
 Two things help most. Pulse writes small functions into the code that calls them, so a struct whose fields are only read
 needs no table. And a list that a loop reaches through a field gets a local:
