@@ -1031,8 +1031,9 @@ fn finish(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails {
         .Drop => {
             if x.def.exprs[e.id] is .FailValue { value: v, on_fail } && on_fail is .Result { let t = attempt(x, mut o, v, .Some(unwanted(x, v)))?; leave_scope(mut o, t.mark); return false }
             let v = value(x, mut o, e)?
+            if is_call(x, e) { line(mut o, plain_call(v)); return false }
             if x.def.exprs[e.id] is .Propagate | .FailValue && !inline(x, e) { return false }
-            if is_call(x, e) { line(mut o, plain_call(v)) } else if matters(x, e) && v.text != "nil" { line(mut o, "local _ = ${v.text}") }
+            if matters(x, e) && v.text != "nil" { line(mut o, "local _ = ${v.text}") }
             false
         }
         .Return => {

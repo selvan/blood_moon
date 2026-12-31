@@ -51,6 +51,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${sign(5)} ${sign(-5)} ${sign(0)} ${hidden(3)} ${hidden(9)} ${keeps_order(3)} ${keeps_order(1)}\n")?
     std.sys.Stdio.write_out("${end(9, 2)} ${is_even(10)} ${is_odd(10)} ${choose(true, false, true)} ${choose(false, false, true)}\n")?
     std.sys.Stdio.write_out("${early(9)} ${early(2)} ${early(4)} ${brackets(7, 4, 3)} ${twice(4)}\n")?
+    // The text needs statements of its own.
+    std.sys.Stdio.write_out("${{ let k = early(9); if k > 3 { sign(k) } else { early(k) } }}\n")?
     std.sys.Stdio.write_out("${same("a", "a")} ${same("a", "b")}\n")?
     nothing(5)
     nothing(1)
