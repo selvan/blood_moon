@@ -244,7 +244,7 @@ All three give exactly the same numbers.
 
 - To work on only the first `n` numbers, put `_first` after the name and `n` at the end: `x.add_scaled_first(vx, dt, alive)`.
   This goes for all functions in the rows from "With an array" to "Each number", and for `sum`, `dot`, `lowest` and `highest`.
-- Numbers go in and out as `f64`. `F32s` rounds them to about 7 digits, needs half the memory and is faster.
+- Numbers go in and out as `f64`. `F32s` rounds them to about 7 digits, needs half the memory and is faster, except in C Lua.
 - A wrong size, count or index stops the program, and so does a `clamp` whose lower limit is not below or equal to the upper one.
 - An array can't go to a function of the engine, because it is something else in each Lua. Give it `a.to_list()`.
 
