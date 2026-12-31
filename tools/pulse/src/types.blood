@@ -5,6 +5,7 @@
 ///   enum with data      { tag = "Circle", r = 2.0 }; `Circle(2.0)` is { tag = "Circle", 2.0 }
 ///   Option              the value or nil
 ///   Vec, array, slice   { a, b, c }
+///   Map, Set            { keys = { "a" }, values = { 1 }, at = { a = 1 } }, without `values` for a Set
 ///   Result              { tag = "Ok", value = v } or { tag = "Err", error = e }
 namespace pulse;
 
@@ -23,6 +24,8 @@ enum Form {
     /// `size`: of an array, else 0.
     List { elem: Ty, size: u64 = 0 }
     Maybe { elem: Ty }
+    /// `value`: `Unit` for a set.
+    Map { key: Ty, value: Ty }
 }
 
 struct Row {
@@ -130,6 +133,33 @@ fn maybe_of(mut w: World, elem: Ty) -> Option<Ty> {
     .Some(add_row(mut w, "$name?", "", "maybe_$name", Form.Maybe { elem }, c))
 }
 
+/// Whether a map can find a value of this type. A float has two zeros, and NaN is no key in Lua.
+fn is_key(w: World, t: Ty) -> bool {
+    match t {
+        Ty.Bool | Ty.Int | Ty.Text => true
+        Ty.Shape(i) => {
+            if w.own_impls.contains("std.Eq ${w.rows[i].full}") || w.own_impls.contains("std.Hash ${w.rows[i].full}") { return false }
+            if w.rows[i].form is .List | .Map { return false }
+            for h in held(w.rows[i]) { if !is_key(w, h) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Whether Lua can use the value itself as a key.
+fn is_plain_key(w: World, t: Ty) -> bool { match t { Ty.Shape(i) => w.rows[i].form is .Enum { plain, .. } && plain, _ => true } }
+
+fn map_of(mut w: World, key: Ty, value: Ty) -> Option<Ty> {
+    if is_maybe(w, key) || is_maybe(w, value) || !is_key(w, key) { return .None }
+    let k = small_name(w, key)
+    let v = small_name(w, value)
+    let t = if value is .Unit { add_row(mut w, "{$k}", "", "set_$k", Form.Map { key, value }, false) } else { add_row(mut w, "{$k:$v}", "", "map_${k}_$v", Form.Map { key, value }, false) }
+    // The functions of a map change its lists, also those that `keys_view` shows.
+    for made in [t, list_of(mut w, key, .None) ?? t, list_of(mut w, value, .None) ?? t] { if made is .Shape(i) { w.rows[i].changed = true } }
+    .Some(t)
+}
+
 fn result_of(mut w: World, good: Ty, bad: Ty) -> Ty {
     let name = small_name(w, good)
     let c = copies(w, good) && copies(w, bad)
@@ -206,6 +236,7 @@ fn reach_of(mut w: World, mut read: blood.drive.Qv2Read, id: blood_core.DefId) -
 fn named(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, args: Vec<Ty>) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
     let name = full.get_cloned(id) ?? return .None
     if name == "std.Vec" && args.len() == 1 { return list_of(mut w, args[0], .None) }
+    if name == "std.Map" && args.len() == 2 { return if args[1] is .Unit { .None } else { map_of(mut w, args[0], args[1]) } }
     if name == "std.Result" && args.len() == 2 { return if args[1] is .Shape { .Some(result_of(mut w, args[0], args[1])) } else { .None } }
     if name == "std.Option" && args.len() == 1 { return maybe_of(mut w, args[0]) }
     if w.by_key.get_cloned(name) is .Some(i) { return .Some(Ty.Shape(i)) }
@@ -215,6 +246,17 @@ fn named(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId
     let made = declared(mut w, mut read, full, id, name)?
     if made is .None { let _ = w.refused.insert(name.clone()) }
     made
+}
+
+/// The default `Map.new()` or `Vec.new()`.
+fn new_default(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, d: blood.Def, callee: std.meta.Def, t: Ty) -> Option<str> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    if callee.id >= d.refs.len() { return .None }
+    let blood.DefRef.External { slot } = d.refs[callee.id] else { return .None }
+    let reached = reach_of(mut w, mut read, id)?
+    if slot.to_u64() >= reached.len() { return .None }
+    let name = full.get_cloned(reached[slot.to_u64()] ?? return .None) ?? return .None
+    if name is "std.Map.new" && t is .Shape(i) && w.rows[i].form is .Map { value, .. } { return .Some(new_map(value).text) }
+    if name == "std.Vec.new" { .Some("{}") } else { .None }
 }
 
 fn members(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, d: blood.Def, fields: Vec<blood.DefField>, tagged: bool) -> Option<Vec<Member>> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
@@ -227,7 +269,7 @@ fn members(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.Def
         let suffix = ".${f.name}"
         if is_digits(f.name) { suffix = "[$at]"; at += 1 }
         while keyword(suffix[1..suffix.len]) || tagged && suffix == ".tag" || out.any(|m| m.suffix == suffix) { suffix.push("_") }
-        let default: Option<str> = match f.default { .Some(e) => plain_default(w, d, e, ty), .None => .None }
+        let default: Option<str> = match f.default { .Some(e) => if d.exprs[e.id] is .Call { callee, args, .. } && args.len() == 0 { new_default(mut w, mut read, full, id, d, callee, ty)? } else { plain_default(w, d, e, ty) }, .None => .None }
         out.push(Member { name: f.name.clone(), suffix, ty, default })
     }
     .Some(out)
@@ -347,6 +389,7 @@ fn held(r: Row) -> Vec<Ty> {
         .Enum { variants, .. } => { for v in variants { for f in v.fields { out.push(f.ty) } } }
         .Tuple { items } => { for f in items { out.push(f.ty) } }
         .List { elem, .. } | .Maybe { elem } => out.push(elem)
+        .Map { key, value } => { out.push(key); out.push(value) }
     }
     out
 }
@@ -401,6 +444,43 @@ fn copied(w: World, t: Ty, v: Lua, mut uses: Vec<str>) -> Lua {
     let Ty.Shape(i) = t else { return Lua { text: v.text.clone(), level: v.level } }
     uses.push(row_helper("copy", i))
     call("copy_${w.rows[i].name}", [Lua { text: v.text.clone(), level: v.level }])
+}
+
+/// `v` as a key of a Lua table: two values that are equal give the same key, and no others do.
+fn keyed(w: World, t: Ty, v: Lua, mut uses: Vec<str>) -> Lua {
+    let l = Lua { text: v.text.clone(), level: v.level }
+    if is_plain_key(w, t) { return l }
+    let Ty.Shape(i) = t else { return l }
+    uses.push(row_helper("key", i))
+    call("key_${w.rows[i].name}", [l])
+}
+
+/// One part of such a key, to be joined with others. A text gets its length, so that its end is known.
+fn key_part(w: World, t: Ty, v: Lua, mut uses: Vec<str>) -> Lua {
+    let l = Lua { text: v.text.clone(), level: v.level }
+    match t {
+        Ty.Bool => call("tostring", [l])
+        Ty.Text => { uses.push("text_key"); call("text_key", [l]) }
+        _ => keyed(w, t, l, mut uses)
+    }
+}
+
+/// `x .. "," .. y`.
+fn key_text(w: World, tag: Option<str>, fields: Vec<Member>, given: Vec<Lua>, mut uses: Vec<str>) -> str {
+    let parts: Vec<Lua> = []
+    if tag is .Some(t) { parts.push(atom(lua_text(t))) }
+    for i in 0..fields.len() {
+        if parts.len() > 0 { parts.push(atom("\",\"")) }
+        parts.push(key_part(w, fields[i].ty, given[i], mut uses))
+    }
+    if parts.len() == 0 { return "\"\"" }
+    if parts.len() == 1 { parts[0].text.clone() } else { joined(parts) }
+}
+
+fn key_fields(w: World, tag: Option<str>, fields: Vec<Member>, mut uses: Vec<str>) -> str {
+    let given: Vec<Lua> = []
+    for f in fields { given.push(atom("v${f.suffix}")) }
+    key_text(w, tag, fields, given, mut uses)
 }
 
 fn equal(w: World, t: Ty, a: Lua, b: Lua, mut uses: Vec<str>) -> Lua {
@@ -512,10 +592,11 @@ fn type_helper(w: World, key: str) -> Option<(Vec<str>, str)> {
     let out = if what == "eq" { "local function eq_${r.name}(a, b)\n" } else { "local function ${what}_${r.name}(v)\n" }
     match r.form {
         .Struct { fields } => {
-            out.push("  return ${if what == "copy" { copy_fields(w, .None, fields, mut uses) } else if what == "eq" { equal_fields(w, fields, mut uses) } else { show_fields(w, r.name_shown(), fields, mut uses) }}\n")
+            out.push("  return ${if what == "key" { key_fields(w, .None, fields, mut uses) } else if what == "copy" { copy_fields(w, .None, fields, mut uses) } else if what == "eq" { equal_fields(w, fields, mut uses) } else { show_fields(w, r.name_shown(), fields, mut uses) }}\n")
         }
         .Tuple { items } => {
-            if what == "copy" { out.push("  return ${copy_fields(w, .None, items, mut uses)}\n") }
+            if what == "key" { out.push("  return ${key_fields(w, .None, items, mut uses)}\n") }
+            else if what == "copy" { out.push("  return ${copy_fields(w, .None, items, mut uses)}\n") }
             else if what == "eq" { out.push("  return ${equal_fields(w, items, mut uses)}\n") }
             else {
                 let parts: Vec<Lua> = []
@@ -531,7 +612,8 @@ fn type_helper(w: World, key: str) -> Option<(Vec<str>, str)> {
             if what == "eq" { out.push("  if a.tag ~= b.tag then return false end\n") }
             for v in variants {
                 let own: Vec<str> = []
-                let line = if what == "copy" { copy_fields(w, .Some(v.name.clone()), v.fields, mut own) }
+                let line = if what == "key" { key_fields(w, .Some(v.name.clone()), v.fields, mut own) }
+                    else if what == "copy" { copy_fields(w, .Some(v.name.clone()), v.fields, mut own) }
                     else if what == "eq" { equal_fields(w, v.fields, mut own) }
                     else { show_fields(w, "${r.name_shown()}.${v.name}", v.fields, mut own) }
                 if what == "show" && r.full == "std.Result" && v.fields.len() == 0 { out.push("  if v.tag == \"Ok\" then return \"Result.Ok { value: () }\" end\n"); continue }
@@ -540,13 +622,15 @@ fn type_helper(w: World, key: str) -> Option<(Vec<str>, str)> {
                 for u in own { uses.push(u.clone()) }
                 out.push("  if ${if what == "eq" { "a" } else { "v" }}.tag == ${lua_text(v.name)} then return $line end\n")
             }
-            out.push(if what == "copy" { "  return v\n".clone() } else if what == "eq" { "  return true\n".clone() } else { "  return ${lua_text("${r.name_shown()}.")} .. v.tag\n" })
+            out.push(if what == "key" { "  return v.tag\n".clone() } else if what == "copy" { "  return v\n".clone() } else if what == "eq" { "  return true\n".clone() } else { "  return ${lua_text("${r.name_shown()}.")} .. v.tag\n" })
         }
         .Maybe { elem } => {
-            if what == "copy" { out.push("  return v and ${copied(w, elem, atom("v"), mut uses).text}\n") }
+            if what == "key" { out.push("  if v == nil then return \"-\" end\n  return \"+\" .. ${wrapped(key_part(w, elem, atom("v"), mut uses), CONCAT + 1)}\n") }
+            else if what == "copy" { out.push("  return v and ${copied(w, elem, atom("v"), mut uses).text}\n") }
             else if what == "eq" { out.push("  if a == nil or b == nil then return a == b end\n  return ${equal(w, elem, atom("a"), atom("b"), mut uses).text}\n") }
             else { out.push("  if v == nil then return \"Option.None\" end\n  return \"Option.Some { value: \" .. ${wrapped(shown(w, elem, atom("v"), false, mut uses), CONCAT + 1)} .. \" }\"\n") }
         }
+        .Map { key, value } => map_helper(w, what, key, value, mut out, mut uses)
         .List { elem, .. } => {
             if what == "copy" && !unshared(w, elem) { out.push("  return table.move(v, 1, #v, 1, {})\n") }
             else if what == "copy" { out.push("  local out = {}\n  for i = 1, #v do out[i] = ${copied(w, elem, atom("v[i]"), mut uses).text} end\n  return out\n") }

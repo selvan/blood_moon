@@ -25,7 +25,7 @@ fn manner(name: str) -> Option<Manner> {
         "std.Vec.insert" => .Some(.Try)
         "std.Vec.swap" | "std.Vec.reverse" | "std.Vec.truncate" | "std.Vec.sort" | "std.Vec.sort_by" => .Some(.Step)
         "std.Vec.map" | "std.Vec.filter" | "std.Vec.retain" | "std.Vec.fold" | "std.Vec.find_index" | "std.Vec.any" | "std.Vec.all" => .Some(.Loop)
-        _ => .None
+        _ => if is_map_std(name) { map_manner(name) } else { .None }
     }
 }
 
@@ -88,11 +88,11 @@ fn std_constant(name: str) -> Option<str> {
 
 /// Whether the call changes the list that it is about.
 fn changes_list(name: str) -> bool {
-    match last_label(name) { "insert" | "remove" | "swap_remove" | "swap" | "reverse" | "truncate" | "sort" | "sort_by" | "retain" => name.starts_with("std.Vec."), _ => false }
+    match last_label(name) { "insert" | "remove" | "swap_remove" | "swap" | "reverse" | "truncate" | "sort" | "sort_by" | "retain" => name.starts_with("std.Vec."), _ => acts(name) }
 }
 
 /// Whether a small function can have the call: it is one expression, and works on numbers or text.
-fn is_plain_std(name: str) -> bool { manner(name) is .Some(m) && m == .Value && !name.starts_with("std.Vec.") }
+fn is_plain_std(name: str) -> bool { manner(name) is .Some(m) && m == .Value && !name.starts_with("std.Vec.") && !is_map_std(name) }
 
 /// Whether a text can stand twice in an expression.
 fn is_short(v: Lua) -> bool { is_name(v.text) || v.text.starts_with("-") && is_digits(v.text[1..v.text.len]) }
@@ -120,6 +120,7 @@ fn copy_helper(x: Input, mut o: Output, t: Ty) -> Option<str> {
 }
 
 fn std_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    if is_map_std(name) && !(manner(name) is .Some(m) && m == .Loop) { return map_call(x, mut o, e, name, args)? }
     if manner(name) is .Some(m) && m == .Loop { return closure_loop(x, mut o, e, name, args, .None)? }
     if name == "std.Vec.sort_by" { return sort_call(x, mut o, e, args)? }
     if name == "std.Vec.filled" { return filled_list(x, mut o, e, args)? }

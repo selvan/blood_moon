@@ -1,0 +1,297 @@
+/// `Map`: each function, every kind of key, and the order of the items.
+namespace cases.std_maps
+
+@derive(Copy, Eq, Hash, Show)
+struct Cell { x: i64, y: i64 }
+
+@derive(Copy, Eq, Hash, Show)
+enum Dir { North, East, South }
+
+@derive(Eq, Hash, Show)
+enum Kind { Rock, Ship { n: i64, name: str }, Pair(i64, Dir), Far { at: Cell }, Maybe { v: Option<i64> } }
+
+@derive(Eq, Hash, Show)
+struct Tag { name: str, on: bool, dir: Dir, part: (str, u8) }
+
+@derive(Copy, Eq, Show)
+struct P { a: i64, b: f64 }
+
+@derive(Eq, Show)
+struct Bag { items: Vec<i64>, n: i64 }
+
+struct Game { hp: Map<str, i64> = Map.new(), at: Map<Cell, P> = Map.new(), bags: Map<u64, Bag>, deep: Map<i64, Map<str, i64>> = Map.new(), n: i64 = 0 }
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+fn letters() -> Map<str, i64> {
+    let m: Map<str, i64> = Map.new()
+    for (i, s) in [(1i64, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")] { m.insert(s.clone(), i) }
+    m
+}
+
+/// Each function on one map, with the order after it.
+fn functions() -> Vec<str> {
+    let out: Vec<str> = []
+    let m = letters()
+    m.insert("b", 20)
+    out.push("insert $m ${m.len()} ${m.is_empty()}")
+    let new = m.put("f", 6)
+    let old = m.put("c", 30)
+    out.push("put $new $old $m")
+    let r1 = m.replace("a", 10)
+    let r2 = m.replace("g", 7)
+    out.push("replace $r1 $r2 $m")
+    let x1 = m.remove("b")
+    let x2 = m.remove("nothing")
+    out.push("remove $x1 $x2 $m")
+    let last = m.remove("f") ?? -1
+    out.push("remove $last $m")
+    let s1 = m.shift_remove("a")
+    let s2 = m.shift_remove("a") ?? -5
+    out.push("shift_remove $s1 $s2 $m ${m.len()}")
+    let t1 = m.take_or("d", 99)
+    let t2 = m.take_or("d", 98)
+    out.push("take_or $t1 $t2 $m")
+    m.insert("d", 1)
+    out.push("again $m ${m.contains("d")} ${m.contains("a")}")
+    out.push("get ${m.lookup("d")} ${m.lookup("q")} ${m.get_cloned("c") ?? 0} ${m.get("q") ?? 3} ${m.get("e") ?? 4}")
+    out.push("lists ${m.keys()} ${m.values()} ${m.entries()}")
+    let ks = m.keys()
+    ks.push("own")
+    let vs = m.values()
+    vs[0] = 1000
+    out.push("copies $ks $vs $m")
+    m.clear()
+    m.insert("z", 26)
+    out.push("clear $m ${m.len()}")
+    let none: Map<str, i64> = Map.with_capacity(10)
+    out.push("empty $none ${none.is_empty()} ${none.keys()} ${none.remove("a")}")
+    out
+}
+
+fn closures() -> Vec<str> {
+    let out: Vec<str> = []
+    let m = letters()
+    let sum = 0i64
+    let names = ""
+    m.for_each { k, v => sum += v; names.push(k) }
+    m.for_each { _, v => sum += v * 10 }
+    m.for_each { k, _ => if k > "c" { names.push("+") } else { names.push("-") } }
+    out.push("for_each $sum $names")
+    m.for_each_mut { k, mut v => v += 100; if k == "b" { v = 0 } }
+    out.push("for_each_mut $m")
+    let limit = 102i64
+    m.retain { k, v => v > limit || k == "b" }
+    out.push("retain $m ${m.contains("a")} ${m.contains("e")} ${m.get("e") ?? 0} ${m.remove("b")} $m")
+    m.retain { _, _ => true }
+    let there = m.modify("d") { mut v => v *= 2 }
+    let gone = m.modify("q") { mut v => v *= 2 }
+    m.modify("e") { mut v => v = limit }
+    out.push("modify $there $gone $m")
+    let calls = 0i64
+    let i = m.update_or_insert("n", { => calls += 1; 7 }) { mut v => v += 1 }
+    let j = m.update_or_insert("n", { => calls += 1; 7 }) { mut v => v += 1 }
+    m.update_or_insert("c", { => 1 }) { mut v => v = -v }
+    out.push("update $i $j $calls $m")
+    let g1 = m.get_or_insert_with("n", { => calls += 1; 70 })
+    let g2 = m.get_or_insert_with("o", { => calls += 1; 71 })
+    out.push("get_or $g1 $g2 $calls $m")
+    let counts: Map<str, i64> = Map.new()
+    for w in "to be or not to be".split(" ") { counts.update_or_insert(w.clone(), { => 1 }) { mut n => n += 1 } }
+    out.push("$counts")
+    let empty: Map<i64, bool> = Map.new()
+    empty.retain { k, v => v }
+    empty.for_each { k, v => sum += k }
+    empty.insert(3, false)
+    empty.modify(3) { mut v => v = !v }
+    let b1 = empty.get_or_insert_with(3, { => false })
+    let b2 = empty.get_or_insert_with(4, { => false })
+    let b3 = empty.get_or_insert_with(4, { => true })
+    out.push("$empty $b1 $b2 $b3 ${empty.get(4) ?? true} ${empty.lookup(4)} ${empty.take_or(4, true)} ${empty.take_or(4, true)} ${empty.replace(3, false)} ${empty.replace(3, true)}")
+    out
+}
+
+fn keys() -> Vec<str> {
+    let out: Vec<str> = []
+    let ints: Map<i64, str> = Map.new()
+    for i in [0i64, -1, std.i64.MAX, std.i64.MIN, 1 << 53, 7] { ints.insert(i, "$i") }
+    out.push("$ints ${ints.lookup(-1)} ${ints.lookup(std.i64.MIN)} ${ints.lookup(8)}")
+    let big: Map<u64, i64> = Map.new()
+    for i in [0u64, std.u64.MAX, 1 << 63, 3] { big.insert(i, i.to_i64()) }
+    out.push("$big ${big.lookup(std.u64.MAX)} ${big.contains(9223372036854775808)}")
+    let bools: Map<bool, i64> = Map.new()
+    bools.insert(false, 1)
+    bools.insert(true, 2)
+    bools.insert(false, 3)
+    out.push("$bools ${bools.remove(false)} $bools ${bools.lookup(false)}")
+    let dirs: Map<Dir, i64> = Map.new()
+    for d in [Dir.South, .North, .South] { dirs.insert(d, dirs.len().to_i64()) }
+    out.push("$dirs ${dirs.contains(.East)}")
+    let cells: Map<Cell, i64> = Map.new()
+    for y in -2i64..3 { for x in -2i64..3 { cells.insert(Cell { x, y }, x * 10 + y) } }
+    let sum = 0i64
+    for y in -3i64..3 { for x in 0i64..4 { sum = sum * 3 + (cells.get_cloned(Cell { y, x }) ?? 1); sum = sum % 1000003 } }
+    let c = Cell { x: 1, y: -2 }
+    out.push("$sum ${cells.len()} ${cells.get(c) ?? 0} ${cells.remove(c)} ${cells.contains(c)} ${cells.keys_view()[0]}")
+    // The map has its own key.
+    c.x = 50
+    cells.insert(c, 5)
+    c.x = 51
+    out.push("${cells.contains(Cell { x: 50, y: -2 })} ${cells.contains(c)} ${cells.keys_view()[cells.len() - 1]}")
+    let texts: Map<(str, str), i64> = Map.new()
+    texts.insert(("a,b", "c"), 1)
+    texts.insert(("a", "b,c"), 2)
+    texts.insert(("", "a,b,c"), 3)
+    texts.insert(("1:a", ""), 4)
+    texts.insert(("", "1:a"), 5)
+    out.push("$texts ${texts.lookup(("a", "b,c"))} ${texts.lookup(("a,b", "c"))} ${texts.lookup(("a,b,c", ""))}")
+    let kinds: Map<Kind, i64> = Map.new()
+    let all: Vec<Kind> = [.Rock, .Ship { n: 1, name: "Rock" }, .Ship { n: 1, name: "" }, .Pair(1, .North), .Pair(1, .South), .Far { at: Cell { x: 1, y: 2 } }, .Maybe { v: .None }, .Maybe { v: .Some(0) }, .Maybe { v: .Some(-1) }]
+    for i in 0..all.len() { kinds.insert(all[i].clone(), i.to_i64()) }
+    let seen = ""
+    for k in all { seen.push(" ${kinds.get(k) ?? -1}") }
+    out.push("$kinds$seen ${kinds.contains(.Ship { n: 11, name: "" })}")
+    let tags: Map<Tag, i64> = Map.new()
+    for i in 0i64..6 { tags.insert(Tag { on: i % 2 == 0, name: "t${i / 3}", part: ("x", i.to_u8() / 4), dir: if i == 5 { .East } else { .North } }, i) }
+    out.push("$tags ${tags.remove(Tag { name: "t0", on: true, dir: .North, part: ("x", 0) })} ${tags.len()}")
+    let deep: Map<((i64, i64), str), i64> = Map.new()
+    deep.insert(((1, 23), "4"), 1)
+    deep.insert(((12, 3), "4"), 2)
+    out.push("$deep ${deep.lookup(((1, 23), "4"))}")
+    out
+}
+
+/// Blood copies a struct that goes into a map or comes out of it.
+fn values() -> Vec<str> {
+    let out: Vec<str> = []
+    let g = Game { bags: Map.new() }
+    let p = P { a: 1, b: 0.5 }
+    g.at.insert(Cell { x: 0, y: 0 }, p)
+    p.a = 2
+    g.at.insert(Cell { x: 1, y: 0 }, p)
+    p.a = 3
+    let q = g.at.get_cloned(Cell { x: 0, y: 0 }) ?? p
+    q.a = 9
+    let w = P { b: 7.0, ..p }
+    if g.at.get_view(Cell { x: 1, y: 0 }) is .Some(v) { w.a = v.a + 40 }
+    let old = g.at.replace(Cell { x: 1, y: 0 }, w) ?? p
+    old.a += 1000
+    w.b = 7.5
+    out.push("${g.at} $p $q $w $old")
+    g.at.for_each_mut { c, mut v => v.a += c.x; v.b = 2.0; if c.x == 1 { v = P { a: v.a, b: -1.0 } } }
+    g.at.modify(Cell { x: 0, y: 0 }) { mut v => v.a = 77 }
+    let made = g.at.get_or_insert_with(Cell { x: 5, y: 5 }, { => p })
+    made.a = 500
+    p.a = 600
+    out.push("${g.at} $made")
+    g.bags.insert(3, Bag { items: [1, 2], n: 0 })
+    g.bags.update_or_insert(3, { => Bag { items: [], n: 0 } }) { mut b => b.items.push(3); b.n += 1 }
+    g.bags.update_or_insert(4, { => Bag { items: [], n: 0 } }) { mut b => b.items.push(3); b.n += 1 }
+    let b = g.bags.get_cloned(3) ?? Bag { items: [], n: 0 }
+    b.items.push(100)
+    let all = g.bags.values()
+    all[0].items.clear()
+    let copy = g.bags.clone()
+    copy.modify(4) { mut b => b.items.push(55) }
+    out.push("${g.bags} $b $all $copy ${copy == g.bags} ${copy != g.bags}")
+    for (k, v) in g.bags.entries() { g.n += k.to_i64() * 100 + v.items.len().to_i64() }
+    for (k, v) in g.bags.entries() { if k == 3 { g.bags.remove(k) } else { g.n += v.n } }
+    out.push("${g.bags} ${g.n}")
+    g.deep.insert(1, letters())
+    g.deep.modify(1) { mut m => m.remove("a"); m.insert("q", 1) }
+    if g.deep.get_view(1) is .Some(m) { out.push("$m ${m.len()}") }
+    let same = letters()
+    let other: Map<str, i64> = Map.new()
+    for k in ["e", "d", "c", "b", "a"] { other.insert(k.clone(), same.get(k) ?? 0) }
+    out.push("${same == other} ${g.deep}")
+    other.insert("a", 5)
+    out.push("${same == other}")
+    out
+}
+
+fn total(m: Map<str, i64>) -> i64 {
+    let t = 0i64
+    for v in m.values_view() { t += v }
+    for k in m.keys_view() { t += k.len().to_i64() }
+    for (k, v) in m.entries() { if k == "b" { continue }; if v > 4 { break }; t += v }
+    for i in 0..m.len() { t += m.values_view()[i] * i.to_i64() }
+    t
+}
+
+fn hit(mut g: Game, name: str, by: i64) -> bool {
+    let left = (g.hp.get_cloned(name) ?? return false) - by
+    if left <= 0 { let _ = g.hp.shift_remove(name) } else { g.hp.insert(name.clone(), left) }
+    g.n += 1
+    true
+}
+
+fn need(m: Map<str, i64>, a: str, b: str) -> i64 fails { std.NotFound } { m.get(a)? * 10 + m.get(b)? }
+
+fn game() -> Vec<str> {
+    let out: Vec<str> = []
+    let g = Game { bags: Map.new(), hp: letters() }
+    let hits = 0i64
+    for round in 0i64..3 { for n in ["a", "c", "x", "e"] { if hit(mut g, n, round + 1) { hits += 1 } } }
+    out.push("${g.hp} $hits ${g.n} ${total(g.hp)} ${total(letters())}")
+    out.push("${need(g.hp, "b", "d") ?? -1} ${need(g.hp, "b", "a") ?? -1} ${try need(g.hp, "zz", "a")}")
+    // Fields of fields, in a loop.
+    let steps = 0i64
+    for i in 0i64..20 {
+        g.hp.insert("k${i % 7}", i)
+        if g.hp.contains("k${i - 3}") { steps += g.hp.get("k${i - 3}") ?? 0 }
+        if i % 5 == 4 { g.hp.remove("k${i % 7}"); }
+        if i == 11 { g.hp = letters() }
+    }
+    out.push("$steps ${g.hp}")
+    out
+}
+
+fn noted(mut log: Vec<i64>, n: i64) -> i64 { log.push(n); n }
+fn noted_map(mut log: Vec<i64>, n: i64) -> Map<i64, i64> { log.push(n); let m: Map<i64, i64> = Map.new(); m.insert(1, n); m }
+
+/// The map comes first, then the other values, each once.
+fn order_of_calls() -> str {
+    let log: Vec<i64> = []
+    let a = noted_map(mut log, 1).get(noted(mut log, 2)) ?? noted(mut log, 3)
+    let b = noted_map(mut log, 4).lookup(noted(mut log, 1)) ?? noted(mut log, 5)
+    let c = noted_map(mut log, 6).contains({ log.push(7); 1 })
+    let m = noted_map(mut log, 8)
+    let d = m.put(noted(mut log, 9), noted(mut log, 10))
+    let e = m.take_or(noted(mut log, 9), noted(mut log, 11))
+    m.insert({ log.push(12); 5 }, noted(mut log, 13))
+    let f = m.replace(noted(mut log, 14), { log.push(15); 6 })
+    let g = m.update_or_insert(noted(mut log, 16), { => noted(mut log, 17) }) { mut v => v += 1 }
+    let h = m.update_or_insert(noted(mut log, 16), { => 17 }) { mut v => v += noted(mut log, 18) }
+    let i = m.get_or_insert_with(noted(mut log, 19), { => noted(mut log, 20) })
+    "$a $b $c $d $e $f $g $h $i $m | $log"
+}
+
+/// Many items, against a list.
+fn many() -> str {
+    let m: Map<i64, i64> = Map.new()
+    let s = 7i64
+    let sum = 0i64
+    for i in 0i64..3000 {
+        s = (s * 1103515245 + 12345) % 2147483648
+        let k = s / 7 % 200
+        match s % 5 {
+            0 | 1 => m.insert(k, i)
+            2 => { sum += m.remove(k) ?? 1 }
+            3 => { sum += m.shift_remove(k) ?? 2 }
+            _ => { sum += m.get(k) ?? 3 }
+        }
+        if i % 500 == 499 { m.retain { k, v => (k + v) % 3 != 0 }; sum += m.len().to_i64() * 1000 }
+        if i % 97 == 0 { let at = 0i64; for (k, v) in m.entries() { at += 1; sum = (sum * 31 + k * at + v) % 1000000007 } }
+    }
+    "$sum $m"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for s in functions() { say(s)? }
+    for s in closures() { say(s)? }
+    for s in keys() { say(s)? }
+    for s in values() { say(s)? }
+    for s in game() { say(s)? }
+    say(order_of_calls())?
+    say(many())?
+}

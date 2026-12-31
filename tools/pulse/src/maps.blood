@@ -1,0 +1,309 @@
+/// `Map` and `Set`. Blood keeps the items in the order in which they came, Lua's tables in none. So
+/// a map has two lists, and a table that says where each key is in them:
+///   { keys = { "ann", "bob" }, values = { 3, 5 }, at = { ann = 1, bob = 2 } }
+/// A set has no `values`. A key with parts is found by a text such as "3,-7".
+namespace pulse;
+
+fn is_map_std(name: str) -> bool { name.starts_with("std.Map.") }
+
+fn map_manner(name: str) -> Option<Manner> {
+    let set = name.starts_with("std.Set.")
+    match last_label(name) {
+        "new" | "with_capacity" | "len" | "is_empty" | "contains" | "remove" | "shift_remove" => .Some(.Value)
+        "clear" => .Some(.Step)
+        "for_each" | "retain" => .Some(.Loop)
+        "insert" => .Some(if set { .Value } else { .Step })
+        "put" | "replace" | "take_or" | "lookup" | "get_cloned" | "get_view" | "keys" | "values" | "keys_view" | "values_view" | "entries" if !set => .Some(.Value)
+        "get" if !set => .Some(.Missing)
+        "for_each_mut" | "modify" | "update_or_insert" | "get_or_insert_with" if !set => .Some(.Loop)
+        _ => .None
+    }
+}
+
+/// Whether the call does something besides giving a value.
+fn acts(name: str) -> bool {
+    is_map_std(name) && last_label(name) is "put" | "remove" | "shift_remove" | "replace" | "take_or"
+}
+
+/// Whether the call only shows a part of a map.
+fn shows_part(name: str) -> bool { is_map_std(name) && last_label(name) is "get_view" | "keys_view" | "values_view" | "items_view" }
+
+fn new_map(value: Ty) -> Lua { Lua { text: if value is .Unit { "{ keys = {}, at = {} }" } else { "{ keys = {}, values = {}, at = {} }" }, level: ATOM - 1 } }
+
+/// The types of a map's keys and values.
+fn map_parts(x: Input, t: Ty) -> Option<(Ty, Ty)> { match form_of(x, t) ?? return .None { .Map { key, value } => .Some((key, value)), _ => .None } }
+
+fn note_uses(mut o: Output, uses: Vec<str>) { for u in uses { let _ = o.helpers.insert(u.clone()) } }
+
+/// The helper that makes keys of this type. "": a value is its own key.
+fn key_helper(x: Input, mut o: Output, t: Ty) -> str {
+    let uses: Vec<str> = []
+    let l = keyed(x.world, t, atom("v"), mut uses)
+    note_uses(mut o, uses)
+    if uses.len() == 0 { "" } else { l.text[0..l.text.len - 3].clone() }
+}
+
+/// The key that finds `e`. A struct or tuple written right there needs no table.
+fn key_of(x: Input, mut o: Output, e: std.meta.Expr, t: Ty) -> Lua fails { Gap } {
+    let uses: Vec<str> = []
+    if inline(x, e) && fields_of(x, t) is .Some(ms) {
+        let texts: Vec<str> = match x.def.exprs[e.id] {
+            .Tuple { items } => { let out: Vec<str> = []; for v in values(x, mut o, items, false)? { out.push(wrapped(v, CONCAT + 1)) }; out }
+            .StructInit { fields, .. } => { let out: Vec<str> = []; for v in field_values(x, mut o, e, ms, fields, .None)? { out.push(if is_name(v) { v.clone() } else { "($v)" }) }; out }
+            _ => []
+        }
+        if texts.len() > 0 {
+            let given: Vec<Lua> = []
+            for v in texts { given.push(atom(v)) }
+            let text = key_text(x.world, .None, ms, given, mut uses)
+            note_uses(mut o, uses)
+            return Lua { text, level: CONCAT }
+        }
+    }
+    let l = keyed(x.world, t, value(x, mut o, e)?, mut uses)
+    note_uses(mut o, uses)
+    l
+}
+
+/// The map that a call is about, as text that can stand twice, or as a new local.
+fn map_place(x: Input, mut o: Output, e: std.meta.Expr, simple: bool) -> str fails { Gap } {
+    if simple || is_place(x, e) { place(x, mut o, e, !simple)? } else { list_name(x, mut o, e)? }
+}
+
+fn map_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    let what = last_label(name)
+    if what is "new" | "with_capacity" {
+        let (_, value) = map_parts(x, value_ty(x, e) ?? return gap(e, "a map or set of this type")?) ?? return gap(e, "a map or set of this type")?
+        for a in args { if matters(x, a.value) { return gap(a.value, "this argument")? } }
+        return new_map(value)
+    }
+    let map = args[0].value
+    let (k, v) = map_parts(x, value_ty(x, map) ?? return gap(e, "a map or set of this type")?) ?? return gap(e, "a map or set of this type")?
+    let set = v is .Unit
+    let rest: Vec<std.meta.Expr> = []
+    let simple = true
+    for i in 1..args.len() { rest.push(args[i].value); if !inline(x, args[i].value) { simple = false } }
+    let m = map_place(x, mut o, map, simple)?
+    let given: Vec<Lua> = [atom(m)]
+    match what {
+        "len" => return Lua { text: "#$m.keys", level: UNARY }
+        "is_empty" => return Lua { text: "#$m.keys == 0", level: COMPARE }
+        "keys_view" | "items_view" => return atom("$m.keys")
+        "values_view" => return atom("$m.values")
+        "keys" | "items" | "values" => return copy_of(x, mut o, value_ty(x, e) ?? return gap(e, "a list of this type")?, atom(if what == "values" { "$m.values" } else { "$m.keys" }))
+        "entries" => {
+            let (ck, cv) = (copy_helper(x, mut o, k), copy_helper(x, mut o, v))
+            if ck is .Some || cv is .Some { given.push(atom(ck ?? "nil")) }
+            if cv is .Some(c) { given.push(atom(c)) }
+            return call(use_helper(mut o, "map_entries"), given)
+        }
+        "clear" => { line(mut o, call(use_helper(mut o, if set { "set_clear" } else { "map_clear" }), given).text); return atom("nil") }
+        "contains" | "get" | "lookup" | "get_cloned" | "get_view" => {
+            let id = key_of(x, mut o, rest[0], k)?
+            if what == "contains" { return Lua { text: "$m.at[${id.text}] ~= nil", level: COMPARE } }
+            let copy = if what == "get_view" { Option<str>.None } else { copy_helper(x, mut o, v) }
+            if copy is .None && direct(x, map) { return atom("$m.values[$m.at[${id.text}]]") }
+            given.push(id)
+            if copy is .Some(c) { given.push(atom(c)) }
+            return call(use_helper(mut o, "map_get"), given)
+        }
+        _ => ()
+    }
+    let key = key_helper(x, mut o, k)
+    if what is "remove" | "shift_remove" {
+        given.push(key_of(x, mut o, rest[0], k)?)
+        if key != "" { given.push(atom(key)) }
+        return call(use_helper(mut o, "${if set { "set" } else { "map" }}_$what"), given)
+    }
+    for l in values(x, mut o, rest, true)? { given.push(Lua { text: l.text.clone(), level: l.level }) }
+    if key != "" { given.push(atom(key)) }
+    let made = call(use_helper(mut o, match what { "insert" if set => "set_insert", "insert" | "put" => "map_insert", "append" => "set_append", "replace" => "map_replace", _ => "map_take_or" }), given)
+    if what == "append" || what == "insert" && !set { line(mut o, made.text); return atom("nil") }
+    made
+}
+
+// Calls with a closure.
+
+fn uses_slot(x: Input, e: std.meta.Expr, slot: Option<u32>) -> bool {
+    let s = slot ?? return false
+    within(x, e).any(|i| x.def.exprs[i] is .Local | .Param && x.locals.expr_at(i) is .Some(u) && u == s)
+}
+
+/// A closure's `mut` parameter: another name for the place `at`.
+fn name_place(x: Input, mut o: Output, slot: Option<u32>, t: Ty, at: str) {
+    let s = slot ?? return
+    if is_table(x.world, t) && !is_assigned(x, s) { line(mut o, "local ${declare(x, mut o, .Some(s))} = $at") } else { o.names.insert(s.to_u64(), at.clone()) }
+}
+
+/// A closure without a result, as statements one level further in.
+fn closure_steps(x: Input, mut o: Output, body: std.meta.Expr) fails { Gap } {
+    let bound = o.bound.len()
+    let _ = statement(x, mut o, body, Dest.Drop, false)?
+    o.bound.truncate(bound)
+}
+
+/// A key in a local, so that it can stand twice.
+fn kept_key(x: Input, mut o: Output, e: std.meta.Expr) -> str fails { Gap } {
+    let v = owned(x, mut o, e)?
+    if x.def.exprs[e.id] is .Lit || o.steady.contains(v.text) { return v.text }
+    let name = fresh(mut o, "key")
+    line(mut o, "local $name = ${v.text}")
+    let _ = o.steady.insert(name.clone())
+    name
+}
+
+/// `into`: a new local for the result, not yet written. "": nothing uses the result.
+fn map_loop(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>, into: Option<str>) -> Lua fails { Gap } {
+    let what = last_label(name)
+    let map = args[0].value
+    let (k, v) = map_parts(x, value_ty(x, map) ?? return gap(e, "a map or set of this type")?) ?? return gap(e, "a map or set of this type")?
+    let set = v is .Unit
+    let f = args[args.len() - 1].value
+    let c = closure_of(x, f)?
+    if what is "for_each" | "for_each_mut" | "retain" {
+        let mark = o.active.len()
+        let m = list_name(x, mut o, map)?
+        let ks = fresh(mut o, "keys")
+        line(mut o, "local $ks = $m.keys")
+        let vs = ""
+        if !set && (what == "retain" || uses_slot(x, c.body, closure_slot(x, f, 1))) { vs = fresh(mut o, "values"); line(mut o, "local $vs = $m.values") }
+        let kept = if what == "retain" { fresh(mut o, "kept") } else { "" }
+        if what == "retain" { line(mut o, "local $kept = 0") }
+        let i = fresh(mut o, "i")
+        line(mut o, "for $i = 1, #$ks do")
+        o.indent += 1
+        let inside = o.active.len()
+        for (n, list) in [(0u64, ks.clone()), (1u64, vs.clone())] {
+            let slot = closure_slot(x, f, n)
+            if !uses_slot(x, c.body, slot) { continue }
+            if n == 1 && what == "for_each_mut" { name_place(x, mut o, slot, v, "$list[$i]"); continue }
+            let item = declare(x, mut o, slot)
+            line(mut o, "local $item = $list[$i]")
+            if !(slot is .Some(s) && is_assigned(x, s)) { let _ = o.steady.insert(item) }
+        }
+        if what == "retain" {
+            let good = closure_value(x, mut o, c.body, false)?
+            line(mut o, "if ${good.text} then")
+            line(mut o, "  $kept = $kept + 1")
+            line(mut o, "  $ks[$kept] = $ks[$i]")
+            if !set { line(mut o, "  $vs[$kept] = $vs[$i]") }
+            line(mut o, "end")
+        } else { closure_steps(x, mut o, c.body)? }
+        leave_scope(mut o, inside)
+        o.indent -= 1
+        line(mut o, "end")
+        if what == "retain" {
+            let given: Vec<Lua> = [atom(m), atom(kept)]
+            let key = key_helper(x, mut o, k)
+            if key != "" { given.push(atom(key)) }
+            line(mut o, call(use_helper(mut o, "map_refit"), given).text)
+        }
+        leave_scope(mut o, mark)
+        return atom("nil")
+    }
+    let wanted = !(into is .Some(n) && n == "") || what == "get_or_insert_with"
+    let out = if into is .Some(n) && n != "" { n.clone() } else if !wanted { "" } else { fresh(mut o, match what { "modify" => "found", "update_or_insert" => "at", _ => "item" }) }
+    let mark = o.active.len()
+    let m = if is_place(x, map) { place(x, mut o, map, true)? } else { list_name(x, mut o, map)? }
+    let key = if what == "modify" { "" } else { kept_key(x, mut o, args[1].value)? }
+    let uses: Vec<str> = []
+    let id = if what == "modify" { key_of(x, mut o, args[1].value, k)? } else { keyed(x.world, k, atom(key), mut uses) }
+    note_uses(mut o, uses)
+    if what == "get_or_insert_with" {
+        line(mut o, "local $out = $m.values[$m.at[${id.text}]]")
+        line(mut o, "if $out == nil then")
+        o.indent += 1
+        let inside = o.active.len()
+        line(mut o, "$out = ${closure_value(x, mut o, c.body, true)?.text}")
+        add_new(x, mut o, m, key, atom(out), k, "")
+        leave_scope(mut o, inside)
+        o.indent -= 1
+        line(mut o, "end")
+        if unshared(x.world, v) { line(mut o, "$out = ${copy_of(x, mut o, v, atom(out)).text}") }
+        leave_scope(mut o, mark)
+        let _ = o.steady.insert(out.clone())
+        return atom(out)
+    }
+    let i = fresh(mut o, "i")
+    line(mut o, "local $i = $m.at[${id.text}]")
+    line(mut o, "if $i then")
+    o.indent += 1
+    let inside = o.active.len()
+    if uses_slot(x, c.body, closure_slot(x, f, 0)) { name_place(x, mut o, closure_slot(x, f, 0), v, "$m.values[$i]") }
+    closure_steps(x, mut o, c.body)?
+    leave_scope(mut o, inside)
+    if what == "update_or_insert" {
+        o.indent -= 1
+        line(mut o, "else")
+        o.indent += 1
+        let make = closure_of(x, args[2].value)?
+        let made = closure_value(x, mut o, make.body, true)?
+        add_new(x, mut o, m, key, made, k, if wanted { i } else { "" })
+        leave_scope(mut o, inside)
+    }
+    o.indent -= 1
+    line(mut o, "end")
+    leave_scope(mut o, mark)
+    if !wanted { return atom("nil") }
+    line(mut o, if what == "modify" { "local $out = $i ~= nil" } else { "local $out = $i - 1" })
+    let _ = o.steady.insert(out.clone())
+    atom(out)
+}
+
+/// Adds a key that the map doesn't have. `at`: a local for its place, or "".
+fn add_new(x: Input, mut o: Output, m: str, key: str, v: Lua, t: Ty, at: str) {
+    let given: Vec<Lua> = [atom(m), atom(key), Lua { text: v.text.clone(), level: v.level }]
+    let helper = key_helper(x, mut o, t)
+    if helper != "" { given.push(atom(helper)) }
+    let made = call(use_helper(mut o, "map_insert"), given)
+    line(mut o, if at == "" { made.text } else { "$at = ${made.text} + 1" })
+}
+
+/// `for (k, v) in map.entries()` without a table for each entry. False: not such a loop.
+fn entries_loop(x: Input, mut o: Output, e: std.meta.Expr, each: std.meta.ForExpr, seq: std.meta.Expr) -> bool fails { Gap } {
+    let std.meta.ExprNode.Call { args, .. } = x.def.exprs[seq.id] else { return false }
+    if !((try reached(x, seq)) is .Ok(r) && r is .Std(name) && name == "std.Map.entries") { return false }
+    let std.meta.PatNode.Tuple { items } = x.def.pats[each.binder.id] else { return false }
+    let t = value_ty(x, args[0].value) ?? return false
+    let (k, v) = map_parts(x, t) ?? return false
+    if items.len() != 2 || !unchanged(x, t, each.body) { return false }
+    let mark = o.active.len()
+    let m = list_name(x, mut o, args[0].value)?
+    let ks = fresh(mut o, "keys")
+    let vs = fresh(mut o, "values")
+    line(mut o, "local $ks, $vs = $m.keys, $m.values")
+    let i = fresh(mut o, "i")
+    line(mut o, "for $i = 1, #$ks do")
+    o.indent += 1
+    let conds: Vec<str> = []
+    let bound: Vec<Bound> = []
+    pattern(x, mut o, e, items[0], "$ks[$i]", k, mut conds, mut bound)?
+    pattern(x, mut o, e, items[1], "$vs[$i]", v, mut conds, mut bound)?
+    name_parts(x, mut o, bound, each.body)
+    o.indent -= 1
+    new_loop(mut o, Dest.Drop, [])
+    let _ = loop_body(x, mut o, each.body)?
+    let _ = o.loops.pop() ?? return gap(e, "this loop")?
+    line(mut o, "end")
+    leave_scope(mut o, mark)
+    true
+}
+
+/// The helper `copy_`, `eq_` or `show_` of a map's type.
+fn map_helper(w: World, what: str, key: Ty, value: Ty, mut out: str, mut uses: Vec<str>) {
+    let set = value is .Unit
+    if what == "copy" {
+        let k = copied(w, key, atom("v.keys[i]"), mut uses).text
+        out.push("  local keys, ${if set { "at = {}, {}" } else { "values, at = {}, {}, {}" }}\n  for i = 1, #v.keys do\n    keys[i] = $k\n")
+        if !set { out.push("    values[i] = ${copied(w, value, atom("v.values[i]"), mut uses).text}\n") }
+        out.push("  end\n  for k, i in pairs(v.at) do at[k] = i end\n  return { keys = keys, ${if set { "" } else { "values = values, " }}at = at }\n")
+    } else if what == "eq" {
+        out.push("  if #a.keys ~= #b.keys then return false end\n  for i = 1, #a.keys do\n    local j = b.at[${keyed(w, key, atom("a.keys[i]"), mut uses).text}]\n")
+        out.push("    if ${if set { "not j" } else { "not (j and ${wrapped(equal(w, value, atom("a.values[i]"), atom("b.values[j]"), mut uses), AND)})" }} then return false end\n  end\n  return true\n")
+    } else {
+        let k = shown(w, key, atom("v.keys[i]"), set, mut uses)
+        out.push("  local out = {}\n  for i = 1, #v.keys do out[i] = ")
+        out.push(if set { k.text } else { "${wrapped(k, CONCAT + 1)} .. \": \" .. ${wrapped(shown(w, value, atom("v.values[i]"), false, mut uses), CONCAT + 1)}" })
+        out.push(" end\n  return \"[\" .. table.concat(out, \", \") .. \"]\"\n")
+    }
+}

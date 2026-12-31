@@ -53,6 +53,7 @@ fn list_name(x: Input, mut o: Output, e: std.meta.Expr) -> str fails { Gap } {
 
 /// `into`: a new local for the result, not yet written.
 fn closure_loop(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>, into: Option<str>) -> Lua fails { Gap } {
+    if is_map_std(name) { return map_loop(x, mut o, e, name, args, into)? }
     if elem_ty(x, value_ty(x, args[0].value) ?? return gap(e, "a list of this type")?) is .None { return gap(e, "a list of this type")? }
     let f = args[args.len() - 1].value
     let c = closure_of(x, f)?

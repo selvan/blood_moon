@@ -287,7 +287,7 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     for i in 0..world.rows.len() {
         loop {
             let n = world.rows[i].name.clone()
-            let own: Vec<str> = ["copy_$n", "eq_$n", "show_$n"]
+            let own: Vec<str> = ["copy_$n", "eq_$n", "show_$n", "key_$n"]
             if world.rows[i].form is .Enum { variants, .. } { for v in variants { own.push("${n}_${v.name}") } }
             if own.any(|t| taken.contains(t)) { world.rows[i].name.push("_"); continue }
             for t in own { let _ = taken.insert(t.clone()) }

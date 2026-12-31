@@ -39,6 +39,8 @@ Otherwise it returns a table of the file's `pub` functions.
 | text | `len is_empty contains starts_with ends_with find find_from trim split lines replace repeat`, `s[a..b]`, `<`, `std.text.join`, `std.num.parse_i64`, `std.num.parse_f64` |
 | lists | `contains index_of get get_cloned insert remove swap_remove swap reverse truncate slice sort`, `Vec.filled`, `for x in xs[a..b]` |
 | lists, with a closure | `map filter retain fold any all find_index sort_by` |
+| `Map` | `new with_capacity len is_empty contains insert put replace remove shift_remove take_or clear get lookup get_cloned get_view keys values keys_view values_view entries` |
+| `Map`, with a closure | `for_each for_each_mut retain modify update_or_insert get_or_insert_with` |
 
 `sort` works for integers, `f64` and `str`; `contains` and `index_of` for everything with a derived `Eq`.
 
@@ -64,6 +66,24 @@ list_truncate(shots, kept)
 Only `sort_by` needs a Lua function. If it uses nothing from around it, it stands once at the top of the file.
 A closure that can fail, one that is stored, and one for a function of your own are refused.
 
+A `Map` keeps its items in Blood's order, which a Lua table doesn't. So it is three tables:
+
+```lua
+{ keys = { "ann", "bob" }, values = { 3, 5 }, at = { ann = 1, bob = 2 } }
+```
+
+```blood
+let hp = m.get_cloned(name) ?? 0
+```
+
+```lua
+local hp = m.values[m.at[name]] or 0
+```
+
+Integers, `bool`, text and enums without data are keys as they are. A struct, tuple or enum with data becomes a text for
+`at`, such as `"3,-7"`. Text in it gets its length in front (`"3:a,b,1:c"`), so different keys never give the same text.
+A key can't have an `f64`, a list, or an `Eq` or `Hash` of your own.
+
 | Blood | Lua |
 |---|---|
 | integers, `f64`, `bool`, `str` | numbers, booleans, strings |
@@ -73,6 +93,7 @@ A closure that can fail, one that is stored, and one for a function of your own 
 | enum with data | a table with a `tag`: `{ tag = "Circle", radius = 2.0 }` |
 | `Option<T>` | the value or `nil` |
 | `Vec<T>`, `[T; N]` | a table that counts from 1 |
+| `Map<K, V>` | `{ keys = ..., values = ..., at = ... }` |
 | `Result<T, E>` | `{ tag = "Ok", value = v }` or `{ tag = "Err", error = e }` |
 
 Blood copies a `Copy` struct, Lua shares its table. Pulse writes a copy, unless nothing can tell the difference.
@@ -93,7 +114,7 @@ name follows: `return nil, err, "game.Bad"`. A function without a result returns
 come last, also after a failure.
 
 For anything else, Pulse gives an error with the file and line, and writes no Lua.
-That includes type parameters, other closures, `Map`, `Set`, `f32`, own `Eq` or `Show`, and lists of `Option`.
+That includes type parameters, other closures, `Set`, `f32`, the other kinds of map (`OrderedMap`, `SortedMap`), own `Eq` or `Show`, and lists of `Option`.
 
 ## Where Lua differs
 
@@ -139,6 +160,20 @@ that also rounds with `math.fmod`. With Lua's own `%`, which rounds negative num
 Blood's sort keeps equal items in order, and `table.sort` does not, so `sort_by`, and `sort` for `f64`, use a merge sort
 written in Lua. For 1,000 structs in random order it took 1.4 ms in Blood Moon and 0.55 ms in C Lua, `table.sort` with the
 same comparison 1.0 ms and 0.46 ms. For a list that is already in order it took a sixth of `table.sort`'s time.
+
+One operation on a map with 1,000 text keys, next to a plain Lua table written by hand:
+
+| | Blood Moon | by hand | C Lua | by hand |
+|---|---|---|---|---|
+| look up | 55 ns | 39 ns | 26 ns | 17 ns |
+| `insert`, new key | 259 ns | 79 ns | 97 ns | 33 ns |
+| `insert`, key that is there | 114 ns | 34 ns | 46 ns | 13 ns |
+| count up with `update_or_insert` | 72 ns | 53 ns | 35 ns | 22 ns |
+| `insert` and `remove` | 660 ns | 147 ns | 170 ns | 54 ns |
+| one step of a loop over all items | 17 ns | 37 ns | 5 ns | 25 ns |
+| look up a struct of two numbers | 203 ns | | 128 ns | |
+
+If you don't need the order and keys are numbers from 0, a list is faster than a map.
 
 ## Tests
 

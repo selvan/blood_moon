@@ -21,7 +21,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
 ONLY_BLOODMOON = ["std_exact"]
 
@@ -51,6 +51,7 @@ STOPS = {
     "swap": "xs.swap(0, n); say(1)?",
     "clamp": "say(std.num.clamp(5i64, n.to_i64(), 1))?",
     "clamp_float": "say(if (1.5f64).clamp(std.f64.NAN, n.to_f64()) > 0.0 { 1 } else { 0 })?",
+    "missing_place": "let m: Map<i64, i64> = Map.new(); m.insert(1, 2); say(m.keys_view()[n - 2])?",
     "zero": "say(7 / (n.to_i64() - 3))?",
 }
 STOP_HEAD = """namespace stops.%s
@@ -68,6 +69,7 @@ ENDS = {
     "one_type": "fails { Net } { let _ = try write(1); if true { fail Net.Slow { ms: 1 } } }",
     "number": "fails { std.Malformed, std.Overflow, std.sys.IoError } { write(std.num.parse_i64(\"12\")?)?; write(std.num.parse_i64(\"1x\")?)? }",
     "missing": "fails { std.NotFound, std.sys.IoError } { let xs: Vec<i64> = [1, 2]; write(xs.remove(1)?)?; xs.insert(1, 5)?; write(xs.index_of(5)?.to_i64())?; xs.insert(4, 1)? }",
+    "missing_key": "fails { std.NotFound, std.sys.IoError } { let m: Map<str, i64> = Map.new(); m.insert(\"a\", 1); write(m.get(\"a\")?)?; let v = m.get(\"b\")?; write(v)? }",
     "with_status": "-> u8 fails { std.sys.IoError } { write(1)?; 7 }",
     "written": "fails { std.sys.IoError } { for i in 0i64..5 { write(i)? } }",
     "complains": "fails { std.sys.IoError } { defer std.sys.Stdio.eprintln(\"bye\"); write(1)?; std.sys.Stdio.eprintln(\"written\") }",

@@ -383,7 +383,7 @@ fn hold_lists(x: Input, mut o: Output, e: std.meta.Expr) fails { Gap } {
     for i in all {
         let f = std.meta.Expr { id: i }
         let std.meta.ExprNode.Field { field, .. } = x.def.exprs[i] else { continue }
-        if !direct(x, f) || is_digits(field) || !(value_ty(x, f) is .Some(t) && elem_ty(x, t) is .Some) { continue }
+        if !direct(x, f) || is_digits(field) || !(value_ty(x, f) is .Some(t) && (elem_ty(x, t) is .Some || map_parts(x, t) is .Some)) { continue }
         let p = known_place(x, f) ?? continue
         if o.held.any(|h| h.0 == p) || !from_outside(x, f, all) || !keeps_list(x, f, e) { continue }
         let text = place(x, mut o, f, false)?
@@ -413,10 +413,11 @@ fn list_loop(x: Input, mut o: Output, e: std.meta.Expr, each: std.meta.ForExpr) 
     let std.meta.ForSource.Seq { access, seq: whole } = each.source else { return gap(e, "this loop")? }
     let seq = if x.def.exprs[whole.id] is .ByteSlice { base, .. } { base } else { whole }
     let t = elem_ty(x, value_ty(x, seq) ?? return gap(seq, "a loop over this type")?) ?? return gap(seq, "a loop over this type")?
+    if !(access is .Inout) && entries_loop(x, mut o, e, each, seq)? { return false }
     let mark = o.active.len()
     let list = if direct(x, seq) { place(x, mut o, seq, false)? } else { value(x, mut o, seq)?.text }
     if !is_name(list) {
-        let hint = if x.def.exprs[seq.id] is .Field { field, .. } && !is_digits(field) { field.clone() } else { "list" }
+        let hint = if x.def.exprs[seq.id] is .Field { field, .. } && !is_digits(field) { field.clone() } else if list.ends_with(".keys") { "keys" } else if list.ends_with(".values") { "values" } else { "list" }
         let kept = fresh(mut o, hint)
         line(mut o, "local $kept = $list")
         list = kept

@@ -382,6 +382,108 @@ local function list_sort(list, after)
     size = size * 2
   end
 end"#
+        "text_key" => r#"-- A text inside a longer key. Its length says where it ends.
+local function text_key(s)
+  return #s .. ":" .. s
+end"#
+        "map_insert" => r#"-- A key that is there keeps its place and gets the new value. Gives the place, from 0.
+local function map_insert(m, k, v, key)
+  local id = k
+  if key then id = key(k) end
+  local i = m.at[id]
+  if i then
+    m.values[i] = v
+    return i - 1
+  end
+  local keys = m.keys
+  local n = #keys
+  keys[n + 1] = k
+  m.values[n + 1] = v
+  m.at[id] = n + 1
+  return n
+end"#
+        "map_get" => r#"local function map_get(m, id, copy)
+  local v = m.values[m.at[id]]
+  if copy and v ~= nil then return copy(v) end
+  return v
+end"#
+        "map_remove" => r#"-- The last key takes the free place.
+local function map_remove(m, id, key)
+  local at = m.at
+  local i = at[id]
+  if not i then return nil end
+  local keys, values = m.keys, m.values
+  local n = #keys
+  local v = values[i]
+  at[id] = nil
+  if i < n then
+    local k = keys[n]
+    keys[i], values[i] = k, values[n]
+    if key then k = key(k) end
+    at[k] = i
+  end
+  keys[n], values[n] = nil, nil
+  return v
+end"#
+        "map_shift_remove" => r#"-- The later keys move up one.
+local function map_shift_remove(m, id, key)
+  local at, keys = m.at, m.keys
+  local i = at[id]
+  if not i then return nil end
+  at[id] = nil
+  table.remove(keys, i)
+  local v = table.remove(m.values, i)
+  for j = i, #keys do
+    local k = keys[j]
+    if key then k = key(k) end
+    at[k] = j
+  end
+  return v
+end"#
+        "map_replace" => r#"-- Gives the old value, or nil.
+local function map_replace(m, k, v, key)
+  local id = k
+  if key then id = key(k) end
+  local old = m.values[m.at[id]]
+  map_insert(m, k, v, key)
+  return old
+end"#
+        "map_take_or" => r#"local function map_take_or(m, k, other, key)
+  local id = k
+  if key then id = key(k) end
+  local v = map_remove(m, id, key)
+  if v == nil then return other end
+  return v
+end"#
+        "map_entries" => r#"local function map_entries(m, copy_key, copy_value)
+  local keys, values, out = m.keys, m.values, {}
+  for i = 1, #keys do
+    local k, v = keys[i], values[i]
+    if copy_key then k = copy_key(k) end
+    if copy_value then v = copy_value(v) end
+    out[i] = { k, v }
+  end
+  return out
+end"#
+        "map_clear" => r#"local function map_clear(m)
+  m.keys, m.values, m.at = {}, {}, {}
+end"#
+        "map_refit" => r#"-- Only the first n keys stay.
+local function map_refit(m, n, key)
+  local keys, values = m.keys, m.values
+  if n == #keys then return end
+  local at = {}
+  for i = 1, n do
+    local k = keys[i]
+    if key then k = key(k) end
+    at[k] = i
+  end
+  for i = #keys, n + 1, -1 do
+    keys[i] = nil
+    if values then values[i] = nil end
+  end
+  m.at = at
+end"#
         _ => return .None
     }
     let uses: Vec<str> = match name {
@@ -390,6 +492,8 @@ end"#
         "f64_hypot" => ["f64_high", "sqrt"]
         "ugt" | "least_u64" | "most_u64" | "clamped_u64" | "order_u64" => ["ult"]
         "order_f64" => ["after_f64"]
+        "map_replace" => ["map_insert"]
+        "map_take_or" => ["map_remove"]
         "text_replace" => ["text_split"]
         _ => []
     }

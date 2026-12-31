@@ -112,3 +112,27 @@ fn sorted(xs: Vec<Point>) -> bool {
 fn bools(xs: Vec<Odd>) -> bool {
     xs.contains(Odd { n: 1 }) // refused: an `Eq` of your own
 }
+
+@derive(Copy, Eq, Hash) struct Cell { x: i64, y: f64 }
+@derive(Copy) struct Id { n: i64 }
+impl std.Eq for Id { fn eq(a: Id, b: Id) -> bool { a.n % 2 == b.n % 2 } }
+impl std.Hash for Id { fn hash(a: Id) -> u64 { (a.n % 2).to_u64() } }
+
+fn floats(a: f64) -> bool {
+    let m: Map<f64, i64> = Map.new() // refused: a map or set of this type
+    m.contains(a)
+}
+
+fn cells(a: Map<Cell, i64>) -> u64 { a.len() } // refused: a parameter of this type
+
+fn ids(a: Set<Id>) -> u64 { a.len() } // refused: a parameter of this type
+
+fn listed(a: Set<Vec<i64>>) -> u64 { a.len() } // refused: a parameter of this type
+
+fn holed(a: Map<i64, Option<i64>>) -> u64 { a.len() } // refused: a parameter of this type
+
+fn ordered(a: std.OrderedMap<i64, i64>) -> u64 { a.len() } // refused: a parameter of this type
+
+fn place(a: Map<i64, i64>) -> u64 {
+    a.index_of(1) ?? 0 // refused: a call of `std.Map.index_of`
+}

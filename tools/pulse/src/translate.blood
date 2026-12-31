@@ -670,6 +670,7 @@ fn is_place(x: Input, e: std.meta.Expr) -> bool {
         .Local | .Param | .Def | .Field => true
         .Index { index, .. } => x.def.exprs[index.id] is .Local | .Param | .Lit
         .FailValue { value, .. } | .Propagate { value } => is_place(x, value)
+        .Call => (try reached(x, e)) is .Ok(r) && r is .Std(name) && shows_part(name)
         _ => false
     }
 }
@@ -1064,6 +1065,10 @@ fn finish(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails {
     match dest {
         .Drop => {
             if x.def.exprs[e.id] is .FailValue { value: v, on_fail } && on_fail is .Result { let t = attempt(x, mut o, v, .Some(unwanted(x, v)))?; leave_scope(mut o, t.mark); return false }
+            if x.def.exprs[e.id] is .Call { args, .. } && (try reached(x, e)) is .Ok(r) && r is .Std(name) && manner(name) is .Some(m) && m == .Loop {
+                let _ = closure_loop(x, mut o, e, name, args, if is_map_std(name) { .Some("") } else { .None })?
+                return false
+            }
             let v = value(x, mut o, e)?
             if is_call(x, e) { line(mut o, plain_call(v)); return false }
             if x.def.exprs[e.id] is .Propagate | .FailValue && !inline(x, e) { return false }
@@ -1162,7 +1167,7 @@ fn tuple_parts(x: Input, mut o: Output, e: std.meta.Expr, ms: Vec<Member>) -> st
 fn is_call(x: Input, e: std.meta.Expr) -> bool {
     match x.def.exprs[e.id] {
         .Propagate => { let c = called(x, e); c.id != e.id && is_call(x, c) }
-        .Call => match (try reached(x, e)) { .Ok(r) => r is .User && small_of(x, e) is .None || r is .WriteOut || r is .Complain, .Err(_) => false }
+        .Call => match (try reached(x, e)) { .Ok(r) => r is .User && small_of(x, e) is .None || r is .WriteOut || r is .Complain || r is .Std(name) && acts(name), .Err(_) => false }
         _ => false
     }
 }
@@ -1358,7 +1363,7 @@ fn bind(x: Input, mut o: Output, v: std.meta.Expr, slot: Option<u32>, body: std.
         }
         return false
     }
-    if x.def.exprs[v.id] is .Call { args, .. } && (try reached(x, v)) is .Ok(r) && r is .Std(what) && manner(what) is .Some(m) && m == .Loop && what != "std.Vec.retain" {
+    if x.def.exprs[v.id] is .Call { args, .. } && (try reached(x, v)) is .Ok(r) && r is .Std(what) && manner(what) is .Some(m) && m == .Loop && !(last_label(what) is "retain" | "for_each" | "for_each_mut") {
         let name = fresh(mut o, slot_name(x, slot))
         let _ = closure_loop(x, mut o, v, what, args, .Some(name.clone()))?
         if slot is .Some(i) {
