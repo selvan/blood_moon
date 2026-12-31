@@ -1,4 +1,4 @@
-/// The Lua of the helpers for Blood's `std`: numbers. `helper` in `lua.blood` asks here.
+/// The Lua of the helpers for Blood's `std`: numbers and text. `helper` in `lua.blood` asks here.
 namespace pulse;
 
 fn std_helper(name: str) -> Option<(Vec<str>, str)> {
@@ -169,6 +169,116 @@ end"#
   if after_f64(b, a) then return "Less" end
   return after_f64(a, b) and "Greater" or "Equal"
 end"#
+        "text_find" => r#"-- Counts from 0. The text t is no pattern.
+local function text_find(s, t, from)
+  from = from or 0
+  if from < 0 or from > #s then return nil end
+  local at = string.find(s, t, from + 1, true)
+  return at and at - 1
+end"#
+        "text_part" => r#"-- s[from..to]. It can't start or end inside a character.
+local function text_part(s, from, to)
+  if from < 0 or to < from or to > #s then error("part of a text out of range", 2) end
+  local a, b = string.byte(s, from + 1), string.byte(s, to + 1)
+  if a and a >= 128 and a < 192 or b and b >= 128 and b < 192 then error("part of a text inside a character", 2) end
+  return string.sub(s, from + 1, to)
+end"#
+        "text_starts_with" => r#"local function text_starts_with(s, t)
+  return string.sub(s, 1, #t) == t
+end"#
+        "text_ends_with" => r#"local function text_ends_with(s, t)
+  return t == "" or string.sub(s, -#t) == t
+end"#
+        "text_trim" => r#"local function text_trim(s)
+  local from = string.find(s, "[^ \t\n\f\r]")
+  if not from then return "" end
+  local to = #s
+  while string.find(s, "^[ \t\n\f\r]", to) do to = to - 1 end
+  return string.sub(s, from, to)
+end"#
+        "text_split" => r#"local function text_split(s, by)
+  if by == "" then return { s } end
+  local out, n, from = {}, 0, 1
+  while true do
+    local a, b = string.find(s, by, from, true)
+    n = n + 1
+    if not a then
+      out[n] = string.sub(s, from)
+      return out
+    end
+    out[n] = string.sub(s, from, a - 1)
+    from = b + 1
+  end
+end"#
+        "text_lines" => r#"-- A line ends with "\n" or "\r\n".
+local function text_lines(s)
+  local out, n, from = {}, 0, 1
+  while from <= #s do
+    local to = string.find(s, "\n", from, true) or #s + 1
+    n = n + 1
+    out[n] = string.sub(s, from, string.byte(s, to - 1) == 13 and to > from and to - 2 or to - 1)
+    from = to + 1
+  end
+  return out
+end"#
+        "text_replace" => r#"local function text_replace(s, old, new)
+  if old == "" or not string.find(s, old, 1, true) then return s end
+  return table.concat(text_split(s, old), new)
+end"#
+        "parse_i64" => r#"local function parse_i64(s)
+  local from = string.find(s, "^[+-]") and 2 or 1
+  local wrong = string.find(s, "[^0-9]", from) or from > #s and from
+  if wrong then
+    -- With more than 20 digits before it, Blood says first that the number is too large.
+    local first = string.find(s, "[^0]", from) or wrong
+    if wrong - first > 20 or wrong - first == 20 and string.sub(s, first, wrong - 1) > "18446744073709551615" then return nil, {}, "std.Overflow" end
+    return nil, { at = wrong - 1 }, "std.Malformed"
+  end
+  local minus = string.byte(s) == 45
+  local n = 0
+  for i = from, #s do
+    -- Below zero there is one number more.
+    local digit = string.byte(s, i) - 48
+    if n < -922337203685477580 or n == -922337203685477580 and digit > 8 then return nil, {}, "std.Overflow" end
+    n = n * 10 - digit
+  end
+  if minus then return n end
+  if n == math.mininteger then return nil, {}, "std.Overflow" end
+  return -n
+end"#
+        "parse_f64" => r#"local function parse_f64(s)
+  local from = string.find(s, "^[+-]") and 2 or 1
+  local sign = string.byte(s) == 45 and -1.0 or 1.0
+  local word = string.lower(string.sub(s, from))
+  if word == "inf" or word == "infinity" then return sign * math.huge end
+  if word == "nan" then return 0 / 0 end
+  local at = from
+  local first = string.sub(word, 1, 1)
+  local known = first == "i" and "infinity" or first == "n" and "nan"
+  if known then
+    local n = 1
+    while n < #known and string.sub(word, n + 1, n + 1) == string.sub(known, n + 1, n + 1) do n = n + 1 end
+    return nil, { at = from + n - 1 }
+  end
+  local _, whole = string.find(s, "^[0-9]*", from)
+  at = whole + 1
+  local digits = at - from
+  if string.byte(s, at) == 46 then
+    local _, to = string.find(s, "^[0-9]*", at + 1)
+    digits = digits + to - at
+    at = to + 1
+  end
+  -- Without a digit, a point is still read, but nothing else.
+  if digits == 0 then return nil, { at = at - 1 } end
+  if string.find(s, "^[eE]", at) then
+    local _, to = string.find(s, "^[+-]?", at + 1)
+    local _, last = string.find(s, "^[0-9]+", to + 1)
+    if not last then return nil, { at = to } end
+    at = last + 1
+  end
+  if at <= #s then return nil, { at = at - 1 } end
+  return sign * tonumber(string.sub(s, from))
+end"#
         _ => return .None
     }
     let uses: Vec<str> = match name {
@@ -177,6 +287,7 @@ end"#
         "f64_hypot" => ["f64_high", "sqrt"]
         "ugt" | "least_u64" | "most_u64" | "clamped_u64" | "order_u64" => ["ult"]
         "order_f64" => ["after_f64"]
+        "text_replace" => ["text_split"]
         _ => []
     }
     .Some((uses, text.clone()))

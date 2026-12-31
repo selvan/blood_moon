@@ -30,6 +30,7 @@ fn call_errors(x: Input, e: std.meta.Expr) -> Vec<str> {
         .Ok(r) => match r {
             .User(t) => t.fails.clone()
             .Pop => [EMPTY_ERROR.clone()]
+            .Std(name) => std_errors(name)
             .WriteOut => if x.world.writes is .Fast { [] } else { [WRITE_ERROR.clone()] }
             _ => []
         }
@@ -286,6 +287,21 @@ fn attempt(x: Input, mut o: Output, e: std.meta.Expr, into: Option<Vec<str>>) ->
             line(mut o, "local ${names[0]} = ${v.text}")
             Tried { names: names.clone(), failed: "${names[0]} == nil", err: "{}", kind: lua_text(EMPTY_ERROR), mark: o.active.len() }
         }
+        .Std(name) => {
+            let made = std_call(x, mut o, e, name, args)?
+            let m = manner(name) ?? return gap(e, "this failure")?
+            if names.len() == 0 || names[0] == "_" { names = [fresh(mut o, "t")] }
+            let mark = o.active.len()
+            if m == .Missing {
+                line(mut o, "local ${names[0]} = ${made.text}")
+                return Tried { names: names.clone(), failed: "${names[0]} == nil", err: "{}", kind: lua_text(EMPTY_ERROR), mark }
+            }
+            let err = fresh(mut o, "err")
+            let types = std_errors(name)
+            let kind = if types.len() > 1 { fresh(mut o, "kind") } else { lua_text(types[0]) }
+            line(mut o, "local ${names[0]}, $err${if types.len() > 1 { ", $kind" } else { "" }} = ${made.text}")
+            Tried { names: names.clone(), failed: err.clone(), err, kind, mark }
+        }
         _ => gap(e, "this failure")?
     }
 }
@@ -383,7 +399,7 @@ fn settles(x: Input, e: std.meta.Expr) -> bool {
 }
 
 fn pops_tuple(x: Input, call: std.meta.Expr) -> bool {
-    (try reached(x, call)) is .Ok(r) && r is .Pop && value_ty(x, call) is .Some(t) && tuple_items(x, t) is .Some
+    (try reached(x, call)) is .Ok(r) && (r is .Pop | .Std) && value_ty(x, call) is .Some(t) && tuple_items(x, t) is .Some
 }
 
 /// The locals for the results of `f()?` or `f() ?? d`, where `f` can fail. `None`: something else.

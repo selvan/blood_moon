@@ -36,6 +36,7 @@ Otherwise it returns a table of the file's `pub` functions.
 | `f64` | `abs floor ceil trunc round fract signum min max clamp lerp is_nan is_finite is_infinite`, `sqrt sin cos tan asin acos atan atan2 exp ln log2 log10 pow hypot`, constants such as `std.f64.PI` and `std.i64.MAX` |
 | integers | `wrapping_add wrapping_sub wrapping_mul` |
 | numbers and text | `std.num.min`, `std.num.max`, `std.num.clamp`, `a.cmp(b)` |
+| text | `len is_empty contains starts_with ends_with find find_from trim split lines replace repeat`, `s[a..b]`, `<`, `std.text.join`, `std.num.parse_i64`, `std.num.parse_f64` |
 
 | Blood | Lua |
 |---|---|

@@ -1,9 +1,11 @@
 /// Calls of Blood's `std`: which ones Pulse knows, and their Lua.
 namespace pulse;
 
-/// How a call is written. `Value`: one expression.
+/// How a call is written. `Value`: one expression. `Missing`: an expression that gives nil if the call fails with
+/// `std.NotFound`; `Parse`: gives the value,
+/// or nil, the error and its type.
 @derive(Copy, Eq)
-enum Manner { Value }
+enum Manner { Value, Missing, Parse }
 
 fn manner(name: str) -> Option<Manner> {
     match name {
@@ -11,9 +13,22 @@ fn manner(name: str) -> Option<Manner> {
         "std.f64.min" | "std.f64.max" | "std.f64.clamp" | "std.f64.lerp" | "std.f64.is_nan" | "std.f64.is_finite" | "std.f64.is_infinite" => .Some(.Value)
         "std.f64.sin" | "std.f64.cos" | "std.f64.tan" | "std.f64.asin" | "std.f64.acos" | "std.f64.atan" | "std.f64.atan2" => .Some(.Value)
         "std.f64.exp" | "std.f64.ln" | "std.f64.log2" | "std.f64.log10" | "std.f64.pow" | "std.f64.hypot" => .Some(.Value)
-        "std.num.min" | "std.num.max" | "std.num.clamp" | "std.Ord.cmp" => .Some(.Value)
+        "std.num.min" | "std.num.max" | "std.num.clamp" | "std.Ord.cmp" | "std.text.cmp" => .Some(.Value)
         "std.wrapping_add" | "std.wrapping_sub" | "std.wrapping_mul" => .Some(.Value)
+        "std.text.len" | "std.text.is_empty" | "std.text.contains" | "std.text.starts_with" | "std.text.ends_with" => .Some(.Value)
+        "std.text.trim" | "std.text.split" | "std.text.lines" | "std.text.replace" | "std.text.repeat" | "std.text.join" => .Some(.Value)
+        "std.text.find" | "std.text.find_from" => .Some(.Missing)
+        "std.num.parse_i64" | "std.num.parse_f64" => .Some(.Parse)
         _ => .None
+    }
+}
+
+/// The errors of such a call.
+fn std_errors(name: str) -> Vec<str> {
+    match manner(name) ?? return [] {
+        .Missing => [EMPTY_ERROR.clone()]
+        .Parse => if name == "std.num.parse_f64" { ["std.Malformed"] } else { ["std.Malformed", "std.Overflow"] }
+        _ => []
     }
 }
 
@@ -27,6 +42,7 @@ fn std_row(row: blood.intrinsics.IntrinsicId) -> Option<str> {
         .WrappingAdd => .Some("std.wrapping_add")
         .WrappingSub => .Some("std.wrapping_sub")
         .WrappingMul => .Some("std.wrapping_mul")
+        .StrLen => .Some("std.text.len")
         _ => .None
     }
 }
@@ -100,7 +116,13 @@ fn std_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.
         "std.num.clamp" | "std.f64.clamp" => call(use_helper(mut o, "clamped"), vs)
         "std.Ord.cmp" if big => call(use_helper(mut o, "order_u64"), vs)
         "std.Ord.cmp" if t is .Float => call(use_helper(mut o, "order_f64"), vs)
-        "std.Ord.cmp" => call(use_helper(mut o, "order_of"), vs)
+        "std.Ord.cmp" | "std.text.cmp" => call(use_helper(mut o, "order_of"), vs)
+        "std.text.len" => Lua { text: "#${wrapped(vs[0], ATOM)}", level: UNARY }
+        "std.text.is_empty" => infix(vs[0], "==", atom("\"\""), COMPARE)
+        "std.text.contains" => { let c = call("string.find", [Lua { text: vs[0].text.clone(), level: 0 }, Lua { text: vs[1].text.clone(), level: 0 }, atom("1"), atom("true")]); infix(c, "~=", atom("nil"), COMPARE) }
+        "std.text.repeat" => call("string.rep", vs)
+        "std.text.join" => call("table.concat", vs)
+        "std.text.find" | "std.text.find_from" => call(use_helper(mut o, "text_find"), vs)
         _ => {
             let label = last_label(name)
             let own = match name {
@@ -109,7 +131,8 @@ fn std_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.
                 "std.f64.is_infinite" => "f64_is_infinite".clone()
                 "std.f64.ln" => "math_log".clone()
                 "std.f64.atan2" => "math_atan".clone()
-                _ => if helper("math_$label") is .Some { "math_$label" } else { "f64_$label" }
+                "std.num.parse_i64" | "std.num.parse_f64" => label.clone()
+                _ => if name.starts_with("std.text.") { "text_$label" } else if helper("math_$label") is .Some { "math_$label" } else { "f64_$label" }
             }
             if helper(own) is .None { return gap(e, "a call of `$name`")? }
             call(use_helper(mut o, own), vs)
@@ -121,4 +144,11 @@ fn std_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.
 fn wrapping(x: Input, mut o: Output, e: std.meta.Expr, t: Ty, move v: Lua) -> Lua fails { Gap } {
     let Ty.Int { signed, bits } = t else { return gap(e, "a call with a value of this type")? }
     if bits == 64 { v } else { convert(e, mut o, move v, Ty.Int { signed: true, bits: 64 }, Ty.Int { signed, bits })? }
+}
+
+/// `text[from..to]`.
+fn text_part(x: Input, mut o: Output, e: std.meta.Expr, base: std.meta.Expr, start: std.meta.Expr, end: std.meta.Expr) -> Lua fails { Gap } {
+    if !(value_ty(x, base) is .Some(t) && t is .Text) { return gap(e, "a part of a list")? }
+    let vs = values(x, mut o, [base, start, end], false)?
+    call(use_helper(mut o, "text_part"), vs)
 }

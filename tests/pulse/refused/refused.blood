@@ -34,7 +34,7 @@ fn loud(a: Loud) -> str {
 }
 
 fn part(xs: Vec<i64>) -> u64 {
-    let ys = xs[0..2] // refused: a part of a list or text
+    let ys = xs[0..2] // refused: a part of a list
     ys.len
 }
 
@@ -52,7 +52,7 @@ fn guarded(a: i64) -> i64 {
 fn half_of(a: i64) -> Option<i64> { if a > 1 { .Some(a / 2) } else { .None } }
 
 fn parsed(a: str) -> i64 {
-    std.num.parse_i64(a) ?? 0 // refused: a call of `std.num.parse_i64`
+    std.num.parse_i64_radix(a, 16) ?? 0 // refused: a call of `std.num.parse_i64_radix`
 }
 
 fn half(a: f32) -> f32 { a / 2.0 } // refused: a parameter of this type

@@ -187,6 +187,7 @@ fn value_ty(x: Input, e: std.meta.Expr) -> Option<Ty> {
         .Destructure { body, .. } => return value_ty(x, body)
         .Match { arms, .. } => { for a in arms { let t = value_ty(x, a.body); if t is .Some { return t } }; return .None }
         .Is => return .Some(Ty.Bool)
+        .ByteSlice { base, .. } => return value_ty(x, base)
         .Lit { lit: std.meta.Literal.Str { .. } } => return .Some(Ty.Text)
         .Call { args, .. } if args.len() == 1 && (x.methods.get_cloned(e.id) ?? "") == "clone" => return value_ty(x, args[0].value)
         .Call if user_target(x, e) is .Some => return .Some((user_target(x, e) ?? return .None).ret)
@@ -459,6 +460,7 @@ fn inline(x: Input, e: std.meta.Expr) -> bool {
         }
         .Propagate { value } => how(x, value) is .Some(h) && h is .Nothing && inline(x, value)
         .Move { value } => inline(x, value)
+        .ByteSlice { base, start, end } => inline(x, base) && inline(x, start) && inline(x, end)
         // `c and a or b` is right only when `a` can't be false or nil: a number.
         .If { cond, then_branch, else_branch } => leaf(x, then_branch) && leaf(x, else_branch) && inline(x, cond) && is_number(x, then_branch)
         .Let => {
@@ -602,6 +604,7 @@ fn value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
             .Std(name) => std_call(x, mut o, e, name, args)?
             l => list_call(x, mut o, e, l, args)?
         }
+        .ByteSlice { base, start, end } => text_part(x, mut o, e, base, start, end)?
         .Def { target, .. } => {
             let name = ref_name(x, target)
             if std_constant(name) is .Some(text) { return atom(text) }
@@ -1120,7 +1123,7 @@ fn gives_several(x: Input, e: std.meta.Expr) -> bool { (try reached(x, called(x,
 
 /// Whether the call is an expression that gives nil if it fails.
 fn gives_nil(x: Input, e: std.meta.Expr) -> bool {
-    match (try reached(x, e)) { .Ok(r) => r is .Pop, .Err(_) => false }
+    match (try reached(x, e)) { .Ok(r) => r is .Pop || r is .Std(name) && manner(name) is .Some(m) && m == .Missing, .Err(_) => false }
 }
 
 /// `{ f(x) }` is how a call's tuple becomes one value. As a statement it is just the call.

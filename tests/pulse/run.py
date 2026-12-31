@@ -21,7 +21,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "std_numbers", "std_exact"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "std_numbers", "std_exact", "std_text"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
 ONLY_BLOODMOON = ["std_exact"]
 
@@ -41,6 +41,10 @@ STOPS = {
     "shrinking": "for i in 0..xs.len() { let _ = xs.pop() ?? 0; say(xs[i])? }",
     "assertion": "assert n < 3; say(1)?",
     "shift": "say(1 << (n * 22).to_i64())?",
+    "part": "let s = \"abcd\"; let t = s[n..n * 2]; std.sys.Stdio.write_out(t)?",
+    "part_backwards": "let s = \"abcd\"; let t = s[n..1]; std.sys.Stdio.write_out(t)?",
+    "part_of_character": "let s = \"a\\u{e9}b\"; let t = s[0..n - 1]; std.sys.Stdio.write_out(t)?",
+    "part_from_character": "let s = \"a\\u{e9}b\"; let t = s[n - 1..s.len()]; std.sys.Stdio.write_out(t)?",
     "clamp": "say(std.num.clamp(5i64, n.to_i64(), 1))?",
     "clamp_float": "say(if (1.5f64).clamp(std.f64.NAN, n.to_f64()) > 0.0 { 1 } else { 0 })?",
     "zero": "say(7 / (n.to_i64() - 3))?",
@@ -58,6 +62,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { let xs: Vec<i6
 ENDS = {
     "uncaught": "fails { Bad, std.sys.IoError } { write(1)?; defer write(2)?; fail Bad { code: 1 } }",
     "one_type": "fails { Net } { let _ = try write(1); if true { fail Net.Slow { ms: 1 } } }",
+    "number": "fails { std.Malformed, std.Overflow, std.sys.IoError } { write(std.num.parse_i64(\"12\")?)?; write(std.num.parse_i64(\"1x\")?)? }",
     "with_status": "-> u8 fails { std.sys.IoError } { write(1)?; 7 }",
     "written": "fails { std.sys.IoError } { for i in 0i64..5 { write(i)? } }",
     "complains": "fails { std.sys.IoError } { defer std.sys.Stdio.eprintln(\"bye\"); write(1)?; std.sys.Stdio.eprintln(\"written\") }",
