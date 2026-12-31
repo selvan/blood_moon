@@ -224,14 +224,42 @@ local function shift_right(a, n)
   if a >= 0 then return a >> n end
   return ~(~a >> n)
 end"#
-        "write_out" => r#"local function write_out(text)
-  assert(io.write(text))
+        "output_lost" => r#"-- Output that can't be written ends the program, as in Blood.
+local function output_lost()
+  io.stderr:write("blood failure: std.sys.IoError\n")
+  os.exit(1)
 end"#
+        "write_out" => r#"local function write_out(text)
+  if not io.write(text) then output_lost() end
+end"#
+        "eprintln" => r#"local function eprintln(text)
+  if not io.flush() then output_lost() end
+  io.stderr:write(text, "\n")
+end"#
+        "eprint_line" => r#"local function eprint_line(text)
+  io.stderr:write(text, "\n")
+end"#
+        "try_write" => r#"-- Returns the error if the text can't be written.
+local function try_write(text)
+  local ok, _, code = io.write(text)
+  if ok then return end
+  local tag = ({ [1] = "NotPermitted", [11] = "WouldBlock", [13] = "Denied", [22] = "Invalid", [32] = "BrokenPipe" })[code]
+  return { kind = tag and { tag = tag } or { tag = "Other", code = code }, path = "<stdout>" }
+end"#
+        "io_texts" => r#"local io_texts = {
+  NotFound = "No such file or directory", Denied = "Permission denied", Exists = "File exists",
+  NotDir = "Not a directory", IsDir = "Is a directory", Invalid = "Invalid argument",
+  NotEmpty = "Directory not empty", TimedOut = "Operation timed out", BrokenPipe = "Broken pipe",
+  UnexpectedEof = "Unexpected end of file", WouldBlock = "Resource temporarily unavailable",
+  NotPermitted = "Operation not permitted", [5] = "Input/output error", [9] = "Bad file descriptor",
+  [27] = "File too large", [28] = "No space left on device", [122] = "Disk quota exceeded",
+}"#
         _ => return .None
     }
     let uses: Vec<str> = match name {
         "div_u64" => ["ult"]
         "rem_u64" => ["div_u64"]
+        "write_out" | "eprintln" => ["output_lost"]
         _ => []
     }
     .Some((uses, text.clone()))
@@ -239,5 +267,5 @@ end"#
 
 /// The order helpers are written in: each stands after what it uses.
 fn helper_order() -> Vec<str> {
-    ["sqrt", "fmod", "select", "ult", "div", "before", "before_u64", "upto_u64", "div_u64", "rem_u64", "u64_text", "u64_float", "to_i64", "f64_text", "bad_index", "list_item", "list_index", "list_clear", "repeated", "shift_count", "shift_right", "write_out"]
+    ["sqrt", "fmod", "select", "ult", "div", "before", "before_u64", "upto_u64", "div_u64", "rem_u64", "u64_text", "u64_float", "to_i64", "f64_text", "bad_index", "list_item", "list_index", "list_clear", "repeated", "shift_count", "shift_right", "output_lost", "write_out", "eprintln", "eprint_line", "try_write", "io_texts"]
 }

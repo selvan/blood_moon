@@ -172,19 +172,29 @@ fn item_value(x: Input, mut o: Output, e: std.meta.Expr, base: std.meta.Expr, in
     checked(to, .Some(t), mut o)
 }
 
+/// Gives `name` a value that takes several statements. A `defer` in it still sees the old value.
+fn assign_late(x: Input, mut o: Output, name: str, v: std.meta.Expr) -> bool fails { Gap } {
+    if !within(x, v).any(|i| x.def.exprs[i] is .Defer | .Errdefer) { return nested(x, mut o, v, Dest.Set(name.clone()), false)? }
+    let t = fresh(mut o, "t")
+    line(mut o, "local $t")
+    if nested(x, mut o, v, Dest.Set(t.clone()), false)? { return true }
+    line(mut o, "$name = $t")
+    false
+}
+
 fn assign(x: Input, mut o: Output, to: std.meta.Expr, v: std.meta.Expr) -> bool fails { Gap } {
     let simple = inline(x, v)
     match x.def.exprs[to.id] {
         .Local | .Param => {
             let name = local_name(x, o, to)?
-            if !simple { return nested(x, mut o, v, Dest.Set(name), false)? }
+            if !simple { return assign_late(x, mut o, name, v)? }
             let l = owned(x, mut o, v)?
             line(mut o, "$name = ${l.text}")
             false
         }
         .Field => {
             let name = place(x, mut o, to, !simple)?
-            if !simple { return nested(x, mut o, v, Dest.Set(name), false)? }
+            if !simple { return assign_late(x, mut o, name, v)? }
             let l = owned(x, mut o, v)?
             line(mut o, "$name = ${l.text}")
             false

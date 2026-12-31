@@ -5,6 +5,7 @@
 ///   enum with data      { tag = "Circle", r = 2.0 }; `Circle(2.0)` is { tag = "Circle", 2.0 }
 ///   Option              the value or nil
 ///   Vec, array, slice   { a, b, c }
+///   Result              { tag = "Ok", value = v } or { tag = "Err", error = e }
 namespace pulse;
 
 @derive(Copy, Eq)
@@ -41,7 +42,13 @@ struct Row {
 struct Formal { ty: Ty, binder: blood.Binder, returned: bool = false }
 
 /// A function or a constant of the package.
-struct Target { id: blood_core.DefId, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false }
+struct Target { id: blood_core.DefId, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false }
+
+/// How the program writes. `Fast`: nothing in it looks at a failed write, so that one ends it.
+/// `Checked`: a file without `main`, whose functions return the error. `Unbuffered`: some code
+/// looks at it, so that each write must be done at once.
+@derive(Copy)
+enum Writes { Fast, Checked, Unbuffered }
 
 fn Target.gives_back(t: Target) -> bool { t.params.any(|p| p.returned) }
 
@@ -53,6 +60,7 @@ struct World {
     targets: Map<str, Target> = Map.new()
     /// `std.Eq game.Point` for each hand-written implementation.
     own_impls: Set<str> = Set.new()
+    writes: Writes = .Checked
     /// What each definition's references reach.
     reach: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>> = Map.new()
 }
@@ -117,6 +125,15 @@ fn maybe_of(mut w: World, elem: Ty) -> Option<Ty> {
     let name = small_name(w, elem)
     let c = copies(w, elem)
     .Some(add_row(mut w, "$name?", "", "maybe_$name", Form.Maybe { elem }, c))
+}
+
+fn result_of(mut w: World, good: Ty, bad: Ty) -> Ty {
+    let name = small_name(w, good)
+    let c = copies(w, good) && copies(w, bad)
+    let fields: Vec<Member> = if good is .Unit { [] } else { [Member { name: "value", suffix: ".value", ty: good }] }
+    let variants: Vec<Variant> = [Variant { name: "Ok", fields }, Variant { name: "Err", fields: [Member { name: "error", suffix: ".error", ty: bad }] }]
+    let other = small_name(w, bad)
+    add_row(mut w, "$name!$other", "std.Result", "result_$name", Form.Enum { variants, plain: false }, c)
 }
 
 fn tuple_of(mut w: World, items: Vec<Ty>) -> Option<Ty> {
@@ -186,6 +203,7 @@ fn reach_of(mut w: World, mut read: blood.drive.Qv2Read, id: blood_core.DefId) -
 fn named(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, args: Vec<Ty>) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
     let name = full.get_cloned(id) ?? return .None
     if name == "std.Vec" && args.len() == 1 { return list_of(mut w, args[0], .None) }
+    if name == "std.Result" && args.len() == 2 { return if args[1] is .Shape { .Some(result_of(mut w, args[0], args[1])) } else { .None } }
     if name == "std.Option" && args.len() == 1 { return maybe_of(mut w, args[0]) }
     if w.by_key.get_cloned(name) is .Some(i) { return .Some(Ty.Shape(i)) }
     // A type that holds itself comes back here while it is being made.
@@ -214,7 +232,8 @@ fn members(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.Def
 
 fn declared(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, name: str) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
     let input = read.cs.member_at(id)? ?? return .None
-    if input.trust is .Std { return .None }
+    // These are plain data. Others in `std` may be more than their fields.
+    if input.trust is .Std && !(name is "std.NotFound" | "std.sys.IoError" | "std.sys.IoKind") { return .None }
     let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? return .None
     let d = draft.def
     let label = last_label(name)
@@ -277,6 +296,18 @@ fn written(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.Def
     }
 }
 
+/// The definition at the end of a path through what each definition refers to.
+fn path_end(mut w: World, mut read: blood.drive.Qv2Read, slots: Vec<Option<blood_core.DefId>>, path: Vec<u16>) -> Option<blood_core.DefId> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    if path.len() == 0 || path[0].to_u64() >= slots.len() { return .None }
+    let id = slots[path[0].to_u64()] ?? return .None
+    for i in 1..path.len() {
+        let next = reach_of(mut w, mut read, id)?
+        if path[i].to_u64() >= next.len() { return .None }
+        id = next[path[i].to_u64()] ?? return .None
+    }
+    .Some(id)
+}
+
 /// The type of one of a checked body's nodes. A name's path starts in the body's own slots and
 /// goes on through what each definition on the way refers to.
 fn checked_ty(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, slots: Vec<Option<blood_core.DefId>>, types: blood.Types, t: blood.TyId) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
@@ -297,14 +328,7 @@ fn checked_ty(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.
         .Named { slot, args } => {
             let given: Vec<Ty> = []
             for a in args { given.push(checked_ty(mut w, mut read, full, slots, types, a)? ?? return .None) }
-            let path = slot.slots
-            if path.len() == 0 || path[0].to_u64() >= slots.len() { return .None }
-            let id = slots[path[0].to_u64()] ?? return .None
-            for i in 1..path.len() {
-                let next = reach_of(mut w, mut read, id)?
-                if path[i].to_u64() >= next.len() { return .None }
-                id = next[path[i].to_u64()] ?? return .None
-            }
+            let id = path_end(mut w, mut read, slots, slot.slots)? ?? return .None
             named(mut w, mut read, full, id, given)?
         }
         _ => .None
@@ -403,6 +427,12 @@ fn shown(w: World, t: Ty, v: Lua, alone: bool, mut uses: Vec<str>) -> Lua {
     }
 }
 
+fn member_ty(r: Row, name: str) -> Option<Ty> {
+    let Form.Struct { fields } = r.form else { return .None }
+    for f in fields { if f.name == name { return .Some(f.ty) } }
+    .None
+}
+
 fn Row.name_shown(r: Row) -> str { last_label(r.full) }
 
 fn joined(parts: Vec<Lua>) -> str {
@@ -471,6 +501,11 @@ fn type_helper(w: World, key: str) -> Option<(Vec<str>, str)> {
         let Form.Enum { variants, .. } = r.form else { return .None }
         return .Some((uses, "local ${r.name}_${variants[k].name} = { tag = ${lua_text(variants[k].name)} }"))
     }
+    if what == "show" && r.full == "std.sys.IoKind" { return .Some((["io_texts"], "local function show_${r.name}(v)\n  return io_texts[v.tag] or io_texts[v.code] or \"Unknown error \" .. v.code\nend")) }
+    if what == "show" && r.full == "std.sys.IoError" {
+        let kind = shown(w, member_ty(r, "kind") ?? return .None, atom("v.kind"), false, mut uses).text
+        return .Some((uses, "local function show_${r.name}(v)\n  return (v.path == \"\" and \"\" or v.path .. \": \") .. $kind\nend"))
+    }
     let out = if what == "eq" { "local function eq_${r.name}(a, b)\n" } else { "local function ${what}_${r.name}(v)\n" }
     match r.form {
         .Struct { fields } => {
@@ -496,6 +531,7 @@ fn type_helper(w: World, key: str) -> Option<(Vec<str>, str)> {
                 let line = if what == "copy" { copy_fields(w, .Some(v.name.clone()), v.fields, mut own) }
                     else if what == "eq" { equal_fields(w, v.fields, mut own) }
                     else { show_fields(w, "${r.name_shown()}.${v.name}", v.fields, mut own) }
+                if what == "show" && r.full == "std.Result" && v.fields.len() == 0 { out.push("  if v.tag == \"Ok\" then return \"Result.Ok { value: () }\" end\n"); continue }
                 let skip = what == "copy" && !v.fields.any(|f| unshared(w, f.ty)) || what != "copy" && v.fields.len() == 0
                 if skip { continue }
                 for u in own { uses.push(u.clone()) }

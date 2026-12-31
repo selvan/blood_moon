@@ -19,6 +19,8 @@ struct Input {
     /// The full names behind `cfg`'s slots and behind the tree's references.
     slots: Vec<str>
     refs: Vec<str>
+    /// The types of the function's errors.
+    fails: Vec<str>
     world: World
     /// The type of each of `cfg`'s type rows, and of each local, by its slot.
     tys: Vec<Option<Ty>>
@@ -39,7 +41,8 @@ enum Dest { Drop, Return, Set(str), Parts(Vec<str>) }
 /// A name that a pattern gives to a part of a value: the part as Lua text.
 struct Bound { slot: Option<u32>, text: str, ty: Ty }
 
-struct Loop { dest: Dest, inits: Vec<str>, label: str, jumps: bool = false, breaks: bool = false }
+/// `depth`: how many ways stand around the loop.
+struct Loop { dest: Dest, inits: Vec<str>, label: str, depth: u64, jumps: bool = false, breaks: bool = false }
 
 struct Output {
     lines: Vec<str> = []
@@ -69,6 +72,15 @@ struct Output {
     small: Set<u64> = Set.new()
     /// The `mut` parameters that go back to the caller as results.
     returned: Vec<str> = []
+    /// How many Lua values the function's own result is, and how many types its errors have.
+    values: u64 = 1
+    errors: u64 = 0
+    ways: Vec<Way> = []
+    used_labels: Set<str> = Set.new()
+    /// Labels that something jumps to.
+    jumped: Set<str> = Set.new()
+    /// Locals for an error of one of several types: where the error is, and its type.
+    caught: Map<u64, (str, str)> = Map.new()
 }
 
 struct Function { id: blood_core.DefId, name: str, constant: bool, params: Vec<str>, lines: Vec<str>, helpers: Vec<str>, calls: Vec<blood_core.DefId> }
@@ -94,6 +106,8 @@ fn fresh(mut o: Output, wanted: str) -> str {
         name = "${wanted}_$n"
     }
     o.active.push(name.clone())
+    // It may be the name of something else that is gone.
+    let _ = o.steady.remove(name)
     name
 }
 
@@ -135,7 +149,22 @@ fn rows(x: Input, e: std.meta.Expr) -> Vec<u64> { x.ops_at.get_cloned(e.id) ?? [
 fn value_ty(x: Input, e: std.meta.Expr) -> Option<Ty> {
     match x.def.exprs[e.id] {
         .Local | .Param => { let s = x.locals.expr_at(e.id) ?? return .None; return x.slot_tys.get_cloned(s.to_u64()) }
-        .Move { value } | .Propagate { value } => return value_ty(x, value)
+        .Move { value } => return value_ty(x, value)
+        .Propagate { value } => {
+            let t = value_ty(x, value) ?? return .None
+            return match how(x, value) ?? return .None {
+                .None => maybe_elem(x, t)
+                .Err => match result_parts(x, t) { .Some(p) => .Some(p.0), .None => .None }
+                _ => .Some(t)
+            }
+        }
+        .Try { body, arms, .. } => {
+            let t = value_ty(x, body)
+            if t is .Some { return t }
+            for a in arms { let other = value_ty(x, a.body); if other is .Some { return other } }
+            return .None
+        }
+        .Defer { body, .. } | .Errdefer { body, .. } => return value_ty(x, body)
         .Field { field, base } => {
             let t = value_ty(x, base) ?? return .None
             if field == "len" && (t is .Text || elem_ty(x, t) is .Some) { return .Some(Ty.Int { signed: false, bits: 64 }) }
@@ -151,9 +180,11 @@ fn value_ty(x: Input, e: std.meta.Expr) -> Option<Ty> {
         .Is => return .Some(Ty.Bool)
         .Lit { lit: std.meta.Literal.Str { .. } } => return .Some(Ty.Text)
         .Call { args, .. } if args.len() == 1 && (x.methods.get_cloned(e.id) ?? "") == "clone" => return value_ty(x, args[0].value)
+        .Call if user_target(x, e) is .Some => return .Some((user_target(x, e) ?? return .None).ret)
         .FailValue { value, on_fail } => match on_fail {
-            .Default { fallback } => { let t = maybe_elem(x, value_ty(x, value) ?? return .None); return if t is .None { value_ty(x, value) } else { t } }
-            _ => return .None
+            .Default if call_errors(x, value).len() > 0 => return value_ty(x, value)
+            .Default => { let t = maybe_elem(x, value_ty(x, value) ?? return .None); return if t is .None { value_ty(x, value) } else { t } }
+            _ => ()
         }
         .Fail | .Return | .Break | .Recur => return .None
         _ => ()
@@ -162,6 +193,8 @@ fn value_ty(x: Input, e: std.meta.Expr) -> Option<Ty> {
     for i in rows(x, e) {
         match x.ops[i] {
             // A text can be handed on as bytes. It stays a text here.
+            // What a `defer` adds to the way out is not part of the value.
+            .Intrinsic { row, .. } if row is .UnwindBegin | .UnwindEnd => ()
             .Intrinsic { dst, .. } => if !(found is .Some(t) && t is .Text) { found = node_ty(x, blood.at(x.cfg.temps, dst)) }
             .Make { dst, .. } | .Call { dst, .. } => found = node_ty(x, blood.at(x.cfg.temps, dst))
             .Read { dst, .. } | .Pure { dst, .. } => if found is .None { found = node_ty(x, blood.at(x.cfg.temps, dst)) }
@@ -169,6 +202,10 @@ fn value_ty(x: Input, e: std.meta.Expr) -> Option<Ty> {
         }
     }
     found
+}
+
+fn user_target(x: Input, e: std.meta.Expr) -> Option<Target> {
+    match (try reached(x, e)) { .Ok(r) => match r { .User(t) => .Some(t.clone()), _ => .None }, .Err(_) => .None }
 }
 
 fn form_of(x: Input, t: Ty) -> Option<Form> {
@@ -254,6 +291,8 @@ enum Reached {
     Sqrt
     Cast { from: Ty, to: Ty }
     WriteOut(std.meta.Expr)
+    /// A line on the standard error.
+    Complain(std.meta.Expr)
     Clone
     Len
     IsEmpty
@@ -308,6 +347,8 @@ fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
                 }
                 // Operation 1 of `std.sys.Stdio` is `write_out` (checked by tests/pulse).
                 .Op { slot, op } if op == 1 && x.slots[slot.to_u64()] == "std.sys.Stdio" && args.len() == 2 => return Reached.WriteOut(args[1].value)
+                // Operation 4 is `eprintln`.
+                .Op { slot, op } if op == 4 && x.slots[slot.to_u64()] == "std.sys.Stdio" && args.len() == 2 => return Reached.Complain(args[1].value)
                 .Op { slot, .. } => name = x.slots[slot.to_u64()].clone()
                 _ => return gap(e, "this call")?
             }
@@ -341,7 +382,7 @@ fn changed_args(x: Input, id: u64) -> Vec<std.meta.Expr> {
 
 /// The function a call reaches, if some of its `mut` arguments come back as results.
 fn giving_back(x: Input, e: std.meta.Expr) -> Option<Target> {
-    match x.def.exprs[e.id] { .Call => (), .Propagate { value } => return giving_back(x, value), _ => return .None }
+    match x.def.exprs[e.id] { .Call => (), .Propagate => { let c = called(x, e); return if c.id == e.id { .None } else { giving_back(x, c) } }, _ => return .None }
     match (try reached(x, e)) { .Ok(r) => match r { Reached.User(t) => if t.gives_back() { .Some(t.clone()) } else { .None }, _ => .None }, .Err(_) => .None }
 }
 
@@ -387,9 +428,12 @@ fn inline(x: Input, e: std.meta.Expr) -> bool {
         .Call { args, .. } => {
             for a in args { if !inline(x, a.value) { return false } }
             if giving_back(x, e) is .Some { return false }
+            // `xs.pop()` gives nil if it fails, so that `or` can follow.
+            if call_errors(x, e).len() > 0 { return (try reached(x, e)) is .Ok(r) && r is .Pop }
             match (try reached(x, e)) { .Ok(r) => !(r is .Push | .Append | .Clear), .Err(_) => true }
         }
-        .Propagate { value } | .Move { value } => inline(x, value)
+        .Propagate { value } => how(x, value) is .Some(h) && h is .Nothing && inline(x, value)
+        .Move { value } => inline(x, value)
         // `c and a or b` is right only when `a` can't be false or nil: a number.
         .If { cond, then_branch, else_branch } => leaf(x, then_branch) && leaf(x, else_branch) && inline(x, cond) && is_number(x, then_branch)
         .Let => {
@@ -454,7 +498,8 @@ fn values_of(x: Input, mut o: Output, es: Vec<std.meta.Expr>, own: bool, late: V
         let waits = i < last && i < late.len() && late[i] && is_place(x, es[i])
         let kept = i < last && !is_constant(x, es[i]) && !waits
         let v = if waits { held_place(x, mut o, es[i])? } else if own || kept { owned(x, mut o, es[i])? } else { value(x, mut o, es[i])? }
-        if kept {
+        // The result of a call that could fail has a local already.
+        if kept && !(is_name(v.text) && !is_place(x, es[i]) && o.steady.contains(v.text)) {
             let t = fresh(mut o, "t")
             line(mut o, "local $t = ${v.text}")
             out.push(atom(t))
@@ -466,7 +511,7 @@ fn values_of(x: Input, mut o: Output, es: Vec<std.meta.Expr>, own: bool, late: V
 fn value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
     if !inline(x, e) {
         match x.def.exprs[e.id] {
-            .If | .Block | .Let | .Destructure | .TailLoop | .Match => {
+            .If | .Block | .Let | .Destructure | .TailLoop | .Match | .Try | .Defer | .Errdefer => {
                 if x.def.exprs[e.id] is .Let && text_pieces(x, e) is .Some { return text_value(x, mut o, e)? }
                 let t = fresh(mut o, "t")
                 line(mut o, "local $t")
@@ -513,24 +558,14 @@ fn value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
             Lua { text: "${wrapped(c, AND)} and ${wrapped(a, COMPARE)} or ${wrapped(b, AND)}", level: OR }
         }
         .Let => text_value(x, mut o, e)?
-        .Propagate { value: inner } => match x.def.exprs[inner.id] {
-            // Only `write_out` fails in what Pulse translates, and that ends the program.
-            .Call => {
-                if reached(x, inner)? is .Pop { return gap(e, "`?` here")? }
-                value(x, mut o, inner)?
-            }
-            _ => gap(e, "`?` here")?
-        }
+        .Propagate { value: inner } => unwrap(x, mut o, e, inner)?
         .Move { value: inner } => value(x, mut o, inner)?
         .Call { args, .. } => match reached(x, e)? {
             .User(t) => user_call(x, mut o, e, t, args, .None)?
             .Sqrt => { let v = value(x, mut o, args[0].value)?; call(use_helper(mut o, "sqrt"), [v]) }
             .Cast { from, to } => { let v = value(x, mut o, args[0].value)?; convert(e, mut o, move v, from, to)? }
-            .WriteOut(text) => {
-                if !(value_ty(x, text) is .Some(t) && t is .Text) && text_pieces(x, text) is .None { return gap(text, "writing anything but text")? }
-                let v = value(x, mut o, text)?
-                call(use_helper(mut o, "write_out"), [v])
-            }
+            .WriteOut(text) => { let v = written_text(x, mut o, text)?; call(use_helper(mut o, "write_out"), [v]) }
+            .Complain(text) => { let v = written_text(x, mut o, text)?; call(use_helper(mut o, if x.world.writes is .Fast { "eprintln" } else { "eprint_line" }), [v]) }
             .Clone => { let t = value_ty(x, e) ?? return gap(e, "a value of this type")?; let v = value(x, mut o, args[0].value)?; copy_of(x, mut o, t, v) }
             .Make { variant } => {
                 let given: Vec<std.meta.Expr> = []
@@ -592,7 +627,7 @@ fn value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
         .Is { base, pattern: p } => is_value(x, mut o, e, base, p)?
         .FailValue { value: v, on_fail } => match on_fail {
             .Default { fallback } => default_value(x, mut o, e, v, fallback)?
-            _ => gap(e, "`try` with a result")?
+            _ => { let out = fresh(mut o, "result"); try_value(x, mut o, e, v, out)? }
         }
         node => gap(e, node_text(node))?
     }
@@ -603,7 +638,7 @@ fn is_place(x: Input, e: std.meta.Expr) -> bool {
     match x.def.exprs[e.id] {
         .Local | .Param | .Def | .Field => true
         .Index { index, .. } => x.def.exprs[index.id] is .Local | .Param | .Lit
-        .FailValue { value, .. } => is_place(x, value)
+        .FailValue { value, .. } | .Propagate { value } => is_place(x, value)
         _ => false
     }
 }
@@ -636,6 +671,7 @@ fn last_use(x: Input, o: Output, e: std.meta.Expr) -> bool {
         if i > e.id { return false }
         others.push(i)
     }
+    if cleaned_up(x, e, slot) { return false }
     for i in 0..x.def.exprs.len() {
         match x.def.exprs[i] {
             // A loop would come back to it.
@@ -760,9 +796,13 @@ fn variant_value(x: Input, mut o: Output, e: std.meta.Expr, t: Ty, at: u64, give
     }
 }
 
-/// Calls a function of the package. Its `mut` arguments that Lua passes by value come back as
-/// results after its own. `into`: where its own result goes; `None`: a new local, if it needs one.
-fn user_call(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std.meta.CallArg>, into: Option<Vec<str>>) -> Lua fails { Gap } {
+fn written_text(x: Input, mut o: Output, text: std.meta.Expr) -> Lua fails { Gap } {
+    if !(value_ty(x, text) is .Some(t) && t is .Text) && text_pieces(x, text) is .None { return gap(text, "writing anything but text")? }
+    value(x, mut o, text)?
+}
+
+/// The arguments of a call, and the places that get the changed `mut` ones, as `, a, b.c`.
+fn call_args(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std.meta.CallArg>) -> (Vec<Lua>, str) fails { Gap } {
     let changes = t.params.any(|p| p.binder is .Mut)
     let last = 0
     for i in 0..args.len() { if !inline(x, args[i].value) { last = i } }
@@ -786,6 +826,13 @@ fn user_call(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std
         let v = if waits && i < last && !(p.binder is .Move) { held_place(x, mut o, a)? } else if p.binder is .Move || changes && !waits || kept { owned(x, mut o, a)? } else { value(x, mut o, a)? }
         if kept { let k = fresh(mut o, "t"); line(mut o, "local $k = ${v.text}"); given.push(atom(k)) } else { given.push(v) }
     }
+    (given, back)
+}
+
+/// Calls a function of the package. Its `mut` arguments that Lua passes by value come back as
+/// results after its own. `into`: where its own result goes; `None`: a new local, if it needs one.
+fn user_call(x: Input, mut o: Output, e: std.meta.Expr, t: Target, args: Vec<std.meta.CallArg>, into: Option<Vec<str>>) -> Lua fails { Gap } {
+    let (given, back) = call_args(x, mut o, e, t, args)?
     o.calls.push(t.id)
     let made = call(t.name, given)
     let items = tuple_items(x, t.ret)
@@ -956,31 +1003,48 @@ fn finish(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails {
                 for _ in ms { names.push(fresh(mut o, "t")) }
                 line(mut o, "local ${listed(names)}")
                 let _ = user_call(x, mut o, called(x, e), t, args, .Some(names.clone()))?
-                give(mut o, listed(names))
+                give(x, mut o, listed(names), names.len(), false)?
                 return true
             }
             _ => .None
         }
         let v = user_call(x, mut o, called(x, e), t, args, into)?
-        if dest is .Return { give(mut o, v.text); return true }
+        if dest is .Return { give(x, mut o, v.text, 1, false)?; return true }
         if dest is .Set(name) && v.text != "nil" { line(mut o, "$name = ${v.text}") }
         return false
     }
+    if x.def.exprs[e.id] is .Propagate { value: v } && call_errors(x, v).len() > 0 {
+        if dest is .Return && passes_through(x, o, v)? is .Some(t) && x.def.exprs[v.id] is .Call { args, .. } {
+            // The caller gets the same results and the same error.
+            let (given, _) = call_args(x, mut o, v, t, args)?
+            o.calls.push(t.id)
+            line(mut o, "return ${call(t.name, given).text}")
+            return true
+        }
+        if dest is .Drop {
+            let t = attempt(x, mut o, v, .Some(unwanted(x, v)))?
+            check(x, mut o, t)?
+            return false
+        }
+    }
     match dest {
         .Drop => {
+            if x.def.exprs[e.id] is .FailValue { value: v, on_fail } && on_fail is .Result { let t = attempt(x, mut o, v, .Some(unwanted(x, v)))?; leave_scope(mut o, t.mark); return false }
             let v = value(x, mut o, e)?
+            if x.def.exprs[e.id] is .Propagate | .FailValue && !inline(x, e) { return false }
             if is_call(x, e) { line(mut o, plain_call(v)) } else if matters(x, e) && v.text != "nil" { line(mut o, "local _ = ${v.text}") }
             false
         }
         .Return => {
             if value_ty(x, e) is .Some(t) && tuple_items(x, t) is .Some(ms) {
-                give(mut o, tuple_parts(x, mut o, e, ms)?)
+                let text = tuple_parts(x, mut o, e, ms)?
+                give(x, mut o, text, ms.len(), x.def.exprs[called(x, e).id] is .Call)?
                 return true
             }
             // A local's own table can go to the caller: nothing here uses it any more.
-            let mine = x.def.exprs[e.id] is .Local && x.locals.expr_at(e.id) is .Some(s) && o.own.contains(s.to_u64())
+            let mine = x.def.exprs[e.id] is .Local && x.locals.expr_at(e.id) is .Some(s) && o.own.contains(s.to_u64()) && !cleaned_up(x, e, s)
             let v = if mine { value(x, mut o, e)? } else { owned(x, mut o, e)? }
-            give(mut o, v.text)
+            give(x, mut o, v.text, 1, false)?
             true
         }
         .Set(name) => {
@@ -999,12 +1063,25 @@ fn finish(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest) -> bool fails {
     }
 }
 
-/// The call inside `f()?`.
-fn called(x: Input, e: std.meta.Expr) -> std.meta.Expr { if x.def.exprs[e.id] is .Propagate { value } { called(x, value) } else { e } }
+/// The call inside `f()?`, if it can't fail here.
+fn called(x: Input, e: std.meta.Expr) -> std.meta.Expr {
+    if x.def.exprs[e.id] is .Propagate { value } && x.def.exprs[value.id] is .Call && how(x, value) is .Some(h) && h is .Nothing { value } else { e }
+}
 
-fn give(mut o: Output, text: str) {
-    let more = listed(o.returned)
-    line(mut o, if more == "" { "return $text" } else { "return $text, $more" })
+/// `_` for each result of the call or block.
+fn unwanted(x: Input, e: std.meta.Expr) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = if value_ty(x, e) is .Some(t) { result_count(x, t) } else { 0 }
+    for _ in 0..n { out.push("_") }
+    out
+}
+
+/// The function `f`, if `return f()` is all that `return f()?` needs.
+fn passes_through(x: Input, o: Output, e: std.meta.Expr) -> Option<Target> fails { Gap } {
+    if o.ways.len() > 0 || o.returned.len() > 0 { return .None }
+    let .User(t) = reached(x, e)? else { return .None }
+    if t.gives_back() || (t.fails.len() > 1) != (o.errors > 1) { return .None }
+    .Some(t)
 }
 
 /// `{ f(x) }` is how a call's tuple becomes one value. As a statement it is just the call.
@@ -1024,6 +1101,7 @@ fn tuple_parts(x: Input, mut o: Output, e: std.meta.Expr, ms: Vec<Member>) -> st
             let slot = x.locals.expr_at(e.id) ?? return gap(e, "this name")?
             if o.split.get_cloned(slot.to_u64()) is .Some(names) { return listed(names) }
         }
+        .Propagate | .FailValue if settles(x, e) => if settled(x, mut o, e, .None)? is .Some(names) { return listed(names) }
         _ => ()
     }
     let v = value(x, mut o, e)?
@@ -1040,8 +1118,8 @@ fn tuple_parts(x: Input, mut o: Output, e: std.meta.Expr, ms: Vec<Member>) -> st
 
 fn is_call(x: Input, e: std.meta.Expr) -> bool {
     match x.def.exprs[e.id] {
-        .Propagate { value } => is_call(x, value)
-        .Call => match (try reached(x, e)) { .Ok(r) => r is .User || r is .WriteOut, .Err(_) => false }
+        .Propagate => { let c = called(x, e); c.id != e.id && is_call(x, c) }
+        .Call => match (try reached(x, e)) { .Ok(r) => r is .User || r is .WriteOut || r is .Complain, .Err(_) => false }
         _ => false
     }
 }
@@ -1066,7 +1144,8 @@ fn inner_with(x: Input, mut o: Output, bound: Vec<Bound>, e: std.meta.Expr, dest
 fn nested(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) -> bool fails { Gap } {
     let scoped = match x.def.exprs[e.id] {
         .Let => text_pieces(x, e) is .None
-        .Block | .Destructure => true
+        .Block | .Destructure | .Defer | .Errdefer | .Try => true
+        .Propagate | .FailValue => !inline(x, e)
         .TailLoop { inits, .. } => inits.len() > 0
         _ => false
     }
@@ -1087,8 +1166,8 @@ fn statement(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) 
             statement(x, mut o, body, dest, tail)?
         }
         .Destructure { value: v, else_body, pattern: p, body, .. } => {
-            if else_body is .Some { return gap(e, "`else` on a `let`")? }
-            if x.def.pats[p.id] is .Wildcard { if nested(x, mut o, v, Dest.Drop, false)? { return true } }
+            if else_body is .Some(other) { let _ = let_else(x, mut o, v, p, other, body)? }
+            else if x.def.pats[p.id] is .Wildcard { if nested(x, mut o, v, Dest.Drop, false)? { return true } }
             else if take_apart(x, mut o, v, p, body)? { return true }
             statement(x, mut o, body, dest, tail)?
         }
@@ -1118,6 +1197,17 @@ fn statement(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) 
             let left = ""
             let right = ""
             let vs = values(x, mut o, args, true)?
+            let depth = o.loops[n].depth
+            if o.ways.len() > depth {
+                // The actions still see the old values.
+                for i in 0..vs.len() {
+                    if is_fixed(o, vs[i].text) { continue }
+                    let t = fresh(mut o, "t")
+                    line(mut o, "local $t = ${vs[i].text}")
+                    vs[i] = atom(t)
+                }
+                if clean(x, mut o, depth, false)? { return true }
+            }
             for i in 0..vs.len() {
                 let name = o.loops[n].inits[i].clone()
                 if vs[i].text == name { continue }
@@ -1137,17 +1227,22 @@ fn statement(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) 
             let to = copy_dest(o.loops[n].dest)
             if statement(x, mut o, v, to, false)? && !is_unit(x, v) { return true }
             o.loops[n].breaks = true
+            if clean(x, mut o, o.loops[n].depth, false)? { return true }
             line(mut o, "break")
             true
         }
         .Return { value: v } => {
             if node_ty(x, x.cfg.header.ret) is .Some(t) && t is .Unit {
                 if statement(x, mut o, v, Dest.Drop, false)? { return true }
-                line(mut o, if o.returned.len() == 0 { "return".clone() } else { "return ${listed(o.returned)}" })
+                give(x, mut o, "", 0, false)?
                 return true
             }
             statement(x, mut o, v, Dest.Return, false)?
         }
+        .Fail { value: v } => { fail_statement(x, mut o, v)?; true }
+        .Try { body, arms, pass_on } => try_statement(x, mut o, body, arms, pass_on, dest, tail)?
+        .Defer { action, body } => defer_statement(x, mut o, action, body, false, dest, tail)?
+        .Errdefer { action, body } => defer_statement(x, mut o, action, body, true, dest, tail)?
         _ => finish(x, mut o, e, dest)?
     }
 }
@@ -1156,7 +1251,7 @@ fn statement(x: Input, mut o: Output, e: std.meta.Expr, dest: Dest, tail: bool) 
 fn bind(x: Input, mut o: Output, v: std.meta.Expr, slot: Option<u32>, body: std.meta.Expr) -> bool fails { Gap } {
     if slot is .Some(s) && in_parts(x, s, v) is .Some(ms) { return bind_parts(x, mut o, v, s, ms)? }
     let made = match x.def.exprs[v.id] {
-        .If | .Block | .Let | .Destructure | .TailLoop | .Match => !inline(x, v) && text_pieces(x, v) is .None
+        .If | .Block | .Let | .Destructure | .TailLoop | .Match | .Try | .Defer | .Errdefer => !inline(x, v) && text_pieces(x, v) is .None
         _ => giving_back(x, v) is .Some
     }
     if made {
@@ -1166,6 +1261,16 @@ fn bind(x: Input, mut o: Output, v: std.meta.Expr, slot: Option<u32>, body: std.
         let gone = nested(x, mut o, v, Dest.Set(name.clone()), false)?
         if slot is .Some(i) { o.names.insert(i.to_u64(), name); o.own.insert(i.to_u64(), v.id) }
         return gone
+    }
+    if settles(x, v) && value_ty(x, v) is .Some(t) && result_count(x, t) == 1 {
+        let name = fresh(mut o, slot_name(x, slot))
+        let _ = settled(x, mut o, v, .Some([name.clone()]))?
+        if slot is .Some(i) {
+            if copies(x.world, t) { o.own.insert(i.to_u64(), v.id) }
+            if is_assigned(x, i) { let _ = o.steady.remove(name) }
+            o.names.insert(i.to_u64(), name)
+        }
+        return false
     }
     if x.def.exprs[v.id] is .FailValue { value: first, on_fail: std.meta.OnFail.Default { fallback } } && !inline(x, v) {
         can_default(x, v, first)?
@@ -1178,10 +1283,31 @@ fn bind(x: Input, mut o: Output, v: std.meta.Expr, slot: Option<u32>, body: std.
         if slot is .Some(i) { o.names.insert(i.to_u64(), name) }
         return false
     }
+    if x.def.exprs[v.id] is .Propagate { value: first } && how(x, first) is .Some(h) && h is .None && !is_place(x, first) {
+        let name = fresh(mut o, slot_name(x, slot))
+        let l = value(x, mut o, first)?
+        line(mut o, "local $name = ${l.text}")
+        leave_if_none(x, mut o, name)?
+        if slot is .Some(i) {
+            if !is_assigned(x, i) { let _ = o.steady.insert(name.clone()) }
+            o.names.insert(i.to_u64(), name)
+        }
+        return false
+    }
+    if x.def.exprs[v.id] is .FailValue { value: first, on_fail } && on_fail is .Result {
+        let name = fresh(mut o, slot_name(x, slot))
+        let l = try_value(x, mut o, v, first, name)?
+        if l.text != name { line(mut o, "local $name = ${l.text}") }
+        if slot is .Some(i) {
+            o.names.insert(i.to_u64(), name.clone())
+            if is_assigned(x, i) { let _ = o.steady.remove(name) }
+        }
+        return false
+    }
     let shares = stays(x, v, slot, body)
     if slot is .Some(s) && !(shares && is_place(x, v)) && value_ty(x, v) is .Some(t) && copies(x.world, t) { o.own.insert(s.to_u64(), v.id) }
     let l = if shares { value(x, mut o, v)? } else { owned(x, mut o, v)? }
-    if value_ty(x, v) is .Some(t) && t is .Unit { line(mut o, l.text); return false }
+    if value_ty(x, v) is .Some(t) && t is .Unit { if l.text != "nil" { line(mut o, l.text) }; return false }
     let name = declare(x, mut o, slot)
     if slot is .Some(s) && !is_assigned(x, s) { let _ = o.steady.insert(name.clone()) }
     line(mut o, "local $name = ${l.text}")
@@ -1291,7 +1417,7 @@ fn loop_body(x: Input, mut o: Output, body: std.meta.Expr) -> bool fails { Gap }
 fn new_loop(mut o: Output, dest: Dest, inits: Vec<str>) {
     o.labels += 1
     let label = if o.labels == 1 { "continue" } else { "continue_${o.labels}" }
-    o.loops.push(Loop { dest: copy_dest(dest), inits: inits.clone(), label })
+    o.loops.push(Loop { dest: copy_dest(dest), inits: inits.clone(), label, depth: o.ways.len() })
 }
 
 fn tail_loop(x: Input, mut o: Output, e: std.meta.Expr, inits: Vec<std.meta.LoopInit>, body: std.meta.Expr, dest: Dest) -> bool fails { Gap } {
@@ -1413,10 +1539,9 @@ fn node_text(n: std.meta.ExprNode) -> str {
     match n {
         .ByteSlice => "a part of a list or text"
         .Buffer => "a buffer"
-        .Fail | .Try | .FailValue => "`fail`, `try` and `catch`"
+        .Fail => "a failure inside an expression"
         .Provide | .ProvideItems => "`provide`"
         .Closure | .CallClosure => "a closure"
-        .Defer | .Errdefer => "`defer`"
         .Scope | .All | .Race | .Fork | .WithTimeout => "tasks"
         .Region => "a region"
         .Break | .Recur | .Return => "a jump inside an expression"
@@ -1444,8 +1569,11 @@ fn translate(x: Input, id: blood_core.DefId, target: Target, taken: Set<str>) ->
             if !is_assigned(x, i.to_u32()) { let _ = o.steady.insert(params[i].clone()) }
         }
         let ret = node_ty(x, x.cfg.header.ret) ?? return whole("a result of this type")?
+        if target.fails.contains("") { return whole("an error of this type")? }
+        o.values = result_count(x, ret)
+        o.errors = target.fails.len()
         let gone = statement(x, mut o, x.body, if ret is .Unit { Dest.Drop } else { Dest.Return }, false)?
-        if ret is .Unit && !gone && o.returned.len() > 0 { line(mut o, "return ${listed(o.returned)}") }
+        if ret is .Unit && !gone && o.returned.len() > 0 { line(mut o, "return ${more_results(o)}") }
     } else {
         o.indent = 0
         if !inline(x, x.body) { return whole("a constant that needs more than one expression")? }

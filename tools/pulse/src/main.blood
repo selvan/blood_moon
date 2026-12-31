@@ -93,7 +93,7 @@ fn helper_after(w: World, name: str, mut done: Set<str>, mut sorted: Vec<str>) {
     sorted.push(name.clone())
 }
 
-fn lua_file(file: str, w: World, helpers: Vec<str>, fs: Vec<Function>, exports: Vec<str>, main: Option<str>, status: bool) -> str {
+fn lua_file(file: str, w: World, helpers: Vec<str>, fs: Vec<Function>, exports: Vec<str>, main: Option<Target>) -> str {
     let out = "-- Made by Pulse from $file. Change that file, not this one.\n"
     let first = true
     for h in helpers {
@@ -121,13 +121,64 @@ fn lua_file(file: str, w: World, helpers: Vec<str>, fs: Vec<Function>, exports: 
         for l in f.lines { out.push(l); out.push("\n") }
         out.push("end\n")
     }
-    if main is .Some(m) { out.push(if status { "\nos.exit($m())\n" } else { "\n$m()\n" }) }
+    if main is .Some(m) { out.push("\n"); out.push(start_text(m, w.writes, helpers)) }
     else if exports.len() > 0 {
         out.push("\nreturn {\n")
         for e in exports { out.push("  $e = $e,\n") }
         out.push("}\n")
     }
     out
+}
+
+/// Runs `main`, and ends the program as Blood does.
+fn start_text(m: Target, writes: Writes, helpers: Vec<str>) -> str {
+    let out = if writes is .Unbuffered { "-- Some code looks at a failed write, so each one is done at once.\nio.stdout:setvbuf(\"no\")\n" } else { "" }
+    let status = !(m.ret is .Unit)
+    let flush = writes is .Fast && helpers.contains("write_out")
+    if m.fails.len() == 0 && !flush { out.push(if status { "os.exit(${m.name}())\n" } else { "${m.name}()\n" }); return out }
+    let names: Vec<str> = []
+    if status { names.push("status") }
+    if m.fails.len() > 0 { names.push("err") }
+    if m.fails.len() > 1 { names.push("kind") }
+    if names.len() > 0 { out.push("local ${listed(names)} = ") }
+    out.push("${m.name}()\n")
+    // A lost write came before any other error.
+    if flush { out.push("if not io.flush() then output_lost() end\n") }
+    if m.fails.len() > 0 {
+        let what = if m.fails.len() > 1 { "\"blood failure: \", kind, \"\\n\"" } else { lua_text("blood failure: ${m.fails[0]}\n") }
+        out.push("if err then\n  io.stderr:write($what)\n  os.exit(1)\nend\n")
+    }
+    if status { out.push("os.exit(status)\n") }
+    out
+}
+
+/// Whether a failed write ends the program at once. If not, functions pass its error on.
+fn choose_writes(mut w: World, inputs: Map<u64, Input>, sorted: Vec<u64>, all: Vec<blood_core.DefName>, has_main: bool) {
+    if !has_main { return }
+    let minds = false
+    let cleans = false
+    let says = false
+    for i in sorted {
+        let x = inputs.get_cloned(i) ?? continue
+        x.world = w.clone()
+        if minds_writes(x) { minds = true; break }
+        if has_cleanups(x) && x.fails.contains(WRITE_ERROR) { cleans = true }
+        if complains(x) { says = true }
+    }
+    if minds || cleans && says { w.writes = .Unbuffered; return }
+    w.writes = .Fast
+    let names: Vec<str> = []
+    for i in sorted {
+        let x = inputs.get_view(i) ?? continue
+        if x.fails.contains(WRITE_ERROR) { names.push(blood.declared_join(all[i].ns, all[i].label)) }
+    }
+    for n in names {
+        let t = w.targets.get_cloned(n) ?? continue
+        let kept: Vec<str> = []
+        for f in t.fails { if f != WRITE_ERROR { kept.push(f.clone()) } }
+        t.fails = kept
+        w.targets.insert(n.clone(), t)
+    }
 }
 
 fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt, blood.emit.EmitFault, blood.drive.CliError, blood.query.QueryFault, std.sys.IoError } {
@@ -229,6 +280,7 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
         inputs.insert(i, move x)
         continue(at + 1)
     }
+    choose_writes(mut world, inputs, sorted, names, main is .Some)
     find_returned(mut world, inputs, sorted, names)
     // Names of helpers and shared variants must differ from the program's own.
     for i in 0..world.rows.len() {
@@ -263,15 +315,15 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     for f in fs { for h in f.helpers { helper_after(world, h, mut done, mut helpers) } }
     let parts = fs.len() + helpers.len()
     if parts > 190 { std.sys.Stdio.eprintln("pulse: $parts functions, constants and helpers are too many for one Lua file"); return 1 }
-    let status = false
+    let start: Option<Target> = .None
     if main is .Some(m) {
         for t in world.targets.values_view() {
-            if t.name != m || t.ret is .Unit { continue }
-            if !(t.ret is .Int { signed, bits } && !signed && bits == 8) { std.sys.Stdio.eprintln("pulse: `main` returns nothing or a u8"); return 1 }
-            status = true
+            if t.name != m { continue }
+            start = .Some(t.clone())
+            if !(t.ret is .Unit) && !(t.ret is .Int { signed, bits } && !signed && bits == 8) { std.sys.Stdio.eprintln("pulse: `main` returns nothing or a u8"); return 1 }
         }
     }
-    std.sys.Fs.write(o.out, std.bytes.of_str(lua_file(file_name(o.file), world, helpers, fs, exports, main, status)))?
+    std.sys.Fs.write(o.out, std.bytes.of_str(lua_file(file_name(o.file), world, helpers, fs, exports, start)))?
     0
 }
 
@@ -300,7 +352,7 @@ fn describe(x: Input, id: blood_core.DefId, name: str) -> Target {
             params.push(Formal { ty, binder })
         }
     }
-    Target { id, name: name.clone(), ret: node_ty(x, x.cfg.header.ret) ?? Ty.Unit, params, constant: x.func is .None }
+    Target { id, name: name.clone(), ret: node_ty(x, x.cfg.header.ret) ?? Ty.Unit, params, constant: x.func is .None, fails: x.fails.clone(), can_fail: x.fails.len() > 0 }
 }
 
 /// Which `mut` parameters come back as results: those Lua passes by value, those that get a whole
@@ -388,6 +440,11 @@ fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_cor
     }
     let tys: Vec<Option<Ty>> = []
     for i in 0..cfg.types.nodes.len() { tys.push(checked_ty(mut w, mut read, full, slot_ids, cfg.types, blood.Ordinal.of(i))?) }
+    let fails: Vec<str> = []
+    for p in cfg.header.fails {
+        // An error without a known name is refused where the function is translated.
+        fails.push(match path_end(mut w, mut read, slot_ids, p.slots)? { .Some(id) => full.get_cloned(id) ?? "", .None => "" })
+    }
     let slot_tys: Map<u64, Ty> = Map.new()
     let local_rows = cfg.locals.clone()
     let locals_all = local_rows.take_rows()
@@ -406,7 +463,7 @@ fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_cor
         if def.exprs[i] is .Local { named.insert(slot, (named.get_cloned(slot) ?? 0) + 1) } else { parted.insert(slot, (parted.get_cloned(slot) ?? 0) + 1) }
     }
     note_changes(mut w, cfg, tys, ops, slots)
-    .Some(Input { def: def.clone(), func, body, cfg: cfg.clone(), ops, ops_at, slots, refs, world: World {}, tys, slot_tys, named, parted, methods, locals, local_names: ctx.smap.locals.clone() })
+    .Some(Input { def: def.clone(), func, body, cfg: cfg.clone(), ops, ops_at, slots, refs, fails, world: World {}, tys, slot_tys, named, parted, methods, locals, local_names: ctx.smap.locals.clone() })
 }
 
 /// Marks the types whose values this body changes in place.

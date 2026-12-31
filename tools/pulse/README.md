@@ -25,7 +25,8 @@ Otherwise it returns a table of the file's `pub` functions.
 - `let`, assignment, `if`, blocks, `for` over a range or a list, `while`, `loop` with and without values, `break`, `continue`, `return`.
 - `+ - * / %`, comparisons, `&& || !`, `& | ^ ~ << >>`, conversions between integers and between `i64`/`u64` and `f64`.
 - `match` and `is`, with variants, numbers, text, tuples, `|` and guards.
-- `const`, `assert`, text such as `"height $h"`, `std.sys.Stdio.write_out` and `std.f64.sqrt`.
+- Failures: `fails`, `fail`, `?`, `??`, `try` with and without `catch`, `let .Some(x) = v else { ... }`, `defer` and `errdefer`.
+- `const`, `assert`, text such as `"height $h"`, `write_out` and `eprintln` of `std.sys.Stdio`, and `std.f64.sqrt`.
 - The operations on lists: `[a, b]`, `[x * 2 for x in xs]`, `xs[i]`, `xs.len()`, `is_empty`, `push`, `xs.pop() ?? d`, `clear`.
 - `@derive` for `Copy`, `Eq` and `Show`, and `.clone()`.
 
@@ -38,12 +39,27 @@ Otherwise it returns a table of the file's `pub` functions.
 | enum with data | a table with a `tag`: `{ tag = "Circle", radius = 2.0 }` |
 | `Option<T>` | the value or `nil` |
 | `Vec<T>`, `[T; N]` | a table that counts from 1 |
+| `Result<T, E>` | `{ tag = "Ok", value = v }` or `{ tag = "Err", error = e }` |
 
 Blood copies a `Copy` struct, Lua shares its table. Pulse writes a copy, unless nothing can tell the difference.
 A number, `bool` or text that a function changes through a `mut` parameter comes back as an extra result: `n = add(n)`.
 
+A function that fails returns `nil` and the error. No table is made if it doesn't fail:
+
+| Blood | Lua |
+|---|---|
+| `fail Bad { code: 4 }` | `return nil, { code = 4 }` |
+| `let v = f()?` | `local v, err = f()`, then `if err then return nil, err end` |
+| `let v = f() ?? 0` | `local v, err = f()`, then `if err then v = 0 end` |
+| `try { ... } catch { ... }` | a block, which a failure leaves with `goto`, and `if err then ... end` after it |
+| `defer`, `errdefer` | the action, written before each way out |
+
+This also holds for the `pub` functions of a file without `main`. If a function can fail with several types, the type's
+name follows: `return nil, err, "game.Bad"`. A function without a result returns only the error. Changed `mut` parameters
+come last, also after a failure.
+
 For anything else, Pulse gives an error with the file and line, and writes no Lua.
-That includes failures (`fail`, `try`, `?`), type parameters, closures, `Map`, `f32`, own `Eq` or `Show`, and lists of `Option`.
+That includes type parameters, closures, `Map`, `f32`, own `Eq` or `Show`, and lists of `Option`.
 
 ## Where Lua differs
 
@@ -54,11 +70,19 @@ around, and smaller ones become too large for their type. If a program never ove
 
 **A wrong index, a failed `assert` and a wrong shift** stop the program, as in Blood, but with another message.
 
+**Output that can't be written**, as on a full disk, ends the program with the same message and status, but often later:
+Lua collects output and writes it in larger parts. If some code looks at such a failure (`try`, `??`), or a `defer` could
+show it, each write is done at once, as in native Blood. That is slower: about 20 µs for each write in Blood Moon.
+
 ## Speed
 
 The Lua is slower than good Lua written by hand, mostly because each small struct that a function returns is a new table.
-In a small game with 60 ships (`tests/pulse/speed`), a frame took 0.78 ms in Blood Moon and 0.40 ms in C Lua. The same game
-written by hand took 0.27 ms and 0.13 ms. It made almost no garbage, Pulse's Lua 170 KB a frame in C Lua.
+In a small game with 60 ships (`tests/pulse/speed`), a frame took 0.87 ms in Blood Moon and 0.39 ms in C Lua. The same game
+written by hand took 0.29 ms and 0.12 ms. It made almost no garbage, Pulse's Lua 170 KB a frame in C Lua.
+
+Failures add little. A loop of calls with `?` was 4% slower in Blood Moon and 2% slower in C Lua than Lua written by hand
+that also rounds with `math.fmod`. With Lua's own `%`, which rounds negative numbers differently, the handwritten loop was
+38% faster in Blood Moon and 14% faster in C Lua.
 
 ## Tests
 

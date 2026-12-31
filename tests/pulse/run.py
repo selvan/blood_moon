@@ -3,8 +3,8 @@
 
     tests/pulse/run.py --blood BLOOD --bloodmoon ./bloodmoon --lua lua5.5 [--pulse tools/pulse/pulse] [--random N] [--seed S]
 
-1. Each program in `cases`, and 2 * N random functions, run natively, in Blood Moon and in C Lua, with equal output.
-   Programs with a wrong index and the like stop in all three.
+1. Each program in `cases`, and 3 * N random functions, run natively, in Blood Moon and in C Lua, with equal output.
+   Programs with a wrong index and the like stop in all three. Those that fail end with the same message and status.
 2. Each line in `refused` marked `refused: X` gives "Pulse can't translate X yet" at that line, and nothing else does.
 3. A program that Blood refuses gives Blood's own error, and a file with two `main`s an error of Pulse's own.
    After any error, no Lua file is written.
@@ -21,7 +21,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers"]
 
 # Each of these must stop the program, natively and in Lua. What they wrote before must be equal.
 STOPS = {
@@ -48,6 +48,29 @@ fn add(mut n: i64) { n += 1 }
 fn say(n: i64) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$n\\n")? }
 fn go(mut xs: Vec<i64>, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } { say(0)?; %s }
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { let xs: Vec<i64> = [1, 2, 3]; go(mut xs, 3)? }
+"""
+
+# How programs end that fail or can't write: the same output, message and status, also with a full disk.
+ENDS = {
+    "uncaught": "fails { Bad, std.sys.IoError } { write(1)?; defer write(2)?; fail Bad { code: 1 } }",
+    "one_type": "fails { Net } { let _ = try write(1); if true { fail Net.Slow { ms: 1 } } }",
+    "with_status": "-> u8 fails { std.sys.IoError } { write(1)?; 7 }",
+    "written": "fails { std.sys.IoError } { for i in 0i64..5 { write(i)? } }",
+    "complains": "fails { std.sys.IoError } { defer std.sys.Stdio.eprintln(\"bye\"); write(1)?; std.sys.Stdio.eprintln(\"written\") }",
+    "caught": """-> u8 {
+    let lost = 0u8
+    for i in 0i64..3 { try { write(i)? } catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("lost $i: $path $kind"); lost += 1 } } }
+    try { write(9)? } catch { e => std.sys.Stdio.eprintln("again: $e") }
+    let r = try write(4)
+    if r is .Err(e) && e.kind is .Other { code } { std.sys.Stdio.eprintln("code $code") }
+    lost
+}""",
+}
+ENDS_HEAD = """namespace ends.%s
+struct Bad { code: i64 }
+enum Net { Down, Slow { ms: i64 } }
+fn write(n: i64) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("line $n\\n")? }
+pub fn main() %s
 """
 
 
@@ -173,6 +196,7 @@ class Random:
 class RandomData:
     """Random functions that copy, change, compare and take apart structs, enums, options and lists."""
 
+    NAME = "random_data"
     HEAD = """namespace random_data
 @derive(Copy, Eq, Show) struct V { a: i64, b: f64 = 0.5 }
 @derive(Copy, Eq, Show) struct Two { p: V, q: V, n: i64 }
@@ -264,10 +288,10 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
         made = [self.function(i) for i in range(self.count)]
         for _ in range(6):
             text = self.whole(made)
-            with open(os.path.join(work, "random_data.blood"), "w") as h:
+            with open(os.path.join(work, self.NAME + ".blood"), "w") as h:
                 h.write(text)
             said = "".join(run([blood, "check", "--db", os.path.join(work, "db"), "--all-errors"], cwd=work)[1:])
-            bad = {int(n) for n in re.findall(r"random_data[.:]g(\d+)\)", said)}
+            bad = {int(n) for n in re.findall(self.NAME + r"[.:]g(\d+)\)", said)}
             if not bad:
                 break
             made = [None if i in bad else f for i, f in enumerate(made)]
@@ -292,7 +316,80 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
 }}"""
 
 
-def run(cmd, cwd=None, env=None):
+class RandomFails(RandomData):
+    """The same, in functions that fail, catch and clean up. Each says how it ended and what its actions noted."""
+
+    NAME = "random_fails"
+    HEAD = RandomData.HEAD.replace("random_data", "random_fails") + """@derive(Copy, Eq, Show) struct X { c: i64, v: V }
+@derive(Copy, Eq, Show) enum Y { Zero, Big { n: i64 } }
+fn risk(n: i64) -> i64 fails { X } { if n % 3 == 0 { fail X { c: n % 1000, v: make(n) } }; n % 1000 }
+fn risky(mut n: i64, k: i64) -> i64 fails { X, Y } { n = (n + 1) % 1000; if k % 5 == 0 { fail .Zero }; if k % 7 == 1 { fail Y.Big { n } }; let r = risk(k)?; n = (n + r) % 1000; r }
+fn risk_v(v: V, mut u: V) -> V fails { Y } { u.a = (u.a + 1) % 1000; if v.a % 4 == 0 { fail Y.Big { n: v.a } }; V { b: 2.0, ..v } }
+fn risk_two(n: i64) -> (i64, V) fails { X } { (risk(n)?, make(n + 1)) }
+fn risk_no(mut l: Vec<i64>, n: i64) fails { Y } { grow(mut l, n); if n % 4 == 1 { fail Y.Zero } }
+fn maybe(n: i64) -> Option<i64> { if n % 2 == 0 { .Some(n % 1000) } else { .None } }
+fn note(mut l: Vec<i64>, n: i64) { l.push(n % 1000) }
+"""
+    ARMS = ["X { c, .. } if c > 5 => {0}, _ => {1}", "_ => {0}", "X { c, v: k } => { u = k; {0} }, Y.Zero => {1}, Y.Big { n: k } => k", "Y.Big { .. } | X { c: 3 } => {0}, _ => ?", "Y.Zero => {0}, q => fail q", "X { c, .. } => fail Y.Big { n: c }, _ => {1}"]
+
+    def int(self, d=2):
+        r = self.r
+        if d <= 0 or r.random() < 0.55:
+            return super().int(d)
+        i = lambda: self.int(d - 1)
+        some = lambda: r.choice(["n", "m", "two.n"])
+        return r.choice([
+            lambda: f"risk({i()})?", lambda: f"risky(mut {some()}, {i()})?", lambda: f"(risk({i()}) ?? {i()})", lambda: f"(risky(mut {some()}, {i()}) ?? {i()})",
+            lambda: f"risk_v({self.v(d - 1)}, mut {self.vplace()})?.a", lambda: f"(match try risk({i()}) {{ .Ok(k) => k, .Err(X {{ c, .. }}) => -c }})", lambda: f"({self.list()}.pop() ?? {i()})",
+            lambda: f"{{ let (k, t) = risk_two({i()})?; (k + t.a) % 1000 }}", lambda: f"{{ let (k, t) = risk_two({i()}) ?? (1, v); (k + t.a) % 1000 }}", lambda: f"(try {{ {i()} + risky(mut {some()}, {i()})? }} catch {{ {self.arms(d)} }})",
+            lambda: f"{{ let .Some(k) = maybe({i()}) else {{ fail Y.Zero }}; k }}", lambda: f"{{ let k: Option<i64> = try risk({i()}); k ?? {i()} }}", lambda: f"{{ defer note(mut log, {self.int(0)}); {i()} }}",
+        ])()
+
+    def arms(self, d):
+        text = self.r.choice(self.ARMS)
+        return text.replace("{0}", self.int(d - 1)).replace("{1}", self.int(d - 1))
+
+    def statement(self, d):
+        r = self.r
+        if r.random() < 0.5:
+            return super().statement(d)
+        body = lambda: "; ".join(self.statement(d - 1) for _ in range(r.randint(1, 3)))
+        simple = [
+            lambda: f"defer note(mut log, {r.choice(['n', 'm', 'v.a'])})", lambda: f"errdefer note(mut log, {r.choice(['n', '-m', 'u.a'])})", lambda: f"defer {{ {r.choice(['n', 'm', 'v.a'])} = {self.int(1)}; note(mut log, n) }}",
+            lambda: f"defer {{ let _ = {self.int(1)}; note(mut log, 7) }}", lambda: f"risk_no(mut {self.list()}, {self.int()})?", lambda: f"let _ = try risk_no(mut {self.list()}, {self.int()})", lambda: f"if {self.bool()} {{ fail {r.choice(['Y.Zero', f'X {{ c: {self.int(1)}, v: {self.v(1)} }}'])} }}",
+            lambda: f"if {self.bool()} {{ return \"early $n $v\" }}", lambda: f"let k = {self.int()}; m = k", lambda: f"let k = risk_v({self.v()}, mut {self.vplace()})?; k.a += 1; u = k",
+            lambda: f"let k = try risk({self.int()}); note(mut log, if k is .Err(X {{ c, .. }}) {{ c }} else {{ 1 }})",
+        ]
+        if d <= 0 or r.random() < 0.6:
+            return r.choice(simple)()
+        jump = lambda: f"if {self.bool(1)} {{ {r.choice(['continue', 'break'])} }}"
+        return r.choice([
+            lambda: f"try {{ {body()}; let _ = risky(mut n, {self.int(1)})?; {body()} }} catch {{ X {{ c, v: k }} => {{ m = c; v = k; {body()} }}, Y.Zero => {{ {body()} }}, {r.choice(['_ => {}', '_ => ?', 'q => fail q', 'Y.Big { n: k } => { n = k }'])} }}",
+            lambda: f"for i in 0..{r.randint(1, 4)} {{ defer note(mut log, n); {body()}; {jump()}; {body()} }}", lambda: f"for i in 0..{r.randint(1, 4)} {{ try {{ {jump()}; {body()}; m = risky(mut n, {self.int(1)})? }} catch {{ X {{ .. }} => {jump()}, _ => {{ {body()} }} }} }}",
+            lambda: f"{{ {body()}; errdefer note(mut log, m); {body()} }}",
+        ])()
+
+    def whole(self, made):
+        text = super().whole(made)
+        head, main = text.split("pub fn main()")
+        for i in range(self.count):
+            main = re.sub(r'\$\{g%d\((\S+), (.*?\})\)\}' % i, r'${told_%d(\1, \2)}' % i, main)
+        tellers = [f"""fn told_{i}(a: i64, v: V) -> str {{
+    let log: Vec<i64> = []; let count = 0i64
+    let end = try {{ g{i}(a, v, mut log, mut count)? }} catch {{ X {{ c, v }} => "X $c $v", Y.Zero => "Zero", Y.Big {{ n }} => "Big $n" }}
+    "$end $log $count"
+}}""" for i, f in enumerate(made) if f]
+        return head + "\n".join(tellers) + "\npub fn main()" + main
+
+    def function(self, i):
+        return super().function(i).replace("v0: V) -> str {", "v0: V, mut log: Vec<i64>, mut count: i64) -> str fails { X, Y } {\n    count = a; defer { count += 1 }")
+
+
+def run(cmd, cwd=None, env=None, stdout=None):
+    if stdout:
+        with open(stdout, "w") as out:
+            p = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, cwd=cwd, env=env, timeout=600)
+        return p.returncode, "", p.stderr.decode(errors="replace")
     p = subprocess.run(cmd, capture_output=True, cwd=cwd, env=env, timeout=600)
     return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
 
@@ -350,15 +447,22 @@ def main():
     data = package("random_data", [])
     kinds = RandomData(a.seed, a.random)
     kinds.program(blood, data)
+    failing = package("random_fails", [])
+    # Each of these is two functions, and one Lua file holds about 190.
+    fails = RandomFails(a.seed, min(a.random, 80))
+    fails.program(blood, failing)
+    last = package("ends", [(n, ENDS_HEAD % (n, "needs { std.sys.Stdio } " + text if not text.startswith("-> u8") else "-> u8 needs { std.sys.Stdio }" + text[5:])) for n, text in ENDS.items()])
     stops = package("stops", [(n, STOP_HEAD % (n, body)) for n, body in STOPS.items()])
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        builds = [pool.submit(native, cases, ["cases." + n for n in CASES]), pool.submit(native, made, ["random"]), pool.submit(native, data, ["random_data"]), pool.submit(native, stops, ["stops." + n for n in STOPS])]
+        builds = [pool.submit(native, cases, ["cases." + n for n in CASES]), pool.submit(native, made, ["random"]), pool.submit(native, data, ["random_data"]), pool.submit(native, failing, ["random_fails"]), pool.submit(native, last, ["ends." + n for n in ENDS]), pool.submit(native, stops, ["stops." + n for n in STOPS])]
         for b in builds:
             b.result()
         luas = [pool.submit(lambda n, db, path: (n, compare(path, db, n)), n, db, path) for n, db, path in
-                [("cases." + n, "db-" + n, os.path.join(cases, n + ".blood")) for n in CASES] + [("random", "db-random", os.path.join(made, "random.blood")), ("random_data", "db-random-data", os.path.join(data, "random_data.blood"))]]
+                [("cases." + n, "db-" + n, os.path.join(cases, n + ".blood")) for n in CASES] + [("random", "db-random", os.path.join(made, "random.blood")), ("random_data", "db-random-data", os.path.join(data, "random_data.blood")), ("random_fails", "db-random-fails", os.path.join(failing, "random_fails.blood"))]]
         ends = [pool.submit(lambda n: (n, compare(os.path.join(stops, n + ".blood"), "db-stop-" + n, n)), n) for n in STOPS]
+        finals = [pool.submit(lambda n: (n, compare(os.path.join(last, n + ".blood"), "db-end-" + n, n)), n) for n in ENDS]
+        finals = [f.result() for f in finals]
         programs = [l.result() for l in luas]
         ends = [e.result() for e in ends]
     stopped = 0
@@ -371,6 +475,18 @@ def main():
             fail("stops." + name, f"native {want[:2]}, Blood Moon {got[0]}, C Lua {got[1]}")
         else:
             stopped += 1
+    ended = 0
+    for name, path in finals:
+        if not path or not os.path.exists(os.path.join(work, "ends." + name)):
+            continue
+        for full in [None] + ["/dev/full"] * os.path.exists("/dev/full"):
+            want, *got = [run(cmd, stdout=full) for cmd in ([os.path.join(work, "ends." + name)], [moon, "run", path], [lua, path])]
+            if any(g != want for g in got):
+                fail(f"ends.{name}", f"with {full or 'a pipe'}: native {want}, Blood Moon {got[0]}, C Lua {got[1]}")
+            else:
+                ended += 1
+    print(f"ok ends: {ended} equal ends")
+    print(f"ok random_fails: {fails.kept} of {fails.count} functions, the others Blood refuses")
     print(f"ok random_data: {kinds.kept} of {a.random} functions, the others Blood refuses")
     print(f"ok stops: {stopped} programs")
     for name, path in programs:

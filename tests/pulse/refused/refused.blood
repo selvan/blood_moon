@@ -38,18 +38,21 @@ fn part(xs: Vec<i64>) -> u64 {
     ys.len
 }
 
-fn first(xs: Vec<i64>) -> i64 {
-    find(xs, 1) ?? 0 // refused: `??` on a function that fails
+fn tiny(a: i64) fails { Small } {
+    if a > 1 { fail Small { x: 0.5 } } // refused: an error of this type
 }
 
-fn find(xs: Vec<i64>, n: i64) -> i64 fails { Bad } {
-    for x in xs { if x == n { return x } }
-    fail Bad {} // refused: `fail`, `try` and `catch`
+fn guarded(a: i64) -> i64 {
+    try { failing(a)? } catch {
+        Bad { code } if (half_of(code) is .Some(h) && h > 1) => 1 // refused: a guard like this
+        Bad => 2
+    }
 }
 
-fn taken(xs: Vec<i64>) -> i64 {
-    let ys = xs.clone()
-    try { ys.pop()? } catch { std.NotFound => 1 } // refused: `fail`, `try` and `catch`
+fn half_of(a: i64) -> Option<i64> { if a > 1 { .Some(a / 2) } else { .None } }
+
+fn parsed(a: str) -> i64 {
+    std.num.parse_i64(a) ?? 0 // refused: a call of `std.num.parse_i64`
 }
 
 fn half(a: f32) -> f32 { a / 2.0 } // refused: a parameter of this type
@@ -74,13 +77,9 @@ fn pick<T>(move a: T) -> T { a } // refused: a function with type parameters
 
 fn checked(a: i64) -> i64 requires a > 0 { a } // refused: `requires` and `ensures`
 
-fn caught(a: i64) -> i64 {
-    try { failing(a)? } catch { Bad => 1 } // refused: `fail`, `try` and `catch`
-}
-
-struct Bad {}
+struct Bad { code: i64 }
 
 fn failing(a: i64) -> i64 fails { Bad } {
-    if a > 1 { fail Bad {} } // refused: `fail`, `try` and `catch`
+    if a > 1 { fail Bad { code: a } }
     a
 }

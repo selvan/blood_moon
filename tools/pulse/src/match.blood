@@ -58,12 +58,22 @@ fn pattern(x: Input, mut o: Output, e: std.meta.Expr, p: std.meta.Pat, at: str, 
     }
 }
 
+/// The names that a tuple's pattern gives to its parts.
+fn part_names(x: Input, mut o: Output, ps: Vec<std.meta.Pat>) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in ps { out.push(if x.def.pats[q.id] is .Bind { fresh(mut o, slot_name(x, x.locals.pat_at(q.id))) } else { "_".clone() }) }
+    out
+}
+
 fn part_patterns(x: Input, mut o: Output, e: std.meta.Expr, ms: Vec<Member>, fields: Vec<std.meta.PatField>, at: str, mut conds: Vec<str>, mut bound: Vec<Bound>) fails { Gap } {
     for f in fields {
         let found = false
-        for m in ms {
-            if m.name == f.name { found = true; pattern(x, mut o, e, f.pat, "$at${m.suffix}", m.ty, mut conds, mut bound)? }
+        for i in 0..ms.len() {
+            let m = ms[i]
+            // `.Ok(v)` counts the fields instead of naming them.
+            if m.name == f.name || f.name == "$i" { found = true; pattern(x, mut o, e, f.pat, "$at${m.suffix}", m.ty, mut conds, mut bound)? }
         }
+        if !found && x.def.pats[f.pat.id] is .Wildcard { continue }
         if !found { return gap(e, "this pattern")? }
     }
 }
@@ -138,6 +148,7 @@ fn kept_value(x: Input, mut o: Output, e: std.meta.Expr, hint: str) -> str fails
         if is_name(v.text) { return v.text }
     }
     let v = value(x, mut o, e)?
+    if is_name(v.text) && !is_place(x, e) && o.steady.contains(v.text) { return v.text }
     let name = fresh(mut o, hint)
     let _ = o.steady.insert(name.clone())
     line(mut o, "local $name = ${v.text}")
@@ -167,6 +178,7 @@ fn is_value(x: Input, mut o: Output, e: std.meta.Expr, base: std.meta.Expr, p: s
 
 /// `v ?? fallback`, for an `Option` or an empty list's `pop`.
 fn default_value(x: Input, mut o: Output, e: std.meta.Expr, v: std.meta.Expr, fallback: std.meta.Expr) -> Lua fails { Gap } {
+    if settles(x, e) && settled(x, mut o, e, .None)? is .Some(names) { return gathered(names) }
     can_default(x, e, v)?
     if inline(x, e) {
         let a = value(x, mut o, v)?
@@ -185,7 +197,7 @@ fn default_value(x: Input, mut o: Output, e: std.meta.Expr, v: std.meta.Expr, fa
 fn can_default(x: Input, e: std.meta.Expr, v: std.meta.Expr) fails { Gap } {
     if value_ty(x, v) is .Some(t) && maybe_elem(x, t) is .Some { return }
     if x.def.exprs[v.id] is .Call && reached(x, v)? is .Pop { return }
-    gap(e, "`??` on a function that fails")?
+    gap(e, "`??` on this")?
 }
 
 fn match_statement(x: Input, mut o: Output, e: std.meta.Expr, scrutinee: std.meta.Expr, arms: Vec<std.meta.MatchArm>, dest: Dest, tail: bool) -> bool fails { Gap } {
@@ -245,6 +257,16 @@ fn take_apart(x: Input, mut o: Output, v: std.meta.Expr, p: std.meta.Pat, body: 
     let t = value_ty(x, v) ?? return gap(v, "a value of this type")?
     let items = tuple_items(x, t) ?? []
     if x.def.pats[p.id] is .Tuple { items: ps } && ps.len() == items.len() && !is_place(x, v) && ps.all(|q| x.def.pats[q.id] is .Bind | .Wildcard) {
+        if settles(x, v) {
+            let names = part_names(x, mut o, ps)
+            let _ = settled(x, mut o, v, .Some(names.clone()))?
+            for i in 0..ps.len() {
+                let s = if x.def.pats[ps[i].id] is .Bind { x.locals.pat_at(ps[i].id) } else { Option<u32>.None } ?? continue
+                o.names.insert(s.to_u64(), names[i].clone())
+                if is_assigned(x, s) { let _ = o.steady.remove(names[i]) }
+            }
+            return false
+        }
         let plain = x.def.exprs[v.id] is .Tuple | .Call | .Propagate && giving_back(x, v) is .None
         let text = if plain { tuple_parts(x, mut o, v, items)? } else { "" }
         let names: Vec<str> = []
