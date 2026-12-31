@@ -4,7 +4,7 @@
 /// A set has no `values`. A key with parts is found by a text such as "3,-7".
 namespace pulse;
 
-fn is_map_std(name: str) -> bool { name.starts_with("std.Map.") }
+fn is_map_std(name: str) -> bool { name.starts_with("std.Map.") || name.starts_with("std.Set.") }
 
 fn map_manner(name: str) -> Option<Manner> {
     let set = name.starts_with("std.Set.")
@@ -13,6 +13,8 @@ fn map_manner(name: str) -> Option<Manner> {
         "clear" => .Some(.Step)
         "for_each" | "retain" => .Some(.Loop)
         "insert" => .Some(if set { .Value } else { .Step })
+        "items" | "items_view" | "union" | "intersection" | "difference" | "symmetric_difference" | "is_subset" | "is_superset" | "is_disjoint" if set => .Some(.Value)
+        "append" if set => .Some(.Step)
         "put" | "replace" | "take_or" | "lookup" | "get_cloned" | "get_view" | "keys" | "values" | "keys_view" | "values_view" | "entries" if !set => .Some(.Value)
         "get" if !set => .Some(.Missing)
         "for_each_mut" | "modify" | "update_or_insert" | "get_or_insert_with" if !set => .Some(.Loop)
@@ -22,7 +24,7 @@ fn map_manner(name: str) -> Option<Manner> {
 
 /// Whether the call does something besides giving a value.
 fn acts(name: str) -> bool {
-    is_map_std(name) && last_label(name) is "put" | "remove" | "shift_remove" | "replace" | "take_or"
+    is_map_std(name) && last_label(name) is "put" | "remove" | "shift_remove" | "replace" | "take_or" || name == "std.Set.insert"
 }
 
 /// Whether the call only shows a part of a map.
@@ -83,6 +85,13 @@ fn map_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.
     let rest: Vec<std.meta.Expr> = []
     let simple = true
     for i in 1..args.len() { rest.push(args[i].value); if !inline(x, args[i].value) { simple = false } }
+    if what is "union" | "intersection" | "difference" | "symmetric_difference" | "is_subset" | "is_superset" | "is_disjoint" {
+        // These take the first set apart, or both.
+        let vs = values_of(x, mut o, [map, rest[0]], !what.starts_with("is_"), read_late(x, e, 2))?
+        let key = key_helper(x, mut o, k)
+        if key != "" { vs.push(atom(key)) }
+        return call(use_helper(mut o, "set_$what"), vs)
+    }
     let m = map_place(x, mut o, map, simple)?
     let given: Vec<Lua> = [atom(m)]
     match what {

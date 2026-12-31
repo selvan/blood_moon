@@ -484,6 +484,122 @@ local function map_refit(m, n, key)
   end
   m.at = at
 end"#
+        "set_clear" => r#"local function set_clear(s)
+  s.keys, s.at = {}, {}
+end"#
+        "set_insert" => r#"-- Says whether it is new.
+local function set_insert(s, k, key)
+  local id = k
+  if key then id = key(k) end
+  local at = s.at
+  if at[id] then return false end
+  local keys = s.keys
+  local n = #keys + 1
+  keys[n] = k
+  at[id] = n
+  return true
+end"#
+        "set_remove" => r#"-- The last item takes the free place.
+local function set_remove(s, id, key)
+  local at = s.at
+  local i = at[id]
+  if not i then return false end
+  local keys = s.keys
+  local n = #keys
+  at[id] = nil
+  if i < n then
+    local k = keys[n]
+    keys[i] = k
+    if key then k = key(k) end
+    at[k] = i
+  end
+  keys[n] = nil
+  return true
+end"#
+        "set_shift_remove" => r#"-- The later items move up one.
+local function set_shift_remove(s, id, key)
+  local at, keys = s.at, s.keys
+  local i = at[id]
+  if not i then return false end
+  at[id] = nil
+  table.remove(keys, i)
+  for j = i, #keys do
+    local k = keys[j]
+    if key then k = key(k) end
+    at[k] = j
+  end
+  return true
+end"#
+        "set_append" => r#"local function set_append(s, other, key)
+  if #s.keys == 0 then
+    s.keys, s.at = other.keys, other.at
+    return
+  end
+  local keys = other.keys
+  for i = 1, #keys do set_insert(s, keys[i], key) end
+end"#
+        "set_union" => r#"local function set_union(a, b, key)
+  set_append(a, b, key)
+  return a
+end"#
+        "set_filter" => r#"-- The items of a that b has, or that it doesn't have.
+local function set_filter(a, b, wanted, key)
+  local at, keys, kept = b.at, a.keys, 0
+  for i = 1, #keys do
+    local k = keys[i]
+    local id = k
+    if key then id = key(k) end
+    if (at[id] ~= nil) == wanted then
+      kept = kept + 1
+      keys[kept] = k
+    end
+  end
+  map_refit(a, kept, key)
+  return a
+end"#
+        "set_intersection" => r#"-- In the order of the smaller one.
+local function set_intersection(a, b, key)
+  if #a.keys > #b.keys then a, b = b, a end
+  return set_filter(a, b, true, key)
+end"#
+        "set_difference" => r#"local function set_difference(a, b, key)
+  return set_filter(a, b, false, key)
+end"#
+        "set_symmetric_difference" => r#"-- The larger one, without what both have and with the rest of the other, from its end.
+local function set_symmetric_difference(a, b, key)
+  if #a.keys < #b.keys then a, b = b, a end
+  local keys = b.keys
+  for i = #keys, 1, -1 do
+    local k = keys[i]
+    local id = k
+    if key then id = key(k) end
+    if not set_remove(a, id, key) then set_insert(a, k, key) end
+  end
+  return a
+end"#
+        "set_is_subset" => r#"local function set_is_subset(a, b, key)
+  local keys, at = a.keys, b.at
+  if #keys > #b.keys then return false end
+  for i = 1, #keys do
+    local k = keys[i]
+    if key then k = key(k) end
+    if not at[k] then return false end
+  end
+  return true
+end"#
+        "set_is_superset" => r#"local function set_is_superset(a, b, key)
+  return set_is_subset(b, a, key)
+end"#
+        "set_is_disjoint" => r#"local function set_is_disjoint(a, b, key)
+  if #a.keys > #b.keys then a, b = b, a end
+  local keys, at = a.keys, b.at
+  for i = 1, #keys do
+    local k = keys[i]
+    if key then k = key(k) end
+    if at[k] then return false end
+  end
+  return true
+end"#
         _ => return .None
     }
     let uses: Vec<str> = match name {
@@ -494,6 +610,12 @@ end"#
         "order_f64" => ["after_f64"]
         "map_replace" => ["map_insert"]
         "map_take_or" => ["map_remove"]
+        "set_append" => ["set_insert"]
+        "set_union" => ["set_append"]
+        "set_filter" => ["map_refit"]
+        "set_intersection" | "set_difference" => ["set_filter"]
+        "set_symmetric_difference" => ["set_remove", "set_insert"]
+        "set_is_superset" => ["set_is_subset"]
         "text_replace" => ["text_split"]
         _ => []
     }

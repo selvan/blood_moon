@@ -237,6 +237,7 @@ fn named(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId
     let name = full.get_cloned(id) ?? return .None
     if name == "std.Vec" && args.len() == 1 { return list_of(mut w, args[0], .None) }
     if name == "std.Map" && args.len() == 2 { return if args[1] is .Unit { .None } else { map_of(mut w, args[0], args[1]) } }
+    if name == "std.Set" && args.len() == 1 { return map_of(mut w, args[0], Ty.Unit) }
     if name == "std.Result" && args.len() == 2 { return if args[1] is .Shape { .Some(result_of(mut w, args[0], args[1])) } else { .None } }
     if name == "std.Option" && args.len() == 1 { return maybe_of(mut w, args[0]) }
     if w.by_key.get_cloned(name) is .Some(i) { return .Some(Ty.Shape(i)) }
@@ -248,14 +249,14 @@ fn named(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId
     made
 }
 
-/// The default `Map.new()` or `Vec.new()`.
+/// The default `Map.new()`, `Set.new()` or `Vec.new()`.
 fn new_default(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, d: blood.Def, callee: std.meta.Def, t: Ty) -> Option<str> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
     if callee.id >= d.refs.len() { return .None }
     let blood.DefRef.External { slot } = d.refs[callee.id] else { return .None }
     let reached = reach_of(mut w, mut read, id)?
     if slot.to_u64() >= reached.len() { return .None }
     let name = full.get_cloned(reached[slot.to_u64()] ?? return .None) ?? return .None
-    if name is "std.Map.new" && t is .Shape(i) && w.rows[i].form is .Map { value, .. } { return .Some(new_map(value).text) }
+    if name is "std.Map.new" | "std.Set.new" && t is .Shape(i) && w.rows[i].form is .Map { value, .. } { return .Some(new_map(value).text) }
     if name == "std.Vec.new" { .Some("{}") } else { .None }
 }
 

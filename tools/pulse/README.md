@@ -41,6 +41,7 @@ Otherwise it returns a table of the file's `pub` functions.
 | lists, with a closure | `map filter retain fold any all find_index sort_by` |
 | `Map` | `new with_capacity len is_empty contains insert put replace remove shift_remove take_or clear get lookup get_cloned get_view keys values keys_view values_view entries` |
 | `Map`, with a closure | `for_each for_each_mut retain modify update_or_insert get_or_insert_with` |
+| `Set` | `new with_capacity len is_empty contains insert remove shift_remove clear items items_view for_each retain append union intersection difference symmetric_difference is_subset is_superset is_disjoint` |
 
 `sort` works for integers, `f64` and `str`; `contains` and `index_of` for everything with a derived `Eq`.
 
@@ -66,7 +67,7 @@ list_truncate(shots, kept)
 Only `sort_by` needs a Lua function. If it uses nothing from around it, it stands once at the top of the file.
 A closure that can fail, one that is stored, and one for a function of your own are refused.
 
-A `Map` keeps its items in Blood's order, which a Lua table doesn't. So it is three tables:
+A `Map` keeps its items in Blood's order, which a Lua table doesn't. So it is three tables, and a `Set` two (`keys`, `at`):
 
 ```lua
 { keys = { "ann", "bob" }, values = { 3, 5 }, at = { ann = 1, bob = 2 } }
@@ -93,7 +94,7 @@ A key can't have an `f64`, a list, or an `Eq` or `Hash` of your own.
 | enum with data | a table with a `tag`: `{ tag = "Circle", radius = 2.0 }` |
 | `Option<T>` | the value or `nil` |
 | `Vec<T>`, `[T; N]` | a table that counts from 1 |
-| `Map<K, V>` | `{ keys = ..., values = ..., at = ... }` |
+| `Map<K, V>`, `Set<K>` | `{ keys = ..., values = ..., at = ... }`, `{ keys = ..., at = ... }` |
 | `Result<T, E>` | `{ tag = "Ok", value = v }` or `{ tag = "Err", error = e }` |
 
 Blood copies a `Copy` struct, Lua shares its table. Pulse writes a copy, unless nothing can tell the difference.
@@ -114,7 +115,7 @@ name follows: `return nil, err, "game.Bad"`. A function without a result returns
 come last, also after a failure.
 
 For anything else, Pulse gives an error with the file and line, and writes no Lua.
-That includes type parameters, other closures, `Set`, `f32`, the other kinds of map (`OrderedMap`, `SortedMap`), own `Eq` or `Show`, and lists of `Option`.
+That includes type parameters, other closures, `f32`, the other kinds of map (`OrderedMap`, `SortedMap`), own `Eq` or `Show`, and lists of `Option`.
 
 ## Where Lua differs
 
