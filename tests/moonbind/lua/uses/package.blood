@@ -1,0 +1,8 @@
+Package {
+    name: "uses_app"
+    entry: "uses_app.main"
+    deps: [
+        Dep { name: "uses" }
+        Dep { name: "moonbind_run", allow_ffi: true }
+    ]
+}

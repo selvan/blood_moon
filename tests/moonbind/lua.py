@@ -6,6 +6,9 @@
 - odd: unusual functions, names and comments, and a script that needs others (odd-names.lua, lua/odd)
 - shapes: lists and structs (shapes.lua, lua/shapes)
 - example: examples/moonbind/rules works, and its package is what moonbind makes of rules.lua
+- uses: a script that uses Blood packages itself (uses.lua, lua/uses), with handles, errors, memory and speed
+- inside: the scripts for `moonbind build` do the same inside a function that Blood calls
+- folders: packages inside and outside of the project that need each other, and one without handles
 - together: two packages in one program
 - within: a project with Blood Moon in it
 - again: a package is made anew, and folders of others stay as they are
@@ -59,7 +62,9 @@ parts/items.lua:7: 'Item' in Blood has no field 'owner': a struct can't have its
 
 MISTAKES = [
     ("a.lua", "local M = {}\nfunction M.f( end\nreturn M", "a.lua:2: "),
-    ("a.lua", "local M = {}\nlocal w = require('blood/physics')\nreturn M", "a.lua:2: a script that Blood calls can't use Blood packages yet"),
+    ("a.lua", "local M = {}\nlocal w = require('blood/nope')\nfunction M.f() end return M", "a.lua:2: no package 'nope'"),
+    ("a.lua", "local w = require('blood/physics/Nope')\nreturn { f = function() end }", "a.lua:1: the package 'physics' has no public 'physics.Nope'"),
+    ("physics.lua", "local w = require('blood/physics')\nreturn { f = function() end }", "physics.lua uses a Blood package that is named 'physics', too"),
     ("a.lua", "return 5", "a.lua doesn't end with `return` and a table of functions"),
     ("a.lua", "return { n = 1 }", "a.lua has no functions that Blood can call"),
     ("a.lua", "return { f = function(...) end }", "a.lua:1: Blood doesn't get 'f': it takes `...`\n"),
@@ -82,9 +87,12 @@ def write(folder, name, text):
     return path
 
 
-def make(root, script, out, bloodmoon=ROOT):
+PACKAGES = ["--path", os.path.join(ROOT, "examples/moonbind"), "--path", HERE, "--blood", BLOOD]
+
+
+def make(root, script, out, bloodmoon=ROOT, more=()):
     """Makes a package, and puts what moonbind prints into the workspace. Returns what it says."""
-    status, text = run(root, MOONBIND, "package", script, "-o", out, "--bloodmoon", bloodmoon)
+    status, text = run(root, MOONBIND, "package", script, "-o", out, "--bloodmoon", bloodmoon, *more)
     assert status == 0, text
     path = os.path.join(root, "workspace.blood")
     with open(path) as f:
@@ -139,6 +147,62 @@ def shapes(root):
     text = make(root, os.path.join(LUA, "shapes.lua"), "lua/shapes")
     assert text.replace(LUA + "/", "").endswith("\n" + SHAPES), text
     return start(root, "shapes_app")
+
+
+def uses(root):
+    project(root, "uses")
+    # The work folder is beside the script.
+    shutil.copy(os.path.join(LUA, "uses.lua"), root)
+    shutil.copytree(os.path.join(LUA, "parts"), os.path.join(root, "parts"))
+    text = make(root, "uses.lua", "lua/uses", more=PACKAGES)
+    assert "uses.lua:62: Blood doesn't get 'new_lua': the package has something else with this name\n" in text, text
+    assert sorted(os.listdir(os.path.join(root, "lua"))) == ["bloodmoon", "moonbind_run", "physics", "uses"]
+    return start(root, "uses_app")
+
+
+INSIDE = """namespace app
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { let lua = whole.new_lua()?; whole.all(mut lua)?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+    }
+}
+"""
+
+
+def inside(root, name):
+    with open(os.path.join(HERE, name + ".lua")) as f:
+        script = f.read().replace(name + ".lua:", "whole.lua:")
+    # On the first line, so that all others keep their numbers.
+    write(root, "whole.lua", "local M = {} function M.all() " + script + "\nend\nreturn M\n")
+    write(root, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "moonbind_run", allow_ffi: true }] }\n')
+    write(root, "app/src/main.blood", INSIDE)
+    write(root, "workspace.blood", 'Workspace { members: ["app"] }\n')
+    make(root, "whole.lua", "lua/whole", more=PACKAGES)
+    start(root, "app")
+
+
+def folders(root):
+    here = os.path.join(root, "project")
+    write(root, "far/util/package.blood", 'Package { name: "util", caps: [], deps: [Dep { name: "base", source: .Path { path: "../base" } }, Dep { name: "near", source: .Path { path: "../../project/near" } }] }\n')
+    write(root, "far/util/util.blood", "namespace util\npub fn six() -> i64 { base.two() * near.three() }\n")
+    write(root, "far/base/package.blood", 'Package { name: "base", caps: [] }\n')
+    write(root, "far/base/base.blood", "namespace base\npub fn two() -> i64 { 2 }\n")
+    write(here, "near/package.blood", 'Package { name: "near", caps: [] }\n')
+    write(here, "near/near.blood", "namespace near\npub fn three() -> i64 { 3 }\n")
+    write(here, "whole.lua", 'local u = require("blood/util")\nlocal M = {}\nfunction M.all() assert(u.six() == 6) end\nreturn M')
+    write(here, "app/package.blood", 'Package { name: "app", entry: "app.main", deps: [Dep { name: "whole" }, Dep { name: "moonbind_run", allow_ffi: true }] }\n')
+    write(here, "app/src/main.blood", INSIDE)
+    write(here, "workspace.blood", 'Workspace { members: ["app"] }\n')
+    more = ["--path", os.path.join(root, "far"), "--blood", BLOOD]
+    make(here, "whole.lua", "lua/whole", more=more)
+    assert sorted(os.listdir(os.path.join(here, "lua"))) == ["base", "bloodmoon", "moonbind_run", "util", "whole"]
+    start(here, "app")
+    status, text = run(here, MOONBIND, "package", "whole.lua", "-o", "lua/whole", "--bloodmoon", ROOT, *more)
+    assert status == 0 and text == "whole: 1 function\n", text
+    # Without Blood packages, nothing of them is left.
+    write(here, "whole.lua", "return { all = function() end }")
+    status, text = run(here, MOONBIND, "package", "whole.lua", "-o", "lua/whole", "--bloodmoon", ROOT)
+    assert status == 0 and os.listdir(os.path.join(here, "lua/whole/src")) == ["whole.blood"], text
 
 
 def example(root):
@@ -235,8 +299,8 @@ def again(root):
 
 def mistake(root, name, script, want):
     write(root, name, script)
-    status, text = run(root, MOONBIND, "package", name, "-o", "out", "--bloodmoon", ROOT)
-    assert status == 1 and want in text and not os.path.exists(os.path.join(root, "out")), text
+    status, text = run(root, MOONBIND, "package", name, "-o", "out", "--bloodmoon", ROOT, *PACKAGES)
+    assert status == 1 and want in text and sorted(set(os.listdir(root)) - {".moonbind"}) == [name], text
 
 
 def attempt(test):
@@ -250,8 +314,10 @@ def attempt(test):
 
 def main():
     # What measures the speed runs alone.
-    results = [attempt(("calls", calls))]
+    results = [attempt(("calls", calls)), attempt(("uses", uses))]
     tests = [("odd", odd), ("shapes", shapes), ("example", example), ("together", together), ("within", within), ("again", again)]
+    tests += [("folders", folders)]
+    tests += [("inside: " + name, inside, name) for name in ["calls", "bags", "handles", "values", "json"]]
     tests += [("refused: " + line, refused, line, want) for line, want in REFUSED]
     tests += [("mistake: " + want.strip(), mistake, name, text, want) for name, text, want in MISTAKES]
     with concurrent.futures.ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:

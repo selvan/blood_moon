@@ -1,0 +1,61 @@
+/// Calls uses.lua. For tests/moonbind/lua.py.
+namespace uses_app
+
+fn error_of<T>(r: Result<T, moonbind_run.LuaError>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
+
+/// The text of a failed check goes the same way as an error in Lua.
+fn same(got: str, want: str) fails { moonbind_run.LuaError } { if !got.starts_with(want) { fail moonbind_run.LuaError { message: "got: $got\nwanted: $want" } } }
+
+fn run() needs { std.sys.Stdio } fails { moonbind_run.LuaError } {
+    let lua = uses.new_lua()?
+    assert uses.start(mut lua)? == 5
+    assert uses.person(mut lua, "{\"name\": \"Ann\", \"age\": 41}")? == (.Some("Ann"), .Some(41))
+    assert uses.person(mut lua, "{\"name\": \"Bob\"}")?.1 is .None
+    assert uses.add(mut lua, 5.0)? == 0 && uses.add(mut lua, 6.0)? == 1
+    assert (uses.step(mut lua)? ?? 9.0) < 5.0
+    assert uses.far(mut lua)? == 3.0 && uses.sibling(mut lua, 2.5)? == .Some(2.5)
+    assert uses.many(mut lua, 100)? == 100 && uses.tasks(mut lua, 10)? == 110
+    let one: i64 = uses.physics(mut lua)?
+    let two: i64 = uses.serve(mut lua)?
+    assert one == 1 && two == 2
+    let text: str = uses.same(mut lua, "x")?
+    assert text == "x"
+    let wanted = [
+        "uses.lua:45: stop", "plain", "(error object is a table value)", "own text", "uses.lua:49: attempt to index", "uses.lua:50: stack overflow",
+        "attempt to yield from outside a coroutine", "uses.lua:52: bad argument 'y' to 'blood/physics/World.add' (number expected, got string)",
+        "uses.lua:53: bad argument #1 to 'distance' (number expected, got table)", "", "uses.lua:55: closed", "uses.lua:56: bad argument", "no error"
+    ]
+    let small = std.perf.rss_bytes() ?? 0
+    for i in 0..wanted.len() {
+        same(error_of(try uses.fail(mut lua, i.to_i64() + 1)), wanted[i])?
+        assert uses.fail(mut lua, 0)? == "fine" && uses.sibling(mut lua, 1.0)? == .Some(1.0)
+    }
+    let w: Result<i64, moonbind_run.LuaError> = try uses.world(mut lua)
+    same(error_of(w), "bad result of 'uses.world' (number expected, got ")?
+    // Another Lua has values of its own.
+    let other = uses.new_lua()?
+    assert uses.add(mut other, 1.0)? == 0
+    for _ in 0..5000 { assert error_of(try uses.fail(mut lua, 8)).starts_with("uses.lua:52") }
+
+    let large = std.perf.rss_bytes() ?? 0
+    let rounds: u64 = 200000
+    let start = std.perf.now_ns()
+    for _ in 0..rounds { let _ = uses.far(mut lua)? }
+    let direct = (std.perf.now_ns() - start) / rounds
+    let before: u64 = 0
+    start = std.perf.now_ns()
+    for i in 0..rounds {
+        if i == rounds / 5 { before = std.perf.rss_bytes() ?? 0 }
+        let _ = uses.sibling(mut lua, 1.0)?
+    }
+    let handles = (std.perf.now_ns() - start) / rounds
+    let _ = uses.many(mut lua, 1000000)?
+    let after = std.perf.rss_bytes() ?? 0
+    std.sys.Stdio.eprintln("a call $direct ns, with 3 host calls $handles ns; memory ${small / 1000000} MB, ${large / 1000000} MB after a stack overflow, ${before / 1000000} MB, then ${after / 1000000} MB")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()?; std.sys.Stdio.eprintln("ok"); 0 } catch { moonbind_run.LuaError { message } => { std.sys.Stdio.eprintln(message); 1 } }
+    }
+}

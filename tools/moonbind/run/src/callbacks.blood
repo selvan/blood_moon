@@ -66,6 +66,18 @@ pub fn new_calls(mut vm: bloodmoon.vm.Vm) -> Calls fails { bloodmoon.vm.VmError,
 /// How many Lua functions are in use by Blood functions, one inside the other.
 pub fn Calls.level(q: Calls) -> u64 { q.level }
 
+/// Frees what isn't in use. To call while no Lua code runs.
+pub fn Calls.collect<B: Bound>(mut q: Calls, mut vm: bloodmoon.vm.Vm, mut b: B) { q.collector.run(mut vm, mut b) }
+
+/// To call if the job of a Lua function hasn't ended, and there was nothing to answer: it waits for a compute task, or has
+/// yielded, though nobody can resume it.
+pub fn nothing_to_answer(mut l: Lua, job: u64) fails { LuaError } {
+    match try l.vm.wait_for_worker() {
+        .Ok(waited) => if !waited { let _ = l.vm.cancel_job(job); fail LuaError { message: "attempt to yield from outside a coroutine" } }
+        .Err(e) => { let _ = l.vm.cancel_job(job); fail l.failed(e) }
+    }
+}
+
 /// The next call to answer. If all have answers, Lua runs until there is one, or until it can't go on.
 pub fn Calls.step<B: Bound>(mut q: Calls, mut vm: bloodmoon.vm.Vm, mut b: B) -> Option<bloodmoon.vm.HostCall> fails { bloodmoon.vm.VmError } {
     if q.open.len() == 0 {

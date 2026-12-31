@@ -38,11 +38,17 @@ pub fn check_scripts(s: Scripts) fails { Problem } {
 /// Blood Moon allows no more.
 const MOST_HOST_CALLS: u64 = 1000
 
-/// Writes the program into the work folder, and builds it as `out`.
-pub fn build_program(b: Blood, s: Scripts, packages: Vec<Package>, types: Types, out: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+/// How many functions Lua has to wait for.
+pub fn host_calls(packages: Vec<Package>) -> u64 fails { Problem } {
     let calls: u64 = 0
     for f in callable(packages) { if f.how is .HostCall { calls += 1 } }
     if calls > MOST_HOST_CALLS { fail Problem { text: "the packages have $calls functions with handles, and a program can have $MOST_HOST_CALLS. Require only a part, like blood/physics/World" } }
+    calls
+}
+
+/// Writes the program into the work folder, and builds it as `out`.
+pub fn build_program(b: Blood, s: Scripts, packages: Vec<Package>, types: Types, out: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let _ = host_calls(packages)?
     let names = script_names(s)
     let list = ""
     let texts = ""
@@ -52,7 +58,7 @@ pub fn build_program(b: Blood, s: Scripts, packages: Vec<Package>, types: Types,
     }
     let src = std.path.join(b.folder, "app/src")
     std.sys.write_text(std.path.join(src, "scripts.blood"), "/// Made by moonbind.\nnamespace $APP\n\npub fn scripts() -> Vec<(str, str)> {\n    let out: Vec<(str, str)> = []\n$list    out\n}\n$texts")?
-    std.sys.write_text(std.path.join(src, "wrappers.blood"), wrappers(packages, types))?
+    std.sys.write_text(std.path.join(src, "wrappers.blood"), wrappers(packages, types, APP))?
     std.sys.write_text(std.path.join(src, "main.blood"), main_file(packages))?
     if b.build("$APP.main", out)? is .Some(errors) { fail Problem { text: "blood can't build the program:\n$errors" } }
 }

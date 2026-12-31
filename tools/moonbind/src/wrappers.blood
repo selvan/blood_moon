@@ -463,8 +463,8 @@ fn owner(path: str) -> str {
     std.text.join(parts.slice(0, parts.len() - 1), ".")
 }
 
-/// The file with all wrappers, and `bind`, which puts them into a new VM.
-pub fn wrappers(packages: Vec<Package>, types: Types) -> str {
+/// The file with all wrappers in `namespace`, and `bind`, which puts them into a new VM.
+pub fn wrappers(packages: Vec<Package>, types: Types, namespace_: str) -> str {
     let c = Code { types: types.clone(), modules: modules(packages) }
     let fs = callable(packages)
     let out = ""
@@ -478,7 +478,7 @@ pub fn wrappers(packages: Vec<Package>, types: Types) -> str {
     while r < c.readers.len() { let name = c.readers[r].clone(); out.push(c.reader(name)); r += 1 }
     let w: u64 = 0
     while w < c.writers.len() { let name = c.writers[w].clone(); out.push(c.writer(name)); w += 1 }
-    "/// Made by moonbind.\nnamespace $APP\n${c.state(fs, needs)}${c.bind(fs)}$out"
+    "/// Made by moonbind.\nnamespace $namespace_\n${c.state(fs, needs)}${c.bind(fs)}$out"
 }
 
 /// The struct with the stores, and what answers host calls.

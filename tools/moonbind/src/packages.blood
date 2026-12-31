@@ -113,11 +113,21 @@ fn field_text(ts: Vec<str>, from: u64, to: u64, name: str) -> Option<str> {
 
 pub const APP: str = "moonbind_app"
 
+/// What a package needs that uses the packages of a workspace.
+pub struct Needed {
+    /// The rest of the `Dep` of each package, by its name.
+    pub deps: Map<str, str>
+    /// The folders of those that aren't Blood's own.
+    pub folders: Map<str, str>
+    /// Lines for `grants` in the workspace.
+    pub grants: str
+}
+
 /// Makes the workspace that `blood` works in, with copies of the packages, since `blood` accepts no
 /// packages outside of it, and no links. The copies lie side by side: in a path with a folder named
 /// `tests`, `blood` would take them for test code. `bloodmoon` is Blood Moon's folder if a program will be
 /// built, or empty.
-pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon: str) -> Needed needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
     let copies = std.path.join(b.folder, "packages")
     for old in [copies.clone(), std.path.join(b.folder, "app")] { if std.sys.Fs.exists(old)? { std.sys.Fs.remove_tree(old)? } }
     std.sys.Fs.make_dir_all(std.path.join(b.folder, "app/src"))?
@@ -194,6 +204,7 @@ pub fn make_workspace(b: Blood, folders: Vec<str>, found: Vec<Found>, bloodmoon:
         for (name, path) in names.entries() { text = text.replace("packages/$name/", "$path/") }
         fail Problem { text }
     }
+    Needed { deps: needed, folders: names, grants: lines }
 }
 
 /// Copies a folder without hidden files and without other packages inside.

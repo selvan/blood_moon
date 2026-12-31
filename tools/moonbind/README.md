@@ -206,7 +206,7 @@ call works as usual.
 
 ### What it can't do
 
-- `require("blood/...")` in these scripts, files and the network
+- Files and the network, also in Blood packages that the script uses with `require("blood/...")`
 - Maps, methods, `...`, Blood closures for Lua functions, and Lua tables or functions that Blood keeps
 - Two packages in one Lua whose scripts have the same name and different text. That is an error when the second one is called
 

@@ -5,9 +5,9 @@ namespace moonbind_run
 @derive(Show, Eq)
 pub struct LuaError { pub message: str }
 
-/// Lua, with all scripts that were called so far. They share their globals.
+/// Lua, with all scripts that were called so far. They share their globals. `vm` is for the packages that moonbind makes.
 pub struct Lua {
-    vm: bloodmoon.vm.Vm
+    pub vm: bloodmoon.vm.Vm
     collector: Collector = Collector {}
     /// What each script returned that Blood has called, and all texts, by their names.
     modules: Map<str, bloodmoon.mem.Handle> = Map.new()
@@ -39,24 +39,54 @@ pub fn Lua.output(mut l: Lua) -> str {
 /// can't free them.
 pub fn Lua.function(mut l: Lua, name: str, scripts: fn() -> Vec<(str, str)>, f: str) -> bloodmoon.runtime.Value fails { LuaError } {
     l.collector.run(mut l.vm, mut Unbound {})
-    let module = match l.modules.lookup(name) { .Some(h) => h, .None => l.load(name, scripts())? }
+    if l.modules.lookup(name) is .Some(module) { return l.function_in(module, name, f)? }
+    if l.start(name, scripts())? is .Some(main) { let vals = l.call(main, [])?; l.started(name, vals)? }
+    l.at(name, f)?
+}
+
+/// The function `f` of the script `name` if that has run, or None.
+pub fn Lua.known(mut l: Lua, name: str, f: str) -> Option<bloodmoon.runtime.Value> fails { LuaError } {
+    match l.modules.lookup(name) { .Some(module) => .Some(l.function_in(module, name, f)?), .None => .None }
+}
+
+/// The same for a script that has just run.
+pub fn Lua.at(mut l: Lua, name: str, f: str) -> bloodmoon.runtime.Value fails { LuaError } {
+    match l.known(name, f)? { .Some(v) => v, .None => fail LuaError { message: "$name.lua hasn't run" } }
+}
+
+fn Lua.function_in(mut l: Lua, module: bloodmoon.mem.Handle, name: str, f: str) -> bloodmoon.runtime.Value fails { LuaError } {
     let key = l.vm.intern_str(f)
     let v = (try l.vm.table_raw_get(module, .Str(key))).ok() ?? .Nil
     if v is .Closure(_) || v is .NativeFn(_) { return v }
     fail LuaError { message: "$name.$f is no function any more, but a ${l.vm.shown_type(v)} value" }
 }
 
-fn Lua.load(mut l: Lua, name: str, scripts: Vec<(str, str)>) -> bloodmoon.mem.Handle fails { LuaError } {
+/// The script `name` as a function to call. `started` gets what that returns. None if another script has got it with `require`.
+pub fn Lua.start(mut l: Lua, name: str, scripts: Vec<(str, str)>) -> Option<bloodmoon.runtime.Value> fails { LuaError } {
     for (file, text) in scripts {
         if l.texts.get_view(file) is .Some(other) && other != text { fail LuaError { message: "two packages have different scripts named $file. Rename one, or give each package a Lua of its own" } }
     }
     for (file, text) in scripts { l.texts.insert(file.clone(), text.clone()); l.vm.add_module_source(file, text) }
-    let depth = l.vm.frames.len()
-    let top = l.vm.top
-    match try load_module(mut l.vm, name, scripts[0].0, scripts[0].1) {
-        .Ok(h) => { l.modules.insert(name.clone(), h); h }
-        .Err(e) => fail l.caught(depth, top, e)
-    }
+    let key = l.vm.intern_str(name)
+    let v = (try l.vm.table_raw_get(l.vm.pkg.loaded_tbl, .Str(key))).ok() ?? .Nil
+    if !(v is .Nil) { l.started(name, [v])?; return .None }
+    let (file, text) = scripts[0].clone()
+    let main = try { bloodmoon.compiler.compile_chunk(mut l.vm, without_start(text), file)? } catch { bloodmoon.compiler.CompileError { msg, line } => fail LuaError { message: "$file:$line: $msg" } }
+    let env = l.vm.alloc_upvalue_raw(.Closed(.Table(l.vm.env)), .Pinned)
+    .Some(.Closure(l.vm.alloc_closure_raw(main, [env], .YoungSuspect)))
+}
+
+/// Keeps what the script `name` has returned. `require` finds it, too.
+pub fn Lua.started(mut l: Lua, name: str, vals: Vec<bloodmoon.runtime.Value>) fails { LuaError } {
+    let v = arg(vals, 0)
+    let .Table(t) = v else { fail LuaError { message: "$name.lua returns a ${l.vm.shown_type(v)} value instead of a table" } }
+    try {
+        l.vm.table_raw_set_str(l.vm.pkg.loaded_tbl, name, v)?
+        // A script can take it out of `package.loaded`.
+        let keep = l.vm.alloc_table_raw(1, 0, .Pinned)
+        set(mut l.vm, keep, "module", v)?
+    } catch { bloodmoon.vm.VmError { msg, .. } => fail LuaError { message: msg } }
+    l.modules.insert(name.clone(), t)
 }
 
 pub fn Lua.call(mut l: Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { LuaError } {
@@ -68,28 +98,15 @@ pub fn Lua.call(mut l: Lua, f: bloodmoon.runtime.Value, args: Vec<bloodmoon.runt
     }
 }
 
+/// The error `e` that ended a job, or that kept it from going on.
+pub fn Lua.failed(mut l: Lua, e: bloodmoon.vm.VmError) -> LuaError { let (depth, top) = (l.vm.frames.len(), l.vm.top); l.caught(depth, top, e) }
+
 /// Ends all that the error has left open, as `pcall` does.
 fn Lua.caught(mut l: Lua, depth: u64, top: u64, e: bloodmoon.vm.VmError) -> LuaError {
     let v = arg(l.vm.catch_error(bloodmoon.vm.PendingPcall { depth, top }, e), 1)
     let has_text = v is .Str(_) || v is .Int(_) || v is .Float(_) || !(((try l.vm.metafield(v, "__tostring")).ok() ?? .Nil) is .Nil)
     let text: Option<str> = if has_text { (try l.vm.value_to_str(v)).ok() } else { .None }
     LuaError { message: text ?? "(error object is a ${v.type_name()} value)" }
-}
-
-/// What the script `name` returns. `require` finds it, too.
-fn load_module(mut vm: bloodmoon.vm.Vm, name: str, file: str, text: str) -> bloodmoon.mem.Handle fails { bloodmoon.vm.VmError } {
-    let key = vm.intern_str(name)
-    let v = vm.table_raw_get(vm.pkg.loaded_tbl, .Str(key))?
-    if v is .Nil {
-        let main = try { bloodmoon.compiler.compile_chunk(mut vm, without_start(text), file)? } catch { bloodmoon.compiler.CompileError { msg, line } => fail failure("$file:$line: $msg") }
-        v = arg(vm.run_main(main, [])?, 0)
-        vm.table_raw_set_str(vm.pkg.loaded_tbl, name, v)?
-    }
-    let .Table(t) = v else { fail failure("$file returns a ${vm.shown_type(v)} value instead of a table") }
-    // A script can take it out of `package.loaded`.
-    let keep = vm.alloc_table_raw(1, 0, .Pinned)
-    set(mut vm, keep, "module", v)?
-    t
 }
 
 // --- Values whose type only Blood knows ---
