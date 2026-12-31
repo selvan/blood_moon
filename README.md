@@ -25,7 +25,8 @@
 - **Two-Tier Zero-GC Memory Model (`mem.*`)**: deterministic O(1) scoped arenas + compiler loop-local auto-`<close>`, backed by an incremental generational suspect tracer only for escaping cyclic graphs.
 - **Structured Concurrency (`task.*`)**: `task.scope` with explicit `s:spawn` (cooperative coroutines) and `s:spawn({ kind = "compute" }, ...)` (isolated sandboxed worker VMs on other threads).
 - **Pre-Execution Static Auditing (`caps`)**: statically inspect every reachable prototype and nested closure in compiled bytecode to see which globals, libraries, and methods a script touches *before* running a single instruction.
-- **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
+- **Blood packages with `require`**: `require("blood/physics")` in a script is enough. [`moonbind`](tools/moonbind/README.md) writes the wrappers and builds one program.
+- **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: in your own Blood program, expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
 - **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~571 KB, zero JS host imports).
 
 ---
@@ -180,7 +181,7 @@ end)
 | `h:await()` / `h:cancel()` | Await result or cancel a spawned task | Guaranteed cleanup when `task.scope` exits (LIFO cancellation on error or early return) |
 | `task.race({f1, f2, ...})` | Returns the results of the first function that ends | The others are closed, and their `<close>` variables with them |
 
-Cooperative tasks start when something in their scope awaits, or at the end of the scope. A task that waits for a [host call](#3-calling-c-now-or-later) lets the others go on.
+Cooperative tasks start when something in their scope awaits, or at the end of the scope. A task that waits for a [host call](#4-calling-c-now-or-later) lets the others go on.
 
 **Compute tasks** start at once and run in parallel. On 4 cores, four tasks of 0.4 s each take about 0.5 s together.
 
@@ -189,7 +190,7 @@ Cooperative tasks start when something in their scope awaits, or at the end of t
 - `h:cancel()`, an error in the scope and `os.exit` also stop an endless task. Only a single long built-in call has to end first.
 - Starting a task and waiting for it takes about 50 µs, and copying large tables takes time too. Use them for work that takes longer than that.
 - A scope can start 4 of them (`--workers`). There are never more threads for them than cores.
-- In a browser, and in your own Blood program [without workers](#4-threads-for-compute-tasks), a task runs at once where it is started.
+- In a browser, and in your own Blood program [without workers](#5-threads-for-compute-tasks), a task runs at once where it is started.
 
 `tests/workers/run.py --bloodmoon ./bloodmoon` tests this.
 
@@ -197,9 +198,46 @@ Cooperative tasks start when something in their scope awaits, or at the end of t
 
 ## Exposing Blood Functions & Modules to Lua
 
-Blood Moon provides direct, type-safe host bindings via `vm.register_fn`, `vm.register_module_fn`, and the `ToLua` / `FromLua` traits (`src/vm/convert.blood`) — no C-style manual stack push/pop boilerplate required:
+For a script that uses Blood packages, `require` is all you write. Registering functions by hand is for Blood programs that run Lua themselves.
 
-### 1. Register Global Functions & Modules from Blood
+### 1. Use a Blood package with `require`
+
+A script requires a Blood package by its name, and [**moonbind**](tools/moonbind/README.md) builds one program with both. It writes the wrappers for you:
+
+```lua
+-- game.lua
+local physics = require("blood/physics")
+local w = physics.World.new(10.0)
+w:add(2.0)
+w:step(0.1)
+print(physics.distance(1.0, 4.0), w:height(0))
+```
+
+```bash
+blood build moonbind.main -o moonbind
+```
+
+```bash
+./moonbind build game.lua --path examples/moonbind -o game
+```
+
+```bash
+./game
+```
+
+- `--path` names the folder with the package, here [`physics`](examples/moonbind/physics). Without it, moonbind looks beside the script, and in Blood's own packages. `blood/std/...` is Blood's `std`.
+- Lua functions can be passed as closures. Functions that need files or the network are only there with `--allow fs,net`.
+- Functions with lists or maps, generic ones and packages that run C code don't work yet. [Its README](tools/moonbind/README.md) has all the rules.
+
+Register functions yourself, as shown below, if:
+
+- your own Blood program runs Lua. moonbind only builds whole programs.
+- Lua has to reach something your program already has, such as a window or a game world.
+- Lua has to call C, or needs values that moonbind can't convert.
+
+### 2. Register functions and modules in your own program
+
+`vm.register_fn`, `vm.register_module_fn` and the `ToLua` / `FromLua` traits (`src/vm/convert.blood`) add typed functions, without a stack to push to and pop from as in C:
 
 ```blood
 priv fn lua_greet(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
@@ -235,11 +273,11 @@ pub fn run_embedded() fails { bloodmoon.vm.VmError, bloodmoon.compiler.CompileEr
 }
 ```
 
-### 2. Supported Conversions (`ToLua` / `FromLua`)
+### 3. Supported Conversions (`ToLua` / `FromLua`)
 
 Built-in trait implementations cover `i64`, `f64`, `bool`, `str`, `Option<T>` (`None` ↔ `nil`), and raw `Value` (`vm.to_lua(x)?`, `vm.from_lua<T>(v)?`, `vm.arg<T>(args, idx)?`, `vm.ret(x)`). You can implement `ToLua` / `FromLua` for your own Blood structs to marshal custom host types directly across the Lua boundary.
 
-### 3. Calling C, now or later
+### 4. Calling C, now or later
 
 A function added with `register_fn` runs inside the VM, and the VM has no access to the machine, so it can't call C. A **host call** can: Lua waits, your program does the work and gives the answer, at once or many frames later.
 
@@ -280,7 +318,7 @@ blood build game.main -o game
 
 There is no `lua.h` API: modules written in C for C Lua can't be loaded.
 
-### 4. Threads for compute tasks
+### 5. Threads for compute tasks
 
 `run`, `-e` and `repl` have threads for `s:spawn({ kind = "compute" }, ...)`. In your own program you provide them, as the VM can't start any:
 
@@ -301,20 +339,6 @@ std.sync.Sink.release(move done)
 ```
 
 In a job, a task that isn't ready doesn't hold up your program: `run_jobs` returns, and a later call goes on with the result. If all jobs only wait for compute tasks, `vm.wait_for_worker()` waits until one ends. Outside a job, `await` waits itself. [`examples/host_calls`](examples/host_calls) shows this too.
-
-### 5. Whole Blood packages, without wrappers
-
-[**moonbind**](tools/moonbind/README.md) writes the wrappers for you. A script requires a Blood package by its name, and one command builds a program with both:
-
-```lua
-local physics = require("blood/physics")
-local w = physics.World.new(10.0)
-w:step(0.1)
-```
-
-```bash
-moonbind build game.lua -o game
-```
 
 ---
 
