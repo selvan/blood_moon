@@ -247,6 +247,8 @@ fn named(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId
     if name == "std.Result" && args.len() == 2 { return if args[1] is .Shape { .Some(result_of(mut w, args[0], args[1])) } else { .None } }
     if name == "std.Option" && args.len() == 1 { return maybe_of(mut w, args[0]) }
     if w.by_key.get_cloned(name) is .Some(i) { return .Some(Ty.Shape(i)) }
+    // One value without parts, like an enum without data.
+    if name == VALUE { return .Some(add_row(mut w, name, name, "Value", Form.Enum { variants: [], plain: true }, true)) }
     // A type that holds itself comes back here while it is being made.
     if args.len() > 0 || w.refused.contains(name) || w.making.contains(name) { return .None }
     let _ = w.making.insert(name.clone())

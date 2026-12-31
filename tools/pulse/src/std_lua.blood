@@ -681,6 +681,19 @@ end"#
   if not utf8.len(v) then wrong_result(name, "a text in UTF-8", v) end
   return v
 end"#
+        "as_value" => r#"local function as_value(v, name)
+  if v == nil then wrong_result(name, "a value", v) end
+  return v
+end"#
+        "lua_error" => r#"local function lua_error(why)
+  local text = tostring(why)
+  -- Text in Blood is always UTF-8.
+  if not utf8.len(text) then text = text:gsub("[\x80-\xff]", "?") end
+  return { message = text }
+end"#
+        "call_method" => r#"local function call_method(v, name, ...)
+  return v[name](v, ...)
+end"#
         _ => return .None
     }
     let uses: Vec<str> = match name {
@@ -704,7 +717,7 @@ end"#
         "rng_range_f64" => ["rng_unit"]
         "rng_normal" => ["rng_unit", "sqrt", "math_log"]
         "text_replace" => ["text_split"]
-        "as_f64" | "as_i64" | "as_bool" | "as_text" => ["wrong_result"]
+        "as_f64" | "as_i64" | "as_bool" | "as_text" | "as_value" => ["wrong_result"]
         "as_int" => ["as_i64"]
         _ => []
     }

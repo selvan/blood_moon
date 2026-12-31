@@ -14,3 +14,21 @@ pub trait require {}
 
 /// `@pulse.name("drawLine")` on a function of a service: its name in Lua, if that is another one.
 pub trait name {}
+
+/// `@pulse.method` on a function of a service: Lua calls it on its first argument, a [[Value]].
+/// `Images.width(image)` becomes `image:width()`.
+pub trait method {}
+
+/// Something of Lua's that Blood can't look into, such as an image.
+@derive(Copy, Eq)
+pub struct Value { priv id: u64 }
+
+/// A value for a layer to return, as native Blood has no Lua. Two with the same `id` are equal.
+pub fn Value.stand_in(id: u64) -> Value { Value { id } }
+
+/// The number that the layer gave it.
+pub fn Value.id(v: Value) -> u64 { v.id }
+
+/// The error of a Lua function whose service says `fails { pulse.LuaError }`.
+@derive(Eq, Show)
+pub struct LuaError { message: str }

@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
 # These call the stand-in game engine in services/engine.lua.
-SERVICES = ["calls"]
+SERVICES = ["calls", "values"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
 ONLY_BLOODMOON = ["std_exact", "std_normal"]
 
@@ -221,6 +221,7 @@ class RandomData:
     """Random functions that copy, change, compare and take apart structs, enums, options and lists."""
 
     NAME = "random_data"
+    BUILD = False
     HEAD = """namespace random_data
 @derive(Copy, Eq, Show) struct V { a: i64, b: f64 = 0.5 }
 @derive(Copy, Eq, Show) struct Two { p: V, q: V, n: i64 }
@@ -395,11 +396,13 @@ fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 
     def program(self, blood, work):
         """Leaves out the functions that Blood itself refuses, such as a change of a list while it is read."""
         made = [self.function(i) for i in range(self.count)]
-        for _ in range(6):
+        for _ in range(12):
             text = self.whole(made)
             with open(os.path.join(work, self.NAME + ".blood"), "w") as h:
                 h.write(text)
             said = "".join(run([blood, "check", "--db", os.path.join(work, "db"), "--all-errors"], cwd=work)[1:])
+            if self.BUILD and "refused" not in said:
+                said = "".join(run([blood, "build", "--db", os.path.join(work, "db"), self.NAME + ".main", "-o", os.path.join(work, "program")], cwd=work)[1:])
             bad = {int(n) for n in re.findall(self.NAME + r"[.:]g(\d+)\)", said)}
             if not bad:
                 break
@@ -495,6 +498,80 @@ fn note(mut l: Vec<i64>, n: i64) { l.push(n % 1000) }
         return super().function(i).replace("v0: V) -> str {", "v0: V, mut log: Vec<i64>, mut count: i64) -> str fails { X, Y } {\n    count = a; defer { count += 1 }")
 
 
+PROBE = """
+@pulse.lua("engine.probe")
+service Probe default Probe.Log {
+    fn echo(n: i64) -> i64
+    fn flip(b: bool) -> bool
+    fn pair(n: i64) -> (i64, bool)
+    fn maybe(n: i64) -> Option<i64>
+    fn risky(n: i64) -> i64 fails { pulse.LuaError }
+    fn risky_note(n: i64) fails { pulse.LuaError }
+    fn seen(v: V, n: i64)
+    fn sum(l: Vec<i64>, n: i64) -> i64
+    fn handle(n: i64) -> pulse.Value
+    @pulse.method fn number(v: pulse.Value, n: i64) -> i64
+}
+layer Probe.Log: Probe needs { std.sys.Stdio } {
+    fn echo(n: i64) -> i64 { let _ = try std.sys.Stdio.write_out("echo $n\\n"); n }
+    fn flip(b: bool) -> bool { let _ = try std.sys.Stdio.write_out("flip $b\\n"); !b }
+    fn pair(n: i64) -> (i64, bool) { let _ = try std.sys.Stdio.write_out("pair $n\\n"); (n, n > 3) }
+    fn maybe(n: i64) -> Option<i64> { let _ = try std.sys.Stdio.write_out("maybe $n\\n"); if n % 2 != 0 { .Some(n) } else { .None } }
+    fn risky(n: i64) -> i64 fails { pulse.LuaError } { let _ = try std.sys.Stdio.write_out("risky $n\\n"); if n % 3 == 0 { fail pulse.LuaError { message: "bad $n" } }; n }
+    fn risky_note(n: i64) fails { pulse.LuaError } { let _ = try std.sys.Stdio.write_out("risky_note $n\\n"); if n % 4 == 0 { fail pulse.LuaError { message: "a table" } } }
+    fn seen(v: V, n: i64) { let _ = try std.sys.Stdio.write_out("seen ${v.a} ${v.b} $n\\n") }
+    fn sum(l: Vec<i64>, n: i64) -> i64 { let _ = try std.sys.Stdio.write_out("sum ${l.len()} ${if l.is_empty() { "nil" } else { "${l[l.len() - 1]}" }} $n\\n"); l.len().to_i64() + n }
+    fn handle(n: i64) -> pulse.Value { let _ = try std.sys.Stdio.write_out("handle $n\\n"); pulse.Value.stand_in(n.to_u64()) }
+    fn number(v: pulse.Value, n: i64) -> i64 { let _ = try std.sys.Stdio.write_out("number ${v.id()} $n\\n"); v.id().to_i64() + n }
+}
+fn passed(n: i64) -> i64 needs { Probe } fails { pulse.LuaError } { Probe.risky_note(n)?; Probe.risky(n)? }
+fn through(n: i64) -> i64 needs { Probe } { Probe.echo(n) - 1 }
+"""
+
+
+def with_engine(base):
+    """The same random functions, which also call the engine. It writes a line for each call."""
+
+    class Engine(base):
+        NAME = base.NAME + "_engine"
+        # Blood's check accepts a few functions that its build then refuses.
+        BUILD = True
+        HEAD = base.HEAD.replace("namespace " + base.NAME, "namespace " + base.NAME + "_engine") + PROBE
+
+        def int(self, d=2):
+            r = self.r
+            if d <= 0 or r.random() < 0.75:
+                return super().int(d)
+            i = lambda: self.int(d - 1)
+            return r.choice([
+                lambda: f"Probe.echo({i()})", lambda: f"Probe.pair({i()}).0", lambda: f"(if Probe.pair({i()}).1 {{ {i()} }} else {{ {i()} }})", lambda: f"(Probe.maybe({i()}) ?? {i()})", lambda: f"(Probe.risky({i()}) ?? {i()})", lambda: f"through({i()})",
+                lambda: f"Probe.sum({self.list()}, {i()})", lambda: f"(passed({i()}) ?? {i()})", lambda: f"(try {{ {self.calm('m')} + Probe.risky({i()})? + passed(n)? }} catch {{ pulse.LuaError {{ message }} => message.len().to_i64() }})", lambda: f"Probe.number(Probe.handle({r.randint(1, 9)}), {i()})",
+                lambda: f"(match try Probe.risky({i()}) {{ .Ok(k) => k, .Err(k) => k.message.len().to_i64() }})", lambda: f"{{ let (k, f) = Probe.pair({i()}); if f {{ k }} else {{ {i()} }} }}",
+            ])()
+
+        def bool(self, d=2):
+            return self.r.choice([lambda: f"Probe.flip({self.bool(d - 1)})", lambda: f"(Probe.handle({self.r.randint(1, 3)}) == Probe.handle(2))", lambda: f"(Probe.maybe({self.int(d - 1)}) is .Some(k) && k > 9)"])() if d > 0 and self.r.random() < 0.15 else super().bool(d)
+
+        def statement(self, d):
+            r = self.r
+            if r.random() < 0.8:
+                return super().statement(d)
+            return r.choice([
+                lambda: f"Probe.seen({self.v()}, {self.int()})", lambda: f"Probe.seen({self.vplace()}, {self.int(1)})", lambda: f"defer Probe.seen({self.vplace()}, {r.choice(['n', 'm'])})", lambda: f"let _ = Probe.echo({self.int()})", lambda: f"let _ = try Probe.risky_note({self.int()})",
+                lambda: f"let k = Probe.handle({r.randint(1, 5)}); m = Probe.number(k, {self.int(1)})", lambda: f"let (k, f) = Probe.pair({self.int()}); if f {{ n = k }}", lambda: f"try {{ Probe.risky_note({self.int()})?; m = passed({self.int(1)})? }} catch {{ _ => n = {self.int(1)} }}",
+                lambda: f"{self.list()} = {self.list()}.map {{ x => Probe.echo({self.calm('x')}) }}", lambda: f"vs.retain {{ t => Probe.flip({self.calm_bool('t.a')}) }}; vs.push(v); vs.push(u); vs.push(v)", lambda: f"for i in 0i64..Probe.echo({r.randint(1, 4)}) {{ {self.statement(0)}; Probe.seen(u, i) }}",
+            ])()
+
+        def whole(self, made):
+            return re.sub(r"(fn told_.*? -> str|fn main\(\) needs \{ std.sys.Stdio)( \})?", lambda m: m[1] + (", Probe }" if m[2] else " needs { Probe }"), super().whole(made))
+
+        def function(self, i):
+            text = super().function(i)
+            return re.sub(r"-> str( fails .*?\})? \{\n", lambda m: f"-> str needs {{ Probe }}{m[1] or ''} {{\n", text, count=1)
+
+    return Engine
+
+
 def run(cmd, cwd=None, env=None, stdout=None):
     if stdout:
         with open(stdout, "w") as out:
@@ -565,6 +642,17 @@ def main():
     with open(os.path.join(game, "services/package.blood"), "w") as h:
         h.write(text)
     engine = os.path.join(game, "services/engine.lua")
+    random_engine = [with_engine(kind)(a.seed, min(a.random, 40)) for kind in (RandomData, RandomFails)]
+    for kind in random_engine:
+        folder = os.path.join(game, kind.NAME)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "package.blood"), "w") as h:
+            h.write(f'Package {{ name: "{kind.NAME}", deps: [Dep {{ name: "pulse", source: .Path {{ path: "../pulse" }} }}] }}\n')
+        with open(os.path.join(game, "workspace.blood")) as h:
+            members = h.read().replace("] }", f', "{kind.NAME}"] }}')
+        with open(os.path.join(game, "workspace.blood"), "w") as h:
+            h.write(members)
+        kind.program(blood, folder)
 
     def in_engine(path):
         """Runs the Lua file with the engine. Blood Moon may read only a folder that is named."""
@@ -588,6 +676,8 @@ def main():
         builds = [pool.submit(native, cases, ["cases." + n for n in CASES]), pool.submit(native, made, ["random"]), pool.submit(native, data, ["random_data"]), pool.submit(native, failing, ["random_fails"]), pool.submit(native, last, ["ends." + n for n in ENDS]), pool.submit(native, stops, ["stops." + n for n in STOPS])]
         builds += [pool.submit(native, os.path.join(game, "services"), ["services." + n for n in SERVICES])]
         services = [pool.submit(lambda n: (n, compare(os.path.join(game, "services", n + ".blood"), "db-services-" + n, n)), n) for n in SERVICES + ["wrong"]]
+        builds += [pool.submit(native, os.path.join(game, k.NAME), [k.NAME]) for k in random_engine]
+        services += [pool.submit(lambda n: (n, compare(os.path.join(game, n, n + ".blood"), "db-" + n, n)), k.NAME) for k in random_engine]
         for b in builds:
             b.result()
         luas = [pool.submit(lambda n, db, path: (n, compare(path, db, n)), n, db, path) for n, db, path in
@@ -619,6 +709,8 @@ def main():
             else:
                 ended += 1
     print(f"ok ends: {ended} equal ends")
+    for k in random_engine:
+        print(f"ok {k.NAME}: {k.kept} of {k.count} functions, the others Blood refuses")
     print(f"ok random_fails: {fails.kept} of {fails.count} functions, the others Blood refuses")
     print(f"ok random_data: {kinds.kept} of {kinds.count} functions, the others Blood refuses")
     print(f"ok stops: {stopped} programs")
@@ -644,7 +736,8 @@ def main():
             return [(i + 1, m[1]) for i, l in enumerate(h) for m in [re.search(rf"// {word}: (.+)$", l)] if m]
 
     for name, path in services:
-        if not path:
+        program = os.path.join(work, name if name.startswith("random") else "services." + name)
+        if not path or name != "wrong" and not os.path.exists(program):
             continue
         if name == "wrong":
             want = sorted(text for _, text in comments(os.path.join(game, "services/wrong.blood"), "gives"))
@@ -656,13 +749,13 @@ def main():
                 else:
                     print(f"ok wrong in {who}: {len(want)} messages")
             continue
-        want = run([os.path.join(work, "services." + name)])
+        want = run([program])
         for who, got in in_engine(path):
             if got != want:
                 lines = [f"native {x!r}, {who} {y!r}" for x, y in zip(want[1].split("\n"), got[1].split("\n")) if x != y]
-                fail(f"services.{name} in {who}", "\n".join(lines[:3]) + got[2])
+                fail(f"{os.path.basename(program)} in {who}", "\n".join(lines[:3]) + got[2])
             else:
-                print(f"ok services.{name} in {who}: {want[1].count(chr(10))} equal lines")
+                print(f"ok {os.path.basename(program)} in {who}: {want[1].count(chr(10))} equal lines")
 
     for path in (os.path.join(HERE, "refused/refused.blood"), os.path.join(game, "services/refused.blood")):
         want = comments(path, "refused")

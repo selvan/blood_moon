@@ -5,6 +5,9 @@
 /// that checks it. Layers are only for native Blood.
 namespace pulse;
 
+const VALUE: str = "pulse.Value"
+const LUA_ERROR: str = "pulse.LuaError"
+
 /// Where an operation of a service is among the targets.
 fn service_key(service: str, op: u64) -> str { "$service/$op" }
 
@@ -87,8 +90,15 @@ fn load_service(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_cor
             }
             .None => if t.gap == "" { t.gap = "a service function with this result" }
         }
-        for e in op.errors { if t.gap == "" { t.gap = "a service function that fails with `${reference(d, e, refer, full)}`" } }
-        if t.gap == "" { write_operation(mut w, mut t, table_name, name, "$shown.$name", mut taken) }
+        for e in op.errors {
+            let error = reference(d, e, refer, full)
+            t.fails.push(error.clone())
+            t.can_fail = true
+            if t.gap == "" && error != LUA_ERROR { t.gap = "a service function that fails with `$error`" }
+        }
+        let method = attribute(d, op.attrs, refer, full, "pulse.method") is .Some
+        if t.gap == "" && method && (t.params.len() == 0 || !is_lua_value(w, t.params[0].ty)) { t.gap = "`@pulse.method` without a `pulse.Value` in front" }
+        if t.gap == "" { write_operation(mut w, mut t, table_name, name, if method { name.clone() } else { "$shown.$name" }, method, mut taken) }
         w.targets.insert(service_key(service, i), t)
     }
 }
@@ -104,8 +114,10 @@ fn maybe_of_row(w: World, t: Ty) -> Option<Ty> { if t is .Shape(i) && w.rows[i].
 
 fn is_result(w: World, t: Ty) -> bool {
     let own = maybe_of_row(w, t) ?? t
-    !(own is .Shape | .Unit)
+    !(own is .Shape | .Unit) || is_lua_value(w, own)
 }
+
+fn is_lua_value(w: World, t: Ty) -> bool { t is .Shape(i) && w.rows[i].full == VALUE }
 
 /// The checked value `v` of type `t`. `label`: the Lua function, for the message.
 fn checked_result(t: Ty, v: str, label: str, mut uses: Vec<str>) -> str {
@@ -123,38 +135,57 @@ fn checked_result(t: Ty, v: str, label: str, mut uses: Vec<str>) -> str {
     "$helper($v, $more$label)"
 }
 
-/// Gives the operation its Lua name: that of the engine's function, or of one that checks its results.
-fn write_operation(mut w: World, mut t: Target, table_name: str, name: str, shown: str, mut taken: Set<str>) {
+/// Gives the operation its Lua name: that of the engine's function, or of a small one that calls it,
+/// checks its results and catches its error.
+fn write_operation(mut w: World, mut t: Target, table_name: str, name: str, shown: str, method: bool, mut taken: Set<str>) {
     let kinds = results(w, t.ret)
-    if kinds.len() == 0 {
+    if kinds.len() == 0 && !method && !t.can_fail {
         t.name = "$table_name.$name"
         t.helper = table_name.clone()
         return
     }
     t.name = file_name_for("${table_name}_$name", mut taken)
     t.helper = t.name.clone()
-    let uses: Vec<str> = [table_name.clone()]
+    let uses: Vec<str> = []
     let args: Vec<str> = []
     for i in 0..t.params.len() { args.push("a${i + 1}") }
-    let label = lua_text(shown)
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
     let made = "$table_name.$name(${listed(args)})"
+    if method { made = "a1:$name(${listed(rest)})" } else { uses.push(table_name.clone()) }
+    if t.can_fail {
+        // `pcall` gets the function and its arguments, so no function is made for the call.
+        let given: Vec<str> = if method { uses.push("call_method"); ["call_method", "a1", lua_text(name)] } else { ["$table_name.$name"] }
+        for a in if method { rest } else { args } { given.push(a.clone()) }
+        made = "pcall(${listed(given)})"
+    }
+    let label = lua_text(shown)
     let out = "local function ${t.name}(${listed(args)})\n"
-    if kinds.len() == 1 && maybe_of_row(w, kinds[0]) is .None {
-        out.push("  return ${checked_result(kinds[0], made, label, mut uses)}\nend")
-        w.engines.insert(t.name.clone(), Engine { uses, text: out })
-        return
+    if kinds.len() == 1 && !t.can_fail && maybe_of_row(w, kinds[0]) is .None {
+        out.push("  return ${checked_result(kinds[0], made, label, mut uses)}\n")
+    } else if kinds.len() == 0 && !t.can_fail {
+        out.push("  $made\n")
+    } else {
+        let names: Vec<str> = []
+        for i in 0..kinds.len() { names.push("r${i + 1}") }
+        if t.can_fail {
+            uses.push("lua_error")
+            let nils = ""
+            for _ in kinds { nils.push("nil, ") }
+            let first = if kinds.len() == 0 { "why" } else { "r1" }
+            out.push("  local ok, ${if kinds.len() == 0 { "why" } else { listed(names) }} = $made\n  if not ok then return ${nils}lua_error($first) end\n")
+        } else { out.push("  local ${listed(names)} = $made\n") }
+        let given: Vec<str> = []
+        for i in 0..kinds.len() {
+            if maybe_of_row(w, kinds[i]) is .Some(elem) {
+                if is_lua_value(w, elem) { given.push(names[i].clone()); continue }
+                out.push("  if ${names[i]} ~= nil then ${names[i]} = ${checked_result(elem, names[i], label, mut uses)} end\n")
+                given.push(names[i].clone())
+            } else { given.push(checked_result(kinds[i], names[i], label, mut uses)) }
+        }
+        if given.len() > 0 { out.push("  return ${listed(given)}\n") }
     }
-    let names: Vec<str> = []
-    for i in 0..kinds.len() { names.push("r${i + 1}") }
-    out.push("  local ${listed(names)} = $made\n")
-    let given: Vec<str> = []
-    for i in 0..kinds.len() {
-        if maybe_of_row(w, kinds[i]) is .Some(elem) {
-            out.push("  if ${names[i]} ~= nil then ${names[i]} = ${checked_result(elem, names[i], label, mut uses)} end\n")
-            given.push(names[i].clone())
-        } else { given.push(checked_result(kinds[i], names[i], label, mut uses)) }
-    }
-    out.push("  return ${listed(given)}\nend")
+    out.push("end")
     w.engines.insert(t.name.clone(), Engine { uses, text: out })
 }
 

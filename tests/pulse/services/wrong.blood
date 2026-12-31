@@ -14,6 +14,8 @@ service Wrong {
     fn second() -> (i64, i64)
     fn in_option() -> Option<i64>
     fn endless() -> i64
+    fn no_value() -> pulse.Value
+    fn caught() -> i64 fails { pulse.LuaError }
     fn fails()
     fn absent()
 }
@@ -30,6 +32,9 @@ pub fn bytes() -> str needs { Wrong } { Wrong.bytes() } // gives: engine.wrong.b
 pub fn second() -> i64 needs { Wrong } { Wrong.second().0 } // gives: engine.wrong.second gave string instead of a whole number
 pub fn in_option() -> i64 needs { Wrong } { Wrong.in_option() ?? 1 } // gives: engine.wrong.in_option gave table instead of a whole number
 pub fn endless() -> i64 needs { Wrong } { Wrong.endless() } // gives: engine.wrong.endless gave inf instead of a whole number
+pub fn no_value() needs { Wrong } { let _ = Wrong.no_value() } // gives: engine.wrong.no_value gave nil instead of a value
+// `fails` catches the errors of Lua's function, and not a result of the wrong type.
+pub fn caught() -> i64 needs { Wrong } { Wrong.caught() ?? 1 } // gives: engine.wrong.caught gave string instead of a whole number
 pub fn fails() needs { Wrong } { Wrong.fails() } // gives: engine broke
 pub fn absent() needs { Wrong } { Wrong.absent() } // gives: attempt to call a nil value
 pub fn nowhere() needs { Nowhere } { Nowhere.go() } // gives: attempt to index a nil value

@@ -73,5 +73,57 @@ pub layer Words.Log: Words needs { std.sys.Stdio } {
     fn note(a: str) { say("note $a") }
 }
 
+/// Images are the engine's own objects.
+@pulse.lua("engine.images")
+pub service Images default Images.Log {
+    fn load(path: str) -> pulse.Value fails { pulse.LuaError }
+    fn find(path: str) -> Option<pulse.Value>
+    fn first() -> pulse.Value
+    @pulse.method fn width(image: pulse.Value) -> f64
+    @pulse.method fn draw(image: pulse.Value, x: f64, y: f64)
+    @pulse.method fn size(image: pulse.Value) -> (i64, Option<str>)
+    @pulse.method fn save(image: pulse.Value, path: str) fails { pulse.LuaError }
+    @pulse.method @pulse.name("getPart") fn part(image: pulse.Value, n: i64) -> pulse.Value fails { pulse.LuaError }
+    @pulse.method fn bounds(image: pulse.Value, n: i64) -> (i64, Option<f64>) fails { pulse.LuaError }
+    fn same(a: pulse.Value, b: Option<pulse.Value>) -> bool
+    fn check(n: i64) fails { pulse.LuaError }
+    fn maybe(n: i64) -> Option<i64> fails { pulse.LuaError }
+    fn broken(n: i64) fails { pulse.LuaError }
+    fn absent() -> i64 fails { pulse.LuaError }
+}
+
+pub layer Images.Log: Images needs { std.sys.Stdio } {
+    fn load(path: str) -> pulse.Value fails { pulse.LuaError } {
+        say("load $path")
+        if path == "none" { fail pulse.LuaError { message: "no image none" } }
+        pulse.Value.stand_in(path.len())
+    }
+    fn find(path: str) -> Option<pulse.Value> { say("find $path"); if path == "none" { .None } else { .Some(pulse.Value.stand_in(path.len())) } }
+    fn first() -> pulse.Value { say("first"); pulse.Value.stand_in(1) }
+    fn width(image: pulse.Value) -> f64 { say("width ${image.id()}"); image.id().to_f64() * 2.0 }
+    fn draw(image: pulse.Value, x: f64, y: f64) { say("draw ${image.id()} $x $y") }
+    fn size(image: pulse.Value) -> (i64, Option<str>) { say("size ${image.id()}"); (image.id().to_i64(), if image.id() > 3 { .Some("big") } else { .None }) }
+    fn save(image: pulse.Value, path: str) fails { pulse.LuaError } { say("save ${image.id()} $path"); if path == "" { fail pulse.LuaError { message: "no path" } } }
+    fn part(image: pulse.Value, n: i64) -> pulse.Value fails { pulse.LuaError } {
+        say("getPart ${image.id()} $n")
+        if n < 0 { fail pulse.LuaError { message: "bad part" } }
+        pulse.Value.stand_in(n.to_u64())
+    }
+    fn bounds(image: pulse.Value, n: i64) -> (i64, Option<f64>) fails { pulse.LuaError } {
+        say("bounds ${image.id()} $n")
+        if n < 0 { fail pulse.LuaError { message: "bad bounds" } }
+        (n, if n > 1 { .None } else { .Some(0.5) })
+    }
+    fn same(a: pulse.Value, b: Option<pulse.Value>) -> bool { say("same"); if b is .Some(v) { a == v } else { false } }
+    fn check(n: i64) fails { pulse.LuaError } { say("check $n"); if n > 1 { fail pulse.LuaError { message: "too large: $n" } } }
+    fn maybe(n: i64) -> Option<i64> fails { pulse.LuaError } {
+        say("maybe $n")
+        if n > 2 { fail pulse.LuaError { message: "nothing" } }
+        if n > 1 { .None } else { .Some(n) }
+    }
+    fn broken(n: i64) fails { pulse.LuaError } { say("broken $n"); fail pulse.LuaError { message: match n { 1 => "<no error object>", 2 => "an object", 3 => "a?b", _ => "12" } } }
+    fn absent() -> i64 fails { pulse.LuaError } { fail pulse.LuaError { message: "attempt to call a nil value" } }
+}
+
 /// A `pub` function of another file, which calls the engine.
 pub fn twice(n: i64) -> i64 needs { Graphics } { Graphics.echo(n) + Graphics.echo(n) }

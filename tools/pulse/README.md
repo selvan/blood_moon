@@ -160,13 +160,29 @@ Pulse translates every function in the file that you give it. So functions that 
 | `@pulse.lua("a.b")` before a service | its functions are in the global table `a.b` |
 | `@pulse.require("json")` before a service | they are in what `require("json")` returns |
 | `@pulse.name("drawLine")` before a function | the function's name in Lua, if it is another one |
+| `@pulse.method` before a function | it is called on its first argument: `image:width()` |
 
 **Arguments** can be anything that Pulse translates, except `mut` ones. A list or struct is the script's own table, not a
 copy: the engine must not change it, and must copy what it wants to keep.
 
-**Results** can be numbers, `bool`, `str`, an `Option` of these (`nil` is `.None`), or a tuple if Lua returns several.
+**Results** can be numbers, `bool`, `str`, `pulse.Value`, an `Option` of these (`nil` is `.None`), or a tuple if Lua returns several.
 They are checked, because Lua can return anything. `3` becomes `3.0` for an `f64`, and `3.0` becomes `3` for an integer.
 Anything else stops the program: `engine.graphics.size gave nil instead of a number`. A `u64` can't be negative.
+
+**The engine's own objects**, such as an image, are a `pulse.Value`. A script can keep one, pass it on and compare it:
+
+```blood
+@pulse.lua("engine.images")
+service Images default NoImages {
+    fn load(path: str) -> pulse.Value fails { pulse.LuaError }
+    @pulse.method fn width(image: pulse.Value) -> f64
+}
+```
+
+In a layer, `pulse.Value.stand_in(1)` makes one and `v.id()` gives the number back. Both exist only in native Blood.
+
+**Errors:** with `fails { pulse.LuaError }`, an error in Lua's function is a failure that the script can catch. It has a
+`message`. Without it, an error stops the program. A result of the wrong type always does.
 
 The package is the folder `tools/pulse/package`. Copy it beside your game, and name both in a `workspace.blood` above them:
 

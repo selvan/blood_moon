@@ -32,7 +32,50 @@ function graphics.known(n) say("known", n) if n <= 2 then return n == 1 end end
 function graphics.many(n) say("many", n) return n, n <= 2 and "t" .. n or nil, n == 1, n / 2 end
 function graphics.getSize(n) say("getSize", n) return n * 2 end
 
-engine = { graphics = graphics }
+-- Images are objects with methods. There is one for each length of a name.
+local images = {}
+local image = {}
+image.__index = image
+local made = {}
+local function image_of(id)
+  made[id] = made[id] or setmetatable({ id = id }, image)
+  return made[id]
+end
+
+function images.load(path) say("load", path) if path == "none" then error("no image none", 0) end return image_of(#path) end
+function images.find(path) say("find", path) if path ~= "none" then return image_of(#path) end end
+function images.first() say("first") return image_of(1) end
+function images.same(a, b) say("same") return a == b end
+function images.check(n) say("check", n) if n > 1 then error("too large: " .. n, 0) end return "junk" end
+function images.maybe(n) say("maybe", n) if n > 2 then error("nothing", 0) end if n <= 1 then return n end end
+function images.broken(n)
+  say("broken", n)
+  if n == 1 then error() end
+  if n == 2 then error(setmetatable({}, { __tostring = function() return "an object" end })) end
+  if n == 3 then error("a\xffb", 0) end
+  error(12)
+end
+function image:width() say("width", self.id) return self.id * 2 end
+function image:draw(x, y) say("draw", self.id, x, y) return self end
+function image:size() say("size", self.id) return self.id, self.id > 3 and "big" or nil end
+function image:save(path) say("save", self.id, path) if path == "" then error("no path", 0) end return path end
+function image:getPart(n) say("getPart", self.id, n) if n < 0 then error("bad part", 0) end return image_of(n) end
+function image:bounds(n) say("bounds", self.id, n) if n < 0 then error("bad bounds", 0) end return n, n <= 1 and 0.5 or nil end
+
+-- For the random programs of run.py.
+local probe = {}
+function probe.echo(n) say("echo", n) return n + 0.0, "more" end
+function probe.flip(b) say("flip", b) return not b end
+function probe.pair(n) say("pair", n) return n, n > 3 end
+function probe.maybe(n) say("maybe", n) if n % 2 ~= 0 then return n end end
+function probe.risky(n) say("risky", n) if n % 3 == 0 then error("bad " .. n, 0) end return n end
+function probe.risky_note(n) say("risky_note", n) if n % 4 == 0 then error(setmetatable({}, { __tostring = function() return "a table" end })) end return n end
+function probe.seen(v, n) say("seen", v.a, v.b, n) return v end
+function probe.sum(l, n) say("sum", #l, l[#l], n) return #l + n end
+function probe.handle(n) say("handle", n) return image_of(n) end
+function image:number(n) say("number", self.id, n) return self.id + n end
+
+engine = { graphics = graphics, images = images, probe = probe }
 package.preload["engine.words-2"] = function()
   return {
     join = function(a, b) say("join", a, b) return a .. "+" .. b end,
@@ -53,6 +96,8 @@ engine.wrong = {
   second = function() return 1, "x" end,
   in_option = function() return {} end,
   endless = function() return 1 / 0 end,
+  no_value = function() end,
+  caught = function() return "x" end,
   fails = function() error("engine broke", 0) end,
 }
 

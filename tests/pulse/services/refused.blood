@@ -14,6 +14,8 @@ service Plain { fn go() }
     fn half(n: f32)
     fn fine()
     @pulse.name("a.b") fn dots()
+    @pulse.method fn lonely()
+    @pulse.method fn number(n: i64)
     fn risky() fails { std.NotFound }
 }
 layer Quiet: Plain { fn go() {} }
@@ -30,5 +32,9 @@ pub fn change(mut n: i64) needs { Engine } { Engine.change(mut n) } // refused: 
 pub fn half() needs { Engine } { Engine.half(0.5) } // refused: a service function with this parameter
 pub fn fine() needs { Engine } { Engine.fine() }
 pub fn dots() needs { Engine } { Engine.dots() } // refused: the Lua name `a.b`
+pub fn lonely() needs { Engine } { Engine.lonely() } // refused: `@pulse.method` without a `pulse.Value` in front
+pub fn number() needs { Engine } { Engine.number(1) } // refused: `@pulse.method` without a `pulse.Value` in front
+pub fn made() -> pulse.Value { pulse.Value.stand_in(1) } // refused: a call of `pulse.Value.stand_in`
+pub fn seen(v: pulse.Value) -> u64 { v.id() } // refused: a call of `pulse.Value.id`
 pub fn risky() needs { Engine } fails { std.NotFound } { Engine.risky()? } // refused: a service function that fails with `std.NotFound`
 pub fn provided() { provide { Quiet } { plain() } } // refused: `provide`
