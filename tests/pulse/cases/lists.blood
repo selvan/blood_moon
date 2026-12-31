@@ -1,0 +1,164 @@
+/// Lists: every operation, items that are changed in place, and lists of lists.
+namespace cases.lists
+
+@derive(Copy, Eq, Show) struct Dot { x: i64, y: i64 = 1 }
+@derive(Eq, Show) struct World { dots: Vec<Dot>, names: Vec<str>, grid: Vec<Vec<i64>> }
+
+@derive(Copy, Eq, Show) struct Arrays { a: [i64; 4], c: [Dot; 3], m: [[i64; 2]; 2] }
+
+fn sum(xs: [i64]) -> i64 { let s = 0i64; for x in xs { s += x }; s }
+fn fill(mut xs: Vec<i64>, n: i64) { xs.clear(); for i in 0i64..n { xs.push(i * i) } }
+fn replace(mut xs: Vec<i64>) { xs = [7, 8] }
+fn bump(mut n: i64) -> i64 { n += 10; n }
+fn Dot.move_by(mut d: Dot, by: i64) { d.x += by; d.y -= by }
+fn Dot.renew(mut d: Dot) { d = Dot { x: 0 } }
+fn first(ds: Vec<Dot>) -> Dot { ds[0] }
+
+fn basics() -> str {
+    let xs: Vec<i64> = [3, 1, 2]
+    xs.push(sum(xs))
+    xs[1] = xs[0] + xs[3]
+    xs[2] += 5
+    let i: u64 = 3
+    xs[i] *= 2
+    xs[i - 1] -= 1
+    xs[i - 3] = xs[i - 2]
+    let last = xs.pop() ?? 0
+    let empty: Vec<i64> = []
+    let gone = empty.pop() ?? -5
+    let ys = xs.clone()
+    ys.push(100)
+    ys[0] = 0
+    "$xs $ys $last $gone ${xs.len()} ${empty.is_empty()} ${xs == ys} ${xs == xs.clone()} ${sum(ys)}"
+}
+
+fn whole() -> str {
+    let xs: Vec<i64> = [1]
+    fill(mut xs, 4)
+    let ys = xs.clone()
+    replace(mut xs)
+    let grid: Vec<Vec<i64>> = [[1, 2], [], [3]]
+    grid[1].push(9)
+    replace(mut grid[2])
+    grid[0][1] += 4
+    let k = bump(mut grid[0][0])
+    fill(mut grid[1], 3)
+    "$xs $ys $grid $k ${grid[2].len()}"
+}
+
+fn items() -> str {
+    let ds: Vec<Dot> = [Dot { x: 1 }, Dot { x: 2 }, Dot { x: 3 }]
+    let a = ds[0]
+    a.x = 40
+    ds.push(a)
+    a.x = 41
+    ds[1] = ds[0]
+    ds[1].y = 6
+    ds[2].move_by(3)
+    ds[0].renew()
+    let f = first(ds)
+    f.x = 99
+    let before = ds.clone()
+    for d in mut ds { d.x += 1; if d.x == 7 { d = Dot { x: -7 } } }
+    for d in ds { if d.y == 6 { let e = d; e.y = 60; before.push(e) } }
+    let total = 0i64
+    for i in 0..ds.len() { ds[i].x += i.to_i64(); total += ds[i].x }
+    "$ds $before $a $f $total"
+}
+
+fn scalars() -> str {
+    let xs: Vec<i64> = [5, 6, 7]
+    for x in mut xs { x += 1; let _ = bump(mut x) }
+    let flags: Vec<bool> = [true, false, true]
+    flags[1] = flags[0] && !flags[1]
+    flags[2] = !flags[2]
+    let n = 0i64
+    for f in flags { if f { n += 1 } }
+    for i in 0..flags.len() { if !flags[i] { n += 100 } }
+    let words = ["a", "b"]
+    let joined = ""
+    let squares = [i * i for i in 0i64..5]
+    let odd = [x + 1 for x in squares if x % 2 == 1]
+    for w in words { joined.push(w) }
+    "$xs $flags $n $squares $odd $joined ${flags[2]} ${words[1]}"
+}
+
+fn arrays() -> str {
+    let a = [0i64; 4]
+    let b = a
+    b[2] = 5
+    let c: [Dot; 3] = [Dot { x: 1 }; 3]
+    c[1].x = 9
+    let d = c
+    d[0].y = 4
+    let m = [[1i64, 2], [3, 4]]
+    let n = m
+    n[1][0] = 8
+    let i: u64 = 1
+    let all = Arrays { a, c, m }
+    let more = Arrays { a: b, c: d, m: n }
+    a[0] = 70
+    c[0].x = 70
+    m[0][0] = 70
+    more.m[1][1] = 6
+    "$all $more ${a[0]} ${c[0]} ${all == more} ${a == b} ${m[i][i]} ${sum(b)}"
+}
+
+fn world() -> str {
+    let w = World { dots: [Dot { x: 1 }], names: ["one"], grid: [[1]] }
+    w.dots.push(Dot { x: 2, y: 2 })
+    w.names.push("two")
+    w.grid[0].push(w.dots[1].y)
+    let copy = w.clone()
+    copy.dots[0].x = 100
+    copy.grid[0][0] = 100
+    copy.names[0] = "none"
+    for i in 0..w.dots.len() { for j in 0..w.grid[0].len() { w.grid[0][j] += w.dots[i].x } }
+    for d in mut w.dots { d.move_by(1) }
+    // The list grows while the loop counts to its old length.
+    for i in 0..w.grid[0].len() { let v = w.grid[0][i]; w.grid[0].push(v) }
+    "$w $copy ${w == copy}"
+}
+
+fn primes(limit: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let marked: Vec<bool> = Vec.new()
+    for _ in 0..limit { marked.push(false) }
+    for i in 2..limit {
+        if marked[i] { continue }
+        out.push(i)
+        let j = i * i
+        while j < limit { marked[j] = true; j += i }
+    }
+    out
+}
+
+fn sorted(xs: Vec<i64>) -> Vec<i64> {
+    let out = xs.clone()
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j - 1] > out[j] {
+            let t = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j -= 1
+        }
+    }
+    out
+}
+
+fn stack() -> i64 {
+    let work: Vec<(i64, i64)> = [(1, 5)]
+    let sum = 0i64
+    loop {
+        let (a, n) = work.pop() ?? break
+        sum += a
+        if n > 0 { work.push((a * 2, n - 1)); work.push((a + 1, n - 2)) }
+    }
+    sum
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${basics()}\n${whole()}\n${items()}\n${scalars()}\n${arrays()}\n${world()}\n")?
+    std.sys.Stdio.write_out("${primes(60)}\n${sorted([5, 3, 9, -2, 3, 0])}\n${stack()}\n")?
+}

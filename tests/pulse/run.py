@@ -3,7 +3,8 @@
 
     tests/pulse/run.py --blood BLOOD --bloodmoon ./bloodmoon --lua lua5.5 [--pulse tools/pulse/pulse] [--random N] [--seed S]
 
-1. Each program in `cases`, and N random functions, run natively, in Blood Moon and in C Lua, with equal output.
+1. Each program in `cases`, and 2 * N random functions, run natively, in Blood Moon and in C Lua, with equal output.
+   Programs with a wrong index and the like stop in all three.
 2. Each line in `refused` marked `refused: X` gives "Pulse can't translate X yet" at that line, and nothing else does.
 3. A program that Blood refuses gives Blood's own error, and a file with two `main`s an error of Pulse's own.
    After any error, no Lua file is written.
@@ -20,7 +21,34 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc"]
+
+# Each of these must stop the program, natively and in Lua. What they wrote before must be equal.
+STOPS = {
+    "read": "let v = xs[n]; say(v)?",
+    "read_negative": "say(xs[(n.to_i64() - 4).to_u64()])?",
+    "write": "xs[n] = 1; say(1)?",
+    "add": "xs[n] += 1; say(1)?",
+    "empty": "xs.clear(); say(xs[0])?",
+    "boolean": "let bs: Vec<bool> = [true, false, true]; say(if bs[n] { 1 } else { 0 })?",
+    "field": "let ds: Vec<D> = [D { x: 1 }]; say(ds[n].x)?",
+    "field_write": "let ds: Vec<D> = [D { x: 1 }]; ds[n].x = 4; say(1)?",
+    "changed": "let ds: Vec<D> = [D { x: 1 }]; change(mut ds[n]); say(1)?",
+    "changed_number": "add(mut xs[n]); say(1)?",
+    "nested": "let g: Vec<Vec<i64>> = [[1]]; say(g[0][n])?",
+    "shrinking": "for i in 0..xs.len() { let _ = xs.pop() ?? 0; say(xs[i])? }",
+    "assertion": "assert n < 3; say(1)?",
+    "shift": "say(1 << (n * 22).to_i64())?",
+    "zero": "say(7 / (n.to_i64() - 3))?",
+}
+STOP_HEAD = """namespace stops.%s
+@derive(Copy) struct D { x: i64 }
+fn change(mut d: D) { d.x += 1 }
+fn add(mut n: i64) { n += 1 }
+fn say(n: i64) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$n\\n")? }
+fn go(mut xs: Vec<i64>, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } { say(0)?; %s }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { let xs: Vec<i64> = [1, 2, 3]; go(mut xs, 3)? }
+"""
 
 
 class Random:
@@ -142,6 +170,128 @@ class Random:
         return "\n".join(out + ["}", ""])
 
 
+class RandomData:
+    """Random functions that copy, change, compare and take apart structs, enums, options and lists."""
+
+    HEAD = """namespace random_data
+@derive(Copy, Eq, Show) struct V { a: i64, b: f64 = 0.5 }
+@derive(Copy, Eq, Show) struct Two { p: V, q: V, n: i64 }
+@derive(Copy, Eq, Show) enum E { No, One(i64), Has { v: V, tag: i64 }, Both(V, bool) }
+@derive(Eq, Show) struct W { v: V, l: Vec<i64>, e: E, o: Option<V> }
+fn pick(l: Vec<i64>, i: i64) -> i64 { if l.len() == 0 { -1 } else { l[i.to_u64() % l.len()] } }
+fn make(a: i64) -> V { V { a: a % 1000, b: (a % 8).to_f64() } }
+fn same(v: V) -> V { v }
+fn V.bump(mut v: V, by: i64) { v.a = (v.a + by) % 1000; v.b += 1.0 }
+fn set(mut v: V, to: V) -> i64 { let old = v.a; if to.a % 3 == 0 { return old }; v = to; old - 1 }
+fn add(mut n: i64, by: i64) -> i64 { n = (n + by) % 1000; n * 2 }
+fn turn(mut e: E, v: V) { e = match e { .No => .One(v.a), .One(n) => .Has { v, tag: n % 1000 }, .Has { v: old, tag } if tag > 5 => .Both(old, true), .Has { .. } => .No, .Both(old, _) => .Both(old, v.a > 3) } }
+fn grow(mut l: Vec<i64>, n: i64) { if l.len() > 6 { l.clear() } else { l.push(n % 1000) } }
+fn total(l: [i64]) -> i64 { let s = 0i64; for x in l { s += x }; s % 1000 }
+fn split(v: V) -> (i64, V) { (v.a % 10, V { a: 1, ..v }) }
+fn worth(e: E) -> i64 { match e { .No => 0, .One(n) => n % 1000, .Has { v, tag: 0 } => v.a, .Has { v: V { a, .. }, tag } => (a - tag) % 1000, .Both(v, true) => v.a, .Both(v, _) => -v.a } }
+"""
+
+    def __init__(self, seed, count):
+        self.r = random.Random(seed)
+        self.count = count
+
+    def int(self, d=2):
+        r = self.r
+        if d <= 0 or r.random() < 0.2:
+            return r.choice([str(r.randint(-9, 99)) + "i64", "n", "m", "a"])
+        i = lambda: self.int(d - 1)
+        return r.choice([
+            lambda: f"(({i()} + {i()}) % 1000)", lambda: f"(({i()} - {i()}) % 1000)", lambda: f"(({i()} * {i()}) % 997)",
+            lambda: f"{self.vplace()}.a", lambda: f"{self.v(d - 1)}.a", lambda: f"pick({self.list()}, {i()})", lambda: f"total({self.list()})",
+            lambda: f"{self.list()}.len().to_i64()", lambda: f"worth({self.e(d - 1)})", lambda: f"(o ?? {i()})", lambda: f"add(mut {r.choice(['n', 'm', 'two.n'])}, {i()})",
+            lambda: f"set(mut {self.vplace()}, {self.v(d - 1)})", lambda: f"(if {self.bool(d - 1)} {{ {i()} }} else {{ {i()} }})", lambda: f"split({self.v(d - 1)}).0",
+            lambda: f"{{ {r.choice(['n', 'm'])} = {i()}; {i()} }}",
+            lambda: f"(match {self.e(d - 1)} {{ .One(k) if k % 2 == 0 => k % 1000, .Has {{ v: u, .. }} | .Both(u, _) if false => 1, .Both(u, f) => if f {{ u.a }} else {{ {i()} }}, _ => {i()} }})".replace(".Has { v: u, .. } | .Both(u, _) if false => 1, ", ""),
+        ])()
+
+    def bool(self, d=2):
+        r = self.r
+        return r.choice([
+            lambda: f"({self.int(d - 1)} {r.choice(['<', '>', '==', '!='])} {self.int(d - 1)})", lambda: f"({self.v(d - 1)} {r.choice(['==', '!='])} {self.v(d - 1)})",
+            lambda: f"({self.e(d - 1)} == {self.e(d - 1)})", lambda: f"({self.e(d - 1)} is .Has {{ tag, .. }} && tag > {self.int(0)})", lambda: f"(o is .Some(k) && k > {self.int(0)})",
+            lambda: "(o is .None)", lambda: f"({self.bool(d - 1)} && {self.bool(d - 1)})" if d > 0 else "true", lambda: f"(l == w.l || {self.list()}.is_empty())", lambda: "(two.p == two.q)",
+        ])()
+
+    def list(self):
+        return self.r.choice(["l", "w.l"])
+
+    def vplace(self):
+        return self.r.choice(["v", "u", "w.v", "two.p", "two.q", "vs[0]", f"vs[{self.r.choice(['n', 'm'])}.to_u64() % 3]", "vs[2]"])
+
+    def v(self, d=2):
+        r = self.r
+        if d <= 0 or r.random() < 0.3:
+            return self.vplace()
+        return r.choice([
+            lambda: f"make({self.int(d - 1)})", lambda: f"(V {{ a: {self.int(d - 1)} }})", lambda: f"(V {{ a: {self.int(d - 1)}, ..{self.vplace()} }})", lambda: f"same({self.v(d - 1)})",
+            lambda: f"(if {self.bool(d - 1)} {{ {self.v(d - 1)} }} else {{ {self.v(d - 1)} }})", lambda: f"{{ {self.vplace()}.a = {self.int(d - 1)}; {self.v(d - 1)} }}",
+            lambda: f"split({self.v(d - 1)}).1", lambda: f"(w.o ?? {self.v(d - 1)})", lambda: f"{{ let t = {self.v(d - 1)}; t.a -= 1; t }}",
+            lambda: f"(match {self.e(d - 1)} {{ .Has {{ v: k, .. }} => k, .Both(k, _) => k, _ => {self.v(d - 1)} }})",
+        ])()
+
+    def e(self, d=2):
+        r = self.r
+        if d <= 0 or r.random() < 0.3:
+            return r.choice(["e", "w.e"])
+        return r.choice([lambda: "E.No", lambda: f"E.One({self.int(d - 1)})", lambda: f"(E.Has {{ v: {self.v(d - 1)}, tag: {self.int(d - 1)} }})", lambda: f"E.Both({self.v(d - 1)}, {self.bool(d - 1)})"])()
+
+    def statement(self, d):
+        r = self.r
+        body = lambda: "; ".join(self.statement(d - 1) for _ in range(r.randint(1, 3)))
+        simple = [
+            lambda: f"{r.choice(['n', 'm', 'two.n', self.vplace() + '.a'])} = {self.int()}", lambda: f"{self.vplace()} = {self.v()}", lambda: f"{self.vplace()}.bump({self.int()})",
+            lambda: f"{r.choice(['e', 'w.e'])} = {self.e()}", lambda: f"turn(mut {r.choice(['e', 'w.e'])}, {self.v()})", lambda: f"grow(mut {self.list()}, {self.int(1)})",
+            lambda: f"o = {r.choice(['.None', f'.Some({self.int()})'])}", lambda: f"w.o = {r.choice(['.None', f'.Some({self.v()})'])}", lambda: f"two = Two {{ p: {self.v()}, n: {self.int()}, ..two }}",
+            lambda: f"let _ = set(mut {self.vplace()}, {self.v()})", lambda: f"let (c, t) = split({self.v()}); n = c; u = t", lambda: f"let old = {self.vplace()}; {self.vplace()}.a = {self.int(1)}; m = (m + old.a) % 1000; v = old",
+            lambda: "w.l = l.clone()", lambda: "l = w.clone().l", lambda: f"for x in mut {self.list()} {{ x = (x + {self.int(0)}) % 1000 }}", lambda: f"for t in mut vs {{ t.a = (t.a + 1) % 1000; {r.choice(['', 't.bump(3)', 't = make(t.a)'])} }}",
+        ]
+        if d <= 0 or r.random() < 0.6:
+            return r.choice(simple)()
+        return r.choice([
+            lambda: f"if {self.bool()} {{ {body()} }} else {{ {body()} }}", lambda: f"if {self.e(1)} is .Both(k, f) && k.a > {self.int(0)} {{ n = k.a; {body()} }}",
+            lambda: f"for i in 0..{r.randint(1, 4)} {{ {body()} }}", lambda: f"let c = vs.clone(); for t in c {{ m = (m + t.a) % 1000; {body()} }}",
+            lambda: f"match {self.e()} {{ .No => {{ {body()} }}, .One(k) if k > 3 => {{ n = k % 1000; {body()} }}, .Has {{ v: k, tag }} => {{ {body()}; u = k; m = tag }}, _ => {{ {body()} }} }}",
+            lambda: "for i in 0..l.len() { l[i] = (l[i] * 2 + 1) % 1000 }",
+        ])()
+
+    def program(self, blood, work):
+        """Leaves out the functions that Blood itself refuses, such as a change of a list while it is read."""
+        made = [self.function(i) for i in range(self.count)]
+        for _ in range(6):
+            text = self.whole(made)
+            with open(os.path.join(work, "random_data.blood"), "w") as h:
+                h.write(text)
+            said = "".join(run([blood, "check", "--db", os.path.join(work, "db"), "--all-errors"], cwd=work)[1:])
+            bad = {int(n) for n in re.findall(r"random_data[.:]g(\d+)\)", said)}
+            if not bad:
+                break
+            made = [None if i in bad else f for i, f in enumerate(made)]
+        self.kept = sum(f is not None for f in made)
+        return text
+
+    def whole(self, made):
+        out = [self.HEAD] + [f for f in made if f]
+        out.append("pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {")
+        for i, f in enumerate(made):
+            for a in (0, 7, -4) if f else ():
+                out.append(f'    std.sys.Stdio.write_out("{i} ${{g{i}({a}, V {{ a: {a + 1} }})}}\\n")?')
+        return "\n".join(out + ["}", ""])
+
+    def function(self, i):
+        body = ";\n    ".join(self.statement(2) for _ in range(self.r.randint(4, 9)))
+        return f"""fn g{i}(a: i64, v0: V) -> str {{
+    let n = a; let m = 3i64; let v = v0; let u = v; let l: Vec<i64> = [a, 2, 3]; let e = E.One(a); let o: Option<i64> = .Some(a)
+    let vs: Vec<V> = [v, make(a), V {{ a: 4 }}]; let two = Two {{ p: v, q: u, n: 0 }}; let w = W {{ v, l: [a], e: E.Has {{ v, tag: a }}, o: .None }}
+    {body}
+    "$n $m $v $u $l $e $o $vs $two $w"
+}}"""
+
+
 def run(cmd, cwd=None, env=None):
     p = subprocess.run(cmd, capture_output=True, cwd=cwd, env=env, timeout=600)
     return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
@@ -153,7 +303,7 @@ def main():
     ap.add_argument("--bloodmoon", required=True)
     ap.add_argument("--lua", required=True)
     ap.add_argument("--pulse", default=os.path.join(ROOT, "tools/pulse/pulse"))
-    ap.add_argument("--random", type=int, default=40)
+    ap.add_argument("--random", type=int, default=100)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep", help="write everything to this folder and leave it there")
     a = ap.parse_args()
@@ -187,24 +337,47 @@ def main():
         return out
 
     cases = os.path.join(HERE, "cases")
-    made = os.path.join(work, "random-source")
-    os.makedirs(made, exist_ok=True)
-    with open(os.path.join(made, "package.blood"), "w") as h:
-        h.write('Package { name: "random" }\n')
-    with open(os.path.join(made, "random.blood"), "w") as h:
-        h.write(Random(a.seed, a.random).program())
 
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        builds = [pool.submit(native, cases, ["cases." + n for n in CASES]), pool.submit(native, made, ["random"])]
-        luas = pool.submit(lambda: [(f"cases.{n}", compare(os.path.join(cases, n + ".blood"), "db-cases", n)) for n in CASES])
+    def package(name, files):
+        folder = os.path.join(work, name + "-source")
+        os.makedirs(folder, exist_ok=True)
+        for file, text in [("package", f'Package {{ name: "{name}" }}\n')] + files:
+            with open(os.path.join(folder, file + ".blood"), "w") as h:
+                h.write(text)
+        return folder
+
+    made = package("random", [("random", Random(a.seed, a.random).program())])
+    data = package("random_data", [])
+    kinds = RandomData(a.seed, a.random)
+    kinds.program(blood, data)
+    stops = package("stops", [(n, STOP_HEAD % (n, body)) for n, body in STOPS.items()])
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        builds = [pool.submit(native, cases, ["cases." + n for n in CASES]), pool.submit(native, made, ["random"]), pool.submit(native, data, ["random_data"]), pool.submit(native, stops, ["stops." + n for n in STOPS])]
         for b in builds:
             b.result()
-        programs = luas.result() + [("random", compare(os.path.join(made, "random.blood"), "db-random", "random"))]
+        luas = [pool.submit(lambda n, db, path: (n, compare(path, db, n)), n, db, path) for n, db, path in
+                [("cases." + n, "db-" + n, os.path.join(cases, n + ".blood")) for n in CASES] + [("random", "db-random", os.path.join(made, "random.blood")), ("random_data", "db-random-data", os.path.join(data, "random_data.blood"))]]
+        ends = [pool.submit(lambda n: (n, compare(os.path.join(stops, n + ".blood"), "db-stop-" + n, n)), n) for n in STOPS]
+        programs = [l.result() for l in luas]
+        ends = [e.result() for e in ends]
+    stopped = 0
+    for name, path in ends:
+        if not path or not os.path.exists(os.path.join(work, "stops." + name)):
+            continue
+        want = run([os.path.join(work, "stops." + name)])
+        got = [run([moon, "run", path]), run([lua, path])]
+        if want[0] == 0 or any(g[0] == 0 or g[1] != want[1] for g in got):
+            fail("stops." + name, f"native {want[:2]}, Blood Moon {got[0]}, C Lua {got[1]}")
+        else:
+            stopped += 1
+    print(f"ok random_data: {kinds.kept} of {a.random} functions, the others Blood refuses")
+    print(f"ok stops: {stopped} programs")
     for name, path in programs:
         if not path or not os.path.exists(os.path.join(work, name)):
             continue
         want = run([os.path.join(work, name)])
-        if want[0]:
+        if want[2]:
             fail(name, "native: " + want[2])
             continue
         for who, cmd in (("Blood Moon", [moon, "run", path]), ("C Lua", [lua, path])):
@@ -220,7 +393,7 @@ def main():
         want = [(i + 1, m[1]) for i, l in enumerate(h) for m in [re.search(r"// refused: (.+)$", l)] if m]
     code, err, out = translate(path, "db-refused")
     got = [(int(m[1]), m[2]) for m in re.finditer(r"^refused\.blood:(\d+):\d+: Pulse can't translate (.+) yet$", err, re.M)]
-    if code != 1 or got != want or len(got) != len(err.strip().split("\n")) or os.path.exists(out):
+    if code != 1 or sorted(got) != sorted(want) or len(got) != len(err.strip().split("\n")) or os.path.exists(out):
         fail("refused", f"missing {sorted(set(want) - set(got))}, unexpected {sorted(set(got) - set(want))}\n{err}")
     else:
         print(f"ok refused: {len(want)} lines")
@@ -228,6 +401,8 @@ def main():
     for name, text, line in (
         ("wrong", "namespace wrong\n\nfn f(a: i64) -> bool {\n    a + 1\n}\n", "wrong.blood:4"),
         ("mains", "namespace mains.a\npub fn main() {}\nnamespace mains.b\npub fn main() {}\n", "more than one `main`"),
+        ("status", "namespace status\npub fn main() -> i32 { 3 }\n", "`main` returns nothing or a u8"),
+        ("locals", "namespace locals\npub fn f(a: i64) -> i64 {\n" + "".join(f"    let v{i} = a + {i}\n" for i in range(230)) + "    " + " + ".join(f"v{i}" for i in range(230)) + "\n}\n", "locals.blood:2"),
     ):
         bad = os.path.join(work, name)
         os.makedirs(bad, exist_ok=True)

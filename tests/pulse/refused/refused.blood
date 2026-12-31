@@ -1,36 +1,55 @@
 // Each `refused:` names what Pulse must say about that line. Blood itself accepts this file.
 namespace refused
 
-struct Point { x: f64, y: f64 }
+@derive(Copy, Eq) struct Point { x: f64, y: f64 }
+@derive(Copy) struct Small { x: f32 }
+@derive(Copy) struct Holder<T> { item: T }
+struct Chain { next: Vec<Chain> }
+@derive(Copy, Show) struct Odd { n: i64 }
+impl std.Eq for Odd { fn eq(a: Odd, b: Odd) -> bool { a.n % 2 == b.n % 2 } }
+@derive(Copy, Eq) struct Loud { n: i64 }
+impl std.Show for Loud { fn show(a: Loud, mut s: str) { s.push("loud") } }
 
-const LIMIT: i64 = 10
+const TABLE: i64 = { let a = 3i64; a * 2 } // refused: a constant that needs more than one expression
 
-fn shift(a: i64) -> i64 {
-    let b = a + 1
-    b << 2 // refused: a shift
+fn constant() -> i64 { TABLE }
+
+fn small(a: Small) -> f32 { a.x } // refused: a parameter of this type
+
+fn holder(a: Holder<i64>) -> i64 { a.item } // refused: a parameter of this type
+
+fn chain(a: Chain) -> u64 { a.next.len() } // refused: a parameter of this type
+
+fn holes() -> u64 {
+    let xs: Vec<Option<i64>> = [.None] // refused: a list of this type
+    xs.len()
 }
 
-fn invert(a: i64) -> i64 { ~a } // refused: `~`
-
-fn constant(a: i64) -> bool {
-    a < LIMIT // refused: a constant or a function used as a value
+fn odd(a: Odd, b: Odd) -> bool {
+    a == b // refused: an `Eq` of your own
 }
 
-fn field(a: f64) -> f64 {
-    let p = Point { x: a, y: 1.0 } // refused: a struct or enum value
-    p.x
+fn loud(a: Loud) -> str {
+    "$a" // refused: a `Show` of your own
 }
 
-fn choose(a: i64) -> i64 {
-    match a { // refused: `match` and `is`
-        1 => 2
-        _ => 3
-    }
+fn part(xs: Vec<i64>) -> u64 {
+    let ys = xs[0..2] // refused: a part of a list or text
+    ys.len
 }
 
-fn list(a: i64) -> i64 {
-    let xs: Vec<i64> = [a] // refused: a list
-    xs[0]
+fn first(xs: Vec<i64>) -> i64 {
+    find(xs, 1) ?? 0 // refused: `??` on a function that fails
+}
+
+fn find(xs: Vec<i64>, n: i64) -> i64 fails { Bad } {
+    for x in xs { if x == n { return x } }
+    fail Bad {} // refused: `fail`, `try` and `catch`
+}
+
+fn taken(xs: Vec<i64>) -> i64 {
+    let ys = xs.clone()
+    try { ys.pop()? } catch { std.NotFound => 1 } // refused: `fail`, `try` and `catch`
 }
 
 fn half(a: f32) -> f32 { a / 2.0 } // refused: a parameter of this type
@@ -51,13 +70,9 @@ fn wrap(a: i64) -> i64 {
 @overflow(wrap) // refused: `@overflow(wrap)`
 fn wraps(a: i64) -> i64 { a + 1 }
 
-fn change(mut a: i64) { a += 1 } // refused: a `mut` parameter
-
 fn pick<T>(move a: T) -> T { a } // refused: a function with type parameters
 
 fn checked(a: i64) -> i64 requires a > 0 { a } // refused: `requires` and `ensures`
-
-fn pair(a: i64) -> (i64, i64) { (a, a) } // refused: a result of this type
 
 fn caught(a: i64) -> i64 {
     try { failing(a)? } catch { Bad => 1 } // refused: `fail`, `try` and `catch`

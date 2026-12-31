@@ -10,6 +10,7 @@ const COMPARE: u64 = 3
 const BIT_OR: u64 = 4
 const BIT_XOR: u64 = 5
 const BIT_AND: u64 = 6
+const SHIFT: u64 = 7
 const CONCAT: u64 = 9
 const ADD: u64 = 10
 const MUL: u64 = 11
@@ -75,13 +76,36 @@ fn lua_float(bits: u64) -> Lua {
     Lua { text: "$x", level: if bits >> 63 == 1 { UNARY } else { ATOM } }
 }
 
+/// The most locals that a function has at one point. Each line's indentation tells which are over.
+fn most_locals(params: u64, lines: Vec<str>) -> u64 {
+    let most = params
+    let count = params
+    let known: Vec<(u64, u64)> = []
+    for l in lines {
+        let bytes: [u8] = l
+        let depth: u64 = 0
+        while depth < l.len && bytes[depth] == 32u8 { depth += 1 }
+        while known.len() > 0 && known[known.len() - 1].0 > depth { count -= known[known.len() - 1].1; known.truncate(known.len() - 1) }
+        let text = l[depth..l.len]
+        let more: u64 = 0
+        if text.starts_with("local ") {
+            more = 1
+            for i in depth..l.len { if bytes[i] == 61u8 { break }; if bytes[i] == 44u8 { more += 1 } }
+            known.push((depth, more))
+        } else if text.starts_with("for ") {
+            // Lua keeps a few of its own.
+            more = 4
+            known.push((depth + 1, more))
+        }
+        count += more
+        if count > most { most = count }
+    }
+    most
+}
+
 /// Names a translated local or function must not take: keywords, the globals used here, helpers.
 fn reserved(name: str) -> bool {
-    match name {
-        "and" | "break" | "do" | "else" | "elseif" | "end" | "false" | "for" | "function" | "global" | "goto" | "if" | "in" | "local" | "nil" | "not" | "or" | "repeat" | "return" | "then" | "true" | "until" | "while" => true
-        "math" | "string" | "io" | "assert" | "tostring" | "tonumber" | "_" | "_G" | "_ENV" => true
-        _ => helper(name) is .Some
-    }
+    keyword(name) || name is "math" | "string" | "table" | "io" | "os" | "error" | "assert" | "tostring" | "tonumber" | "_" | "_G" | "_ENV" || helper(name) is .Some
 }
 
 /// A Lua helper by name: the helpers it uses itself, and its text.
@@ -89,6 +113,7 @@ fn helper(name: str) -> Option<(Vec<str>, str)> {
     let text = match name {
         "sqrt" => "local sqrt = math.sqrt"
         "fmod" => "local fmod = math.fmod"
+        "select" => "local select = select"
         "ult" => "local ult = math.ult"
         "div" => r#"-- Blood's `/` on integers rounds towards zero, Lua's `//` rounds down.
 local function div(a, b)
@@ -168,6 +193,37 @@ local function f64_text(x)
   local rest = n > 1 and "." .. digits:sub(2) or ""
   return sign .. digits:sub(1, 1) .. rest .. "e" .. string.format("%d", e)
 end"#
+        "bad_index" => r#"local function bad_index()
+  error("index out of range", 2)
+end"#
+        "list_item" => r#"-- For a list of booleans, where false is a value too.
+local function list_item(list, i)
+  local v = list[i]
+  if v == nil then error("index out of range", 2) end
+  return v
+end"#
+        "list_index" => r#"-- Where Blood's list[i] is in a Lua list, which counts from 1.
+local function list_index(list, i)
+  if i < 0 or i >= #list then error("index out of range", 2) end
+  return i + 1
+end"#
+        "list_clear" => r#"local function list_clear(list)
+  for i = #list, 1, -1 do list[i] = nil end
+end"#
+        "repeated" => r#"local function repeated(v, n)
+  local out = {}
+  for i = 1, n do out[i] = v end
+  return out
+end"#
+        "shift_count" => r#"local function shift_count(n, bits)
+  if n < 0 or n >= bits then error("shift out of range", 2) end
+  return n
+end"#
+        "shift_right" => r#"-- Keeps the sign, unlike Lua's `>>`.
+local function shift_right(a, n)
+  if a >= 0 then return a >> n end
+  return ~(~a >> n)
+end"#
         "write_out" => r#"local function write_out(text)
   assert(io.write(text))
 end"#
@@ -183,5 +239,5 @@ end"#
 
 /// The order helpers are written in: each stands after what it uses.
 fn helper_order() -> Vec<str> {
-    ["sqrt", "fmod", "ult", "div", "before", "before_u64", "upto_u64", "div_u64", "rem_u64", "u64_text", "u64_float", "to_i64", "f64_text", "write_out"]
+    ["sqrt", "fmod", "select", "ult", "div", "before", "before_u64", "upto_u64", "div_u64", "rem_u64", "u64_text", "u64_float", "to_i64", "f64_text", "bad_index", "list_item", "list_index", "list_clear", "repeated", "shift_count", "shift_right", "write_out"]
 }

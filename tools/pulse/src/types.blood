@@ -1,0 +1,520 @@
+/// The data types of a program, and how each one looks in Lua:
+///   struct              { x = 1.0, y = 2.0 }
+///   tuple               { 1, 2.0 }, or several locals or results
+///   enum without data   "Open"
+///   enum with data      { tag = "Circle", r = 2.0 }; `Circle(2.0)` is { tag = "Circle", 2.0 }
+///   Option              the value or nil
+///   Vec, array, slice   { a, b, c }
+namespace pulse;
+
+@derive(Copy, Eq)
+enum Ty { Unit, Bool, Int { signed: bool, bits: u8 }, Float, Text, Shape(u64) }
+
+/// A field: its name in Blood, how Lua reaches it (`.x` or `[1]`), and its default.
+struct Member { name: str, suffix: str, ty: Ty, default: Option<str> = Option<str>.None }
+
+struct Variant { name: str, fields: Vec<Member> }
+
+enum Form {
+    Struct { fields: Vec<Member> }
+    Enum { variants: Vec<Variant>, plain: bool }
+    Tuple { items: Vec<Member> }
+    /// `size`: of an array, else 0.
+    List { elem: Ty, size: u64 = 0 }
+    Maybe { elem: Ty }
+}
+
+struct Row {
+    key: str
+    /// The full Blood name of a struct or enum, else "".
+    full: str
+    /// What the helpers for this type are called after: `copy_Point`.
+    name: str
+    form: Form
+    /// A plain read makes a second value.
+    copy: bool
+    /// Some code changes a value of this type in place.
+    changed: bool = false
+}
+
+@derive(Copy)
+struct Formal { ty: Ty, binder: blood.Binder, returned: bool = false }
+
+/// A function or a constant of the package.
+struct Target { id: blood_core.DefId, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false }
+
+fn Target.gives_back(t: Target) -> bool { t.params.any(|p| p.returned) }
+
+struct World {
+    rows: Vec<Row> = []
+    by_key: Map<str, u64> = Map.new()
+    making: Set<str> = Set.new()
+    refused: Set<str> = Set.new()
+    targets: Map<str, Target> = Map.new()
+    /// `std.Eq game.Point` for each hand-written implementation.
+    own_impls: Set<str> = Set.new()
+    /// What each definition's references reach.
+    reach: Map<blood_core.DefId, Vec<Option<blood_core.DefId>>> = Map.new()
+}
+
+fn last_label(name: str) -> str {
+    let at: u64 = 0
+    let bytes: [u8] = name
+    for i in 0..name.len { if bytes[i] == 46u8 { at = i + 1 } }
+    name[at..name.len].clone()
+}
+
+fn is_digits(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..s.len { if bytes[i] < 48u8 || bytes[i] > 57u8 { return false } }
+    s.len > 0
+}
+
+fn keyword(name: str) -> bool {
+    name is "and" | "break" | "do" | "else" | "elseif" | "end" | "false" | "for" | "function" | "global" | "goto" | "if" | "in" | "local" | "nil" | "not" | "or" | "repeat" | "return" | "then" | "true" | "until" | "while"
+}
+
+fn small_name(w: World, t: Ty) -> str {
+    match t {
+        Ty.Unit => "unit".clone()
+        Ty.Bool => "bool".clone()
+        Ty.Int { signed, bits } => "${if signed { "i" } else { "u" }}$bits"
+        Ty.Float => "f64".clone()
+        Ty.Text => "str".clone()
+        Ty.Shape(i) => w.rows[i].name.clone()
+    }
+}
+
+fn add_row(mut w: World, key: str, full: str, wanted: str, move form: Form, copy: bool) -> Ty {
+    if w.by_key.get_cloned(key) is .Some(i) { return Ty.Shape(i) }
+    let name = wanted.clone()
+    let n: u64 = 1
+    while w.rows.any(|r| r.name == name) { n += 1; name = "${wanted}_$n" }
+    let i = w.rows.len()
+    w.rows.push(Row { key: key.clone(), full: full.clone(), name, form: move form, copy })
+    w.by_key.insert(key.clone(), i)
+    Ty.Shape(i)
+}
+
+fn copies(w: World, t: Ty) -> bool {
+    match t { Ty.Shape(i) => w.rows[i].copy, Ty.Text => false, _ => true }
+}
+
+fn is_maybe(w: World, t: Ty) -> bool { t is .Shape(i) && w.rows[i].form is .Maybe }
+
+fn list_of(mut w: World, elem: Ty, fixed: Option<u32>) -> Option<Ty> {
+    // A nil would end or tear the list.
+    if elem is .Unit || is_maybe(w, elem) { return .None }
+    let name = small_name(w, elem)
+    match fixed {
+        .Some(n) => { let c = copies(w, elem); .Some(add_row(mut w, "[$name;$n]", "", "${name}_array", Form.List { elem, size: n.to_u64() }, c)) }
+        .None => .Some(add_row(mut w, "[$name]", "", "${name}_list", Form.List { elem }, false))
+    }
+}
+
+fn maybe_of(mut w: World, elem: Ty) -> Option<Ty> {
+    if elem is .Unit || is_maybe(w, elem) { return .None }
+    let name = small_name(w, elem)
+    let c = copies(w, elem)
+    .Some(add_row(mut w, "$name?", "", "maybe_$name", Form.Maybe { elem }, c))
+}
+
+fn tuple_of(mut w: World, items: Vec<Ty>) -> Option<Ty> {
+    let key = "("
+    let name = "pair"
+    let copy = true
+    let members: Vec<Member> = []
+    for i in 0..items.len() {
+        if items[i] is .Unit { return .None }
+        key.push("${small_name(w, items[i])},")
+        name.push("_${small_name(w, items[i])}")
+        if !copies(w, items[i]) { copy = false }
+        members.push(Member { name: "$i", suffix: "[${i + 1}]", ty: items[i] })
+    }
+    if items.len() < 2 { return .None }
+    .Some(add_row(mut w, key, "", name, Form.Tuple { items: members }, copy))
+}
+
+/// A literal as a value of type `t`.
+fn plain_literal(lit: std.meta.Literal, t: Ty) -> Option<Lua> {
+    match (lit, t) {
+        (.Bool { value }, Ty.Bool) => .Some(atom("$value"))
+        (.Str { value }, Ty.Text) => .Some(atom(lua_text(value)))
+        (.Float { bits } | .F64 { bits }, Ty.Float) => .Some(lua_float(bits))
+        (.Int { low, .. }, Ty.Int { signed, .. }) => .Some(lua_int(low, signed))
+        (.U64 { value }, Ty.Int) => .Some(lua_int(value, false))
+        (.I64 { value }, Ty.Int) => .Some(lua_int(value.to_u64(), true))
+        (.U8 { value }, Ty.Int) => .Some(atom("$value"))
+        (.U16 { value }, Ty.Int) => .Some(atom("$value"))
+        (.U32 { value }, Ty.Int) => .Some(atom("$value"))
+        (.I8 { value }, Ty.Int) => .Some(lua_int(value.to_i64().to_u64(), true))
+        (.I16 { value }, Ty.Int) => .Some(lua_int(value.to_i64().to_u64(), true))
+        (.I32 { value }, Ty.Int) => .Some(lua_int(value.to_i64().to_u64(), true))
+        _ => .None
+    }
+}
+
+/// The default of a field, if it is simple: a literal, an enum's plain value or an empty list.
+fn plain_default(w: World, d: blood.Def, e: std.meta.Expr, t: Ty) -> Option<str> {
+    match d.exprs[e.id] {
+        .Lit { lit } => { let v = plain_literal(lit, t) ?? return .None; .Some(v.text) }
+        .Unary { op, operand } if op is .Neg => { let v = plain_default(w, d, operand, t) ?? return .None; .Some("-$v") }
+        .EnumInit { variant, fields, .. } if fields.len() == 0 => {
+            let Ty.Shape(i) = t else { return .None }
+            match w.rows[i].form {
+                .Maybe => .Some("nil")
+                .Enum { plain, .. } if plain => .Some(lua_text(variant))
+                _ => .None
+            }
+        }
+        .List { items, clause } if items.len() == 0 && clause is .None => .Some("{}")
+        _ => .None
+    }
+}
+
+fn reach_of(mut w: World, mut read: blood.drive.Qv2Read, id: blood_core.DefId) -> Vec<Option<blood_core.DefId>> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    if w.reach.get_cloned(id) is .Some(known) { return known }
+    let out: Vec<Option<blood_core.DefId>> = []
+    if read.cs.member_at(id)? is .Some(input) {
+        for t in input.targets { out.push(match t { .Follow { lineage } => .Some(blood.query.as_id(lineage)), _ => .None }) }
+    }
+    w.reach.insert(id, out.clone())
+    out
+}
+
+/// The type a named one stands for. `None`: Pulse doesn't know it.
+fn named(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, args: Vec<Ty>) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    let name = full.get_cloned(id) ?? return .None
+    if name == "std.Vec" && args.len() == 1 { return list_of(mut w, args[0], .None) }
+    if name == "std.Option" && args.len() == 1 { return maybe_of(mut w, args[0]) }
+    if w.by_key.get_cloned(name) is .Some(i) { return .Some(Ty.Shape(i)) }
+    // A type that holds itself comes back here while it is being made.
+    if args.len() > 0 || w.refused.contains(name) || w.making.contains(name) { return .None }
+    let _ = w.making.insert(name.clone())
+    let made = declared(mut w, mut read, full, id, name)?
+    if made is .None { let _ = w.refused.insert(name.clone()) }
+    made
+}
+
+fn members(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, d: blood.Def, fields: Vec<blood.DefField>, tagged: bool) -> Option<Vec<Member>> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    let out: Vec<Member> = []
+    let at: u64 = 1
+    for f in fields {
+        if f.attrs.len() > 0 { return .None }
+        let ty = written(mut w, mut read, full, id, d, f.ty)? ?? return .None
+        if ty is .Unit { return .None }
+        let suffix = ".${f.name}"
+        if is_digits(f.name) { suffix = "[$at]"; at += 1 }
+        while keyword(suffix[1..suffix.len]) || tagged && suffix == ".tag" || out.any(|m| m.suffix == suffix) { suffix.push("_") }
+        let default: Option<str> = match f.default { .Some(e) => plain_default(w, d, e, ty), .None => .None }
+        out.push(Member { name: f.name.clone(), suffix, ty, default })
+    }
+    .Some(out)
+}
+
+fn declared(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, name: str) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    let input = read.cs.member_at(id)? ?? return .None
+    if input.trust is .Std { return .None }
+    let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? return .None
+    let d = draft.def
+    let label = last_label(name)
+    match d.kind {
+        .Struct { type_params, ownership, fields, .. } => {
+            if type_params.len() > 0 || ownership.is_linear() { return .None }
+            let ms = members(mut w, mut read, full, id, d, fields, false)? ?? return .None
+            .Some(add_row(mut w, name, name, label, Form.Struct { fields: ms }, ownership.is_copy()))
+        }
+        .Enum { type_params, ownership, variants, .. } => {
+            if type_params.len() > 0 || ownership.is_linear() { return .None }
+            let out: Vec<Variant> = []
+            let plain = true
+            for v in variants {
+                if v.fields.len() > 0 { plain = false }
+                let ms = members(mut w, mut read, full, id, d, v.fields, true)? ?? return .None
+                out.push(Variant { name: v.name.clone(), fields: ms })
+            }
+            .Some(add_row(mut w, name, name, label, Form.Enum { variants: out, plain }, ownership.is_copy()))
+        }
+        _ => .None
+    }
+}
+
+/// The type a field is written with.
+fn written(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, d: blood.Def, t: std.meta.Ty) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    match d.types[t.id] {
+        .Unit => .Some(Ty.Unit)
+        .Bool => .Some(Ty.Bool)
+        .Str => .Some(Ty.Text)
+        .Scalar { kind } => match kind {
+            .U8 => .Some(Ty.Int { signed: false, bits: 8 })
+            .U16 => .Some(Ty.Int { signed: false, bits: 16 })
+            .U32 => .Some(Ty.Int { signed: false, bits: 32 })
+            .U64 => .Some(Ty.Int { signed: false, bits: 64 })
+            .I8 => .Some(Ty.Int { signed: true, bits: 8 })
+            .I16 => .Some(Ty.Int { signed: true, bits: 16 })
+            .I32 => .Some(Ty.Int { signed: true, bits: 32 })
+            .I64 => .Some(Ty.Int { signed: true, bits: 64 })
+            .F64 => .Some(Ty.Float)
+            _ => .None
+        }
+        .Array { len, elem } => { let e = written(mut w, mut read, full, id, d, elem)? ?? return .None; list_of(mut w, e, .Some(len)) }
+        .Tuple { items } => {
+            let out: Vec<Ty> = []
+            for i in items { out.push(written(mut w, mut read, full, id, d, i)? ?? return .None) }
+            tuple_of(mut w, out)
+        }
+        .Named { def, args } => {
+            let given: Vec<Ty> = []
+            for a in args { given.push(written(mut w, mut read, full, id, d, a)? ?? return .None) }
+            let std.meta.Def { id: r } = def
+            if r >= d.refs.len() { return .None }
+            let blood.DefRef.External { slot } = d.refs[r] else { return .None }
+            let reached = reach_of(mut w, mut read, id)?
+            if slot.to_u64() >= reached.len() { return .None }
+            named(mut w, mut read, full, reached[slot.to_u64()] ?? return .None, given)?
+        }
+        _ => .None
+    }
+}
+
+/// The type of one of a checked body's nodes. A name's path starts in the body's own slots and
+/// goes on through what each definition on the way refers to.
+fn checked_ty(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, slots: Vec<Option<blood_core.DefId>>, types: blood.Types, t: blood.TyId) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    match types.nodes[blood.Ordinal.index(t)] {
+        .Unit => .Some(Ty.Unit)
+        .Bool => .Some(Ty.Bool)
+        .Int { signed, bits } => .Some(Ty.Int { signed, bits })
+        .Float { bits } if bits == 64 => .Some(Ty.Float)
+        .Str => .Some(Ty.Text)
+        .View { elem } | .Mut { elem } => checked_ty(mut w, mut read, full, slots, types, elem)?
+        .Buf { elem } | .Slice { elem } => { let e = checked_ty(mut w, mut read, full, slots, types, elem)? ?? return .None; list_of(mut w, e, .None) }
+        .Array { len, elem } => { let e = checked_ty(mut w, mut read, full, slots, types, elem)? ?? return .None; list_of(mut w, e, .Some(len)) }
+        .Tuple { items } => {
+            let out: Vec<Ty> = []
+            for i in items { out.push(checked_ty(mut w, mut read, full, slots, types, i)? ?? return .None) }
+            tuple_of(mut w, out)
+        }
+        .Named { slot, args } => {
+            let given: Vec<Ty> = []
+            for a in args { given.push(checked_ty(mut w, mut read, full, slots, types, a)? ?? return .None) }
+            let path = slot.slots
+            if path.len() == 0 || path[0].to_u64() >= slots.len() { return .None }
+            let id = slots[path[0].to_u64()] ?? return .None
+            for i in 1..path.len() {
+                let next = reach_of(mut w, mut read, id)?
+                if path[i].to_u64() >= next.len() { return .None }
+                id = next[path[i].to_u64()] ?? return .None
+            }
+            named(mut w, mut read, full, id, given)?
+        }
+        _ => .None
+    }
+}
+
+// Questions about types.
+
+fn held(r: Row) -> Vec<Ty> {
+    let out: Vec<Ty> = []
+    match r.form {
+        .Struct { fields } => { for f in fields { out.push(f.ty) } }
+        .Enum { variants, .. } => { for v in variants { for f in v.fields { out.push(f.ty) } } }
+        .Tuple { items } => { for f in items { out.push(f.ty) } }
+        .List { elem, .. } | .Maybe { elem } => out.push(elem)
+    }
+    out
+}
+
+/// Whether two values must not share one Lua table: some code changes this type, or a type in it.
+fn unshared(w: World, t: Ty) -> bool {
+    let Ty.Shape(i) = t else { return false }
+    if w.rows[i].changed { return true }
+    // What is inside these can only be read there: a pattern's name for it gets its own copy.
+    if w.rows[i].copy && w.rows[i].form is .Enum | .Maybe { return false }
+    for h in held(w.rows[i]) { if unshared(w, h) { return true } }
+    false
+}
+
+fn gather(w: World, t: Ty, mut out: Set<u64>) {
+    let Ty.Shape(i) = t else { return }
+    if !out.insert(i) { return }
+    for h in held(w.rows[i]) { gather(w, h, mut out) }
+}
+
+/// Whether a change inside a value of type `a` can show in a value of type `b` that shares its tables.
+fn overlaps(w: World, a: Ty, b: Ty) -> bool {
+    let of_a: Set<u64> = Set.new()
+    let of_b: Set<u64> = Set.new()
+    gather(w, a, mut of_a)
+    gather(w, b, mut of_b)
+    for i in of_a.items_view() { if w.rows[i].changed && of_b.contains(i) { return true } }
+    false
+}
+
+/// A value Lua keeps in a table, so that a function can change it for its caller.
+fn is_table(w: World, t: Ty) -> bool {
+    let Ty.Shape(i) = t else { return false }
+    match w.rows[i].form { .Maybe => false, .Enum { plain, .. } => !plain, _ => true }
+}
+
+/// Whether `name` (`std.Eq` or `std.Show`) is derived all the way down.
+fn is_derived(w: World, name: str, t: Ty) -> bool {
+    let Ty.Shape(i) = t else { return true }
+    if w.own_impls.contains("$name ${w.rows[i].full}") { return false }
+    for h in held(w.rows[i]) { if !is_derived(w, name, h) { return false } }
+    true
+}
+
+// Helpers written for one type. A helper's key is `copy#3`: what it does, and the type's row.
+
+fn row_helper(what: str, i: u64) -> str { "$what#$i" }
+
+/// The helper that makes, compares or shows a value, as Lua text, and what that text uses.
+fn copied(w: World, t: Ty, v: Lua, mut uses: Vec<str>) -> Lua {
+    if !unshared(w, t) { return Lua { text: v.text.clone(), level: v.level } }
+    let Ty.Shape(i) = t else { return Lua { text: v.text.clone(), level: v.level } }
+    uses.push(row_helper("copy", i))
+    call("copy_${w.rows[i].name}", [Lua { text: v.text.clone(), level: v.level }])
+}
+
+fn equal(w: World, t: Ty, a: Lua, b: Lua, mut uses: Vec<str>) -> Lua {
+    let direct = match t {
+        Ty.Shape(i) => match w.rows[i].form { .Enum { plain, .. } => plain, .Maybe { elem } => !is_table(w, elem), _ => false }
+        _ => true
+    }
+    if direct { return infix(a, "==", b, COMPARE) }
+    let Ty.Shape(i) = t else { return infix(a, "==", b, COMPARE) }
+    uses.push(row_helper("eq", i))
+    call("eq_${w.rows[i].name}", [Lua { text: a.text.clone(), level: a.level }, Lua { text: b.text.clone(), level: b.level }])
+}
+
+/// `v` as text. `alone`: nothing is joined to it, so that a number must become text by itself.
+fn shown(w: World, t: Ty, v: Lua, alone: bool, mut uses: Vec<str>) -> Lua {
+    let l = Lua { text: v.text.clone(), level: v.level }
+    match t {
+        Ty.Text => l
+        Ty.Int { signed, bits } => if !signed && bits == 64 { uses.push("u64_text"); call("u64_text", [l]) } else if alone { call("tostring", [l]) } else { l }
+        Ty.Float => { uses.push("f64_text"); call("f64_text", [l]) }
+        Ty.Bool | Ty.Unit => call("tostring", [l])
+        Ty.Shape(i) => {
+            if w.rows[i].form is .Enum { plain, .. } && plain { return infix(atom(lua_text("${w.rows[i].name_shown()}.")), "..", l, CONCAT) }
+            uses.push(row_helper("show", i))
+            call("show_${w.rows[i].name}", [l])
+        }
+    }
+}
+
+fn Row.name_shown(r: Row) -> str { last_label(r.full) }
+
+fn joined(parts: Vec<Lua>) -> str {
+    let out = ""
+    for i in 0..parts.len() { if i > 0 { out.push(" .. ") }; out.push(wrapped(parts[i], CONCAT + 1)) }
+    out
+}
+
+/// `{ x = a, y = b }` from the fields' values. A nil is left out where nothing after it counts on it.
+fn table_text(tag: Option<str>, fields: Vec<Member>, given: Vec<str>) -> Lua {
+    let out = ""
+    if tag is .Some(t) { out.push("tag = ${lua_text(t)}") }
+    for i in 0..fields.len() {
+        let positional = fields[i].suffix.starts_with("[")
+        if given[i] == "nil" && !positional { continue }
+        if out != "" { out.push(", ") }
+        if !positional { out.push(fields[i].suffix[1..fields[i].suffix.len]); out.push(" = ") }
+        out.push(given[i])
+    }
+    Lua { text: if out == "" { "{}".clone() } else { "{ $out }" }, level: ATOM - 1 }
+}
+
+fn copy_fields(w: World, tag: Option<str>, fields: Vec<Member>, mut uses: Vec<str>) -> str {
+    let given: Vec<str> = []
+    for f in fields { given.push(copied(w, f.ty, atom("v${f.suffix}"), mut uses).text.clone()) }
+    table_text(tag, fields, given).text
+}
+
+fn equal_fields(w: World, fields: Vec<Member>, mut uses: Vec<str>) -> str {
+    let out = ""
+    for f in fields {
+        if out != "" { out.push(" and ") }
+        out.push(equal(w, f.ty, atom("a${f.suffix}"), atom("b${f.suffix}"), mut uses).text)
+    }
+    if out == "" { "true".clone() } else { out }
+}
+
+fn show_fields(w: World, name: str, fields: Vec<Member>, mut uses: Vec<str>) -> str {
+    if fields.len() == 0 { return lua_text("$name {}") }
+    let parts: Vec<Lua> = []
+    for i in 0..fields.len() {
+        parts.push(atom(lua_text(if i == 0 { "$name { ${fields[i].name}: " } else { ", ${fields[i].name}: " })))
+        parts.push(shown(w, fields[i].ty, atom("v${fields[i].suffix}"), false, mut uses))
+    }
+    parts.push(atom("\" }\""))
+    joined(parts)
+}
+
+/// Where the `#` of a type helper's key is. `None`: a helper that every file may use.
+fn hash_at(key: str) -> Option<u64> {
+    let bytes: [u8] = key
+    for i in 0..key.len { if bytes[i] == 35u8 { return .Some(i) } }
+    .None
+}
+
+/// The text of a helper made for one type, and the helpers it uses.
+fn type_helper(w: World, key: str) -> Option<(Vec<str>, str)> {
+    let mark = hash_at(key) ?? return .None
+    let what = key[0..mark]
+    let number = key[mark + 1..key.len]
+    let i = (try std.num.parse_u64(number)).ok() ?? return .None
+    let r = w.rows[i]
+    let uses: Vec<str> = []
+    if what.starts_with("tag") {
+        let k = (try std.num.parse_u64(what[3..what.len])).ok() ?? return .None
+        let Form.Enum { variants, .. } = r.form else { return .None }
+        return .Some((uses, "local ${r.name}_${variants[k].name} = { tag = ${lua_text(variants[k].name)} }"))
+    }
+    let out = if what == "eq" { "local function eq_${r.name}(a, b)\n" } else { "local function ${what}_${r.name}(v)\n" }
+    match r.form {
+        .Struct { fields } => {
+            out.push("  return ${if what == "copy" { copy_fields(w, .None, fields, mut uses) } else if what == "eq" { equal_fields(w, fields, mut uses) } else { show_fields(w, r.name_shown(), fields, mut uses) }}\n")
+        }
+        .Tuple { items } => {
+            if what == "copy" { out.push("  return ${copy_fields(w, .None, items, mut uses)}\n") }
+            else if what == "eq" { out.push("  return ${equal_fields(w, items, mut uses)}\n") }
+            else {
+                let parts: Vec<Lua> = []
+                for k in 0..items.len() {
+                    parts.push(atom(if k == 0 { "\"(\"" } else { "\", \"" }))
+                    parts.push(shown(w, items[k].ty, atom("v${items[k].suffix}"), false, mut uses))
+                }
+                parts.push(atom("\")\""))
+                out.push("  return ${joined(parts)}\n")
+            }
+        }
+        .Enum { variants, .. } => {
+            if what == "eq" { out.push("  if a.tag ~= b.tag then return false end\n") }
+            for v in variants {
+                let own: Vec<str> = []
+                let line = if what == "copy" { copy_fields(w, .Some(v.name.clone()), v.fields, mut own) }
+                    else if what == "eq" { equal_fields(w, v.fields, mut own) }
+                    else { show_fields(w, "${r.name_shown()}.${v.name}", v.fields, mut own) }
+                let skip = what == "copy" && !v.fields.any(|f| unshared(w, f.ty)) || what != "copy" && v.fields.len() == 0
+                if skip { continue }
+                for u in own { uses.push(u.clone()) }
+                out.push("  if ${if what == "eq" { "a" } else { "v" }}.tag == ${lua_text(v.name)} then return $line end\n")
+            }
+            out.push(if what == "copy" { "  return v\n".clone() } else if what == "eq" { "  return true\n".clone() } else { "  return ${lua_text("${r.name_shown()}.")} .. v.tag\n" })
+        }
+        .Maybe { elem } => {
+            if what == "copy" { out.push("  return v and ${copied(w, elem, atom("v"), mut uses).text}\n") }
+            else if what == "eq" { out.push("  if a == nil or b == nil then return a == b end\n  return ${equal(w, elem, atom("a"), atom("b"), mut uses).text}\n") }
+            else { out.push("  if v == nil then return \"Option.None\" end\n  return \"Option.Some { value: \" .. ${wrapped(shown(w, elem, atom("v"), false, mut uses), CONCAT + 1)} .. \" }\"\n") }
+        }
+        .List { elem, .. } => {
+            if what == "copy" && !unshared(w, elem) { out.push("  return table.move(v, 1, #v, 1, {})\n") }
+            else if what == "copy" { out.push("  local out = {}\n  for i = 1, #v do out[i] = ${copied(w, elem, atom("v[i]"), mut uses).text} end\n  return out\n") }
+            else if what == "eq" { out.push("  if #a ~= #b then return false end\n  for i = 1, #a do\n    if not (${equal(w, elem, atom("a[i]"), atom("b[i]"), mut uses).text}) then return false end\n  end\n  return true\n") }
+            else { out.push("  local out = {}\n  for i = 1, #v do out[i] = ${shown(w, elem, atom("v[i]"), true, mut uses).text} end\n  return \"[\" .. table.concat(out, \", \") .. \"]\"\n") }
+        }
+    }
+    out.push("end")
+    .Some((uses, out))
+}

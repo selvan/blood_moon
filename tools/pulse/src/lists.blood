@@ -1,0 +1,361 @@
+/// Fields and lists: how to reach a part of a value, change it, and go through a list.
+namespace pulse;
+
+// The tree below an expression.
+
+fn children(x: Input, id: u64) -> Vec<std.meta.Expr> {
+    let out: Vec<std.meta.Expr> = []
+    match x.def.exprs[id] {
+        .Unary { operand, .. } => out.push(operand)
+        .Binary { lhs, rhs, .. } => { out.push(lhs); out.push(rhs) }
+        .Let { value, body, .. } => { out.push(value); out.push(body) }
+        .Assign { place: to, value } => { out.push(to); out.push(value) }
+        .Block { stmts, has_tail, tail } => { for s in stmts { out.push(s) }; if has_tail { out.push(tail) } }
+        .If { cond, then_branch, else_branch } => { out.push(cond); out.push(then_branch); out.push(else_branch) }
+        .Match { scrutinee, arms } => { out.push(scrutinee); for a in arms { if a.has_guard { out.push(a.guard) }; out.push(a.body) } }
+        .TailLoop { inits, body } => { for i in inits { out.push(i.value) }; out.push(body) }
+        .Recur { args } => { for a in args { out.push(a) } }
+        .Break { value } | .Return { value } | .Fail { value } | .Propagate { value } | .Move { value } | .ArrayRepeat { value, .. } => out.push(value)
+        .Call { args, .. } => { for a in args { out.push(a.value) } }
+        .StructInit { fields, .. } | .EnumInit { fields, .. } => { for f in fields { out.push(f.value) } }
+        .StructUpdate { fields, base, .. } => { for f in fields { out.push(f.value) }; out.push(base) }
+        .Field { base, .. } | .Is { base, .. } => out.push(base)
+        .Index { base, index } => { out.push(base); out.push(index) }
+        .ByteSlice { base, start, end } => { out.push(base); out.push(start); out.push(end) }
+        .Tuple { items } => { for i in items { out.push(i) } }
+        .List { items, .. } => { for i in items { if i is .Value { expr } { out.push(expr) } } }
+        .For { each } => {
+            match each.source { .Range { start, end } => { out.push(start); out.push(end) }, .Seq { seq, .. } => out.push(seq) }
+            out.push(each.body)
+        }
+        .Try { body, arms, .. } => { out.push(body); for a in arms { if a.has_guard { out.push(a.guard) }; out.push(a.body) } }
+        .Destructure { value, else_body, body, .. } => { out.push(value); if else_body is .Some(b) { out.push(b) }; out.push(body) }
+        .FailValue { value, on_fail } => { out.push(value); if on_fail is .Default { fallback } { out.push(fallback) } }
+        .Assert { cond, .. } => out.push(cond)
+        .Defer { action, body } | .Errdefer { action, body } => { out.push(action); out.push(body) }
+        _ => ()
+    }
+    out
+}
+
+/// The expression and all below it.
+fn within(x: Input, e: std.meta.Expr) -> Vec<u64> {
+    let out: Vec<u64> = [e.id]
+    loop (at: u64 = 0) {
+        if at >= out.len() { break }
+        for c in children(x, out[at]) { out.push(c.id) }
+        continue(at + 1)
+    }
+    out
+}
+
+fn is_name(text: str) -> bool {
+    let bytes: [u8] = text
+    for i in 0..text.len {
+        let b = bytes[i]
+        if !(b >= 97u8 && b <= 122u8 || b >= 65u8 && b <= 90u8 || b >= 48u8 && b <= 57u8 || b == 95u8) { return false }
+    }
+    true
+}
+
+/// A local, or a field of one: reading it again gives the same and needs no check.
+fn direct(x: Input, e: std.meta.Expr) -> bool {
+    match x.def.exprs[e.id] { .Local | .Param => true, .Field { base, .. } => direct(x, base), _ => false }
+}
+
+// Reaching a part.
+
+fn split_name(x: Input, o: Output, base: std.meta.Expr, field: str) -> Option<str> {
+    if !(x.def.exprs[base.id] is .Local | .Param) { return .None }
+    let slot = x.locals.expr_at(base.id) ?? return .None
+    let names = o.split.get_cloned(slot.to_u64()) ?? return .None
+    let ms = fields_of(x, value_ty(x, base) ?? return .None) ?? return .None
+    for i in 0..ms.len() { if ms[i].name == field { return .Some(names[i].clone()) } }
+    .None
+}
+
+/// Lua text that names a part of a value, for reading or writing. A wrong index in it reads nil.
+/// `hold`: something runs between two uses of the text, so an index that could change is kept.
+fn place(x: Input, mut o: Output, e: std.meta.Expr, hold: bool) -> str fails { Gap } {
+    match x.def.exprs[e.id] {
+        .Field { field, base } => {
+            if split_name(x, o, base, field) is .Some(n) { return n }
+            let t = value_ty(x, base) ?? return gap(e, "a field of this type")?
+            let m = member(x, t, field) ?? return gap(e, "this field")?
+            "${place(x, mut o, base, hold)?}${m.suffix}"
+        }
+        .Index { base, index } => {
+            if value_ty(x, e) is .None { return gap(e, "indexing this type")? }
+            let from = place(x, mut o, base, hold)?
+            let fixed = x.def.exprs[index.id] is .Lit || x.def.exprs[index.id] is .Local | .Param && !is_assigned(x, x.locals.expr_at(index.id) ?? return gap(index, "this name")?)
+            if hold && !fixed || !inline(x, index) {
+                let v = value(x, mut o, index)?
+                let i = fresh(mut o, "i")
+                line(mut o, "local $i = ${v.text} + 1")
+                return "$from[$i]"
+            }
+            "$from[${from_one(x, mut o, index)?}]"
+        }
+        _ => wrapped(value(x, mut o, e)?, ATOM)
+    }
+}
+
+/// An index, counted from 1 instead of 0.
+fn from_one(x: Input, mut o: Output, index: std.meta.Expr) -> str fails { Gap } {
+    match x.def.exprs[index.id] {
+        .Lit => { let v = value(x, mut o, index)?; if (try std.num.parse_i64(v.text)).ok() is .Some(n) && n < 1 << 62 { return "${n + 1}" } }
+        // `i - 1` is `i`. At 0 Blood stops at the subtraction, Lua at the index.
+        .Binary { op, lhs, rhs } if (op is .Sub || op is .Add) && x.def.exprs[rhs.id] is .Lit => {
+            let by = (try std.num.parse_i64(value(x, mut o, rhs)?.text)).ok() ?? 0
+            if by > 0 && by < 1 << 62 {
+                let a = value(x, mut o, lhs)?
+                let n = if op is .Sub { 1 - by } else { 1 + by }
+                return if n == 0 { a.text } else if n < 0 { "${wrapped(a, ADD)} - ${-n}" } else { "${wrapped(a, ADD)} + $n" }
+            }
+        }
+        _ => ()
+    }
+    "${wrapped(value(x, mut o, index)?, ADD)} + 1"
+}
+
+fn field_value(x: Input, mut o: Output, e: std.meta.Expr) -> Lua fails { Gap } {
+    let std.meta.ExprNode.Field { field, base } = x.def.exprs[e.id] else { return gap(e, "this field")? }
+    let t = value_ty(x, base) ?? return gap(e, "a field of this type")?
+    if field == "len" && (t is .Text || elem_ty(x, t) is .Some) { return Lua { text: "#${wrapped(value(x, mut o, base)?, ATOM)}", level: UNARY } }
+    if value_ty(x, e) is .None { return gap(e, "this field")? }
+    // One result of several needs no table.
+    if x.def.exprs[base.id] is .Call && tuple_items(x, t) is .Some {
+        let v = value(x, mut o, base)?
+        let n = ((try std.num.parse_i64(field)).ok() ?? return gap(e, "this field")?) + 1
+        if v.level == ATOM - 1 && v.text.ends_with(") }") {
+            let made = v.text[2..v.text.len - 2].clone()
+            return atom(if n == 1 { "($made)" } else { "(${use_helper(mut o, "select")}($n, $made))" })
+        }
+        return atom("${wrapped(v, ATOM)}[$n]")
+    }
+    atom(place(x, mut o, e, false)?)
+}
+
+/// An item that stops the program if it isn't there, as Blood does.
+fn checked(to: str, t: Option<Ty>, mut o: Output) -> Lua {
+    if t is .Some(Ty.Bool) {
+        // `false or stop()` would stop, so this one needs a function.
+        let bytes: [u8] = to
+        let depth: u64 = 0
+        let at = to.len - 1
+        loop {
+            if bytes[at] == 93u8 { depth += 1 }
+            if bytes[at] == 91u8 { depth -= 1; if depth == 0 { break } }
+            at -= 1
+        }
+        let parts: Vec<Lua> = [atom(to[0..at].clone()), Lua { text: to[at + 1..to.len - 1].clone(), level: 0 }]
+        return call(use_helper(mut o, "list_item"), parts)
+    }
+    infix(atom(to), "or", call(use_helper(mut o, "bad_index"), []), OR)
+}
+
+/// Whether this index can't be wrong: a number inside an array, or a loop's counter.
+fn stays_inside(x: Input, o: Output, base: std.meta.Expr, index: std.meta.Expr) -> bool {
+    if x.def.exprs[index.id] is .Lit { lit: std.meta.Literal.Int { low, .. } } && value_ty(x, base) is .Some(t) && form_of(x, t) is .Some(f) && f is .List { size, .. } { return low < size }
+    if !(x.def.exprs[index.id] is .Local) { return false }
+    let slot = x.locals.expr_at(index.id) ?? return false
+    let list = known_place(x, base) ?? return false
+    o.inside.any(|i| i.0 == list && i.1 == slot)
+}
+
+fn item_value(x: Input, mut o: Output, e: std.meta.Expr, base: std.meta.Expr, index: std.meta.Expr) -> Lua fails { Gap } {
+    let vs = values(x, mut o, [base, index], false)?
+    let t = value_ty(x, e) ?? return gap(e, "indexing this type")?
+    let to = "${wrapped(vs[0], ATOM)}[${if inline(x, index) { from_one(x, mut o, index)? } else { "${wrapped(vs[1], ADD)} + 1" }}]"
+    if direct(x, base) || x.def.exprs[base.id] is .Index { to = place(x, mut o, e, false)? }
+    if stays_inside(x, o, base, index) { return atom(to) }
+    checked(to, .Some(t), mut o)
+}
+
+fn assign(x: Input, mut o: Output, to: std.meta.Expr, v: std.meta.Expr) -> bool fails { Gap } {
+    let simple = inline(x, v)
+    match x.def.exprs[to.id] {
+        .Local | .Param => {
+            let name = local_name(x, o, to)?
+            if !simple { return nested(x, mut o, v, Dest.Set(name), false)? }
+            let l = owned(x, mut o, v)?
+            line(mut o, "$name = ${l.text}")
+            false
+        }
+        .Field => {
+            let name = place(x, mut o, to, !simple)?
+            if !simple { return nested(x, mut o, v, Dest.Set(name), false)? }
+            let l = owned(x, mut o, v)?
+            line(mut o, "$name = ${l.text}")
+            false
+        }
+        .Index { base, index } => {
+            if value_ty(x, to) is .None { return gap(to, "indexing this type")? }
+            let list = place(x, mut o, base, !simple)?
+            let at = value(x, mut o, index)?
+            if !simple && !is_constant(x, index) { let i = fresh(mut o, "i"); line(mut o, "local $i = ${at.text}"); at = atom(i) }
+            let l = if simple { owned(x, mut o, v)? } else {
+                let t = fresh(mut o, "t")
+                line(mut o, "local $t")
+                if nested(x, mut o, v, Dest.Set(t.clone()), false)? { return true }
+                atom(t)
+            }
+            // `list[i] += 1` reads the item first, and that checks the index.
+            let read = match x.def.exprs[v.id] {
+                .Binary { op, lhs, .. } if !(op is .And | .Or) && simple => match x.def.exprs[lhs.id] {
+                    .Index { base: b, index: k } => place(x, mut o, b, false)? == list && value(x, mut o, k)?.text == at.text
+                    _ => false
+                }
+                _ => false
+            }
+            let where = if (read || stays_inside(x, o, base, index)) && simple { from_one(x, mut o, index)? } else { call(use_helper(mut o, "list_index"), [atom(list), at]).text }
+            line(mut o, "$list[$where] = ${l.text}")
+            false
+        }
+        node => gap(to, node_text(node))?
+    }
+}
+
+// Lists.
+
+fn list_call(x: Input, mut o: Output, e: std.meta.Expr, what: Reached, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    if what is .NewList {
+        if value_ty(x, e) is .None { return gap(e, "a list of this type")? }
+        for a in args { if matters(x, a.value) { return gap(a.value, "this argument")? } }
+        return Lua { text: "{}", level: ATOM - 1 }
+    }
+    if what is .Append {
+        let v = value(x, mut o, args[1].value)?
+        let to = place(x, mut o, args[0].value, true)?
+        line(mut o, "$to = $to .. ${wrapped(v, CONCAT)}")
+        return atom("nil")
+    }
+    if elem_ty(x, value_ty(x, args[0].value) ?? return gap(e, "a list of this type")?) is .None { return gap(e, "this call")? }
+    let list = place(x, mut o, args[0].value, false)?
+    match what {
+        .Len => Lua { text: "#$list", level: UNARY }
+        .IsEmpty => Lua { text: "#$list == 0", level: COMPARE }
+        .Pop => call("table.remove", [atom(list)])
+        .Clear => { line(mut o, call(use_helper(mut o, "list_clear"), [atom(list)]).text); atom("nil") }
+        .Push => {
+            let v = owned(x, mut o, args[1].value)?
+            // Something that changes a list must run before this list's length is read.
+            if within(x, args[1].value).any(|i| changed_args(x, i).len() > 0) {
+                let t = fresh(mut o, "t")
+                line(mut o, "local $t = ${v.text}")
+                v = atom(t)
+            }
+            line(mut o, "$list[#$list + 1] = ${v.text}")
+            atom("nil")
+        }
+        _ => gap(e, "this call")?
+    }
+}
+
+fn list_value(x: Input, mut o: Output, e: std.meta.Expr, items: Vec<std.meta.ListItem>, made: bool) -> Lua fails { Gap } {
+    if made { return gap(e, "a list made by a loop")? }
+    if elem_ty(x, value_ty(x, e) ?? return gap(e, "a list of this type")?) is .None { return gap(e, "a list of this type")? }
+    let es: Vec<std.meta.Expr> = []
+    for i in items { match i { .Value { expr } => es.push(expr), _ => return gap(e, "a map")? } }
+    let texts: Vec<str> = []
+    for v in values(x, mut o, es, true)? { texts.push(v.text.clone()) }
+    // A call as the last item would give all its results.
+    Lua { text: if texts.len() == 0 { "{}".clone() } else { "{ ${listed(texts)} }" }, level: ATOM - 1 }
+}
+
+fn repeated_value(x: Input, mut o: Output, e: std.meta.Expr, len: u32, v: std.meta.Expr) -> Lua fails { Gap } {
+    let t = elem_ty(x, value_ty(x, e) ?? return gap(e, "a list of this type")?) ?? return gap(e, "a list of this type")?
+    let l = owned(x, mut o, v)?
+    if !unshared(x.world, t) { return call(use_helper(mut o, "repeated"), [l, atom("$len")]) }
+    let list = fresh(mut o, "list")
+    if len == 0 { return Lua { text: "{}", level: ATOM - 1 } }
+    line(mut o, "local $list = { ${l.text} }")
+    line(mut o, "for i = 2, $len do $list[i] = ${copy_of(x, mut o, t, atom("$list[1]")).text} end")
+    atom(list)
+}
+
+/// The list whose length this is.
+fn counted_list(x: Input, e: std.meta.Expr) -> Option<std.meta.Expr> {
+    match x.def.exprs[e.id] {
+        .Call { args, .. } if args.len() == 1 => match (try reached(x, e)) { .Ok(r) => if r is .Len { .Some(args[0].value) } else { .None }, .Err(_) => .None }
+        .Field { field, base } if field == "len" && value_ty(x, base) is .Some(t) && elem_ty(x, t) is .Some => .Some(base)
+        _ => .None
+    }
+}
+
+/// A text that is equal for two places only if they are the same one.
+fn known_place(x: Input, e: std.meta.Expr) -> Option<str> {
+    match x.def.exprs[e.id] {
+        .Local | .Param => .Some("${x.locals.expr_at(e.id) ?? return .None}/")
+        .Field { field, base } => .Some("${known_place(x, base) ?? return .None}$field/")
+        .Index { base, index } => {
+            let from = known_place(x, base) ?? return .None
+            let slot = if x.def.exprs[index.id] is .Local | .Param { x.locals.expr_at(index.id) ?? return .None } else { return .None }
+            if is_assigned(x, slot) { .None } else { .Some("$from[$slot]/") }
+        }
+        _ => .None
+    }
+}
+
+/// The same with all items of a list as one.
+fn loose_place(x: Input, e: std.meta.Expr) -> Option<str> {
+    match x.def.exprs[e.id] {
+        .Local | .Param => .Some("${x.locals.expr_at(e.id) ?? return .None}/")
+        .Field { field, base } => .Some("${loose_place(x, base) ?? return .None}$field/")
+        .Index { base, .. } => .Some("${loose_place(x, base) ?? return .None}[]/")
+        .Move { value } => loose_place(x, value)
+        _ => .None
+    }
+}
+
+/// Whether nothing in `body` changes the length of the list, or puts another in its place.
+fn keeps_length(x: Input, list: std.meta.Expr, body: std.meta.Expr) -> bool {
+    let own = loose_place(x, list) ?? return false
+    for i in within(x, body) {
+        let changed = changed_args(x, i)
+        match x.def.exprs[i] { .Assign { place: to, .. } => changed.push(to), .Move { value } => changed.push(value), _ => () }
+        for c in changed { if own.starts_with(loose_place(x, c) ?? return false) { return false } }
+    }
+    true
+}
+
+/// `for item in list`.
+fn list_loop(x: Input, mut o: Output, e: std.meta.Expr, each: std.meta.ForExpr) -> bool fails { Gap } {
+    let std.meta.ForSource.Seq { access, seq } = each.source else { return gap(e, "this loop")? }
+    let t = elem_ty(x, value_ty(x, seq) ?? return gap(seq, "a loop over this type")?) ?? return gap(seq, "a loop over this type")?
+    let mark = o.active.len()
+    let list = if direct(x, seq) { place(x, mut o, seq, false)? } else { value(x, mut o, seq)?.text }
+    if !is_name(list) {
+        let hint = if x.def.exprs[seq.id] is .Field { field, .. } && !is_digits(field) { field.clone() } else { "list" }
+        let kept = fresh(mut o, hint)
+        line(mut o, "local $kept = $list")
+        list = kept
+    }
+    let i = fresh(mut o, "i")
+    let at = "$list[$i]"
+    line(mut o, "for $i = 1, #$list do")
+    o.indent += 1
+    if access is .Inout {
+        match x.def.pats[each.binder.id] {
+            .Bind => {
+                let slot = x.locals.pat_at(each.binder.id) ?? return gap(e, "this loop")?
+                if is_table(x.world, t) && !is_assigned(x, slot) { line(mut o, "local ${declare(x, mut o, .Some(slot))} = $at") }
+                else { o.names.insert(slot.to_u64(), at) }
+            }
+            .Wildcard => ()
+            _ => return gap(e, "taking apart items that change")?
+        }
+    } else {
+        let conds: Vec<str> = []
+        let bound: Vec<Bound> = []
+        pattern(x, mut o, e, each.binder, at, t, mut conds, mut bound)?
+        name_parts(x, mut o, bound, each.body)
+    }
+    o.indent -= 1
+    new_loop(mut o, Dest.Drop, [])
+    let _ = loop_body(x, mut o, each.body)?
+    let _ = o.loops.pop() ?? return gap(e, "this loop")?
+    line(mut o, "end")
+    leave_scope(mut o, mark)
+    false
+}

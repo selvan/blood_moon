@@ -59,7 +59,7 @@ fn lua_names(names: Vec<blood_core.DefName>, first: Vec<bool>) -> Vec<str> {
     out
 }
 
-fn place(at: Option<u64>, ctx: blood.diag.StoreSpanContext) -> str {
+fn place_text(at: Option<u64>, ctx: blood.diag.StoreSpanContext) -> str {
     let site = match at { .Some(id) => blood.Site.Expr { id: id.to_u32() }, .None => blood.Site.Whole }
     if blood.diag.resolve_store_site(ctx, site) is .Some(r) { return blood.diag.format_resolved_location(r) }
     match ctx.anchor { .Some(a) => "${ctx.path}:${a.start_line}:${a.start_col}", .None => ctx.path.clone() }
@@ -82,20 +82,22 @@ fn visit(fs: Vec<Function>, at: Map<blood_core.DefId, u64>, mut o: Order, i: u64
     o.sorted.push(i)
 }
 
-fn lua_file(file: str, fs: Vec<Function>, exports: Vec<str>, main: Option<str>) -> str {
+/// A helper by name or key: what it uses, and its text.
+fn any_helper(w: World, name: str) -> Option<(Vec<str>, str)> { if hash_at(name) is .Some { type_helper(w, name) } else { helper(name) } }
+
+/// The helpers in an order where each stands after what it uses.
+fn helper_after(w: World, name: str, mut done: Set<str>, mut sorted: Vec<str>) {
+    if !done.insert(name.clone()) { return }
+    let (uses, _) = any_helper(w, name) ?? return
+    for u in uses { helper_after(w, u, mut done, mut sorted) }
+    sorted.push(name.clone())
+}
+
+fn lua_file(file: str, w: World, helpers: Vec<str>, fs: Vec<Function>, exports: Vec<str>, main: Option<str>, status: bool) -> str {
     let out = "-- Made by Pulse from $file. Change that file, not this one.\n"
-    let wanted: Set<str> = Set.new()
-    let work: Vec<str> = []
-    for f in fs { for h in f.helpers { work.push(h.clone()) } }
-    while work.len() > 0 {
-        let h = work.pop() ?? break
-        if !wanted.insert(h.clone()) { continue }
-        if helper(h) is .Some((uses, _)) { for u in uses { work.push(u.clone()) } }
-    }
     let first = true
-    for h in helper_order() {
-        if !wanted.contains(h) { continue }
-        let (_, text) = helper(h) ?? continue
+    for h in helpers {
+        let (_, text) = any_helper(w, h) ?? continue
         if first || text.contains("\n") { out.push("\n") }
         first = false
         out.push(text)
@@ -110,6 +112,7 @@ fn lua_file(file: str, fs: Vec<Function>, exports: Vec<str>, main: Option<str>) 
     if early != "" { out.push("\nlocal $early\n") }
     for i in order.sorted {
         let f = fs[i]
+        if f.constant { out.push("\n"); for l in f.lines { out.push(l); out.push("\n") }; continue }
         out.push(if order.early.contains(i) { "\nfunction " } else { "\nlocal function " })
         out.push(f.name)
         out.push("(")
@@ -118,7 +121,7 @@ fn lua_file(file: str, fs: Vec<Function>, exports: Vec<str>, main: Option<str>) 
         for l in f.lines { out.push(l); out.push("\n") }
         out.push("end\n")
     }
-    if main is .Some(m) { out.push("\n$m()\n") }
+    if main is .Some(m) { out.push(if status { "\nos.exit($m())\n" } else { "\n$m()\n" }) }
     else if exports.len() > 0 {
         out.push("\nreturn {\n")
         for e in exports { out.push("  $e = $e,\n") }
@@ -158,13 +161,17 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     for e in read.entries { full.insert(e.id, blood.declared_join(e.name.ns, e.name.label)) }
     let names: Vec<blood_core.DefName> = []
     let ids: Vec<blood_core.DefId> = []
+    let constants: Vec<bool> = []
+    let world = World {}
     let public: Set<blood_core.DefId> = Set.new()
     for e in read.entries {
         let input = read.cs.member_at(e.id)? ?? continue
         if input.trust is .Std || !(input.batch is .Ordinary) { continue }
         if input.visibility is .Public { let _ = public.insert(e.id) }
         let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? continue
-        if !(draft.def.kind is .Fn) { continue }
+        if draft.def.kind is .Impl { derive_site, .. } && derive_site is .None { note_impl(mut world, draft.def, input.targets, full) }
+        if !(draft.def.kind is .Fn | .Const) { continue }
+        constants.push(draft.def.kind is .Const)
         names.push(e.name.clone())
         ids.push(e.id)
     }
@@ -175,14 +182,13 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
         let ctx = read.sites.context(names[i]) ?? continue
         if ctx.path != inside { continue }
         first[i] = true
+        if constants[i] { continue }
         starts.push((match ctx.anchor { .Some(a) => a.file_byte_lo, .None => 0 }, i))
     }
     let lua = lua_names(names, first)
-    let targets: Map<str, Target> = Map.new()
     let taken: Set<str> = Set.new()
     let index: Map<blood_core.DefId, u64> = Map.new()
     for i in 0..ids.len() {
-        targets.insert(blood.declared_join(names[i].ns, names[i].label), Target { id: ids[i], name: lua[i].clone() })
         let _ = taken.insert(lua[i].clone())
         index.insert(ids[i], i)
     }
@@ -200,37 +206,151 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     }
     if work.len() == 0 { std.sys.Stdio.eprintln("pulse: no functions in ${o.file}"); return 1 }
 
-    let fs: Vec<Function> = []
-    let seen: Set<u64> = Set.new()
+    // First everything the file needs is loaded, because what one function does to a value decides
+    // how others may pass it on. Then each part is translated.
+    let inputs: Map<u64, Input> = Map.new()
+    let at_name: Map<str, u64> = Map.new()
+    for i in 0..ids.len() { at_name.insert(blood.declared_join(names[i].ns, names[i].label), i) }
+    let sorted: Vec<u64> = []
     let gaps: u64 = 0
     loop (at: u64 = 0) {
         if at >= work.len() { break }
         let i = work[at]
-        if !seen.insert(i) { continue(at + 1) }
+        if inputs.contains(i) || sorted.contains(i) { continue(at + 1) }
+        sorted.push(i)
         let ctx = read.sites.context(names[i]) ?? continue(at + 1)
-        let made: Result<Function, Gap> = match load(mut read, ids[i], full, targets, ctx)? {
-            .Some(x) => try translate(x, ids[i], lua[i], taken)
-            .None => Result.Err(Gap { at: .None, what: "this function" })
+        let x = load(mut read, ids[i], full, mut world, ctx)? ?? {
+            gaps += 1
+            std.sys.Stdio.eprintln("${place_text(.None, ctx)}: Pulse can't translate this function yet")
+            continue(at + 1)
         }
-        match made {
-            .Ok(f) => {
-                for c in f.calls { if index.get_cloned(c) is .Some(j) { work.push(j) } }
-                fs.push(f)
-            }
-            .Err(g) => {
-                gaps += 1
-                std.sys.Stdio.eprintln("${place(g.at, ctx)}: Pulse can't translate ${g.what} yet")
-            }
-        }
+        for s in x.slots { if at_name.get_cloned(s) is .Some(j) { work.push(j) } }
+        world.targets.insert(blood.declared_join(names[i].ns, names[i].label), describe(x, ids[i], lua[i]))
+        inputs.insert(i, move x)
         continue(at + 1)
     }
+    find_returned(mut world, inputs, sorted, names)
+    // Names of helpers and shared variants must differ from the program's own.
+    for i in 0..world.rows.len() {
+        loop {
+            let n = world.rows[i].name.clone()
+            let own: Vec<str> = ["copy_$n", "eq_$n", "show_$n"]
+            if world.rows[i].form is .Enum { variants, .. } { for v in variants { own.push("${n}_${v.name}") } }
+            if own.any(|t| taken.contains(t)) { world.rows[i].name.push("_"); continue }
+            for t in own { let _ = taken.insert(t.clone()) }
+            break
+        }
+    }
+
+    let fs: Vec<Function> = []
+    for i in sorted {
+        let ctx = read.sites.context(names[i]) ?? continue
+        let whole = inputs.get_cloned(i) ?? continue
+        whole.world = world.clone()
+        let target = world.targets.get_cloned(blood.declared_join(names[i].ns, names[i].label)) ?? continue
+        match (try translate(whole, ids[i], target, taken)) {
+            .Ok(f) => fs.push(f)
+            .Err(g) => {
+                gaps += 1
+                std.sys.Stdio.eprintln("${place_text(g.at, ctx)}: Pulse can't translate ${g.what} yet")
+            }
+        }
+    }
     if gaps > 0 { return 1 }
-    if fs.len() > 180 { std.sys.Stdio.eprintln("pulse: ${fs.len()} functions are too many for one Lua file"); return 1 }
-    std.sys.Fs.write(o.out, std.bytes.of_str(lua_file(file_name(o.file), fs, exports, main)))?
+    let helpers: Vec<str> = []
+    let done: Set<str> = Set.new()
+    for h in helper_order() { if fs.any(|f| f.helpers.contains(h)) { helper_after(world, h, mut done, mut helpers) } }
+    for f in fs { for h in f.helpers { helper_after(world, h, mut done, mut helpers) } }
+    let parts = fs.len() + helpers.len()
+    if parts > 190 { std.sys.Stdio.eprintln("pulse: $parts functions, constants and helpers are too many for one Lua file"); return 1 }
+    let status = false
+    if main is .Some(m) {
+        for t in world.targets.values_view() {
+            if t.name != m || t.ret is .Unit { continue }
+            if !(t.ret is .Int { signed, bits } && !signed && bits == 8) { std.sys.Stdio.eprintln("pulse: `main` returns nothing or a u8"); return 1 }
+            status = true
+        }
+    }
+    std.sys.Fs.write(o.out, std.bytes.of_str(lua_file(file_name(o.file), world, helpers, fs, exports, main, status)))?
     0
 }
 
-fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_core.DefId, str>, targets: Map<str, Target>, ctx: blood.diag.StoreSpanContext) -> Option<Input> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+/// Notes `impl std.Eq for Point`.
+fn note_impl(mut w: World, d: blood.Def, targets: Vec<blood.ingest.Target>, full: Map<blood_core.DefId, str>) {
+    let blood.DefKind.Impl { target, self_type, .. } = d.kind else { return }
+    let std.meta.TyNode.Named { def, .. } = d.types[self_type.id] else { return }
+    let name = "${reference(d, target, targets, full)} ${reference(d, def, targets, full)}"
+    let _ = w.own_impls.insert(name)
+}
+
+fn reference(d: blood.Def, r: std.meta.Def, targets: Vec<blood.ingest.Target>, full: Map<blood_core.DefId, str>) -> str {
+    if r.id >= d.refs.len() { return "" }
+    match d.refs[r.id] {
+        .External { slot } if slot.to_u64() < targets.len() => match targets[slot.to_u64()] { .Follow { lineage } => full.get_cloned(blood.query.as_id(lineage)) ?? "", _ => "" }
+        _ => ""
+    }
+}
+
+fn describe(x: Input, id: blood_core.DefId, name: str) -> Target {
+    let params: Vec<Formal> = []
+    if x.func is .Some(f) {
+        for i in 0..f.params.len() {
+            let ty = x.slot_tys.get_cloned(i) ?? Ty.Unit
+            let binder = match f.params[i].binder { .View => blood.Binder.View, .Mut => blood.Binder.Mut, .Move => blood.Binder.Move }
+            params.push(Formal { ty, binder })
+        }
+    }
+    Target { id, name: name.clone(), ret: node_ty(x, x.cfg.header.ret) ?? Ty.Unit, params, constant: x.func is .None }
+}
+
+/// Which `mut` parameters come back as results: those Lua passes by value, those that get a whole
+/// new value, and those handed on to another function's that does.
+fn find_returned(mut w: World, inputs: Map<u64, Input>, sorted: Vec<u64>, names: Vec<blood_core.DefName>) {
+    loop {
+        let more = false
+        for i in sorted {
+            let x = inputs.get_view(i) ?? continue
+            let name = blood.declared_join(names[i].ns, names[i].label)
+            let t = w.targets.get_cloned(name) ?? continue
+            for p in 0..t.params.len() {
+                if !(t.params[p].binder is .Mut) || t.params[p].returned { continue }
+                let given = !is_table(w, t.params[p].ty)
+                for n in 0..x.def.exprs.len() {
+                    if given { break }
+                    match x.def.exprs[n] {
+                        .Assign { place: to, .. } => given = x.def.exprs[to.id] is .Param | .Local && x.locals.expr_at(to.id) is .Some(s) && s.to_u64() == p
+                        .Call { args, .. } => {
+                            let callee = called_name(x, n) ?? continue
+                            let c = w.targets.get_cloned(callee) ?? continue
+                            if c.params.len() != args.len() { continue }
+                            for k in 0..args.len() {
+                                let a = args[k].value
+                                if c.params[k].returned && x.def.exprs[a.id] is .Param | .Local && x.locals.expr_at(a.id) is .Some(s) && s.to_u64() == p { given = true }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                if given { t.params[p].returned = true; more = true }
+            }
+            w.targets.insert(name, t)
+        }
+        if !more { break }
+    }
+}
+
+/// The full name of the function that a call reaches.
+fn called_name(x: Input, at: u64) -> Option<str> {
+    let std.meta.ExprNode.Call { callee, .. } = x.def.exprs[at] else { return .None }
+    for i in x.ops_at.get_cloned(at) ?? [] {
+        if x.ops[i] is .Call { callee: found, .. } {
+            return match found { .Slot { slot } => .Some(x.slots[slot.to_u64()].clone()), .SelfRef => .Some(ref_name(x, callee)), _ => .None }
+        }
+    }
+    .None
+}
+
+fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_core.DefId, str>, mut w: World, ctx: blood.diag.StoreSpanContext) -> Option<Input> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
     let input = read.cs.member_at(id)? ?? return .None
     let refer = input.targets.clone()
     let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? return .None
@@ -238,16 +358,22 @@ fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_cor
     let core = (try blood.query.decode_answer<blood.query.CheckCore>(raw)).ok() ?? return .None
     let .Checked { cfg, slot_lineages, .. } = core.types else { return .None }
     let def = draft.def
-    let func = match def.kind { .Fn { func } => func.clone(), _ => return .None }
+    let func: Option<blood.DefFn> = .None
+    let body = std.meta.Expr { id: 0 }
+    match def.kind {
+        .Fn { func: f } => { func = .Some(f.clone()); body = f.body }
+        .Const { value, .. } => body = value
+        _ => return .None
+    }
     let slots: Vec<str> = []
-    for s in slot_lineages { slots.push(match s { .Some(l) => full.get_cloned(blood.query.as_id(l)) ?? "", .None => "" }) }
+    let slot_ids: Vec<Option<blood_core.DefId>> = []
+    for s in slot_lineages {
+        slots.push(match s { .Some(l) => full.get_cloned(blood.query.as_id(l)) ?? "", .None => "" })
+        slot_ids.push(match s { .Some(l) => .Some(blood.query.as_id(l)), .None => .None })
+    }
     let refs: Vec<str> = []
-    for r in def.refs {
-        refs.push(match r {
-            .External { slot } if slot.to_u64() < refer.len() => match refer[slot.to_u64()] { .Follow { lineage } => full.get_cloned(blood.query.as_id(lineage)) ?? "", _ => "" }
-            .SelfRef => full.get_cloned(id) ?? ""
-            _ => ""
-        })
+    for r in 0..def.refs.len() {
+        refs.push(if def.refs[r] is .SelfRef { full.get_cloned(id) ?? "" } else { reference(def, std.meta.Def { id: r }, refer, full) })
     }
     let op_rows = cfg.ops.clone()
     let ops = op_rows.take_rows()
@@ -260,8 +386,58 @@ fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_cor
         list.push(i)
         ops_at.insert(e, list)
     }
+    let tys: Vec<Option<Ty>> = []
+    for i in 0..cfg.types.nodes.len() { tys.push(checked_ty(mut w, mut read, full, slot_ids, cfg.types, blood.Ordinal.of(i))?) }
+    let slot_tys: Map<u64, Ty> = Map.new()
+    let local_rows = cfg.locals.clone()
+    let locals_all = local_rows.take_rows()
+    for i in 0..locals_all.len() {
+        let slot = if i < cfg.header.param_count.to_u64() { i } else { (locals_all[i].pres_local ?? continue).to_u64() }
+        if slot_tys.contains(slot) { continue }
+        if tys[blood.Ordinal.index(locals_all[i].ty)] is .Some(t) { slot_tys.insert(slot, t) }
+    }
+    let methods: Map<u64, str> = Map.new()
+    for o in draft.open { if o is .DotCall { expr, member } { methods.insert(expr.to_u64(), member.clone()) } }
     let locals = blood.scoped_pres_locals(def, 512, 1 << 24) ?? return .None
-    .Some(Input { def: def.clone(), func, cfg: cfg.clone(), ops, ops_at, slots, refs, targets: targets.clone(), locals, local_names: ctx.smap.locals.clone() })
+    let named: Map<u64, u64> = Map.new()
+    let parted: Map<u64, u64> = Map.new()
+    for i in 0..def.exprs.len() {
+        let slot = (match def.exprs[i] { .Local => locals.expr_at(i), .Field { base, .. } if def.exprs[base.id] is .Local => locals.expr_at(base.id), _ => Option<u32>.None } ?? continue).to_u64()
+        if def.exprs[i] is .Local { named.insert(slot, (named.get_cloned(slot) ?? 0) + 1) } else { parted.insert(slot, (parted.get_cloned(slot) ?? 0) + 1) }
+    }
+    note_changes(mut w, cfg, tys, ops, slots)
+    .Some(Input { def: def.clone(), func, body, cfg: cfg.clone(), ops, ops_at, slots, refs, world: World {}, tys, slot_tys, named, parted, methods, locals, local_names: ctx.smap.locals.clone() })
+}
+
+/// Marks the types whose values this body changes in place.
+fn note_changes(mut w: World, cfg: blood.cfg.Cfg, tys: Vec<Option<Ty>>, ops: Vec<blood.cfg.Op>, slots: Vec<str>) {
+    for op in ops {
+        match op {
+            .Fill { dst, .. } => note_holder(mut w, cfg, tys, dst)
+            _ => ()
+        }
+        let args: Vec<blood.cfg.Arg> = []
+        let own = false
+        match op {
+            .Call { args: given, callee, .. } => { args = given.clone(); own = callee is .SelfRef || callee is .Slot { slot } && !slots[slot.to_u64()].starts_with("std.") }
+            .Intrinsic { args: given, .. } => args = given.clone()
+            _ => ()
+        }
+        for a in args {
+            let .Site { site } = a else { continue }
+            let use = blood.at(cfg.uses, site)
+            if !(use.how is .Mut) { continue }
+            note_holder(mut w, cfg, tys, use.place)
+            // A function of the package is looked at itself. Any other may change what it gets.
+            if !own { note(mut w, tys, blood.at(cfg.places, use.place).ty) }
+        }
+    }
+}
+
+fn note(mut w: World, tys: Vec<Option<Ty>>, t: blood.TyId) { if tys[blood.Ordinal.index(t)] is .Some(k) && k is .Shape(i) { w.rows[i].changed = true } }
+
+fn note_holder(mut w: World, cfg: blood.cfg.Cfg, tys: Vec<Option<Ty>>, p: blood.cfg.PlaceId) {
+    if blood.at(cfg.places, p).up is .Some(up) { note(mut w, tys, blood.at(cfg.places, up).ty) }
 }
 
 pub fn main() -> u8 {

@@ -545,7 +545,7 @@ bloodmoon/
 │   ├── tables.lua             # Table reads and writes, metatables, methods and results, checked against a slow way
 │   └── lua55_conformance.lua  # 175-check Lua 5.5 conformance suite
 ├── tools/
-│   └── pulse/                 # Pulse: translates a small part of Blood to Lua (a first proof)
+│   └── pulse/                 # Pulse: translates a part of Blood to Lua
 ├── examples/
 │   ├── host_calls/            # A Blood program whose Lua code calls C, at once and in the background
 │   └── showcase.lua           # Feature showcase

@@ -1,0 +1,52 @@
+/// Functions that call each other, constants that hold structs, a small stack machine, and a `main` with a status.
+namespace cases.misc
+
+@derive(Copy, Eq, Show) struct P { x: i64, y: i64 }
+@derive(Copy, Eq, Show) enum Op { Num(i64), Add, Neg, Pair { a: P, b: Option<P> } }
+
+const ORIGIN: P = P { x: 0, y: 0 }
+const DIRS: [P; 2] = [P { x: 1, y: 0 }, P { x: 0, y: 1 }]
+
+fn even(n: i64, mut p: P) -> bool { if n == 0 { return true }; p.x += 1; odd(n - 1, mut p) }
+fn odd(n: i64, mut p: P) -> bool { if n == 0 { return false }; p.y += 1; even(n - 1, mut p) }
+fn take(mut n: i64) -> bool { n -= 1; n > 0 }
+fn eval(ops: Vec<Op>) -> i64 {
+    let stack: Vec<i64> = []
+    for op in ops {
+        match op {
+            .Num(n) => stack.push(n)
+            .Add => { let a = stack.pop() ?? 0; let b = stack.pop() ?? 0; stack.push(a + b) }
+            .Neg => { let a = stack.pop() ?? 0; stack.push(-a) }
+            .Pair { a, b } => { let q = b ?? ORIGIN; stack.push(a.x * q.y) }
+        }
+    }
+    stack.pop() ?? -1
+}
+fn swap_items(mut ps: Vec<P>) { let t = ps[0]; ps[0] = ps[1]; ps[1] = t; ps[1].x = 50 }
+fn moved(p: P) -> P { let q = p; q.x += 1; let r = q; r.y = 9; if q.x > 3 { q } else { r } }
+fn twice() -> str {
+    let out: Vec<P> = []
+    let p = P { x: 1, y: 1 }
+    for i in 0i64..3 { p.x += i; out.push(p) }
+    let keep = p
+    out.push(keep)
+    let i: u64 = 0
+    while i < 3 && out[i].x < 100 { out[i].y = 7; i += 1 }
+    let (a, b) = (out[0], out[1])
+    a.x = -1
+    let xs = DIRS
+    xs[0].x = 5
+    "$out $a $b ${xs[0]} ${DIRS[0]} ${moved(P { x: 1, y: 2 })} ${moved(P { x: 5, y: 2 })}"
+}
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = ORIGIN
+    let e = even(7, mut p)
+    let n = 4i64
+    let k = 0i64
+    while take(mut n) { k += n }
+    let ps: Vec<P> = [p, ORIGIN]
+    swap_items(mut ps)
+    let ops: Vec<Op> = [.Num(4), .Num(5), .Add, .Neg, .Pair { a: P { x: 3, y: 1 }, b: .Some(P { x: 0, y: 7 }) }, .Add]
+    std.sys.Stdio.write_out("$e $p $n $k $ps ${eval(ops)} $ops ${ORIGIN}\n${twice()}\n")?
+    3
+}
