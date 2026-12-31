@@ -1,0 +1,210 @@
+/// The wrappers for `physics`, written by hand. They are the pattern for what moonbind will write.
+namespace app
+
+// --- Handles ---
+
+/// Structs that Lua holds. Each belongs to a Lua table without fields, its handle. The VM can't keep
+/// them itself. `T` is dropped once its table is gone.
+struct Store<T> {
+    items: Vec<T> = []
+    /// The handle of each item.
+    owners: Vec<bloodmoon.mem.Handle> = []
+    /// By the table's index: the place in `items`, plus 1.
+    places: Vec<u64> = []
+}
+
+fn Store.add<T>(mut s: Store<T>, owner: bloodmoon.mem.Handle, move item: T) {
+    s.items.push(move item)
+    s.owners.push(owner)
+    while s.places.len() <= owner.index.to_u64() { s.places.push(0) }
+    s.places[owner.index.to_u64()] = s.items.len()
+}
+
+/// Where the struct of argument `i` is. Anything but a live handle of this type is an error.
+fn Store.place<T>(s: Store<T>, mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>, i: u64, name: str) -> u64 fails { bloodmoon.vm.VmError } {
+    // `mem.free` may have freed the table since the last sweep.
+    if i < args.len() && args[i] is .Table(h) && h.index.to_u64() < s.places.len() && vm.tables.is_alive(h) {
+        let p = s.places[h.index.to_u64()]
+        if p > 0 && p <= s.owners.len() && s.owners[p - 1] == h { return p - 1 }
+    }
+    fail bloodmoon.vm.wrong_type(mut vm, args, i, name)
+}
+
+/// Drops the structs whose table the collector has freed. The last one takes the free place.
+fn Store.sweep<T>(mut s: Store<T>, vm: bloodmoon.vm.Vm) {
+    let at = s.items.len()
+    while at > 0 {
+        at -= 1
+        let owner = s.owners[at]
+        if vm.tables.is_alive(owner) { continue }
+        // A new handle may have the table's index by now.
+        if s.places[owner.index.to_u64()] == at + 1 { s.places[owner.index.to_u64()] = 0 }
+        let last = s.items.len() - 1
+        let _ = try s.items.swap_remove(at)
+        let _ = try s.owners.swap_remove(at)
+        if at < last { s.places[s.owners[at].index.to_u64()] = at + 1 }
+    }
+}
+
+const LEAST_MEMORY: u64 = 64_000_000
+
+/// What the program keeps for the VM.
+pub struct Bound {
+    worlds: Store<physics.World> = Store<physics.World> {}
+    world_mt: bloodmoon.mem.Handle = bloodmoon.mem.Handle { index: 0, gen: 0 }
+    /// How often the collector had run at the last look.
+    cycles: u64 = 0
+    /// At this number of allocated bytes comes the next full collection.
+    next_full: u64 = LEAST_MEMORY
+}
+
+// --- Direct calls: everything can be converted ---
+
+priv fn physics_distance(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let a = bloodmoon.vm.float_arg(mut vm, args, 0)?
+        let b = bloodmoon.vm.float_arg(mut vm, args, 1)?
+        [.Float(physics.distance(a, b))]
+    }
+}
+
+priv fn physics_describe(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let name = utf8_arg(mut vm, args, 0)?
+        let speed = bloodmoon.vm.float_arg(mut vm, args, 1)?
+        [.Str(vm.intern_str(physics.describe(name, speed)))]
+    }
+}
+
+priv fn physics_speed(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>) -> Result<Vec<bloodmoon.runtime.Value>, bloodmoon.vm.VmError> {
+    try {
+        let distance = bloodmoon.vm.float_arg(mut vm, args, 0)?
+        let time = bloodmoon.vm.float_arg(mut vm, args, 1)?
+        match try physics.speed(distance, time) {
+            .Ok(v) => [.Float(v)]
+            .Err(e) => {
+                let t = vm.alloc_table_raw(0, 1, .YoungSuspect)
+                vm.table_raw_set_str(t, "time", .Float(e.time))?
+                [.Nil, .Table(t)]
+            }
+        }
+    }
+}
+
+/// Text for Blood, which must be UTF-8.
+fn utf8_arg(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> str fails { bloodmoon.vm.VmError } {
+    let s = bloodmoon.vm.text_arg(mut vm, args, i)?
+    if bloodmoon.runtime.has_stray(s) { fail bloodmoon.vm.bad_arg(i, "text is not UTF-8") }
+    s
+}
+
+fn u64_arg(mut vm: bloodmoon.vm.Vm, args: Vec<bloodmoon.runtime.Value>, i: u64) -> u64 fails { bloodmoon.vm.VmError } {
+    let n = bloodmoon.vm.int_arg(mut vm, args, i)?
+    if n < 0 { fail bloodmoon.vm.bad_arg(i, "number is negative") }
+    n.to_u64()
+}
+
+// --- Host calls: a handle is involved ---
+
+/// Does what a host call asks for, and gives Lua the answer.
+pub fn Bound.answer(mut b: Bound, mut vm: bloodmoon.vm.Vm, call: bloodmoon.vm.HostCall) {
+    match try b.run(mut vm, call.name, call.args) {
+        .Ok(vals) => { let _ = vm.answer(call.id, vals) }
+        .Err(e) => { let _ = vm.answer_error(call.id, e.msg) }
+    }
+}
+
+/// Frees what isn't in use, if there is enough of it. To call when all calls have their answers.
+/// The VM looks for that only where Lua code makes something, and a loop may only make handles.
+pub fn Bound.collect(mut b: Bound, mut vm: bloodmoon.vm.Vm) {
+    if vm.tracer.enabled {
+        if vm.tracer.young_suspects.len() >= vm.tracer.minor_threshold { let _ = vm.tracer_collect_minor() }
+        let due = vm.tracer.promoted >= vm.tracer.major_threshold || vm.tracer.created >= vm.tracer.major_threshold * bloodmoon.vm.CREATED_PER_MAJOR
+        // The VM doesn't know how large the structs are.
+        if due || vm.strings.fresh >= vm.strings.allowance || std.perf.heap_bytes() >= b.next_full { b.collect_all(mut vm) }
+    }
+    let cycles = vm.tracer.minor_cycles + vm.tracer.major_cycles
+    if cycles != b.cycles {
+        b.cycles = cycles
+        b.worlds.sweep(vm)
+    }
+}
+
+/// A full collection. The next one comes at the latest when as much memory was allocated as is in use now.
+pub fn Bound.collect_all(mut b: Bound, mut vm: bloodmoon.vm.Vm) {
+    let _ = vm.tracer_collect_major()
+    b.cycles = vm.tracer.minor_cycles + vm.tracer.major_cycles
+    b.worlds.sweep(vm)
+    b.next_full = std.perf.heap_bytes() + std.num.max(std.perf.rss_bytes() ?? 0, LEAST_MEMORY)
+}
+
+fn Bound.run(mut b: Bound, mut vm: bloodmoon.vm.Vm, name: str, args: Vec<bloodmoon.runtime.Value>) -> Vec<bloodmoon.runtime.Value> fails { bloodmoon.vm.VmError } {
+    match name {
+        "physics.World.new" => {
+            let w = physics.World.new(bloodmoon.vm.float_arg(mut vm, args, 0)?)
+            let h = vm.alloc_table_raw(0, 0, .YoungSuspect)
+            vm.table_set_metatable(h, .Some(b.world_mt))?
+            b.worlds.add(h, move w)
+            [.Table(h)]
+        }
+        "physics.World.add" => {
+            let at = b.worlds.place(mut vm, args, 0, "physics.World")?
+            let y = bloodmoon.vm.float_arg(mut vm, args, 1)?
+            [.Int(b.worlds.items[at].add(y).to_i64())]
+        }
+        "physics.World.step" => {
+            let at = b.worlds.place(mut vm, args, 0, "physics.World")?
+            let dt = bloodmoon.vm.float_arg(mut vm, args, 1)?
+            b.worlds.items[at].step(dt)
+            []
+        }
+        "physics.World.count" => {
+            let at = b.worlds.place(mut vm, args, 0, "physics.World")?
+            [.Int(b.worlds.items[at].count().to_i64())]
+        }
+        "physics.World.height" => {
+            let at = b.worlds.place(mut vm, args, 0, "physics.World")?
+            let i = u64_arg(mut vm, args, 1)?
+            [match b.worlds.items[at].height(i) { .Some(y) => .Float(y), .None => .Nil }]
+        }
+        "physics.World.fill" => {
+            let at = b.worlds.place(mut vm, args, 0, "physics.World")?
+            let n = u64_arg(mut vm, args, 1)?
+            b.worlds.items[at].fill(n)
+            []
+        }
+        // Does nothing, to measure a host call by itself.
+        "physics.nothing" => []
+        _ => fail bloodmoon.vm.vm_err(.RuntimeError, "unknown function $name", 0, 0)
+    }
+}
+
+// --- Registering ---
+
+/// Takes the table that the functions of `name` were registered in out of the globals.
+fn take_module(mut vm: bloodmoon.vm.Vm, name: str) -> bloodmoon.mem.Handle fails { bloodmoon.vm.VmError } {
+    let .Table(t) = vm.get_global(name)? else { fail bloodmoon.vm.vm_err(.RuntimeError, "no module $name", 0, 0) }
+    vm.set_global(name, .Nil)?
+    t
+}
+
+/// Makes `require("blood/physics")` work.
+pub fn bind(mut vm: bloodmoon.vm.Vm) -> Bound fails { bloodmoon.vm.VmError } {
+    let b = Bound {}
+    vm.register_module_fn("physics", "distance", physics_distance)?
+    vm.register_module_fn("physics", "describe", physics_describe)?
+    vm.register_module_fn("physics", "speed", physics_speed)?
+    vm.register_host_call("physics", "nothing")?
+    for name in ["new", "add", "step", "count", "height", "fill"] { vm.register_host_call("physics.World", name)? }
+    let module = take_module(mut vm, "physics")?
+    let world = take_module(mut vm, "physics.World")?
+    vm.table_raw_set_str(module, "World", .Table(world))?
+    let mt = vm.alloc_table_raw(0, 4, .Pinned)
+    vm.table_raw_set_str(mt, "__index", .Table(world))?
+    vm.table_raw_set_str(mt, "__name", .Str(vm.intern_str("physics.World")))?
+    vm.table_raw_set_str(mt, "__metatable", .Bool(false))?
+    b.world_mt = mt
+    vm.table_raw_set_str(vm.pkg.loaded_tbl, "blood/physics", .Table(module))?
+    vm.table_raw_set_str(vm.pkg.loaded_tbl, "blood/physics/World", .Table(world))?
+    b
+}

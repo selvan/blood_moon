@@ -1,0 +1,8 @@
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "bloodmoon", source: .Path { path: "../../.." }, allow_ffi: true }
+        Dep { name: "physics", source: .Path { path: "../physics" } }
+    ]
+}

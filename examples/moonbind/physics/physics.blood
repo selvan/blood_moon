@@ -1,0 +1,63 @@
+/// An ordinary Blood package. It knows nothing about Lua.
+namespace physics
+
+/// A speed needs some time.
+@derive(Copy, Eq, Show)
+pub struct NoTime { pub time: f64 }
+
+pub fn distance(a: f64, b: f64) -> f64 { (b - a).abs() }
+
+pub fn describe(name: str, speed: f64) -> str { "$name moves at $speed m/s" }
+
+pub fn speed(distance: f64, time: f64) -> f64 fails { NoTime } {
+    if !(time > 0.0) { fail NoTime { time } }
+    distance / time
+}
+
+struct Ball { y: f64, vy: f64 }
+
+/// Balls that fall and bounce.
+pub struct World {
+    priv gravity: f64
+    priv balls: Vec<Ball> = []
+}
+
+pub fn World.new(gravity: f64) -> World { World { gravity } }
+
+/// Adds a ball at height `y` and returns its number.
+pub fn World.add(mut w: World, y: f64) -> u64 {
+    w.balls.push(Ball { y, vy: 0.0 })
+    w.balls.len() - 1
+}
+
+pub fn World.step(mut w: World, dt: f64) {
+    for b in mut w.balls {
+        b.vy -= w.gravity * dt
+        b.y += b.vy * dt
+        if b.y < 0.0 { b.y = -b.y; b.vy = -b.vy }
+    }
+}
+
+/// Adds `n` balls at once, side by side in the air.
+pub fn World.fill(mut w: World, n: u64) { for i in 0..n { let _ = w.add(i.to_f64()) } }
+
+pub fn World.count(w: World) -> u64 { w.balls.len() }
+
+/// The height of ball `i`, if there is one.
+pub fn World.height(w: World, i: u64) -> Option<f64> {
+    if i < w.balls.len() { .Some(w.balls[i].y) } else { .None }
+}
+
+test "a ball falls and bounces" {
+    let w = World.new(10.0)
+    assert w.add(1.0) == 0
+    for _ in 0..100 { w.step(0.01) }
+    assert w.count() == 1
+    assert (w.height(0) ?? -1.0) >= 0.0
+    assert w.height(1) is .None
+}
+
+test "a speed needs time" {
+    assert (try speed(10.0, 2.0)) == .Ok(5.0)
+    assert (try speed(10.0, 0.0)) == .Err(NoTime { time: 0.0 })
+}
