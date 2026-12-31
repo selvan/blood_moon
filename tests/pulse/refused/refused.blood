@@ -63,11 +63,11 @@ fn narrow() -> f64 {
 }
 
 fn library(a: f64) -> f64 {
-    1.0 + std.f64.lerp(a, 1.0, 0.5) // refused: a call of `std.f64.lerp`
+    1.0 + std.f64.smoothstep(a, 1.0, 0.5) // refused: a call of `std.f64.smoothstep`
 }
 
 fn wrap(a: i64) -> i64 {
-    a.wrapping_add(1) // refused: this call
+    a.saturating_add(1) // refused: a call of `std.i64.saturating_add`
 }
 
 @overflow(wrap) // refused: `@overflow(wrap)`

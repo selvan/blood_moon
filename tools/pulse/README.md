@@ -26,9 +26,16 @@ Otherwise it returns a table of the file's `pub` functions.
 - `+ - * / %`, comparisons, `&& || !`, `& | ^ ~ << >>`, conversions between integers and between `i64`/`u64` and `f64`.
 - `match` and `is`, with variants, numbers, text, tuples, `|` and guards.
 - Failures: `fails`, `fail`, `?`, `??`, `try` with and without `catch`, `let .Some(x) = v else { ... }`, `defer` and `errdefer`.
-- `const`, `assert`, text such as `"height $h"`, `write_out` and `eprintln` of `std.sys.Stdio`, and `std.f64.sqrt`.
+- `const`, `assert`, text such as `"height $h"`, `write_out` and `eprintln` of `std.sys.Stdio`.
 - The operations on lists: `[a, b]`, `[x * 2 for x in xs]`, `xs[i]`, `xs.len()`, `is_empty`, `push`, `xs.pop() ?? d`, `clear`.
 - `@derive` for `Copy`, `Eq` and `Show`, and `.clone()`.
+- These functions of `std`:
+
+| For | Functions |
+|---|---|
+| `f64` | `abs floor ceil trunc round fract signum min max clamp lerp is_nan is_finite is_infinite`, `sqrt sin cos tan asin acos atan atan2 exp ln log2 log10 pow hypot`, constants such as `std.f64.PI` and `std.i64.MAX` |
+| integers | `wrapping_add wrapping_sub wrapping_mul` |
+| numbers and text | `std.num.min`, `std.num.max`, `std.num.clamp`, `a.cmp(b)` |
 
 | Blood | Lua |
 |---|---|
@@ -59,7 +66,7 @@ name follows: `return nil, err, "game.Bad"`. A function without a result returns
 come last, also after a failure.
 
 For anything else, Pulse gives an error with the file and line, and writes no Lua.
-That includes type parameters, closures, `Map`, `f32`, own `Eq` or `Show`, and lists of `Option`.
+That includes type parameters, closures, `Map`, `Set`, `f32`, own `Eq` or `Show`, and lists of `Option`.
 
 ## Where Lua differs
 
@@ -69,6 +76,11 @@ Division and remainder round as in Blood, decimals print as in Blood, and `u64` 
 around, and smaller ones become too large for their type. If a program never overflows natively, this makes no difference.
 
 **A wrong index, a failed `assert` and a wrong shift** stop the program, as in Blood, but with another message.
+
+**`sin` and similar functions** give the same as Blood in Blood Moon. C Lua has the C library's, whose last digits can
+differ: of 20,000 values, 3 to 6% of `sin`, `cos`, `tan`, `atan`, `atan2` and `ln`, and less than 1% of `exp` and `pow`.
+This matters if a replay or a network game must agree with a native one. `sqrt`, `hypot` and `lerp` are exact in both.
+Only a `lerp` whose own steps get too large for an `f64` may differ in its last digits.
 
 **Output that can't be written**, as on a full disk, ends the program with the same message and status, but often later:
 Lua collects output and writes it in larger parts. If some code looks at such a failure (`try`, `??`), or a `defer` could

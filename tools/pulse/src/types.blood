@@ -236,7 +236,7 @@ fn members(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.Def
 fn declared(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, id: blood_core.DefId, name: str) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
     let input = read.cs.member_at(id)? ?? return .None
     // These are plain data. Others in `std` may be more than their fields.
-    if input.trust is .Std && !(name is "std.NotFound" | "std.sys.IoError" | "std.sys.IoKind") { return .None }
+    if input.trust is .Std && !(name is "std.NotFound" | "std.Malformed" | "std.Overflow" | "std.Ordering" | "std.sys.IoError" | "std.sys.IoKind") { return .None }
     let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? return .None
     let d = draft.def
     let label = last_label(name)

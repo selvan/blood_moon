@@ -1,0 +1,17 @@
+/// Functions whose last digits differ in C's own library. Blood Moon has Blood's functions, so it must agree exactly.
+namespace cases.std_exact
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let x = 0.0137f64
+    for i in 0..1500 {
+        x = (x * 1.6180339887 + 0.0731) % 97.3
+        let a = if i % 2 == 0 { x } else { -x }
+        let b = a / 100.0
+        std.sys.Stdio.write_out("${a.sin()} ${a.cos()} ${a.tan()} ${b.asin()} ${b.acos()} ${a.atan()} ${a.atan2(b - 0.3)} ${a.exp()} ${x.ln()} ${x.log2()} ${x.log10()} ${x.pow(b)} ${a.pow(3.0)}\n")?
+    }
+    for a in [0.0f64, -0.0, 1.0, -1.0, 1e-300, 1e300, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] {
+        std.sys.Stdio.write_out("${a.sin()} ${a.cos()} ${a.tan()} ${a.asin()} ${a.acos()} ${a.atan()} ${a.exp()} ${a.ln()} ${a.log2()} ${a.log10()}\n")?
+        for b in [0.0f64, -0.0, 1.0, -1.0, 0.5, 2.0, 3.0, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] { std.sys.Stdio.write_out("${a.atan2(b)} ${a.pow(b)} ")? }
+        std.sys.Stdio.write_out("\n")?
+    }
+}

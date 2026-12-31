@@ -21,7 +21,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "std_numbers", "std_exact"]
+# C Lua has the C library's `sin` and so on, whose last digits differ.
+ONLY_BLOODMOON = ["std_exact"]
 
 # Each of these must stop the program, natively and in Lua. What they wrote before must be equal.
 STOPS = {
@@ -39,6 +41,8 @@ STOPS = {
     "shrinking": "for i in 0..xs.len() { let _ = xs.pop() ?? 0; say(xs[i])? }",
     "assertion": "assert n < 3; say(1)?",
     "shift": "say(1 << (n * 22).to_i64())?",
+    "clamp": "say(std.num.clamp(5i64, n.to_i64(), 1))?",
+    "clamp_float": "say(if (1.5f64).clamp(std.f64.NAN, n.to_f64()) > 0.0 { 1 } else { 0 })?",
     "zero": "say(7 / (n.to_i64() - 3))?",
 }
 STOP_HEAD = """namespace stops.%s
@@ -110,15 +114,18 @@ class Random:
                 f"({a} + {b})", f"({a} - {b})", f"(({a} % 9973) * ({b} % 9973) % 10007)", f"({a} / ({b} % 7 + 11))",
                 f"({a} / ({b} % 7 - 11))", f"({a} % ({b} % 7 - 11))", f"({a} % 13)", f"(-{a})", f"({a} & {b})", f"(({a} | {b}) % 100003)",
                 f"({a} ^ {b})", f"(({e('f64')} / 3.0).to_i64() % 5003)", f"({a}.to_i32().to_i64())", f"({a}.to_u8().to_i64())", f"({a}.to_i16().to_i64())",
+                f"std.num.min({a}, {b})", f"std.num.max({a}, {b})", f"std.num.clamp({a}, {r.randint(-9, 0)}, {r.randint(0, 9)})", f"({a}.wrapping_mul({b}) % 100003)", f"({a}.wrapping_add({b}) % 100003)",
+                f"({a}.wrapping_sub({b}) % 100003)", f"(std.num.max({a}.to_u64(), {b}.to_u64()) % 99).to_i64()", f"(match {a}.cmp({b}) {{ .Less => 1i64, .Equal => 2, .Greater => 3 }})", f"(match {e('f64')}.cmp({e('f64')}) {{ .Less => 1i64, .Equal => 2, .Greater => 3 }})",
                 f"(({a}.to_u64() / ({b} % 9 + 10).to_u64()) % 10007).to_i64()", f"({a}.to_u64() % 9).to_i64()"])
         if ty == "f64":
             a, b = e("f64"), e("f64")
-            return r.choice([f"({a} + {b})", f"({a} - {b})", f"({a} * {b})", f"({a} / {b})", f"({a} % {b})", f"(-{a})", f"std.f64.sqrt({a})", f"{e('i64')}.to_f64()", f"{e('i64')}.to_u64().to_f64()"])
+            return r.choice([f"({a} + {b})", f"({a} - {b})", f"({a} * {b})", f"({a} / {b})", f"({a} % {b})", f"(-{a})", f"std.f64.sqrt({a})", f"({a}).{r.choice(['abs', 'floor', 'ceil', 'trunc', 'round', 'fract', 'signum'])}()", f"({a}).{r.choice(['min', 'max', 'hypot'])}({b})", f"({a}).lerp({b}, {r.choice(['0.25', '0.0', '1.0', '1.5'])})",
+                             f"({a}).clamp(-2.5, 1e6)", f"std.num.{r.choice(['min', 'max'])}({a}, {b})", f"{e('i64')}.to_f64()", f"{e('i64')}.to_u64().to_f64()"])
         t = r.choice(["i64", "f64"])
         a, b = e(t), e(t)
         op = r.choice(["<", "<=", ">", ">=", "==", "!="])
         p, q = e("bool"), e("bool")
-        return r.choice([f"({a} {op} {b})", f"({p} && {q})", f"({p} || {q})", f"(!{p})", f"({p} == {q})", f"({e('i64')}.to_u64() {op} {e('i64')}.to_u64())"])
+        return r.choice([f"({a} {op} {b})", f"({p} && {q})", f"({p} || {q})", f"(!{p})", f"({e('f64')}).{r.choice(['is_nan', 'is_finite', 'is_infinite'])}()", f"({p} == {q})", f"({e('i64')}.to_u64() {op} {e('i64')}.to_u64())"])
 
     def small(self, call, ty):
         return {"i64": call, "f64": f"{call}.to_f64()", "bool": f"({call} > 3)"}[ty]
@@ -462,7 +469,7 @@ def main():
     kinds.program(blood, data)
     failing = package("random_fails", [])
     # Each of these is two functions, and one Lua file holds about 190.
-    fails = RandomFails(a.seed, min(a.random, 80))
+    fails = RandomFails(a.seed, min(a.random, 70))
     fails.program(blood, failing)
     last = package("ends", [(n, ENDS_HEAD % (n, "needs { std.sys.Stdio } " + text if not text.startswith("-> u8") else "-> u8 needs { std.sys.Stdio }" + text[5:])) for n, text in ENDS.items()])
     stops = package("stops", [(n, STOP_HEAD % (n, body)) for n, body in STOPS.items()])
@@ -510,6 +517,8 @@ def main():
             fail(name, "native: " + want[2])
             continue
         for who, cmd in (("Blood Moon", [moon, "run", path]), ("C Lua", [lua, path])):
+            if who == "C Lua" and name[6:] in ONLY_BLOODMOON:
+                continue
             got = run(cmd)
             if got[:2] != want[:2]:
                 lines = [f"native {x!r}, {who} {y!r}" for x, y in zip(want[1].split("\n"), got[1].split("\n")) if x != y]

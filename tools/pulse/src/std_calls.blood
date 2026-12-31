@@ -1,0 +1,124 @@
+/// Calls of Blood's `std`: which ones Pulse knows, and their Lua.
+namespace pulse;
+
+/// How a call is written. `Value`: one expression.
+@derive(Copy, Eq)
+enum Manner { Value }
+
+fn manner(name: str) -> Option<Manner> {
+    match name {
+        "std.f64.abs" | "std.f64.floor" | "std.f64.ceil" | "std.f64.trunc" | "std.f64.round" | "std.f64.fract" | "std.f64.signum" => .Some(.Value)
+        "std.f64.min" | "std.f64.max" | "std.f64.clamp" | "std.f64.lerp" | "std.f64.is_nan" | "std.f64.is_finite" | "std.f64.is_infinite" => .Some(.Value)
+        "std.f64.sin" | "std.f64.cos" | "std.f64.tan" | "std.f64.asin" | "std.f64.acos" | "std.f64.atan" | "std.f64.atan2" => .Some(.Value)
+        "std.f64.exp" | "std.f64.ln" | "std.f64.log2" | "std.f64.log10" | "std.f64.pow" | "std.f64.hypot" => .Some(.Value)
+        "std.num.min" | "std.num.max" | "std.num.clamp" | "std.Ord.cmp" => .Some(.Value)
+        "std.wrapping_add" | "std.wrapping_sub" | "std.wrapping_mul" => .Some(.Value)
+        _ => .None
+    }
+}
+
+/// The name of an operation that the compiler does by itself.
+fn std_row(row: blood.intrinsics.IntrinsicId) -> Option<str> {
+    match row {
+        .F64Abs => .Some("std.f64.abs")
+        .F64Floor => .Some("std.f64.floor")
+        .F64Ceil => .Some("std.f64.ceil")
+        .F64Trunc => .Some("std.f64.trunc")
+        .WrappingAdd => .Some("std.wrapping_add")
+        .WrappingSub => .Some("std.wrapping_sub")
+        .WrappingMul => .Some("std.wrapping_mul")
+        _ => .None
+    }
+}
+
+/// The name, if it is in the tables here.
+fn std_name(name: str) -> Option<str> { if manner(name) is .Some { .Some(name.clone()) } else { .None } }
+
+fn std_constant(name: str) -> Option<str> {
+    match name {
+        "std.f64.PI" => .Some("math.pi")
+        "std.f64.TAU" => .Some("(2 * math.pi)")
+        "std.f64.INFINITY" => .Some("math.huge")
+        "std.f64.NEG_INFINITY" => .Some("(-math.huge)")
+        "std.f64.NAN" => .Some("(0 / 0)")
+        "std.f64.MAX" => .Some("0x1.fffffffffffffp1023")
+        "std.i64.MAX" => .Some("math.maxinteger")
+        "std.i64.MIN" => .Some("math.mininteger")
+        "std.u64.MAX" => .Some("0xffffffffffffffff")
+        "std.i32.MAX" => .Some("2147483647")
+        "std.i32.MIN" => .Some("(-2147483648)")
+        "std.u32.MAX" => .Some("4294967295")
+        "std.i16.MAX" => .Some("32767")
+        "std.i16.MIN" => .Some("(-32768)")
+        "std.u16.MAX" => .Some("65535")
+        "std.i8.MAX" => .Some("127")
+        "std.i8.MIN" => .Some("(-128)")
+        "std.u8.MAX" => .Some("255")
+        _ => .None
+    }
+}
+
+/// Whether a small function can have the call: it is one expression, and works on numbers or text.
+fn is_plain_std(name: str) -> bool { manner(name) is .Some(m) && m == .Value }
+
+/// Whether a text can stand twice in an expression.
+fn is_short(v: Lua) -> bool { is_name(v.text) || v.text.starts_with("-") && is_digits(v.text[1..v.text.len]) }
+
+/// `a > b` for u64. If both do something, a helper gets them in Blood's order.
+fn above(x: Input, mut o: Output, a: std.meta.Expr, b: std.meta.Expr, vs: Vec<Lua>) -> Lua {
+    if matters(x, a) && matters(x, b) { return call(use_helper(mut o, "ugt"), vs) }
+    call(use_helper(mut o, "ult"), [Lua { text: vs[1].text.clone(), level: 0 }, Lua { text: vs[0].text.clone(), level: 0 }])
+}
+
+fn std_call(x: Input, mut o: Output, e: std.meta.Expr, name: str, args: Vec<std.meta.CallArg>) -> Lua fails { Gap } {
+    let es: Vec<std.meta.Expr> = []
+    for a in args { es.push(a.value) }
+    let vs = values_of(x, mut o, es, false, read_late(x, e, es.len()))?
+    let t = value_ty(x, es[0]) ?? return gap(e, "a call with a value of this type")?
+    let big = t is .Int { signed, bits } && !signed && bits == 64
+    if name is "std.num.min" | "std.num.max" | "std.num.clamp" | "std.Ord.cmp" && (t is .Shape || t is .Bool) { return gap(e, "comparing values of this type")? }
+    match name {
+        "std.f64.is_nan" if is_short(vs[0]) => infix(vs[0], "~=", vs[0], COMPARE)
+        "std.f64.floor" => infix(vs[0], "//", atom("1.0"), MUL)
+        "std.f64.ceil" => Lua { text: "-(-${wrapped(vs[0], UNARY + 1)} // 1.0)", level: UNARY }
+        "std.f64.pow" => { let l = "${wrapped(vs[0], ATOM)} ^ ${wrapped(vs[1], ATOM)}"; Lua { text: l, level: UNARY + 1 } }
+        "std.f64.log2" => call(use_helper(mut o, "math_log"), [Lua { text: vs[0].text.clone(), level: 0 }, atom("2")])
+        "std.f64.log10" => call(use_helper(mut o, "math_log"), [Lua { text: vs[0].text.clone(), level: 0 }, atom("10")])
+        "std.wrapping_add" => wrapping(x, mut o, e, t, infix(vs[0], "+", vs[1], ADD))?
+        "std.wrapping_sub" => wrapping(x, mut o, e, t, infix(vs[0], "-", vs[1], ADD))?
+        "std.wrapping_mul" => wrapping(x, mut o, e, t, infix(vs[0], "*", vs[1], MUL))?
+        "std.num.min" | "std.num.max" => {
+            let min = name == "std.num.min"
+            if big { return call(use_helper(mut o, if min { "least_u64" } else { "most_u64" }), vs) }
+            if t is .Int && is_short(vs[0]) && is_short(vs[1]) {
+                let c = infix(vs[1], if min { "<" } else { ">" }, vs[0], COMPARE)
+                return Lua { text: "${c.text} and ${vs[1].text} or ${vs[0].text}", level: OR }
+            }
+            call(use_helper(mut o, if min { "least" } else { "most" }), vs)
+        }
+        "std.num.clamp" if big => call(use_helper(mut o, "clamped_u64"), vs)
+        "std.num.clamp" | "std.f64.clamp" => call(use_helper(mut o, "clamped"), vs)
+        "std.Ord.cmp" if big => call(use_helper(mut o, "order_u64"), vs)
+        "std.Ord.cmp" if t is .Float => call(use_helper(mut o, "order_f64"), vs)
+        "std.Ord.cmp" => call(use_helper(mut o, "order_of"), vs)
+        _ => {
+            let label = last_label(name)
+            let own = match name {
+                "std.f64.is_nan" => "f64_is_nan".clone()
+                "std.f64.is_finite" => "f64_is_finite".clone()
+                "std.f64.is_infinite" => "f64_is_infinite".clone()
+                "std.f64.ln" => "math_log".clone()
+                "std.f64.atan2" => "math_atan".clone()
+                _ => if helper("math_$label") is .Some { "math_$label" } else { "f64_$label" }
+            }
+            if helper(own) is .None { return gap(e, "a call of `$name`")? }
+            call(use_helper(mut o, own), vs)
+        }
+    }
+}
+
+/// Cuts a result down to its type. Lua's own numbers wrap around at 64 bits.
+fn wrapping(x: Input, mut o: Output, e: std.meta.Expr, t: Ty, move v: Lua) -> Lua fails { Gap } {
+    let Ty.Int { signed, bits } = t else { return gap(e, "a call with a value of this type")? }
+    if bits == 64 { v } else { convert(e, mut o, move v, Ty.Int { signed: true, bits: 64 }, Ty.Int { signed, bits })? }
+}

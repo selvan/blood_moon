@@ -66,6 +66,7 @@ fn judged(x: Input, id: blood_core.DefId) -> Option<Small> {
                         if small_of(x, e) is .Some(s) { size += s.size }
                     }
                     .Cast | .Sqrt | .Len | .Make => ()
+                    .Std(name) if is_plain_std(name) => ()
                     _ => return .None
                 }
                 .Err(_) => return .None

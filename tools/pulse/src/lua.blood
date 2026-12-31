@@ -254,7 +254,7 @@ end"#
   NotPermitted = "Operation not permitted", [5] = "Input/output error", [9] = "Bad file descriptor",
   [27] = "File too large", [28] = "No space left on device", [122] = "Disk quota exceeded",
 }"#
-        _ => return .None
+        _ => return std_helper(name)
     }
     let uses: Vec<str> = match name {
         "div_u64" => ["ult"]

@@ -113,6 +113,7 @@ fn lua_file(file: str, w: World, helpers: Vec<str>, fs: Vec<Function>, exports: 
     for i in order.sorted {
         let f = fs[i]
         if f.constant { out.push("\n"); for l in f.lines { out.push(l); out.push("\n") }; continue }
+        if f.before.len() > 0 { out.push("\n"); out.push(std.text.join(f.before, "\n")) }
         out.push(if order.early.contains(i) { "\nfunction " } else { "\nlocal function " })
         out.push(f.name)
         out.push("(")
@@ -333,6 +334,7 @@ fn run(o: Options, compiler: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys
     for h in helper_order() { if fs.any(|f| f.helpers.contains(h)) { helper_after(world, h, mut done, mut helpers) } }
     for f in fs { for h in f.helpers { helper_after(world, h, mut done, mut helpers) } }
     let parts = fs.len() + helpers.len()
+    for f in fs { for l in f.before { if l.starts_with("local function ") { parts += 1 } } }
     if parts > 190 { std.sys.Stdio.eprintln("pulse: $parts functions, constants and helpers are too many for one Lua file"); return 1 }
     let start: Option<Target> = .None
     if main is .Some(m) {
@@ -447,7 +449,10 @@ fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_cor
     let draft = (try blood.ingest.hydrate_slot_draft(move input.form, input.targets)).ok() ?? return .None
     let raw = read.cs.output_nocache(blood.query.member_product(id, .Check), .TypedCore)? ?? return .None
     let core = (try blood.query.decode_answer<blood.query.CheckCore>(raw)).ok() ?? return .None
-    let .Checked { cfg, slot_lineages, .. } = core.types else { return .None }
+    let .Checked { cfg: own_cfg, slot_lineages, .. } = core.types else { return .None }
+    let cfg = own_cfg.clone()
+    let bodies = cfg.closures.clone()
+    take_closures(mut cfg, bodies.take_rows()) ?? return .None
     let def = draft.def
     let func: Option<blood.DefFn> = .None
     let body = std.meta.Expr { id: 0 }
@@ -504,6 +509,46 @@ fn load(mut read: blood.drive.Qv2Read, id: blood_core.DefId, full: Map<blood_cor
     note_changes(mut w, cfg, tys, ops, slots)
     .Some(Input { def: def.clone(), func, body, cfg: cfg.clone(), ops, ops_at, slots, refs, fails, world: World {}, tys, slot_tys, named, parted, methods, locals, local_names: ctx.smap.locals.clone() })
 }
+
+/// Adds what the compiler knows about the closures in a body to the body's own rows, so that all
+/// of a function can be asked in one place. A closure has its own rows, which count from 0.
+fn take_closures(mut g: blood.cfg.Cfg, closures: Vec<blood.cfg.CfgClosure>) -> Option<()> {
+    for c in closures {
+        let b = c.body.clone()
+        let types = g.types.nodes.len()
+        let temps = blood.Column.take_rows(mut g.temps)
+        let places = blood.Column.take_rows(mut g.places)
+        let uses = blood.Column.take_rows(mut g.uses)
+        let locals = blood.Column.take_rows(mut g.locals)
+        let ops = blood.Column.take_rows(mut g.ops)
+        let spans = blood.Column.take_rows(mut g.spans)
+        let first = places.len()
+        let r = blood.cfg.Renames {
+            blocks: .Same, temps: .Shift { from: 0, delta: temps.len() }, sites: .Shift { from: 0, delta: uses.len() }, places: .Shift { from: 0, delta: first },
+            locals: .Same, closures: .Same, types: .Shift { from: 0, delta: types }, evidence: .Same, ops: .Same, scopes: .MapAll, callees: .Keep,
+        }
+        for t in b.types.nodes { g.types.nodes.push(blood.ty_with_children(t, [later(k, types) for k in blood.ty_children(t)])) }
+        for t in blood.Column.take_rows(mut b.temps) { temps.push(later(t, types)) }
+        for l in blood.Column.take_rows(mut b.locals) { locals.push(blood.cfg.CfgLocal { ty: later(l.ty, types), ..l }) }
+        for p in blood.Column.take_rows(mut b.places) {
+            let up: Option<blood.cfg.PlaceId> = match p.up { .Some(u) => .Some(later(u, first)), .None => .None }
+            places.push(blood.cfg.Place { ty: later(p.ty, types), up, ..p.clone() })
+        }
+        for u in blood.Column.take_rows(mut b.uses) { uses.push(blood.cfg.UseSite { place: later(u.place, first), ..u }) }
+        for o in blood.Column.take_rows(mut b.ops) { ops.push((try blood.cfg.MapIds.map_ids(o, r)).ok() ?? return .None) }
+        for s in blood.Column.take_rows(mut b.spans) { spans.push(s) }
+        g.temps = blood.Column.from_rows(move temps)
+        g.places = blood.Column.from_rows(move places)
+        g.uses = blood.Column.from_rows(move uses)
+        g.locals = blood.Column.from_rows(move locals)
+        g.ops = blood.Column.from_rows(move ops)
+        g.spans = blood.Column.from_rows(move spans)
+        take_closures(mut g, blood.Column.take_rows(mut b.closures))?
+    }
+    .Some(())
+}
+
+fn later<I: blood.Ordinal>(id: I, by: u64) -> I { blood.Ordinal.of(blood.Ordinal.index(id) + by) }
 
 /// Marks the types whose values this body changes in place.
 fn note_changes(mut w: World, cfg: blood.cfg.Cfg, tys: Vec<Option<Ty>>, ops: Vec<blood.cfg.Op>, slots: Vec<str>) {

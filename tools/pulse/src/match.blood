@@ -196,7 +196,7 @@ fn default_value(x: Input, mut o: Output, e: std.meta.Expr, v: std.meta.Expr, fa
 
 fn can_default(x: Input, e: std.meta.Expr, v: std.meta.Expr) fails { Gap } {
     if value_ty(x, v) is .Some(t) && maybe_elem(x, t) is .Some { return }
-    if x.def.exprs[v.id] is .Call && reached(x, v)? is .Pop { return }
+    if x.def.exprs[v.id] is .Call { let _ = reached(x, v)?; if gives_nil(x, v) { return } }
     gap(e, "`??` on this")?
 }
 
