@@ -73,7 +73,13 @@ fn wrap(a: i64) -> i64 {
 @overflow(wrap) // refused: `@overflow(wrap)`
 fn wraps(a: i64) -> i64 { a + 1 }
 
-fn pick<T>(move a: T) -> T { a } // refused: a function with type parameters
+fn more<T: std.Clone>(a: T, n: i64) -> i64 { if n == 0 { 0 } else { more((a.clone(), a.clone()), n - 1) } } // refused: a function that needs ever more types
+
+fn started() -> i64 { more(1i64, 3) }
+
+fn pick<T>(a: T) -> i64 { 1 }
+
+fn picked(a: i64) -> i64 { pick(Holder { item: a }) } // refused: a call of `refused.pick` with these types
 
 fn checked(a: i64) -> i64 requires a > 0 { a } // refused: `requires` and `ensures`
 

@@ -79,7 +79,7 @@ fn load_service(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_cor
     if problem == "" && !own { w.engines.insert(table_name.clone(), Engine { uses: [], text: "local $table_name = $source" }) }
     for i in 0..ops.len() {
         let op = ops[i]
-        let t = Target { id, name: "", service: true, gap: problem.clone() }
+        let t = Target { id: 0, name: "", service: true, gap: problem.clone() }
         let name = attribute(d, op.attrs, refer, full, "pulse.name") ?? op.name
         if t.gap == "" && (name.contains(".") || !is_lua_path(name)) { t.gap = "the Lua name `$name`" }
         for p in op.params {

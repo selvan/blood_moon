@@ -23,7 +23,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
+CASES = ["numbers", "unsigned", "loops", "flow", "game", "data", "lists", "matches", "misc", "generic", "failures", "defers", "small", "options", "std_numbers", "std_exact", "std_text", "std_lists", "std_maps", "std_sets", "std_random", "std_normal", "std_mixed"]
 # These call the stand-in game engine in services/engine.lua.
 SERVICES = ["calls", "values", "clock", "arrays", "matrices", "turns"]
 # C Lua has the C library's `sin` and so on, whose last digits differ.
@@ -674,6 +674,61 @@ def with_arrays(base):
     return Arrays
 
 
+GENERICS = """
+fn t_same<T>(move a: T) -> T { a }
+fn t_at<T: std.Clone>(l: Vec<T>, i: i64, or: T) -> T { if l.len() == 0 { or.clone() } else { l[i.to_u64() % l.len()].clone() } }
+fn t_or<T>(move a: Option<T>, move b: T) -> T { match a { .Some(k) => k, .None => b } }
+fn t_put<T>(mut l: Vec<T>, move a: T) -> i64 { if l.len() > 6 { l.clear() }; l.push(a); l.len().to_i64() }
+fn t_set<T: std.Clone + std.Eq>(mut a: T, b: T) -> bool { if a == b { return false }; a = b.clone(); true }
+fn t_count<T: std.Eq>(l: Vec<T>, a: T) -> i64 { let k = 0i64; for x in l { if x == a { k += 1 } }; k }
+fn t_most<T: std.Ord + std.Clone>(l: Vec<T>, or: T) -> T { let k = or.clone(); for x in l { if x > k { k = x.clone() } }; k }
+fn t_swap<A, B>(move a: A, move b: B) -> (B, A) { (b, a) }
+fn t_show<T: std.Show + std.Clone>(l: Vec<T>) -> i64 { let k = ""; for x in l { k.push("$x,") }; k.len().to_i64() }
+fn t_twice<T: std.Clone>(a: T) -> Vec<T> { let k = t_same(a.clone()); [k, a.clone()] }
+fn t_deep<T: std.Clone + std.Eq>(l: Vec<T>, a: T, n: i64) -> i64 { if n <= 0 { t_count(l, a) } else { let k = t_twice(a); (t_deep(k, a, n - 1) + t_deep(l, k[0], n - 2)) % 1000 } }
+"""
+
+
+def with_passing(base):
+    """The same random functions, which also call functions with type parameters."""
+
+    class Passing(base):
+        NAME = base.NAME + "_passing"
+        BUILD = True
+        HEAD = base.HEAD.replace("namespace " + base.NAME, "namespace " + base.NAME + "_passing") + GENERICS
+
+        def int(self, d=2):
+            r = self.r
+            if d <= 0 or r.random() < 0.7:
+                return super().int(d)
+            i = lambda: self.int(d - 1)
+            return r.choice([
+                lambda: f"t_same({i()})", lambda: f"t_at({self.list()}, {i()}, {i()})", lambda: f"t_at(vs, {i()}, {self.v(d - 1)}).a", lambda: f"t_or(o, {i()})", lambda: f"t_or(w.o, {self.v(d - 1)}).a",
+                lambda: f"t_put(mut {self.list()}, {i()})", lambda: f"t_put(mut vs, {self.v(d - 1)})", lambda: f"t_count({self.list()}, {i()})", lambda: f"t_count(vs, {self.v(d - 1)})", lambda: f"t_most({self.list()}, {i()})",
+                lambda: f"t_swap({i()}, {self.v(d - 1)}).{r.choice(['0.a', '1'])}", lambda: f"{{ let (k, t) = t_swap({self.v(d - 1)}, {i()}); t.a += k; t.a % 1000 }}", lambda: f"t_show({r.choice([self.list(), 'vs'])})",
+                lambda: f"t_deep({self.list()}, {i()}, {r.randint(0, 3)})", lambda: f"t_deep(vs, {self.v(d - 1)}, {r.randint(0, 3)})", lambda: f"{{ let k = t_twice({self.v(d - 1)}); k[0].a += 1; (k[0].a + k[1].a) % 1000 }}",
+                lambda: f"t_twice(w)[{r.randint(0, 1)}].v.a", lambda: f"V.kept({self.v(d - 1)}, {i()}, {i()})",
+            ])()
+
+        def bool(self, d=2):
+            r = self.r
+            if d <= 0 or r.random() < 0.8:
+                return super().bool(d)
+            return r.choice([lambda: f"t_set(mut {r.choice(['n', 'm'])}, {self.int(d - 1)})", lambda: f"t_set(mut {self.vplace()}, {self.v(d - 1)})", lambda: f"t_set(mut {self.list()}, {self.list()}.clone())", lambda: f"t_set(mut e, {self.e(d - 1)})"])()
+
+        def statement(self, d):
+            r = self.r
+            if r.random() < 0.75:
+                return super().statement(d)
+            return r.choice([
+                lambda: f"{self.vplace()} = t_same({self.v()})", lambda: f"let k = t_same({self.vplace()}); k.a = {self.int(1)}; m = k.a", lambda: f"vs = t_twice({self.v()}); vs.push(v)", lambda: f"let k = t_twice(w); k[0].l.push(1); k[1].v.a = 5; w = k[{r.randint(0, 1)}].clone()",
+                lambda: f"let _ = t_set(mut {self.vplace()}, {self.v()})", lambda: f"let (k, t) = t_swap({self.v()}, l.clone()); l = k; u = t", lambda: f"let _ = t_put(mut {self.list()}, {self.int()})", lambda: f"{r.choice(['e', 'w.e'])} = t_or(.Some({self.e(1)}), e)",
+            ])()
+
+    Passing.HEAD += "fn V.kept<T>(v: V, move a: T, move b: T) -> T { if v.a % 2 == 0 { a } else { b } }\n"
+    return Passing
+
+
 def run(cmd, cwd=None, env=None, stdout=None):
     if stdout:
         with open(stdout, "w") as out:
@@ -745,7 +800,7 @@ def main():
         with open(os.path.join(game, part, "package.blood"), "w") as h:
             h.write(text)
     engine = os.path.join(game, "services/engine.lua")
-    random_engine = [extra(kind)(a.seed, min(a.random, most)) for extra in (with_engine, with_arrays) for kind, most in ((RandomData, 40), (RandomFails, 34))]
+    random_engine = [extra(kind)(a.seed, min(a.random, most)) for extra in (with_engine, with_arrays, with_passing) for kind, most in ((RandomData, 40), (RandomFails, 34))]
 
     def member(name):
         """A package in a workspace of its own, with a copy of `pulse`. So several can be checked at once."""

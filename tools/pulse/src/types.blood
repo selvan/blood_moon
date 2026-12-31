@@ -48,8 +48,8 @@ struct Row {
 struct Formal { ty: Ty, binder: blood.Binder, returned: bool = false }
 
 /// A function or a constant of the package, or an operation of a `service` that stands for Lua. That
-/// one has a `helper` with its Lua text. `gap`: why Pulse can't call it, or "".
-struct Target { id: blood_core.DefId, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false, service: bool = false, helper: str = "", gap: str = "" }
+/// one has a `helper` with its Lua text. `id`: its number among the functions. `gap`: why Pulse can't call it, or "".
+struct Target { id: u64, name: str, ret: Ty = Ty.Unit, params: Vec<Formal> = [], constant: bool = false, fails: Vec<str> = [], can_fail: bool = false, service: bool = false, helper: str = "", gap: str = "" }
 
 /// Lua text for a service, and the helpers it uses.
 struct Engine { uses: Vec<str>, text: str }
@@ -73,7 +73,7 @@ struct World {
     writes: Writes = .Checked
     /// The fields that some code gives a new value: `row.field`.
     replaced: Set<str> = Set.new()
-    small: Map<blood_core.DefId, Small> = Map.new()
+    small: Map<u64, Small> = Map.new()
     /// Lua text for services, by its name in the file.
     engines: Map<str, Engine> = Map.new()
     /// What each definition's references reach.
@@ -371,28 +371,29 @@ fn path_end(mut w: World, mut read: blood.drive.Qv2Read, slots: Vec<Option<blood
 }
 
 /// The type of one of a checked body's nodes. A name's path starts in the body's own slots and
-/// goes on through what each definition on the way refers to.
-fn checked_ty(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, slots: Vec<Option<blood_core.DefId>>, types: blood.Types, t: blood.TyId) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+/// goes on through what each definition on the way refers to. `given`: the types for its type parameters.
+fn checked_ty(mut w: World, mut read: blood.drive.Qv2Read, full: Map<blood_core.DefId, str>, slots: Vec<Option<blood_core.DefId>>, types: blood.Types, given: Vec<Option<Ty>>, t: blood.TyId) -> Option<Ty> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
     match types.nodes[blood.Ordinal.index(t)] {
         .Unit => .Some(Ty.Unit)
         .Bool => .Some(Ty.Bool)
         .Int { signed, bits } => .Some(Ty.Int { signed, bits })
         .Float { bits } if bits == 64 => .Some(Ty.Float)
         .Str => .Some(Ty.Text)
-        .View { elem } | .Mut { elem } => checked_ty(mut w, mut read, full, slots, types, elem)?
-        .Buf { elem } | .Slice { elem } => { let e = checked_ty(mut w, mut read, full, slots, types, elem)? ?? return .None; list_of(mut w, e, .None) }
-        .Array { len, elem } => { let e = checked_ty(mut w, mut read, full, slots, types, elem)? ?? return .None; list_of(mut w, e, .Some(len)) }
+        .View { elem } | .Mut { elem } => checked_ty(mut w, mut read, full, slots, types, given, elem)?
+        .Buf { elem } | .Slice { elem } => { let e = checked_ty(mut w, mut read, full, slots, types, given, elem)? ?? return .None; list_of(mut w, e, .None) }
+        .Array { len, elem } => { let e = checked_ty(mut w, mut read, full, slots, types, given, elem)? ?? return .None; list_of(mut w, e, .Some(len)) }
         .Tuple { items } => {
             let out: Vec<Ty> = []
-            for i in items { out.push(checked_ty(mut w, mut read, full, slots, types, i)? ?? return .None) }
+            for i in items { out.push(checked_ty(mut w, mut read, full, slots, types, given, i)? ?? return .None) }
             tuple_of(mut w, out)
         }
         .Named { slot, args } => {
-            let given: Vec<Ty> = []
-            for a in args { given.push(checked_ty(mut w, mut read, full, slots, types, a)? ?? return .None) }
+            let own: Vec<Ty> = []
+            for a in args { own.push(checked_ty(mut w, mut read, full, slots, types, given, a)? ?? return .None) }
             let id = path_end(mut w, mut read, slots, slot.slots)? ?? return .None
-            named(mut w, mut read, full, id, given)?
+            named(mut w, mut read, full, id, own)?
         }
+        .Param { index } => given.get_cloned(index.to_u64()) ?? .None
         _ => .None
     }
 }

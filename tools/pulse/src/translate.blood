@@ -8,6 +8,9 @@ struct Gap { at: Option<u64>, what: str }
 
 /// What the compiler knows about one function.
 struct Input {
+    /// Its full name in Blood, and the types for its type parameters.
+    name: str
+    types: Vec<Option<Ty>>
     def: blood.Def
     /// `None`: a constant, whose value is `body`.
     func: Option<blood.DefFn>
@@ -57,7 +60,7 @@ struct Output {
     loops: Vec<Loop> = []
     labels: u64 = 0
     helpers: Set<str> = Set.new()
-    calls: Vec<blood_core.DefId> = []
+    calls: Vec<u64> = []
     /// Structs and tuples that never leave the function: the local for each field, by slot.
     split: Map<u64, Vec<str>> = Map.new()
     /// Lua names whose value never changes.
@@ -89,10 +92,10 @@ struct Output {
     own_name: str = ""
     before: Vec<str> = []
     /// The small functions that can be written in here.
-    bodies: Map<blood_core.DefId, Input> = Map.new()
+    bodies: Map<u64, Input> = Map.new()
 }
 
-struct Function { id: blood_core.DefId, name: str, constant: bool, params: Vec<str>, before: Vec<str>, lines: Vec<str>, helpers: Vec<str>, calls: Vec<blood_core.DefId> }
+struct Function { id: u64, name: str, constant: bool, params: Vec<str>, before: Vec<str>, lines: Vec<str>, helpers: Vec<str>, calls: Vec<u64> }
 
 fn gap<T>(e: std.meta.Expr, what: str) -> T fails { Gap } { fail Gap { at: .Some(e.id), what: what.clone() } }
 
@@ -339,6 +342,7 @@ fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
     let std.meta.ExprNode.Call { callee, type_args, has_member, args, .. } = x.def.exprs[e.id] else { return gap(e, "this call")? }
     let name = ref_name(x, callee)
     let cloned = args.len() == 1 && (x.methods.get_cloned(e.id) ?? "") == "clone"
+    let key = name.clone()
     let sure = false
     for i in rows(x, e) {
         // What the code around does with the result can follow the call itself.
@@ -357,13 +361,15 @@ fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
                     return Reached.Cast { from, to }
                 }
             }
-            .Call { callee: found, args: given, .. } => match found {
+            .Call { callee: found, args: given, type_args: types, .. } => match found {
                 .Slot { slot } => {
                     name = x.slots[slot.to_u64()].clone()
+                    key = instance_key(x.world, x.tys, name, types)
                     if given.len() != args.len() { return gap(e, "a call that leaves out arguments")? }
                     sure = true
                 }
                 .SelfRef => {
+                    key = instance_key(x.world, x.tys, name, types)
                     if given.len() != args.len() { return gap(e, "a call that leaves out arguments")? }
                     sure = true
                 }
@@ -388,9 +394,11 @@ fn reached(x: Input, e: std.meta.Expr) -> Reached fails { Gap } {
     }
     if library(name) is .Some(l) { return l }
     if std_name(name) is .Some(n) { return Reached.Std(n) }
-    if type_args.len() > 0 { return gap(e, "a call with type arguments")? }
-    if !has_member && x.world.targets.get_cloned(name) is .Some(t) && !t.constant { return Reached.User(t) }
+    if !has_member && x.world.targets.get_cloned(key) is .Some(t) && !t.constant { return Reached.User(t) }
     if cloned { return Reached.Clone }
+    if key.len > MOST_TYPES { return gap(e, "a function that needs ever more types")? }
+    if key != name && !name.starts_with("std.") { return gap(e, "a call of `$name` with these types")? }
+    if type_args.len() > 0 { return gap(e, "a call with type arguments")? }
     gap(e, if name == "" { "this call" } else { "a call of `$name`" })?
 }
 
@@ -993,6 +1001,8 @@ fn binary(x: Input, mut o: Output, e: std.meta.Expr, op: std.meta.BinOp, lhs: st
     if value_ty(x, lhs) is .Some(t) && t is .Text && op is .Lt | .Le | .Gt | .Ge {
         return infix(a, match op { .Lt => "<", .Le => "<=", .Gt => ">", _ => ">=" }, b, COMPARE)
     }
+    // On a type parameter the compiler has no operator, only a call of `std.Ord`.
+    if op is .Lt | .Le | .Gt | .Ge && x.types.len() > 0 && value_ty(x, lhs) is .Some(t) && t is .Float | .Int { return compared(x, mut o, op, t, lhs, rhs, vs) }
     let t = operand_ty(x, e)?
     let (float, signed, bits): (bool, bool, u8) = match t {
         Ty.Float => (true, true, 64)
@@ -1006,16 +1016,21 @@ fn binary(x: Input, mut o: Output, e: std.meta.Expr, op: std.meta.BinOp, lhs: st
         .Mul => infix(a, "*", b, MUL)
         .Div => if float { infix(a, "/", b, MUL) } else if big { call(use_helper(mut o, "div_u64"), [a, b]) } else if signed { call(use_helper(mut o, "div"), [a, b]) } else { infix(a, "//", b, MUL) }
         .Rem => if big { call(use_helper(mut o, "rem_u64"), [a, b]) } else if signed { call(use_helper(mut o, "fmod"), [a, b]) } else { infix(a, "%", b, MUL) }
-        .Lt => if big { call(use_helper(mut o, "ult"), [a, b]) } else { infix(a, "<", b, COMPARE) }
-        .Gt => if big { above(x, mut o, lhs, rhs, vs) } else { infix(a, ">", b, COMPARE) }
-        .Le => if big { Lua { text: "not ${above(x, mut o, lhs, rhs, vs).text}", level: UNARY } } else { infix(a, "<=", b, COMPARE) }
-        .Ge => if big { Lua { text: "not ${call(use_helper(mut o, "ult"), [a, b]).text}", level: UNARY } } else { infix(a, ">=", b, COMPARE) }
+        .Lt | .Gt | .Le | .Ge => compared(x, mut o, op, t, lhs, rhs, vs)
         .BitAnd => infix(a, "&", b, BIT_AND)
         .BitOr => infix(a, "|", b, BIT_OR)
         .BitXor => infix(a, "~", b, BIT_XOR)
         .Shl | .Shr => shift(x, mut o, e, op is .Shl, move a, move b, rhs, signed, bits)?
         _ => gap(e, "this operator")?
     }
+}
+
+/// `<`, `<=`, `>` or `>=` of two numbers.
+fn compared(x: Input, mut o: Output, op: std.meta.BinOp, t: Ty, lhs: std.meta.Expr, rhs: std.meta.Expr, vs: Vec<Lua>) -> Lua {
+    let sign = match op { .Lt => "<", .Le => "<=", .Gt => ">", _ => ">=" }
+    if !(t is .Int { signed, bits } && !signed && bits == 64) { return infix(vs[0], sign, vs[1], COMPARE) }
+    let first = if op is .Gt | .Le { above(x, mut o, lhs, rhs, vs) } else { call(use_helper(mut o, "ult"), vs) }
+    if op is .Lt | .Gt { first } else { Lua { text: "not ${first.text}", level: UNARY } }
 }
 
 fn shift(x: Input, mut o: Output, e: std.meta.Expr, left: bool, move a: Lua, move b: Lua, by: std.meta.Expr, signed: bool, bits: u8) -> Lua fails { Gap } {
@@ -1624,11 +1639,10 @@ fn node_text(n: std.meta.ExprNode) -> str {
 fn whole<T>(what: str) -> T fails { Gap } { fail Gap { at: .None, what: what.clone() } }
 
 /// `taken` holds the Lua names of the package's functions, `bodies` the small ones that this one calls.
-fn translate(x: Input, id: blood_core.DefId, target: Target, taken: Set<str>, bodies: Map<blood_core.DefId, Input>) -> Function fails { Gap } {
+fn translate(x: Input, id: u64, target: Target, taken: Set<str>, bodies: Map<u64, Input>) -> Function fails { Gap } {
     let o = Output { taken: taken.clone(), bodies: bodies.clone(), own_name: target.name.clone() }
     let params: Vec<str> = []
     if x.func is .Some(f) {
-        if f.type_params.len() > 0 { return whole("a function with type parameters")? }
         if f.pre.len() > 0 || f.post.len() > 0 { return whole("`requires` and `ensures`")? }
         if f.overflow is .Wrap { return whole("`@overflow(wrap)`")? }
         if f.intrinsic is .Some { return whole("an intrinsic")? }

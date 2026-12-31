@@ -6,7 +6,7 @@ namespace pulse;
 /// A function that is some `let`s and one result. `names`: its parameters. `uses`: how often it names each parameter.
 /// `parted`: it only reads fields of that one. `plain`: there is no `let`, and the result needs no
 /// statements. `maker`: the result is a new struct, whose fields can be locals.
-struct Small { id: blood_core.DefId, names: Vec<str>, uses: Vec<u64>, parted: Vec<bool>, plain: bool, maker: bool, size: u64 }
+struct Small { id: u64, names: Vec<str>, uses: Vec<u64>, parted: Vec<bool>, plain: bool, maker: bool, size: u64 }
 
 /// What `Output` knows by a local's or an expression's number: another function counts anew.
 struct Frame { names: Map<u64, str>, split: Map<u64, Vec<str>>, bound: Vec<Bound>, tested: Map<u64, str>, inside: Vec<(str, u32)>, held: Vec<(str, str)>, own: Map<u64, u64>, small: Set<u64>, caught: Map<u64, (str, str)> }
@@ -31,7 +31,7 @@ fn result_of_body(x: Input) -> std.meta.Expr {
 /// Whether the function could be small, by its form alone.
 fn may_be_small(x: Input) -> bool {
     let f = x.func ?? return false
-    if f.type_params.len() > 0 || f.pre.len() > 0 || f.post.len() > 0 || f.overflow is .Wrap || f.intrinsic is .Some || f.todo is .Some || x.fails.len() > 0 { return false }
+    if f.pre.len() > 0 || f.post.len() > 0 || f.overflow is .Wrap || f.intrinsic is .Some || f.todo is .Some || x.fails.len() > 0 { return false }
     if f.params.any(|p| !(p.binder is .View)) { return false }
     let all = within(x, x.body)
     if all.len() > MOST_NODES { return false }
@@ -39,7 +39,7 @@ fn may_be_small(x: Input) -> bool {
 }
 
 /// `None`: not small. The functions that this one calls must be judged before.
-fn judged(x: Input, id: blood_core.DefId) -> Option<Small> {
+fn judged(x: Input, id: u64) -> Option<Small> {
     let ret = node_ty(x, x.cfg.header.ret) ?? return .None
     if ret is .Unit || tuple_items(x, ret) is .Some { return .None }
     let result = result_of_body(x)
@@ -114,13 +114,13 @@ fn handed_on(x: Input, slot: u32) -> u64 {
 }
 
 /// Finds the small functions among `inputs`. One that calls itself, also through others, is never judged.
-fn find_small(mut w: World, inputs: Map<u64, Input>, sorted: Vec<u64>, ids: Vec<blood_core.DefId>) {
-    let open: Vec<(blood_core.DefId, Input)> = []
-    for i in sorted { let x = inputs.get_cloned(i) ?? continue; if may_be_small(x) { open.push((ids[i], x)) } }
+fn find_small(mut w: World, inputs: Map<u64, Input>, sorted: Vec<u64>) {
+    let open: Vec<(u64, Input)> = []
+    for i in sorted { let x = inputs.get_cloned(i) ?? continue; if may_be_small(x) { open.push((i, x)) } }
     loop {
-        let waiting: Set<blood_core.DefId> = Set.new()
+        let waiting: Set<u64> = Set.new()
         for o in open { let _ = waiting.insert(o.0) }
-        let left: Vec<(blood_core.DefId, Input)> = []
+        let left: Vec<(u64, Input)> = []
         for (id, from) in open {
             let x = from.clone()
             x.world = w.clone()
@@ -146,15 +146,15 @@ fn guard_calls(x: Input) -> Set<u64> {
 }
 
 /// The small functions that `x` needs, also through others.
-fn bodies_for(x: Input, inputs: Map<u64, Input>, index: Map<blood_core.DefId, u64>) -> Map<blood_core.DefId, Input> {
-    let out: Map<blood_core.DefId, Input> = Map.new()
+fn bodies_for(x: Input, inputs: Map<u64, Input>) -> Map<u64, Input> {
+    let out: Map<u64, Input> = Map.new()
     if x.world.small.len() == 0 { return out }
     let work = small_calls(x)
     loop (at: u64 = 0) {
         if at >= work.len() { break }
         let id = work[at]
         if out.contains(id) { continue(at + 1) }
-        let y = inputs.get_cloned(index.get_cloned(id) ?? continue(at + 1)) ?? continue(at + 1)
+        let y = inputs.get_cloned(id) ?? continue(at + 1)
         y.world = x.world.clone()
         for c in small_calls(y) { work.push(c) }
         out.insert(id, y)
@@ -163,8 +163,8 @@ fn bodies_for(x: Input, inputs: Map<u64, Input>, index: Map<blood_core.DefId, u6
     out
 }
 
-fn small_calls(x: Input) -> Vec<blood_core.DefId> {
-    let out: Vec<blood_core.DefId> = []
+fn small_calls(x: Input) -> Vec<u64> {
+    let out: Vec<u64> = []
     for i in 0..x.def.exprs.len() { if small_of(x, std.meta.Expr { id: i }) is .Some(s) { out.push(s.id) } }
     out
 }

@@ -22,6 +22,7 @@ Otherwise it returns a table of the file's functions, except those marked `priv`
 ## What it translates
 
 - Functions and methods, also from other files of the package, with `mut` parameters.
+- Functions with type parameters, such as `fn first<T: std.Clone>(xs: Vec<T>) -> Option<T>`: see below.
 - `let`, assignment, `if`, blocks, `for` over a range or a list, `while`, `loop` with and without values, `break`, `continue`, `return`.
 - `+ - * / %`, comparisons, `&& || !`, `& | ^ ~ << >>`, conversions between integers and between `i64`/`u64` and `f64`.
 - `match` and `is`, with variants, numbers, text, tuples, `|` and guards.
@@ -45,6 +46,17 @@ Otherwise it returns a table of the file's functions, except those marked `priv`
 | random numbers | `std.rand.seeded`, `next below unit range_i32 range_i64 range_u64 range_f64 normal shuffle` |
 
 `sort` works for integers, `f64` and `str`; `contains` and `index_of` for everything with a derived `Eq`.
+
+A function with type parameters is translated once for each set of types it is called with, because copying, comparing and
+dividing are different in Lua. Types with the same Lua share a function. So this gives `largest_i64` and `largest_u64`, or
+only `largest` if the program needs one:
+
+```blood
+fn largest<T: std.Ord + std.Clone>(xs: Vec<T>) -> Option<T> { ... }
+```
+
+One that nothing calls is left out, also from what a file without `main` exports, because its types aren't known. Pulse
+says so. Structs with type parameters are refused.
 
 A closure is written into the code that calls, as a loop. No function is made while the program runs:
 

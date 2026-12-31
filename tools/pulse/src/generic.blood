@@ -1,0 +1,101 @@
+/// Functions with type parameters. Each set of types that one is called with makes an instance,
+/// `game.pick<f64>`, which is translated like a function of its own. Instances with the same Lua
+/// become one function.
+namespace pulse;
+
+/// The longest full name with types. A function that calls itself with a type made from its own would never end.
+const MOST_TYPES: u64 = 300
+
+/// A call of a generic function. `name`: the function, `key`: the instance.
+struct GenericCall { name: str, key: str, types: Vec<Option<Ty>> }
+
+/// The full name of the function that a call with these types reaches.
+fn instance_key(w: World, tys: Vec<Option<Ty>>, name: str, types: Vec<blood.TyId>) -> str {
+    if types.len() == 0 { return name.clone() }
+    let out = "$name<"
+    for i in 0..types.len() {
+        if i > 0 { out.push(",") }
+        out.push(match tys[blood.Ordinal.index(types[i])] { .Some(t) => small_name(w, t), .None => "?" })
+    }
+    out.push(">")
+    out
+}
+
+fn generic_calls(w: World, x: Input) -> Vec<GenericCall> {
+    let out: Vec<GenericCall> = []
+    for e in 0..x.def.exprs.len() {
+        for i in x.ops_at.get_cloned(e) ?? [] {
+            let blood.cfg.Op.Call { callee, type_args, .. } = x.ops[i] else { continue }
+            if type_args.len() == 0 { continue }
+            let name = match callee { .Slot { slot } => x.slots[slot.to_u64()].clone(), .SelfRef => x.name.clone(), _ => continue }
+            let types: Vec<Option<Ty>> = []
+            for t in type_args { types.push(x.tys[blood.Ordinal.index(t)]) }
+            // What the call can't do without is refused where it stands.
+            if types.any(|t| t is .None) { continue }
+            out.push(GenericCall { key: instance_key(w, x.tys, name, type_args), name, types })
+        }
+    }
+    out
+}
+
+fn type_names(w: World, types: Vec<Option<Ty>>) -> str {
+    let out = ""
+    for t in types { if t is .Some(k) { if out != "" { out.push("_") }; out.push(small_name(w, k)) } }
+    out
+}
+
+fn free_name(wanted: str, mut taken: Set<str>) -> str {
+    let name = wanted.clone()
+    while reserved(name) || taken.contains(name) { name.push("_") }
+    let _ = taken.insert(name.clone())
+    name
+}
+
+/// Puts all instances of a function into one group, as if their Lua were the same.
+fn group_all(mut w: World, from: Vec<u64>, called: Vec<str>, lua: Vec<str>) {
+    let first: Map<u64, u64> = Map.new()
+    for i in 0..called.len() {
+        if from[i] == i { continue }
+        let t = w.targets.get_cloned(called[i]) ?? continue
+        if !first.contains(from[i]) { first.insert(from[i], i) }
+        t.id = first.get_cloned(from[i]) ?? i
+        t.name = lua[from[i]].clone()
+        w.targets.insert(called[i].clone(), t)
+    }
+}
+
+/// Splits groups whose instances have different Lua after all. Then what calls them can differ too.
+/// A group that is alone has the function's own name. False: nothing had to be split.
+fn split_groups(mut w: World, fs: Vec<Function>, from: Vec<u64>, called: Vec<str>, lua: Vec<str>) -> bool {
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..fs.len() { at.insert(fs[i].id, i) }
+    let split: Set<u64> = Set.new()
+    let heads: Vec<(u64, u64)> = []
+    let group: Map<u64, u64> = Map.new()
+    for f in fs {
+        if from[f.id] == f.id { continue }
+        let old = (w.targets.get_cloned(called[f.id]) ?? continue).id
+        let mine: Option<u64> = .None
+        let others = false
+        for (was, head) in heads {
+            if was != old { continue }
+            others = true
+            if mine is .None && same_function(f, fs[at.get_cloned(head) ?? continue]) { mine = .Some(head) }
+        }
+        if mine is .None { heads.push((old, f.id)); if others { let _ = split.insert(from[f.id]) } }
+        group.insert(f.id, mine ?? f.id)
+    }
+    if split.len() == 0 { return false }
+    for i in 0..called.len() {
+        if from[i] == i || !split.contains(from[i]) { continue }
+        let t = w.targets.get_cloned(called[i]) ?? continue
+        t.id = group.get_cloned(i) ?? continue
+        t.name = lua[t.id].clone()
+        w.targets.insert(called[i].clone(), t)
+    }
+    true
+}
+
+fn same_function(a: Function, b: Function) -> bool {
+    a.params == b.params && a.helpers == b.helpers && a.calls == b.calls && a.lines == b.lines && a.before == b.before
+}
