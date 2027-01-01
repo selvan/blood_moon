@@ -24,7 +24,7 @@ pub fn first(n: i64, f: |i64| -> bool fails E) -> i64 fails { Problem, E } {
     fail .At { n }
 }
 pub fn all(n: i64, f: |i64| -> bool fails E) -> bool fails E { for i in 0..n { if !f(i)? { return false } }; true }
-// With `@inline`, Blood 0.0.26 refuses a `?` after the call if `E` is the only failure. The loops only end if an
+// With `@inline`, Blood 0.0.30 refuses a `?` after the call if `E` is the only failure. The loops only end if an
 // error in `f` ends them.
 @inline
 pub fn all_inline(n: i64, f: |i64| -> bool fails E) -> bool fails E { for i in 0..n { if !f(i)? { return false } }; true }

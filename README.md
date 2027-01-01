@@ -12,7 +12,7 @@
 
 - **Game Engines & Real-Time Interactive Apps**: wrap per-frame updates in `mem.scope(...)` with `<close>` and compiler loop-local auto-`<close>` so per-tick temporary tables, sprite batches, draw descriptors, and transient texture/GPU handles are released deterministically in O(1) inside tight 60–120 FPS game loops—eliminating GC stutter and VRAM/handle lag.
 - **Safe Plugin & Extension Systems**: find dangerous code in untrusted plugins before they run with [`check`](#1-dangerous-code-check), restrict APIs with `StdlibConfig.sandbox()` or `StdlibConfig.embedded()`, and expose typed host functions via `ToLua` / `FromLua`.
-- **Browser-Side Scripting & Edge Workers**: deploy `bloodmoon.wasm` (~956 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
+- **Browser-Side Scripting & Edge Workers**: deploy `bloodmoon.wasm` (~805 KB, zero JS host imports) directly via `WebAssembly.instantiate` for client-side playgrounds, rule builders, and edge transforms.
 - **Multi-Tenant Rules, Webhooks & Automation**: run untrusted user compute inside isolated `s:spawn({ kind = "compute" }, ...)` worker VMs (heap dropped wholesale on exit) and orchestrate cooperative I/O with `s:spawn` and `task.race`.
 - **Dynamic / REPL-Driven UI & Live Configuration**: iterate on UI layouts, shaders, or app configs at runtime using ~2 ms startup, interactive `repl`, and dynamic host bindings.
 - **Memory-Safe Scripting for Blood Applications**: native Blood-first Lua 5.5 scripting without C FFI impedance mismatch or raw-pointer UB.
@@ -29,7 +29,7 @@
 - **Blood packages with `require`**: `require("blood/physics")` in a script is enough. [A tool](tools/moonbind/README.md) writes the wrappers and builds one program.
 - **Lua functions in Blood**: `rules.hit(mut lua, ann, 30)` calls a function of `rules.lua`. With `---@param` comments, Blood checks the types when it compiles. Such a script can use Blood packages, too, and files or the network only if you allow it. See [Calling Lua Functions from Blood](#calling-lua-functions-from-blood).
 - **Type-Safe Blood Host Bindings (`ToLua` / `FromLua`)**: in your own Blood program, expose Blood functions and pinned module tables directly to Lua via `vm.register_fn`, `vm.register_module_fn`, `vm.arg<T>`, and `vm.ret` — no manual C-style stack push/pop boilerplate.
-- **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~956 KB, zero JS host imports).
+- **Native + Zero-Import Browser Wasm**: single Blood codebase targeting macOS/Linux native (`--opt 3`) and freestanding `wasm32` (`--emit cdylib --opt z`, ~805 KB, zero JS host imports).
 
 ---
 

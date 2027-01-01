@@ -26,7 +26,7 @@ The real Blood code runs in it. It works like gomobile, where Go code imports Ja
 
 ## Build moonbind
 
-In Blood Moon's folder, with [Blood](https://github.com/anomalyco/blood) 0.0.26 as `blood`:
+In Blood Moon's folder, with [Blood](https://github.com/anomalyco/blood) 0.0.30 as `blood`:
 
 ```bash
 blood build moonbind.main -o moonbind

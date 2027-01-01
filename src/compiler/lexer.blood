@@ -112,7 +112,7 @@ priv fn shown_byte(src: str, at: u64) -> str {
     let end = char_end(src, at)
     if end < src.len() { end = char_end(src, end) }
     let c = bloodmoon.runtime.bytes_of_text(src[at..end])[0]
-    if c < 32 || c >= 127 { "<\\$c>" } else { src[at..at + 1] }
+    if c < 32 || c >= 127 { "<\\$c>" } else { src[at..at + 1].clone() }
 }
 
 /// The end of the character at `at`.

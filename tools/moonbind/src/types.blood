@@ -25,7 +25,7 @@ pub struct Types {
     pub known: Map<str, TypeInfo> = Map.new()
     /// Those that `"$x"` can print.
     pub shown: Set<str> = Set.new()
-    /// Functions with `@inline` and a closure that can fail. If that is their only failure, Blood 0.0.26 refuses a `?`
+    /// Functions with `@inline` and a closure that can fail. If that is their only failure, Blood 0.0.30 refuses a `?`
     /// after a call. The failure comes without it.
     pub inlined: Set<str> = Set.new()
     asked: Set<str> = Set.new()
