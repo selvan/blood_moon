@@ -78,8 +78,8 @@ be closed. Write a function in a package of your own that hides them.
 
 `--list` shows which one a function is:
 
-- **Direct**: numbers, text and tables only. It works everywhere in Lua and takes about 60 ns.
-- **Host call**: with a handle, files or the network. Lua waits while the program around it does the work, which takes about 280 ns.
+- **Direct**: numbers, text and tables only. It works everywhere in Lua and takes about 80 ns.
+- **Host call**: with a handle, files or the network. Lua waits while the program around it does the work, which takes about 440 ns.
   In a task, the others go on. It is an error where Lua can't wait: in `mem.scope`, a `table.sort` comparison, a `string.gsub`
   function, `__gc`, and the top level of a file that `require` loads. A program can have 1,000 of these functions.
 
@@ -210,7 +210,7 @@ functions, values, handles, errors and closures holds here, too. What is differe
 - While Blood reads a file or waits for a server, your program waits, too.
 - The script can't have the name of a Blood package that it uses. Functions named `Lua`, `new_lua` and `blood_packages` are skipped.
 
-A call takes about 450 ns. One in which Lua makes three calls with handles takes about 1.7 µs.
+A call takes about 700 ns. One in which Lua makes three calls with handles takes about 2.6 µs.
 
 ### Which functions
 
@@ -253,7 +253,7 @@ call works as usual.
 - Maps, methods, `...`, Blood closures for Lua functions, and Lua tables or functions that Blood keeps
 - Two packages in one Lua whose scripts have the same name and different text. That is an error when the second one is called
 
-A call takes about 95 ns, about 365 ns with text, and about 2.4 µs with a small struct there and back.
+A call takes about 140 ns, about 570 ns with text, and about 3 µs with a small struct there and back.
 
 ## Tests
 

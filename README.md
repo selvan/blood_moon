@@ -127,10 +127,10 @@ One `add_scaled` call, compared with the same loop over a table (Blood Moon on a
 
 | Numbers | Lua loop | `simd.f32` | `simd.f64` |
 | ---: | ---: | ---: | ---: |
-| 10 | 0.5 µs | 0.1 µs | 0.1 µs |
-| 100 | 4.6 µs | 0.15 µs | 0.2 µs |
-| 1,000 | 47 µs | 0.56 µs | 1.0 µs |
-| 10,000 | 420 µs | 4.4 µs | 8.4 µs |
+| 10 | 0.7 µs | 0.2 µs | 0.2 µs |
+| 100 | 5.7 µs | 0.2 µs | 0.2 µs |
+| 1,000 | 57 µs | 0.5 µs | 0.8 µs |
+| 10,000 | 565 µs | 3.3 µs | 6.0 µs |
 
 | | |
 | :--- | :--- |
@@ -683,7 +683,7 @@ bloodmoon/
 
 ## Performance
 
-Most benchmark scripts take **1.2 to 2.5 times as long as with official C Lua 5.5.0**, measured on x86-64 Linux. A direct call from Lua to Blood takes about 60 ns, and a call from Blood to Lua about 90 ns.
+Most benchmark scripts take **1.2 to 2.6 times as long as with official C Lua 5.5.0**, measured on x86-64 Linux. A direct call from Lua to Blood takes about 80 ns, and a call from Blood to Lua about 140 ns.
 
 All numbers, what makes it fast, why C Lua is still faster and how to measure it yourself are in **[PERFORMANCE.md](PERFORMANCE.md)**.
 

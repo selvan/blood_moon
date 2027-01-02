@@ -2,7 +2,7 @@
 
 **Blood Moon** against **official C Lua 5.5.0**, and what calls between Lua and Blood cost.
 
-Measured on December 31, 2026, on x86-64 Linux (a cloud machine with an Intel Xeon at 2.3 GHz), with Blood 0.0.26. Times are medians of wall-clock time and include starting the process. C Lua is conda-forge's build of 5.5.0 (`-O2`). Other machines and arm64 weren't measured this time, so numbers from earlier versions of this page, which came from Apple Silicon, can't be compared with these.
+Measured on January 2, 2027, on x86-64 Linux (a cloud machine with an Intel Xeon at 2.6 GHz), with Blood 0.0.30. Times are medians of wall-clock time and include starting the process. C Lua is conda-forge's build of 5.5.0 (`-O2`). Other machines and arm64 weren't measured. Earlier versions of this page used other machines, some of them faster, so only the ratios can be compared with those.
 
 ---
 
@@ -12,24 +12,24 @@ Scripts that run for 0.1 to 0.5 seconds, 11 runs each:
 
 | Script | What it does | C Lua 5.5.0 | Blood Moon | Ratio |
 | :--- | :--- | ---: | ---: | ---: |
-| `strings` | `string.format`, `table.concat`, `gmatch`, `gsub` | 145 ms | **199 ms** | **1.4x** |
-| `coroutines` | 2 million switches there and back | 155 ms | **232 ms** | **1.5x** |
-| `loop50m` | 50 million rounds with integers | 267 ms | **516 ms** | **1.9x** |
-| `objects` | 2 million method calls that each make a table with a metatable | 213 ms | **412 ms** | **1.9x** |
-| `nbody` | floats in the fields of tables | 183 ms | **360 ms** | **2.0x** |
-| `sort` | `table.sort` with 200,000 numbers, without and with a Lua function | 175 ms | **350 ms** | **2.0x** |
-| `fib32` | recursion | 101 ms | **256 ms** | **2.5x** |
+| `strings` | `string.format`, `table.concat`, `gmatch`, `gsub` | 259 ms | **348 ms** | **1.3x** |
+| `nbody` | floats in the fields of tables | 299 ms | **570 ms** | **1.9x** |
+| `loop50m` | 50 million rounds with integers | 408 ms | **808 ms** | **2.0x** |
+| `coroutines` | 2 million switches there and back | 209 ms | **412 ms** | **2.0x** |
+| `sort` | `table.sort` with 200,000 numbers, without and with a Lua function | 242 ms | **478 ms** | **2.0x** |
+| `objects` | 2 million method calls that each make a table with a metatable | 336 ms | **709 ms** | **2.1x** |
+| `fib32` | recursion | 140 ms | **371 ms** | **2.6x** |
 
 Short scripts, 50 runs each:
 
 | Script | C Lua 5.5.0 | Blood Moon | Ratio |
 | :--- | ---: | ---: | ---: |
-| `empty`: starting and ending | 1.10 ms | **1.55 ms** | **1.4x** |
-| `pairs5k`: `pairs` over 5,000 string keys, 20 times | 5.82 ms | **6.80 ms** | **1.2x** |
-| `tables20k`: 20,000 small tables | 2.73 ms | **4.37 ms** | **1.6x** |
-| `loop500k`: 500,000 rounds | 3.71 ms | **6.64 ms** | **1.8x** |
-| `shared`: a loop, `fib(25)` and 5,000 tables | 6.06 ms | **13.01 ms** | **2.1x** |
-| `fib25`: recursion | 4.63 ms | **10.34 ms** | **2.2x** |
+| `empty`: starting and ending | 1.73 ms | **2.42 ms** | **1.4x** |
+| `pairs5k`: `pairs` over 5,000 string keys, 20 times | 8.96 ms | **11.02 ms** | **1.2x** |
+| `tables20k`: 20,000 small tables | 4.47 ms | **7.84 ms** | **1.8x** |
+| `loop500k`: 500,000 rounds | 6.08 ms | **11.13 ms** | **1.8x** |
+| `shared`: a loop, `fib(25)` and 5,000 tables | 9.06 ms | **20.28 ms** | **2.2x** |
+| `fib25`: recursion | 6.89 ms | **15.96 ms** | **2.3x** |
 
 The scripts are in [`bench`](bench). They are small and written for this, so a real program can have other ratios.
 
@@ -43,26 +43,27 @@ For programs and packages made by [moonbind](tools/moonbind/README.md), on the s
 
 | Call | Time |
 | :--- | ---: |
-| For comparison: a Lua function, `b - a` | 29 ns |
-| For comparison: `math.abs(x)` | 22 ns |
-| Direct call with two numbers | 56 ns |
-| Direct call that returns a text | 128 ns |
-| Host call: a method of a handle, `w:count()` | 284 ns |
-| Host call that makes a handle, which is freed later | 327 ns |
-| Blood calls the Lua function it was given, in a direct call | 0.2 µs |
-| The same in a host call | 1.4 µs |
+| For comparison: a Lua function, `b - a` | 47 ns |
+| For comparison: `math.abs(x)` | 28 ns |
+| Direct call with two numbers | 80 ns |
+| Direct call that returns a text | 178 ns |
+| Host call: a method of a handle, `w:count()` | 440 ns |
+| Host call that makes a handle, which is freed later | 490 ns |
+| Blood calls the Lua function it was given, in a direct call | 0.1 µs |
+| The same in a host call that calls it 1,000 times | 0.75 µs |
+| A host call that calls it once, all together | 3.8 µs |
 
 **Blood calls Lua** (`moonbind package`):
 
 | Call | Time |
 | :--- | ---: |
-| Numbers, with types from comments | 94 ns |
-| Numbers, without comments | 74 ns |
-| Text there and back | 365 ns |
-| A small struct there and back | 1.6 to 2.4 µs |
-| A list of 1,000 numbers | 80 to 120 µs |
-| Into a script that uses Blood packages | 450 ns |
-| The same, with three calls to Blood that use handles | 1.7 µs |
+| Numbers, with types from comments | 143 ns |
+| Numbers, without comments | 112 ns |
+| Text there and back | 570 ns |
+| A small struct there and back | 2.8 to 3.0 µs |
+| A list of 1,000 numbers | 115 to 120 µs |
+| Into a script that uses Blood packages | 680 to 760 ns |
+| The same, with three calls to Blood that use handles | 2.6 µs |
 
 ---
 
