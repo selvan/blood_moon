@@ -1,6 +1,0 @@
-# Sourced by the scripts. What the patches were written and tested against.
-BLOOD_REPO=https://github.com/anomalyco/blood
-BLOOD_TAG=v0.0.26
-BLOOD_COMMIT=5e39bf1df33b6f948a10ad29dc8060682bf0233d
-# Blood Moon before the performance and bug fixes. scripts/bench.sh compares against it.
-STOCK_COMMIT=cdd9d9497b428012f9e5212c9a1ef3641f059f12

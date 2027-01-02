@@ -39,7 +39,7 @@ def run(cmd, timeout=60):
 
 
 def random_program(seed):
-    spec = importlib.util.spec_from_file_location("fuzz", os.path.join(ROOT, "blood-vm-perf-patches/bench/fuzz.py"))
+    spec = importlib.util.spec_from_file_location("fuzz", os.path.join(ROOT, "bench/fuzz.py"))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return "\n".join(m.prog(seed, 20))

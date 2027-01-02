@@ -668,6 +668,7 @@ bloodmoon/
 │   ├── operators.lua          # Every operator with all sorts of operands, as variables and constants
 │   ├── tables.lua             # Table reads and writes, metatables, methods and results, checked against a slow way
 │   └── lua55_conformance.lua  # 175-check Lua 5.5 conformance suite
+├── bench/                     # Benchmark scripts, and random programs to compare with C Lua 5.5
 ├── tools/
 │   └── moonbind/              # Lets Lua scripts use Blood packages, and Blood call Lua scripts
 ├── examples/
@@ -690,4 +691,4 @@ All numbers, what makes it fast, why C Lua is still faster and how to measure it
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The files in `blood-vm-perf-patches/` have [their own notice](blood-vm-perf-patches/LICENSE), because the compiler patches there modify Blood.
+MIT, see [LICENSE](LICENSE).

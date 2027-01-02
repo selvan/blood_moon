@@ -31,9 +31,7 @@ Short scripts, 50 runs each:
 | `shared`: a loop, `fib(25)` and 5,000 tables | 6.06 ms | **13.01 ms** | **2.1x** |
 | `fib25`: recursion | 4.63 ms | **10.34 ms** | **2.2x** |
 
-The scripts are in [`blood-vm-perf-patches/bench`](blood-vm-perf-patches/bench). They are small and written for this, so a real program can have other ratios.
-
-These are for the released compiler. With optional, unofficial patches for the Blood compiler, Blood Moon was faster still when that was measured: see [their results](blood-vm-perf-patches/RESULTS.md).
+The scripts are in [`bench`](bench). They are small and written for this, so a real program can have other ratios.
 
 ---
 
@@ -90,6 +88,35 @@ For work with many numbers, the [`simd` library](README.md#arrays-and-matrices-s
 
 ---
 
+## Tail calls
+
+Lua's own tail calls work as they should: `return f()` takes no extra stack. This section is about tail calls in Blood, which the main loop could use to get faster.
+
+**The idea.** Today one big loop runs every instruction. Instead, each instruction can have a small function of its own that ends by jumping straight to the one for the next instruction. That only works if the compiler guarantees that such a call is a jump. If even one is an ordinary call, a long Lua loop overflows the stack.
+
+**Blood has no such guarantee**, as of 0.0.30 (`blood guide traps`). [anomalyco/blood#9628](https://github.com/anomalyco/blood/issues/9628) asks for it.
+
+**What was tried.** Until January 2027 this repository had patches for the Blood 0.0.26 compiler. They added a `@musttail` attribute, and copied 16-byte values in two halves. With them, and such functions for the most used instructions, compared with the same version of Blood Moon and the released compiler:
+
+| Script | With the patches |
+| :--- | ---: |
+| `fib32` | 13% faster |
+| `nbody` | 2% faster |
+| `loop50m` | 4% slower |
+| `coroutines` | 5% slower |
+| `sort` | 10% slower |
+| `objects` | 20% slower |
+
+An early version of Blood Moon had gained much more from them. The functions were adapted to today's VM but not tuned for it, so better ones may do better. The patches didn't apply to Blood 0.0.30 and were removed, as Blood Moon never needed them.
+
+**For another try**, once Blood guarantees tail calls:
+
+- The patches, their scripts and their results are in the git history, in `blood-vm-perf-patches/` at commit `38ca479`.
+- A call, a `__close` or a finalizer can run a coroutine, which changes the depth at which the loop has to stop (`stop_depth`). Put it back afterwards, or a `return` can skip the native code that called the function. `tests/scopes.lua` finds this.
+- A call to a value with `__call` can start a Lua function, so go on from the newest frame afterwards.
+
+---
+
 ## Measuring it yourself
 
 ```bash
@@ -99,11 +126,11 @@ blood build --opt 3 --lto thin -o bloodmoon
 `lua` stands for the path of C Lua 5.5, from [lua.org](https://www.lua.org/ftp/) or a package manager.
 
 ```bash
-python3 blood-vm-perf-patches/bench/bench.py -n 50 "C-Lua=lua" "bloodmoon=./bloodmoon run"
+python3 bench/bench.py -n 50 "C-Lua=lua" "bloodmoon=./bloodmoon run"
 ```
 
 ```bash
-python3 blood-vm-perf-patches/bench/bench.py -n 11 --long "C-Lua=lua" "bloodmoon=./bloodmoon run"
+python3 bench/bench.py -n 11 --long "C-Lua=lua" "bloodmoon=./bloodmoon run"
 ```
 
 Lua to Blood, with a program that moonbind makes. Blood to Lua is measured by `tests/moonbind/lua.py`, and functions given to Blood by `tests/moonbind/build.py`.
