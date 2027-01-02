@@ -12,36 +12,21 @@ priv enum Other { Array, Itself, Number }
 
 // --- f32 ---
 
-/// Sets each of the first `n` numbers `x` of `a` to `f(x, y)`, where `y` is from `other`. Fewer than 4 at
-/// the end are calculated in the same way.
+/// Sets each of the first `n` numbers `x` of `a` to `f(x, y)`, where `y` is from `other`. `n` is a multiple of 4.
 @inline(always)
 priv fn map32(mut a: [f32], b: [f32], n: u64, other: Other, k: f32, f: |simd<f32, 4>, simd<f32, 4>| -> simd<f32, 4>) {
     let fixed = std.simd.f32x4.splat(k)
     let i: u64 = 0
     while i < n {
-        let whole = i + 4 <= n
-        let x = if whole { std.simd.f32x4.load_slice(a, i) } else { rest32(a, i, n) }
+        let x = std.simd.f32x4.load_slice(a, i)
         let y = match other {
-            .Array => if whole { std.simd.f32x4.load_slice(b, i) } else { rest32(b, i, n) }
+            .Array => std.simd.f32x4.load_slice(b, i)
             .Itself => x
             .Number => fixed
         }
-        let out = f(x, y)
-        if whole {
-            std.simd.f32x4.store_slice(out, mut a, i)
-        } else {
-            let lanes = std.simd.f32x4.to_array(out)
-            for j in i..n { a[j] = lanes[j - i] }
-        }
+        std.simd.f32x4.store_slice(f(x, y), mut a, i)
         i += 4
     }
-}
-
-/// The numbers from `i` to `n`, which are fewer than 4, and zeros.
-priv fn rest32(a: [f32], i: u64, n: u64) -> simd<f32, 4> {
-    let last: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
-    for j in i..n { last[j - i] = a[j] }
-    std.simd.f32x4.from_array(last)
 }
 
 /// As `math.min`: `x` unless `y` is less.
@@ -54,6 +39,22 @@ priv fn more32(x: simd<f32, 4>, y: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x
 /// Carries out `op` for the first `n` numbers of `a`. `k` is the second operand if that is a number, and
 /// `p` and `q` are what else the operation needs.
 priv fn calculate32(mut a: [f32], b: [f32], n: u64, op: NumOp, other: Other, k: f32, p: f32, q: f32) {
+    let whole = n - n % 4
+    calculate_whole32(mut a, b, whole, op, other, k, p, q)
+    if whole == n { return }
+    // The rest, with zeros after it.
+    let x: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let y: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for j in whole..n {
+        x[j - whole] = a[j]
+        if other is .Array { y[j - whole] = b[j] }
+    }
+    calculate_whole32(mut x, y, 4, op, other, k, p, q)
+    for j in whole..n { a[j] = x[j - whole] }
+}
+
+/// As `calculate32`, for an `n` that is a multiple of 4.
+priv fn calculate_whole32(mut a: [f32], b: [f32], n: u64, op: NumOp, other: Other, k: f32, p: f32, q: f32) {
     let ps = std.simd.f32x4.splat(p)
     let qs = std.simd.f32x4.splat(q)
     match op {
@@ -120,36 +121,21 @@ priv fn extreme32(a: [f32], n: u64, greatest: bool) -> f32 {
 
 // --- f64 ---
 
-/// Sets each of the first `n` numbers `x` of `a` to `f(x, y)`, where `y` is from `other`. Fewer than 2 at
-/// the end are calculated in the same way.
+/// Sets each of the first `n` numbers `x` of `a` to `f(x, y)`, where `y` is from `other`. `n` is a multiple of 2.
 @inline(always)
 priv fn map64(mut a: [f64], b: [f64], n: u64, other: Other, k: f64, f: |simd<f64, 2>, simd<f64, 2>| -> simd<f64, 2>) {
     let fixed = std.simd.f64x2.splat(k)
     let i: u64 = 0
     while i < n {
-        let whole = i + 2 <= n
-        let x = if whole { std.simd.f64x2.load_slice(a, i) } else { rest64(a, i, n) }
+        let x = std.simd.f64x2.load_slice(a, i)
         let y = match other {
-            .Array => if whole { std.simd.f64x2.load_slice(b, i) } else { rest64(b, i, n) }
+            .Array => std.simd.f64x2.load_slice(b, i)
             .Itself => x
             .Number => fixed
         }
-        let out = f(x, y)
-        if whole {
-            std.simd.f64x2.store_slice(out, mut a, i)
-        } else {
-            let lanes = std.simd.f64x2.to_array(out)
-            for j in i..n { a[j] = lanes[j - i] }
-        }
+        std.simd.f64x2.store_slice(f(x, y), mut a, i)
         i += 2
     }
-}
-
-/// The numbers from `i` to `n`, which are fewer than 2, and zeros.
-priv fn rest64(a: [f64], i: u64, n: u64) -> simd<f64, 2> {
-    let last: [f64; 2] = [0.0, 0.0]
-    for j in i..n { last[j - i] = a[j] }
-    std.simd.f64x2.from_array(last)
 }
 
 /// As `math.min`: `x` unless `y` is less.
@@ -162,6 +148,22 @@ priv fn more64(x: simd<f64, 2>, y: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x
 /// Carries out `op` for the first `n` numbers of `a`. `k` is the second operand if that is a number, and
 /// `p` and `q` are what else the operation needs.
 priv fn calculate64(mut a: [f64], b: [f64], n: u64, op: NumOp, other: Other, k: f64, p: f64, q: f64) {
+    let whole = n - n % 2
+    calculate_whole64(mut a, b, whole, op, other, k, p, q)
+    if whole == n { return }
+    // The rest, with zeros after it.
+    let x: [f64; 2] = [0.0, 0.0]
+    let y: [f64; 2] = [0.0, 0.0]
+    for j in whole..n {
+        x[j - whole] = a[j]
+        if other is .Array { y[j - whole] = b[j] }
+    }
+    calculate_whole64(mut x, y, 2, op, other, k, p, q)
+    for j in whole..n { a[j] = x[j - whole] }
+}
+
+/// As `calculate64`, for an `n` that is a multiple of 2.
+priv fn calculate_whole64(mut a: [f64], b: [f64], n: u64, op: NumOp, other: Other, k: f64, p: f64, q: f64) {
     let ps = std.simd.f64x2.splat(p)
     let qs = std.simd.f64x2.splat(q)
     match op {
